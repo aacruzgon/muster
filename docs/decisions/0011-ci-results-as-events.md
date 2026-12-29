@@ -1,6 +1,6 @@
 # 0011. CI results reach Muster as evidence from a reporter; a webhook is an optional second source
 
-- **Status:** proposed on 2026-12-29. The user decided the design's first eight questions that day, and added comments from people (phase 1b). The ninth, how agents' comments are told from the owner's, is open ([Decisions for the user](../ci-events.md#decisions-for-the-user)). Nothing here is built
+- **Status:** proposed on 2026-12-29. The user decided all nine of the design's questions that day ([Decisions for the user](../ci-events.md#decisions-for-the-user)), and added comments from people (phase 1b). Nothing here is built
 - **Date:** 2026-12-29
 
 ## Context
@@ -22,7 +22,8 @@ Two things changed since. GitHub's CLI can now wait for a pull request's events 
 7. **Phase 1b: the same reporter relays what people write on the pull request,** as notes on its task ([the design](../ci-events.md#phase-1b-comments-from-people)). GitHub's permission decides whose word counts:
    - somebody who can write to the repository gets a `comment` note, and the holder acts on it;
    - anybody else gets an `outside` note. `musterd` withholds its text from every ordinary answer, and tells only subscribers, in fixed words;
-   - agents' comments are skipped by a marker, since they come from the owner's account.
+   - agents' comments are skipped by their login, which the reporter is told.
+8. **Our agents post through a GitHub App of the owner's,** with `rex-agent comment`, which makes a short-lived token for each post ([the design](../ci-events.md#how-our-agents-post)). Without the App's key it refuses, and never posts as the owner. Commits and pull requests stay the owner's. Muster itself doesn't depend on the App: it knows only a list of logins, empty by default.
 
 ## Consequences
 
@@ -34,7 +35,8 @@ Two things changed since. GitHub's CLI can now wait for a pull request's events 
 - The reporter reads workflow runs and their jobs, because GitHub doesn't let a fine-grained token call the Checks API.
 - Phase 1b needs a migration: two note kinds, a notice kind, and a `source` on a note that keeps a comment from being written twice.
 - A person's comment arrives within about 2 minutes, because GitHub sends no event for an ordinary one.
-- An agent that posts without the marker is taken for the owner. The audit and the merge rule limit what that can do.
+- Each machine whose agents post holds a private key of the App. It can comment on this repository's pull requests, and also approve, edit and close them, but not push or merge. A process of the same user can read it.
+- Agents still have the owner's sign-in, for pushes and pull requests. One that gets around the guard hook and comments with it is taken for the owner. The audit and the merge rule limit what that can do.
 - Outside text is stored in Muster and its backups, and can't be deleted there.
 - Phase 2 would put one small process on the internet. That exposure is its real cost, and the reason that it is separate and optional.
 - Muster still records what a reporter said, not the truth. GitHub's ruleset stays the gate that a merge can't pass around ([Security](../ci-events.md#security)).
@@ -52,4 +54,7 @@ Two things changed since. GitHub's CLI can now wait for a pull request's events 
 - **A stranger's comment as a decision for a person.** An open decision holds the run, so any stranger could stop every merge.
 - **A stranger's comment as an ordinary note, marked as untrusted.** Its text would be in the worker's next brief and its holder would be told, so only the mark would stand between the text and the agent.
 - **Only a link for a stranger's comment, and no text.** It is the safest, but nothing would be recorded if the comment were edited or deleted. Withholding the text keeps the record.
+- **A hidden marker in agents' comments from the owner's account.** It needs no App, and the design first recommended it. But an agent that forgets it speaks as the owner, and people can't see who wrote what.
+- **An account of the agents' own for everything,** pushes and pull requests included. It would close the gap for good, but change how agents sign, push and merge, and the checks that exempt the owner's commits.
+- **Relaying only comments that start with an agreed word.** A person who forgets the word isn't heard.
 - **GitHub's author association instead of the permission.** `COLLABORATOR` says that somebody was invited, not that they can write.
