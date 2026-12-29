@@ -1,8 +1,8 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
-  ◆ 4 need you    8 working   ready 7   claimed 8   blocked 2 (2 on you)   deferred 4   closed today 38   health ok · 1 warn    1st responder mac:alancruz-ad · 1m
+  ◆ 4 need you    8 working   ready 7   claimed 8   blocked 2 (2 on you)   deferred 4   closed today 38   health ok · 1 warn    1st responder mac:orch-ad · 1m
 
  NEEDS YOU 4 ────────────────────────────────── │ AGENTS 8 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
- ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:alancruz-ad · 1m        ◇ 1 question   │ now    ◆ 4 need you
+ ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:orch-ad · 1m    ◇ 1 question: mus-88   │ now    ◆ 4 need you
  │ ◆ ASKS YOU  mus-95                     33m │ │                                                                │          answer, or they wait
  │ C4: muster run (claim, renew, exit mappin… │ │ ▌ ◑ mac:uwb-fw-ota                                      2m     │ now    ○ mus-93 at ci 1 for 5h12m
  │                                            │ │ ▌   uwb-151  OTA image signing for anchor firmware             │          O3: health timer
@@ -46,7 +46,7 @@
  │ $ muster show mus-61 --notes               │ │ ▏   12m report exit mapping rows 1-3 done; SIGTERM             │ push     ✓ rex
  └────────────────────────────────────────────┘ │ ▏              pass-through next                               │ health   ✓ mac:human watches health until 19:00
                                                 │ ─────────────────────────────────────────────────────────────  │ inbox    4 unread
- ◆ mus-92 May the socket's directory be 075… 9m │ ▏ ◑ debian:k12-agents  waiting at audit 2              13m     │ 1st      mac:alancruz-ad · claude · active 1m ago
+ ◆ mus-92 May the socket's directory be 075… 9m │ ▏ ◑ debian:k12-agents  waiting at audit 2              13m     │ 1st      mac:orch-ad · claude · active 1m ago
                                                 │ ▏   mus-91  K12: neutral agent names (launcher, run)           │
                                                 │ ▏                  audit 2 for 38m                             │ CHECKS 29 of 30 ok ────────────────────────────────────
  RECORDED · LAST 2 H 22 ─────────────────────── │ ▏   9m  report opened PR #72; migration 0003 checked on 4.0.1  │ ▲ tailscale keys      node keys expire 2027-04-04 (117…

@@ -80,7 +80,7 @@ async fn rig_on(extra: &str, max_reply: Option<usize>) -> Option<Rig> {
     let dir = tempfile::tempdir().unwrap();
     let extra = extra.replace("{dir}", &dir.path().display().to_string());
     let text = format!(
-        "{extra}bind = \"127.0.0.1:7070\"\nallowed_peers = [\"alans-macbook-pro\"]\n\
+        "{extra}bind = \"127.0.0.1:7070\"\nallowed_peers = [\"host-b\"]\n\
          machine_tokens = \"{}\"\ndatabase_url = \"ws://{}\"\ndatabase_user = \"musterd\"\n\
          notifier_cursor = \"{}\"\nnotifier_batch = \"PT0.01S\"\n",
         dir.path().join("machine-tokens.toml").display(),
@@ -90,7 +90,7 @@ async fn rig_on(extra: &str, max_reply: Option<usize>) -> Option<Rig> {
     let config = Config::parse(&text, Path::new("musterd.toml"), None).unwrap();
     let peers = FixedPeers::new().with(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
-        "alans-macbook-pro",
+        "host-b",
         Some(UserId(1001)),
     );
     let tokens = MachineTokens::new([("mac".parse().unwrap(), TokenHash::of("mac-token"))]);

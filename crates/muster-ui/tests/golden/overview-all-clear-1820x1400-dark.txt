@@ -1,8 +1,8 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                    ● live · 2 s  17:42:08
-  ✓ nothing needs you    7 working ready 5 claimed 7 blocked 0 deferred 2 closed today 33 health ok  1st mac:alancruz-ad · 1m
+  ✓ nothing needs you    7 working ready 5 claimed 7 blocked 0 deferred 2 closed today 33 health ok  1st mac:orch-ad · 1m
 
  Nothing needs you.                         │ AGENTS 7 · calm: one line each ────────────────────────────────────────────────────
- checked 17:42:06 · 2 s ago · polling /v1   │  ◑ first responder  mac:alancruz-ad · claude · active 1m ago
+ checked 17:42:06 · 2 s ago · polling /v1   │  ◑ first responder  mac:orch-ad · claude · active 1m ago
                                             │
  RECEIPT: WHAT WAS CHECKED ──────────────── │ ▌ ◑ mac:uwb-fw-ota                                                            2m
  ✓ 0 blocked on a person                    │ ▌   uwb-151  OTA image signing for anchor firmware
@@ -13,7 +13,7 @@
  ✓ answers 2 s old              polling /v1 │ ▌   34m progress local mode's socket dir: mode 700 check written
  ✓ push to you set · rex       GET /v1/push │ ───────────────────────────────────────────────────────────────────────────────────
  ✓ health watch subscribed     health_watch │   ◑ mac:pr71-audit                                                            9m
- ✓ first responder active · mac:alancruz-ad │     mus-96  audit PR #71 (D7: compression both ways)
+ ✓ first responder active · mac:orch-ad     │     mus-96  audit PR #71 (D7: compression both ways)
                                             │     6m  finding zstd window over 8 MiB answered 413
  WHAT WOULD BREAK THE CALM ──────────────── │ ───────────────────────────────────────────────────────────────────────────────────
  · a worker blocks on a person, or asks you │   ◑ mac:r4-notifier                                                          11m

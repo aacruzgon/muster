@@ -16,7 +16,7 @@ The second and first runs are kept below as they were measured.
 | --- | --- | --- |
 | Machine | Apple M3 Pro, macOS 27.2.1, Wi-Fi (`en0`), AirDrop set to "No One" (`com.apple.sharingd` `DiscoverableMode` is `Off`) | AMD Ryzen 7 5800X, 62 GB, Debian 13, wired |
 | Software | `muster` built `--release` from `fe61ee4`, rustc 1.99.1, Python 3.15.2 | `musterd` and `muster` built `--release` from `fe61ee4`; SurrealDB `4.0.1 for linux on x86_64`; Python 3.13.5 |
-| Path | Tailscale, direct to `192.168.40.89:41641` (no relay), as in the earlier runs | |
+| Path | Tailscale, direct to `192.0.2.10:41641` (no relay), as in the earlier runs | |
 
 - **The server** was started as before ([the start script](#the-start-script)), under `~/gate1-run3` on ports 18171 and 7171, with `define-users`' statements sent to `/sql` as root. `musterd admin migrate` applied `0001_init` and `0002_task_status_first`, so the database was at schema 2; the rewrite is in the queries, not in a migration. SurrealDB, `musterd`, the seed and the build loop ran under recorded pids, and each was stopped by its pid or had ended. The directory, 5.8 GB, was deleted afterwards.
 - **The data** was made the same way. `latency.py seed` from the PC built `tp01` to `tp04` (500 tasks each), then `lt01` to `lt50` (10,000 each): 1,049,750 writes in 26.2 minutes with 16 workers. The data directory was 4.9 GB, and SurrealDB's resident size was 807 MiB.
@@ -141,7 +141,7 @@ The stalls of [#101](https://github.com/aacruzgon/muster/issues/101) were still 
 | --- | --- | --- |
 | Machine | Apple M3 Pro, macOS 27.2.1, Wi-Fi (`en0`), AirDrop set to "No One" | AMD Ryzen 7 5800X, 62 GB, Debian 13, wired |
 | Software | `muster` built `--release` from `e8715df`, rustc 1.99.1, Python 3.15.2 | `musterd` and `muster` built `--release` from `e8715df`; SurrealDB `4.0.1 for linux on x86_64`; Python 3.13.5 |
-| Path | Tailscale, direct to `192.168.40.89:41641` (no relay), as in the first run | |
+| Path | Tailscale, direct to `192.0.2.10:41641` (no relay), as in the first run | |
 
 - **The server** was started as the first run's was ([the start script](#the-start-script)), under `~/gate1-rerun` on ports 18171 and 7171, with `define-users`' statements sent to `/sql` as root. `musterd admin migrate` applied `0001_init` and `0002_task_status_first`, so the database was at schema 2. Both processes were stopped by their recorded pids afterwards, and the directory was deleted.
 - **The data** was the first run's, made the same way. `latency.py seed` from the PC built `tp01` to `tp04` (500 tasks each), then `lt01` to `lt50` (10,000 each): 1,049,750 writes in 27.2 minutes with 16 workers. The data directory was 4.9 GB, and SurrealDB's resident size was 716 MiB.
@@ -284,7 +284,7 @@ The other half of the gate, T2's claim-race and racing-link tests against the re
 | | Mac (client) | PC (server, and second client) |
 | --- | --- | --- |
 | Machine | Apple M3 Pro, macOS 27.2.1 | AMD Ryzen 7 5800X (16 threads), 62 GB, Debian 13, kernel 6.12.118 |
-| Network | Wi-Fi (`en0`), then Tailscale 1.106.3, direct to the PC (`direct 192.168.40.89:41641`, no relay) | Wired (`enp5s0`), Tailscale 1.106.3 |
+| Network | Wi-Fi (`en0`), then Tailscale 1.106.3, direct to the PC (`direct 192.0.2.10:41641`, no relay) | Wired (`enp5s0`), Tailscale 1.106.3 |
 | Software | `muster` built `--release` from 65bb840, rustc 1.99.1 | `musterd` and `muster` built `--release` from 65bb840; SurrealDB `4.0.1 for linux on x86_64` |
 
 **The path is Tailscale's.** `musterd` binds only a Tailscale address or `127.0.0.1` (`check_bind_address`), and it identifies a peer by Tailscale WhoIs, so a client can't reach it over the LAN address. At home, Tailscale carries the traffic directly over the LAN, as [Topology](../topology.md#addresses-and-ports) says, so there was only one path to measure. For scale: 200 pings from the Mac averaged 11.4 ms to the PC's LAN address and 12.5 ms to its Tailscale address, with maxima of 94 and 98 ms.
@@ -295,7 +295,7 @@ SurrealDB and `musterd` were started by hand ([script](#the-start-script)) under
 
 - **SurrealDB** ran on `127.0.0.1:18171` with the unit's capability flags and cache sizes ([Operations](../operations.md#services-on-the-pc)), on a throwaway `surrealkv://` directory. The root user came from the environment.
 - **The users** were defined as `define-users` defines them, with the same statements, sent as root. `musterd admin define-users` reads the root password only from `/etc/muster/root.pass`, which would have needed `sudo`.
-- **`musterd admin migrate`** was run, then `musterd serve`, bound to `100.99.23.103:7171` with `allowed_peers = ["alans-macbook-pro-1", "acruzdebian"]`. The machine tokens for `mac` and `pc` were in the throwaway directory. So were `HOME` (for migrate's export) and `XDG_RUNTIME_DIR` (for the admin socket and its lock), and so was `CREDENTIALS_DIRECTORY`.
+- **`musterd admin migrate`** was run, then `musterd serve`, bound to `100.64.0.1:7171` with `allowed_peers = ["host-b", "host-a"]`. The machine tokens for `mac` and `pc` were in the throwaway directory. So were `HOME` (for migrate's export) and `XDG_RUNTIME_DIR` (for the admin socket and its lock), and so was `CREDENTIALS_DIRECTORY`.
 - **The namespace and database were `muster`/`main`,** which both binaries fix. They were in a server and data directory of their own, which was deleted afterwards.
 
 #### The data: N4's scale
@@ -464,8 +464,8 @@ echo "surreal $!" >> "$G/pids"
 #   ... and muster_admin (OWNER, admin.pass), muster_backup (VIEWER, backup.pass), sent to /sql as root
 # machine tokens: openssl rand -hex 32 for mac and pc, their SHA-256 in $G/state/machine-tokens.toml
 cat > "$G/cfg/musterd.toml" <<EOF
-bind = "100.99.23.103:7171"
-allowed_peers = ["alans-macbook-pro-1", "acruzdebian"]
+bind = "100.64.0.1:7171"
+allowed_peers = ["host-b", "host-a"]
 machine_tokens = "$G/state/machine-tokens.toml"
 database_url = "ws://127.0.0.1:18171"
 database_user = "musterd"
@@ -476,4 +476,4 @@ CREDENTIALS_DIRECTORY="$G/cfg" nohup "$REPO/target/release/musterd" --config "$G
 echo "musterd $!" >> "$G/pids"
 ```
 
-The Mac's client had its own `XDG_CONFIG_HOME`, with `config.toml` (`server = "http://100.99.23.103:7171"`, `machine = "mac"`) and the `mac` token, so `~/.config/muster` wasn't touched.
+The Mac's client had its own `XDG_CONFIG_HOME`, with `config.toml` (`server = "http://100.64.0.1:7171"`, `machine = "mac"`) and the `mac` token, so `~/.config/muster` wasn't touched.

@@ -41,7 +41,7 @@
  mac:human                                         21
  mac:uwb-fw-ota                                     2
  debian:codex-c4-run                                1
- mac:alancruz-ad                                    0
+ mac:orch-ad                                        0
  mac:r4-notifier                                    0
  push target and last push per agent: not available
  yet · the API keeps them the agent's own (DESIGN.md

@@ -37,9 +37,9 @@ fn config(reaper_interval: &str) -> Config {
     Config::parse(
         &format!(
             r#"
-bind = "100.99.23.103:7070"
-allowed_peers = ["alans-macbook-pro", "acruzdebian"]
-machine_tokens = "/home/acruzgon/.local/state/musterd/machine-tokens.toml"
+bind = "100.64.0.1:7070"
+allowed_peers = ["host-b", "host-a"]
+machine_tokens = "/home/me/.local/state/musterd/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
 database_user = "musterd"
 

@@ -1,8 +1,8 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
-  ◆ 2 need you    7 working   ready 5   claimed 7   blocked 2 (2 on you)   deferred 2   closed today 33   health ok · 1 warn    1st responder mac:alancruz-ad · 1m
+  ◆ 2 need you    7 working   ready 5   claimed 7   blocked 2 (2 on you)   deferred 2   closed today 33   health ok · 1 warn    1st responder mac:orch-ad · 1m
 
  NEEDS YOU 2 ────────────────────────────────── │ AGENTS 7 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
- ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:alancruz-ad · claude · active 1m ago   │ now    ◆ 2 need you
+ ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:orch-ad · claude · active 1m ago       │ now    ◆ 2 need you
  │ ◆ BLOCKED ON YOU  uwb-142            1h04m │ │                                                                │          answer, or they wait
  │ Anchor survey for lab B                    │ │ ▌ ◑ mac:uwb-fw-ota                                      2m     │ 17:44  ○ uwb-151 lease ends
  │                                            │ │ ▌   uwb-151  OTA image signing for anchor firmware             │          mac:uwb-fw-ota · unless renewed
@@ -42,7 +42,7 @@
  16:45  closed   uwb-3                          │ ▏              pass-through next                               │ push     ✓ rex
  16:45  closed   gfs-302                        │ ▏   27m progress claim before the command starts               │ health   ✓ mac:human watches health until 19:00
  16:45  claimed  gfs-208 by debian:gfs-walk-ti… │ ─────────────────────────────────────────────────────────────  │ inbox    2 unread
- 16:38  blocked  uwb-142 on a person            │ ▏ ◑ debian:k12-agents  waiting for review · PR #72     13m     │ 1st      mac:alancruz-ad · claude · active 1m ago
+ 16:38  blocked  uwb-142 on a person            │ ▏ ◑ debian:k12-agents  waiting for review · PR #72     13m     │ 1st      mac:orch-ad · claude · active 1m ago
  16:31  claimed  mus-92 by debian:d6-peer-modes │ ▏   mus-91  K12: neutral agent names (launcher, run)           │
  16:08  closed   mus-4                          │ ▏                  reported 9m ago                             │ CHECKS 29 of 30 ok ────────────────────────────────────
  16:08  closed   uwb-4                          │ ▏   9m  report opened PR #72; migration 0003 checked on 4.0.1  │ ▲ tailscale keys      node keys expire 2027-04-04 (117…

@@ -34,7 +34,7 @@ const FRESH_FOR: SignedDuration = SignedDuration::from_secs(60);
 const CACHE_PREFIX: &str = "projects-";
 
 /// The cache file's name for `server`: its host and port, with anything but letters,
-/// digits, `.` and `-` written `_` (`projects-100.99.23.103_7070.json`). The file also
+/// digits, `.` and `-` written `_` (`projects-musterd.example_7070.json`). The file also
 /// names the server in full, so two that spell alike are still told apart.
 pub(in crate::commands) fn cache_file(server: &ServerUrl) -> String {
     let authority = server.as_str().trim_start_matches("http://");
@@ -327,7 +327,7 @@ mod tests {
     }
 
     fn server() -> ServerUrl {
-        "http://100.99.23.103:7070".parse().unwrap()
+        "http://musterd.example:7070".parse().unwrap()
     }
 
     fn cache_with(fetched_at: Timestamp) -> (tempfile::TempDir, PathBuf) {
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn each_server_has_its_own_cache_and_never_reads_anothers() {
         let other: ServerUrl = "http://127.0.0.1:7070".parse().unwrap();
-        assert_eq!(cache_file(&server()), "projects-100.99.23.103_7070.json");
+        assert_eq!(cache_file(&server()), "projects-musterd.example_7070.json");
         assert_ne!(cache_file(&server()), cache_file(&other));
         // Another server's list, even under this server's file name, is no cache.
         let (_dir, file) = cache_with(now());

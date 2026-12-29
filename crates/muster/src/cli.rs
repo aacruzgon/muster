@@ -1283,7 +1283,7 @@ mod tests {
         ]));
         assert!(parses(&["watch", "--off"]));
         // No address: the subscription is the caller's.
-        assert!(!parses(&["watch", "--notify", "mac:alancruz-ad"]));
+        assert!(!parses(&["watch", "--notify", "mac:orch-ad"]));
         // A claim's holder is told these with no subscription.
         for holder in ["lease_expiring", "taken_back", "note_added"] {
             assert!(!parses(&["watch", "--notice", holder]), "{holder}");

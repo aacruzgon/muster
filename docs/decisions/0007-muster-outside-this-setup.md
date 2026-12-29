@@ -38,7 +38,7 @@ Decided by the user on 2026-11-26. [Muster without Rex](../without-rex.md) is th
 - Every server answers an encoding it doesn't take with 415, which the CLI's retry relies on: a server built before D7 would parse compressed bytes as JSON and answer 422. Since `/v1` ships at Gate 3, every `/v1` server has D7.
 - A body over the cap is answered 413, not 422 as today.
 - `local` and `token` modes trust the network less than `tailscale` mode does, so the machine token carries more of the weight: in `token` mode, a leaked token works from anywhere that reaches the address until it is rotated ([Security](../security.md#peer-check-modes), [Risks](../risks.md)). Mutual TLS for `token` mode is an open item.
-- This deployment is unchanged: `tailscale` mode, the PC, the Mac and `rex-agent`. Its rex-only unit settings (`acruzgon`, no `PrivateTmp=`, `ReadWritePaths=-%h/.claude/rex-agent`) are labelled as such, so a deployment without the `rex` adapter can tighten them ([Operations](../operations.md#deployment-and-operations)).
+- This deployment is unchanged: `tailscale` mode, the PC, the Mac and `rex-agent`. Its rex-only unit settings (`me`, no `PrivateTmp=`, `ReadWritePaths=-%h/.claude/rex-agent`) are labelled as such, so a deployment without the `rex` adapter can tighten them ([Operations](../operations.md#deployment-and-operations)).
 - Without Rex, a dead agent's task waits for its lease to expire unless a launcher (`muster run`) watched it, and there is no fan-out and no task column ([Muster without Rex](../without-rex.md#what-is-lost-without-rex)).
 
 ## Alternatives considered

@@ -252,7 +252,7 @@ impl fmt::Display for TaskId {
     }
 }
 
-/// An agent: `machine:name`, such as `mac:w-build-3` or `debian:acruzgon-82`. The
+/// An agent: `machine:name`, such as `mac:w-build-3` or `debian:me-82`. The
 /// name follows `rex-agent`'s worker names and Claude Code's session names: 1 to 48
 /// letters, digits, `.`, `_` or `-`, starting with a letter or digit.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

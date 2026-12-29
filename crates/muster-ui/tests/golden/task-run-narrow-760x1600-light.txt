@@ -6,8 +6,8 @@
  3f2a1c9 · 2 passed
    ■ build 2 □ reported by debian:k12-agents · branch
    agent/k12-agents · pr 72 · head 3f2a1c9 · 16:52
-   ■ ci 2 □ reported by mac:alancruz-ad · head
-   3f2a1c9 · 17:04
+   ■ ci 2 □ reported by mac:orch-ad · head 3f2a1c9 ·
+   17:04
    ◑ audit 2  waits on mus-141 · debian:pr72-audit-2
    □ decisions
    □ merge
@@ -33,21 +33,21 @@
    No: any launcher's name is taken.
 
  PROVENANCE  ● Muster saw it · ◌ an agent says so
- 14:32 ● created · mac:alancruz-ad
- 14:32 ● pr started at build · mac:alancruz-ad
+ 14:32 ● created · mac:orch-ad
+ 14:32 ● pr started at build · mac:orch-ad
  14:42 ● claimed, epoch 1 · debian:k12-agents
  16:07 ● question 1 to you: Keep rex in the
  launcher's name? · debian:k12-agents
  16:22 ● question 1 answered: No: any launcher's name
  is taken. · mac:human
  16:24 ● build passed → ci 1 · debian:k12-agents
- 16:28 ● ci passed → audit 1 · mac:alancruz-ad
+ 16:28 ● ci passed → audit 1 · mac:orch-ad
  16:36 ● audit failed → build 2: Must-fix: migration
  0005 drops the old name. · mac:pr72-audit
  16:38 ● audit 1: mus-140 closed done ·
  mac:pr72-audit
  16:52 ● build passed → ci 2 · debian:k12-agents
- 17:04 ● ci passed → audit 2 · mac:alancruz-ad
+ 17:04 ● ci passed → audit 2 · mac:orch-ad
  17:33 ◌ report: opened PR #72; migration 0003
  checked on 4.0.1 · debian:k12-agents
  17:33 ◌ PR #72 named

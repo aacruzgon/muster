@@ -16,7 +16,7 @@
  ✓ holder notices from the claim                                     │since you
  ◑ push adapters: rex, webhook (HMAC)                                │touched it      2h41m · none since the claim · tolerance ~2h40m (median run without a person, 6 run…
  ○ inbox API: GET /v1/inbox wait, read                               │since the
- ○ P0.4 load test port                                               │orchestrator    2h19m · mac:alancruz-ad last acted at 15:23
+ ○ P0.4 load test port                                               │orchestrator    2h19m · mac:orch-ad last acted at 15:23
  3 of 6 steps by its own notes · the agent says so                   │you = an agent named human · orchestrator = a non-holder with no launcher
                                                                      │
  NOTES 5· newest first ───────────────────────────────────────────── │TRACK RECORD claude · opus 5.5 · worker role · last 30 days ────────────────────────────────────────

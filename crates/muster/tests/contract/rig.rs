@@ -30,7 +30,7 @@ use musterd::{AppState, Backoff, serve, start_store};
 /// The machine token the rig's machine, `mac`, presents.
 pub(crate) const MACHINE_TOKEN: &str = "rig-machine-token-0123456789";
 const OWNER: UserId = UserId(1001);
-const PC: Ipv4Addr = Ipv4Addr::new(100, 99, 23, 103);
+const PC: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
 
 /// What one run of the binary did.
 #[derive(Debug)]
@@ -377,9 +377,9 @@ fn serve_on_loopback<S: Store + 'static>(
 ) -> SocketAddr {
     let config = Config::parse(
         r#"
-bind = "100.99.23.103:7070"
-allowed_peers = ["alans-macbook-pro", "acruzdebian"]
-machine_tokens = "/home/acruzgon/.local/state/musterd/machine-tokens.toml"
+bind = "100.64.0.1:7070"
+allowed_peers = ["host-b", "host-a"]
+machine_tokens = "/home/me/.local/state/musterd/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
 database_user = "musterd"
 "#,
@@ -389,12 +389,8 @@ database_user = "musterd"
     .unwrap();
     let auth = Arc::new(Auth::for_config(
         FixedPeers::new()
-            .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))
-            .with(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                "alans-macbook-pro",
-                Some(OWNER),
-            ),
+            .with(IpAddr::V4(PC), "host-a", Some(OWNER))
+            .with(IpAddr::V4(Ipv4Addr::LOCALHOST), "host-b", Some(OWNER)),
         &config,
         Arc::new(MachineTokens::new([(
             "mac".parse().unwrap(),
