@@ -335,7 +335,7 @@
 <text x="868.0" y="1226.0" class="m fg3" text-anchor="start">+ 1 finished · build-box:web-seo · last seen Dec 13    e</text>
 <circle cx="1680.0" cy="1170.0" r="17" fill="var(--ann)"/>
 <text x="1680.0" y="1177.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">9</text>
-<text x="840.0" y="1276.0" class="m fg3" text-anchor="start">paused  uwb · 2 ready · no worker's claim · its 1st mac:alancruz-ad quiet since Dec 9    e</text>
+<text x="840.0" y="1276.0" class="m fg3" text-anchor="start">paused  uwb · 2 ready · no worker's claim · its 1st mac:orch-ad quiet since Dec 9    e</text>
 <text x="840.0" y="1322.0" class="m fg3" text-anchor="start">idle workers 2 · ready queue 9 · workers on mac 5, on build-box 5 · an orchestrator may answer for several</text>
 <rect x="0.0" y="1568.0" width="2394.0" height="28.0" rx="0" fill="var(--panel)"/>
 <rect x="14.0" y="1571.0" width="70.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>

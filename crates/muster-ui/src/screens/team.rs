@@ -4,12 +4,13 @@
 //! projects.
 
 use jiff::Timestamp;
-use muster_core::{AgentId, ProjectKey};
+use muster_core::{AgentId, ProjectKey, TaskId};
 
 use super::{chip, health_spans, idle_words, responder_words};
 use crate::canvas::{Canvas, Pen, width};
 use crate::model::{Member, Model, Orchestrator, ProjectTeam, Yours};
 use crate::theme::Ink;
+use crate::words::counted;
 
 /// Teal while the orchestrator was seen lately, gray once quiet.
 pub(super) fn ink(m: &Model<'_>, o: &Orchestrator) -> Ink {
@@ -29,6 +30,31 @@ pub(super) fn answers(o: &Orchestrator) -> (bool, Vec<String>) {
         (false, _) => (false, words(&o.first)),
         (true, false) => (true, words(&o.second)),
         (true, true) => (false, vec!["none".to_owned()]),
+    }
+}
+
+/// The questions that wait on an agent, on the tasks `asked`, in the longest of these wordings
+/// that fits `room` cells, the last whatever the room: `◇ 2 questions: app-7, app-9`,
+/// `◇ 2 questions`, `◇ 2`.
+pub(super) fn asked_words(asked: &[TaskId], room: u16) -> String {
+    let mut tasks: Vec<String> = asked.iter().map(ToString::to_string).collect();
+    tasks.dedup();
+    let n = counted(asked.len(), "question");
+    [format!("◇ {n}: {}", tasks.join(", ")), format!("◇ {n}")]
+        .into_iter()
+        .find(|words| cells(words) <= room)
+        .unwrap_or_else(|| format!("◇ {}", asked.len()))
+}
+
+/// The first responder that an overview with one band names, as [`responder_words`] does.
+pub(super) fn named_first<'m>(m: &'m Model<'_>) -> Option<&'m AgentId> {
+    let only = m.team.only().map(|o| &o.member);
+    if let Some(member) = only.filter(|member| member.last_seen.is_some()) {
+        return Some(&member.agent);
+    }
+    match &m.crew {
+        Yours::Known(crew) => crew.first_responder.as_ref().map(|r| &r.agent),
+        _ => None,
     }
 }
 
@@ -201,8 +227,8 @@ fn overview_counts(m: &Model<'_>, form: &Form) -> Vec<(String, Pen)> {
 
 /// `(1 on you)` after the blocked, where the form says it.
 fn on_you(m: &Model<'_>, form: &Form) -> String {
-    if form.on_you && m.counts.on_you > 0 {
-        format!(" ({} on you)", m.counts.on_you)
+    if form.on_you && m.counts.blocked_on_you > 0 {
+        format!(" ({} on you)", m.counts.blocked_on_you)
     } else {
         String::new()
     }
@@ -313,13 +339,13 @@ fn line(
     m: &Model<'_>,
     c: &mut Canvas,
     forms: &[Form],
-    counted: fn(&Model<'_>, &Form) -> Vec<(String, Pen)>,
+    counts: fn(&Model<'_>, &Form) -> Vec<(String, Pen)>,
 ) {
     let x = chip(m, c, 1, 1) + 3;
     let named = named(m);
     let width = c.width();
     let room = |form: &Form| {
-        let taken: u16 = counted(m, form).iter().map(|(t, _)| cells(t)).sum();
+        let taken: u16 = counts(m, form).iter().map(|(t, _)| cells(t)).sum();
         width.saturating_sub(x + taken + 1)
     };
     let Some(shortest) = forms.last() else {
@@ -352,7 +378,7 @@ fn line(
         .filter(|p| cells(&named.who) + cells(p) + cells(&after) <= room);
 
     let mut x = x;
-    for (text, pen) in counted(m, form) {
+    for (text, pen) in counts(m, form) {
         x = c.text(x, 1, &text, pen);
     }
     let x = c.text_in(

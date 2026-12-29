@@ -84,7 +84,7 @@
 <text x="70.0" y="179.6" class="m fg3" text-anchor="start">asked by </text>
 <text x="196.0" y="179.6" class="m fg" text-anchor="start">debian:pr59-audit-2</text>
 <text x="462.0" y="179.6" class="m fg3" text-anchor="start"> · relayed by </text>
-<text x="658.0" y="179.6" class="m agent" text-anchor="start">mac:alancruz-ad</text>
+<text x="658.0" y="179.6" class="m agent" text-anchor="start">mac:orch-ad</text>
 <text x="868.0" y="179.6" class="m fg3" text-anchor="start"> · why you: contract row 5 →</text>
 <text x="42.0" y="229.6" class="s fg" text-anchor="start" style="font-size:40px;font-weight:700;">Which read_password do the docs call for?</text>
 <text x="42.0" y="283.2" class="m fg2" text-anchor="start">D3 (PR #59) strips every trailing newline from musterd.pass. D5 (PR #61) drops one \n or</text>
@@ -245,7 +245,7 @@
 <text x="1512.0" y="790.0" class="m fg2 b" text-anchor="start">ROLES</text>
 <text x="1596.0" y="790.0" class="m fg3" text-anchor="start">Feng et al.&#x27;s levels</text>
 <line x1="1890.0" y1="784.0" x2="2380.0" y2="784.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
-<text x="1512.0" y="832.0" class="m agent" text-anchor="start">mac:alancruz-ad </text>
+<text x="1512.0" y="832.0" class="m agent" text-anchor="start">mac:orch-ad </text>
 <text x="1736.0" y="832.0" class="m fg2" text-anchor="start">collaborator: acts, asks on ‘ask’ rows</text>
 <text x="1512.0" y="865.6" class="m fg" text-anchor="start">workers         </text>
 <text x="1736.0" y="865.6" class="m fg2" text-anchor="start">operator of their own task only</text>

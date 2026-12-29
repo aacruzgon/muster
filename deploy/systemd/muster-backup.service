@@ -1,6 +1,6 @@
 [Unit]
 Description=Hourly Muster database backup
-Documentation=file:///home/acruzgon/muster/docs/backup-and-recovery.md
+Documentation=https://github.com/aacruzgon/muster/blob/main/docs/backup-and-recovery.md
 
 [Service]
 Type=oneshot

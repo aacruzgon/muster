@@ -1,0 +1,57 @@
+ muster Task   ◆ 4 need you
+                                    1–54 of 88 · j k
+ ◑ mus-91  K12: neutral agent names (launcher, run)
+ claimed · debian:k12-agents · p2 · 17:41 today
+ evidence ■■◑□□□ 2 of 6 · at audit 2 for 38m · head
+ 3f2a1c9 · 2 passed
+   ■ build 2 □ reported by debian:k12-agents · branch
+   agent/k12-agents · pr 72 · head 3f2a1c9 · 16:52
+   ■ ci 2 □ reported by mac:orch-ad · head 3f2a1c9 ·
+   17:04
+   ◑ audit 2  waits on mus-141 · debian:pr72-audit-2
+   □ decisions
+   □ merge
+   □ issue
+   ■ passed · ◑ on it now · ◇ waits on you
+   □ not yet · ✕ breached
+   ● musterd enforced it · □ an agent reported it
+ pr v3 · 0 enforced · 2 reported · earlier rounds:
+ build 1, ci 1, audit 1
+
+ BRIEF  b: the whole task
+ no brief
+
+ ACCEPTANCE  who says it is met
+ none given
+ claimed = the worker's report says so; verified = an
+ audit, test or check outside the worker: not
+ recorded per criterion
+
+ QUESTIONS  0 open of 1
+ ✓ 1 to you · debian:k12-agents · 1h35m
+   “Keep rex in the launcher's name?” → mac:human:
+   No: any launcher's name is taken.
+
+ PROVENANCE  ● Muster saw it · ◌ an agent says so
+ 14:32 ● created · mac:orch-ad
+ 14:32 ● pr started at build · mac:orch-ad
+ 14:42 ● claimed, epoch 1 · debian:k12-agents
+ 16:07 ● question 1 to you: Keep rex in the
+ launcher's name? · debian:k12-agents
+ 16:22 ● question 1 answered: No: any launcher's name
+ is taken. · mac:human
+ 16:24 ● build passed → ci 1 · debian:k12-agents
+ 16:28 ● ci passed → audit 1 · mac:orch-ad
+ 16:36 ● audit failed → build 2: Must-fix: migration
+ 0005 drops the old name. · mac:pr72-audit
+ 16:38 ● audit 1: mus-140 closed done ·
+ mac:pr72-audit
+ 16:52 ● build passed → ci 2 · debian:k12-agents
+ 17:04 ● ci passed → audit 2 · mac:orch-ad
+ 17:33 ◌ report: opened PR #72; migration 0003
+ checked on 4.0.1 · debian:k12-agents
+ 17:33 ◌ PR #72 named
+ 17:37 ● audit 2: mus-141 claimed ·
+ debian:pr72-audit-2
+
+  esc  back  j k   b   a   t   r   q       at @mus-91

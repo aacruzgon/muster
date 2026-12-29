@@ -215,6 +215,8 @@ PY
   check "a claim a failed spawn left is given back" \
     is "$(picks "$lapsed=fan-$lapsed")" "$restored $lapsed (empty)"
   check "another agent's claim is left alone" is "$(picks "$plain=fan-$plain")" "$restored $lapsed (empty)"
+  check "a claim on a task there is none of is forgotten" \
+    is "$(picks "$key-999=fan-$key-999")" "$restored $lapsed (empty)"
   check "the decision was never handed out" is "$(status_of "$decision")" open
   exit
 fi
@@ -280,7 +282,7 @@ print(most)')
 check "two tasks at a time, never more" is "$peak" 2
 for t in "$one" "$two" "$three"; do check "$t was closed" is "$(status_of "$t")" closed; done
 check "$blocks is blocked" is "$(status_of "$blocks")" blocked
-check "$gives came back, and was handed out once" is "$(status_of "$gives") $(mine | grep -c "^fan-$gives\(-[0-9]*\)\{0,1\}\$")" "open 1"
+check "$gives came back, and was handed out once" is "$(status_of "$gives") $(mine | grep -c "^fan-$gives\(\.[0-9]*\)\{0,1\}\$")" "open 1"
 check "$decision was never handed out" is "$(status_of "$decision") $(mine | grep -c "^fan-$decision\$")" "open 0"
 check "the tab of every worker that finished is closed" \
   is "$(state_of "fan-$one") $(state_of "fan-$two") $(state_of "fan-$three")" "closed closed closed"
@@ -298,10 +300,10 @@ muster --agent tester close "$gives" --force --report "test over" > /dev/null
 muster --agent tester edit "$blocks" --body "Run \`sleep 60\` in the foreground. Then: $finish" > /dev/null
 muster --agent tester unblock "$blocks" > /dev/null
 start || { fails=1; exit; }
-for _ in $(seq 90); do case " $(worker_on "$blocks") " in *" fan-$blocks-2 "*) break ;; esac; sleep 2; done
+for _ in $(seq 90); do case " $(worker_on "$blocks") " in *" fan-$blocks.2 "*) break ;; esac; sleep 2; done
 "$ra" fanout --stop --name "$key"
-check "a new worker has the answered task" is "$(worker_on "$blocks")" "fan-$blocks-2"
+check "a new worker has the answered task" is "$(worker_on "$blocks")" "fan-$blocks.2"
 check "the old worker's tab is closed" is "$(state_of "fan-$blocks")" closed
 check "the fanout stopped" is "$(running && echo running || echo stopped)" stopped
-"$ra" wait "fan-$blocks-2" --timeout 600 > "$work/wait.log" 2>&1 || cat "$work/wait.log"
+"$ra" wait "fan-$blocks.2" --timeout 600 > "$work/wait.log" 2>&1 || cat "$work/wait.log"
 check "its worker went on without it and closed the task" is "$(status_of "$blocks")" closed

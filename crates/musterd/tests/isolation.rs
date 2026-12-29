@@ -82,7 +82,7 @@ fn a_direct_command_still_refuses_a_server_in_the_users_runtime_directory() {
         &config,
         format!(
             "bind = \"127.0.0.1:7070\"\n\
-             allowed_peers = [\"acruzdebian\"]\n\
+             allowed_peers = [\"host-a\"]\n\
              machine_tokens = \"{}\"\n\
              database_url = \"ws://127.0.0.1:1\"\n\
              database_user = \"musterd\"\n",

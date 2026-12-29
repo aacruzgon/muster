@@ -23,7 +23,7 @@ The edge tables are named for the link kinds, and the CLI and API spell the kind
 
 Two more main tables carry notices ([Notices](notices.md)):
 
-- `subscription` records which agent is told about which changes: the agent that made it (the caller of `muster watch`, such as `mac:alancruz-ad`), a project, the notices it wants (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`, `step`, `decision`), and an expiry. Its record id is `[agent, project]`, with `NONE` for every project, so an agent has one subscription per project: a `UNIQUE` index over an optional field doesn't stop two rows whose project is `NONE` ([checked on 4.0.1](spikes/gate-0-schema.md)). The holder of a claim needs no subscription: its notices follow the claim.
+- `subscription` records which agent is told about which changes: the agent that made it (the caller of `muster watch`, such as `mac:orch-ad`), a project, the notices it wants (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`, `step`, `decision`), and an expiry. Its record id is `[agent, project]`, with `NONE` for every project, so an agent has one subscription per project: a `UNIQUE` index over an optional field doesn't stop two rows whose project is `NONE` ([checked on 4.0.1](spikes/gate-0-schema.md)). The holder of a claim needs no subscription: its notices follow the claim.
 - `notice` is the inboxes: one row per notice to one agent, holding the recipient, the kind, the task (none for `health`), the event it came from (none for `lease_expiring`, for a `ready` found when a deferral ended or by the scan at a start with no cursor, and for `health`) and when it was created; a `health` notice also holds its check, its level, the level it left and the check's detail, and a `step`, `decision`, `answered` or `sent_back` holds what it says (`detail`). Its record id is `[agent, number]`, so one agent's inbox is one key range, read in number order; the numbers come from `counter:notices`. The notifier's write alone adds rows, the reaper's `lease_expiring` scan and the health timer's notices going through it, and the reaper's cleanup deletes rows older than 30 days (R4 adds that to the cleanup).
 
 The notice kinds are one set, which grows in `/v1` ([Versioning](versioning.md#cli-and-server-compatibility)): to the holder `lease_expiring`, `taken_back`, `expired`, `note_added` and `sent_back`; to subscribers `ready`, `blocked`, `closed`, `expired` and `claimed`, and `step`, `decision` and `health`, the last with no task, to subscribers that name them; a `decision` to a named agent goes to that agent, and `answered` to the agent that asked ([Notices](notices.md#notice-kinds)). An agent's push target is `rex` or `webhook:<name>`, or none.
@@ -146,9 +146,9 @@ DEFINE EVENT IF NOT EXISTS append_only ON event
   WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND $before.at > time::now() - 365d)
   THEN { THROW 'events are append-only' };
 
--- subscription:['mac:alancruz-ad', project:uwb], or [address, NONE] for every project
+-- subscription:['mac:orch-ad', project:uwb], or [address, NONE] for every project
 DEFINE TABLE IF NOT EXISTS subscription SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS address    ON subscription TYPE string;   -- 'mac:alancruz-ad'
+DEFINE FIELD IF NOT EXISTS address    ON subscription TYPE string;   -- 'mac:orch-ad'
 DEFINE FIELD IF NOT EXISTS project    ON subscription TYPE option<record<project>>;  -- none: every project
 DEFINE FIELD IF NOT EXISTS notices    ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired'>;
 DEFINE FIELD IF NOT EXISTS expires_at ON subscription TYPE option<datetime>;
@@ -222,8 +222,8 @@ DEFINE FIELD IF NOT EXISTS push       ON agent TYPE option<string>  -- 'rex' or 
   ASSERT $value = NONE OR $value = 'rex' OR string::starts_with($value, 'webhook:');
 DEFINE FIELD IF NOT EXISTS inbox_read ON agent TYPE int DEFAULT 0;  -- the number of the last notice it read; only moves forward
 
--- subscription:['mac:alancruz-ad', project:uwb], or [agent, NONE] for every project; address gives way to agent
-DEFINE FIELD IF NOT EXISTS agent      ON subscription TYPE string;  -- 'mac:alancruz-ad', the agent that subscribed
+-- subscription:['mac:orch-ad', project:uwb], or [agent, NONE] for every project; address gives way to agent
+DEFINE FIELD IF NOT EXISTS agent      ON subscription TYPE string;  -- 'mac:orch-ad', the agent that subscribed
 DEFINE FIELD IF NOT EXISTS notices    ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health'>;
 
 -- notice:['mac:w-build-3', 1843]: one agent's inbox is one key range, in number order; kept 30 days

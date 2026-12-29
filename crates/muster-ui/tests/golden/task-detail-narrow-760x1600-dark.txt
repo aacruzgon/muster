@@ -2,7 +2,7 @@
                                     1–54 of 93 · j k
  ✓ mus-74  K11: the notices contract
  closed · done · p1 · 16:12 today
- created by mac:alancruz-ad
+ created by mac:orch-ad
  evidence ■■◌╌■╌■ 4 of 7 · audit mus-80 closed done
    claim · work · PR · CI · audit · merge · close
    ■ Muster saw it · ◌ an agent says so · □ not yet
@@ -28,10 +28,10 @@
  ◌ openapi.yaml regenerated · claimed, report only
  claimed = the worker's report says so; verified = an
  audit, test or check outside the worker: not
- recorded per criterion until procedures
+ recorded per criterion
 
  PROVENANCE  ● Muster saw it · ◌ an agent says so
- 11:02 ● created · mac:alancruz-ad
+ 11:02 ● created · mac:orch-ad
  12:40 ● claimed, epoch 1 · mac:k11-contract
  14:31 ● lease expired · reaper
  14:48 ● revived · mac:k11-contract
@@ -44,7 +44,7 @@
  debian:pr66-audit
  16:05 ● audit mus-80: closed done ·
  debian:pr66-audit
- 16:12 ● closed done · mac:alancruz-ad
+ 16:12 ● closed done · mac:orch-ad
  16:12 ● unblocked mus-88 · musterd
 
  REPORT

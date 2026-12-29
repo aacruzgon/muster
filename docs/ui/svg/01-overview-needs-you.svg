@@ -90,7 +90,7 @@
 <text x="1610.0" y="62.0" class="m fg" text-anchor="start">ok</text>
 <text x="1638.0" y="62.0" class="m warn" text-anchor="start"> · 1 warn</text>
 <text x="1764.0" y="62.0" class="m fg2" text-anchor="start">     1st responder </text>
-<text x="2030.0" y="62.0" class="m agent" text-anchor="start">mac:alancruz-ad</text>
+<text x="2030.0" y="62.0" class="m agent" text-anchor="start">mac:orch-ad</text>
 <circle cx="231.0" cy="56.0" r="17" fill="var(--ann)"/>
 <text x="231.0" y="63.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">1</text>
 <text x="14.0" y="118.0" class="m you b" text-anchor="start">NEEDS YOU</text>
@@ -107,7 +107,7 @@
 <text x="56.0" y="188.0" class="m fg" text-anchor="start">D3: the reaper, cleanup, clock guard, real store</text>
 <text x="56.0" y="227.2" class="m agent" text-anchor="start">debian:pr59-audit-2</text>
 <text x="322.0" y="227.2" class="m fg3" text-anchor="start"> via </text>
-<text x="392.0" y="227.2" class="m agent" text-anchor="start">mac:alancruz-ad</text>
+<text x="392.0" y="227.2" class="m agent" text-anchor="start">mac:orch-ad</text>
 <text x="602.0" y="227.2" class="m fg3" text-anchor="start"> asks:</text>
 <text x="56.0" y="255.2" class="m fg" text-anchor="start">“read_password: strip every trailing newline</text>
 <text x="56.0" y="283.2" class="m fg" text-anchor="start"> (D3), or drop one \n and refuse more (D5)?</text>
@@ -172,7 +172,7 @@
 <text x="112.0" y="1196.0" class="m fg2" text-anchor="start">answered  </text>
 <text x="252.0" y="1196.0" class="m fg2" text-anchor="start">c4-run: lease 15m (per brief)</text>
 <text x="14.0" y="1232.4" class="m fg3" text-anchor="start">by </text>
-<text x="56.0" y="1232.4" class="m agent" text-anchor="start">mac:alancruz-ad</text>
+<text x="56.0" y="1232.4" class="m agent" text-anchor="start">mac:orch-ad</text>
 <text x="266.0" y="1232.4" class="m fg3" text-anchor="start"> · rule: merge on CI + audit</text>
 <circle cx="805.0" cy="1078.0" r="17" fill="var(--ann)"/>
 <text x="805.0" y="1085.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">5</text>
@@ -222,7 +222,7 @@
 <rect x="820.0" y="138.0" width="936.0" height="60.0" rx="6" fill="var(--agent-bg)"/>
 <circle cx="833.0" cy="154.0" r="6.5" fill="none" stroke="var(--agent)" stroke-width="2"/>
 <path d="M833.0,147.5 A6.5,6.5 0 0 1 833.0,160.5 Z" fill="var(--agent)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="854.0" y="160.0" class="m agent b" text-anchor="start">mac:alancruz-ad</text>
+<text x="854.0" y="160.0" class="m agent b" text-anchor="start">mac:orch-ad</text>
 <text x="1064.0" y="160.0" class="m fg2" text-anchor="start">  orchestrator · first responder</text>
 <text x="1568.0" y="160.0" class="m agent" text-anchor="start">active 1m ago</text>
 <text x="854.0" y="188.0" class="m fg3" text-anchor="start">now: </text>
@@ -642,7 +642,7 @@
 <text x="1792.0" y="1504.0" class="m fg3" text-anchor="start">health </text>
 <text x="1890.0" y="1504.0" class="m warn" text-anchor="start">watch until 19:00</text>
 <text x="1792.0" y="1532.0" class="m fg3" text-anchor="start">1st    </text>
-<text x="1890.0" y="1532.0" class="m agent" text-anchor="start">mac:alancruz-ad</text>
+<text x="1890.0" y="1532.0" class="m agent" text-anchor="start">mac:orch-ad</text>
 <circle cx="2384.0" cy="1400.0" r="17" fill="var(--ann)"/>
 <text x="2384.0" y="1407.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">11</text>
 </svg>

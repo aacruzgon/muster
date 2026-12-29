@@ -1224,9 +1224,7 @@ mod tests {
                     .filter(|l| matches!(l.chars().nth(1), Some('◆' | '●' | '▲' | '✕' | '·')));
                 let (n, later) = (
                     drawn.clone().count(),
-                    drawn
-                        .filter(|l| [" ask", " close", " no_"].iter().any(|k| l.contains(k)))
-                        .count(),
+                    drawn.filter(|l| l.contains(" no_")).count(),
                 );
                 assert!(
                     later == 0 || n == all.len(),

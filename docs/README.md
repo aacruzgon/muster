@@ -33,6 +33,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Repository layout](repository.md) | Crates, dependencies, choices behind the layout |
 | [Development roadmap](roadmap.md) | Gates, phases and the parallel lanes for `rex-agent` workers |
 | [Risks and open questions](risks.md) | What could go wrong, what is undecided |
+| [Personal and setup details](development/privacy.md) | What must never be committed or posted, the placeholders to use instead, and the check |
 | [Sources](sources.md) | External material the design relies on |
 
 ## Decisions

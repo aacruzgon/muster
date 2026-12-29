@@ -31,14 +31,15 @@ An Apple-silicon MacBook with 18 GiB of memory.
 
 ## The PC
 
-A Debian 13 machine, x86_64 with 16 threads, always on: `ssh acruzgon@acruzdebian`.
+A Debian 13 machine, x86_64 with 16 threads, always on. `MUSTER_DEPLOY_HOST` holds its SSH name, which the docs write as
+`me@host-a`.
 
 - **The live services** ([Operations](../../../../docs/operations.md#services-on-the-pc)):
   `muster-surreal.service` (a system unit, SurrealDB on `127.0.0.1:8000`), `musterd.service`
-  (a user unit, on `100.99.23.103:7070`), the hourly backup timer. **Never touch them** or
+  (a user unit, on port 7070 of the PC's tailnet address), the hourly backup timer. **Never touch them** or
   their data, config or passwords.
 - **The CI runners:** four sandboxed self-hosted runners (user `muster-ci`) under a memory
-  budget that every project's CI on the PC shares ([HOST-CI-BUDGET.md](../../../../deploy/ci-runner/HOST-CI-BUDGET.md)).
+  budget of their own, inside the one for all CI on the PC ([HOST-CI-BUDGET.md](../../../../deploy/ci-runner/HOST-CI-BUDGET.md)).
 - **Checkout:** `~/Github/muster`. Workers may run here too (`rex-agent --host debian spawn`).
 - **Builds:** `CARGO_BUILD_JOBS=8`, one workspace build at a time
   (`pgrep -af 'cargo (test|build|clippy)'` first); the runners' builds share the machine.
@@ -80,6 +81,7 @@ Every deploy needs the user's approval for that deploy. From the Mac's main chec
 up-to-date `main` with a clean tree:
 
 ```sh
+export MUSTER_DEPLOY_HOST=me@host-a   # the PC's real SSH name; or pass --host
 cargo xtask deploy --dry-run   # prints the steps, runs none
 cargo xtask deploy
 ```

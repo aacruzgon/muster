@@ -11,7 +11,8 @@
 )]
 
 use jiff::Timestamp;
-use muster_core::{Status, TaskId};
+use muster_api::DecisionView;
+use muster_core::{DecisionAddressee, Status, TaskId};
 use ratatui_core::layout::Rect;
 
 use super::sheet::{self, Lines, chips, crumbs, right, text_runs, when};
@@ -19,11 +20,12 @@ use super::{
     NARROW_BELOW, Screen, fitted_keys, not_yet, own_row, section, share_cell, tab_row, too_narrow,
 };
 use crate::canvas::{Canvas, Pen, Target, width};
-use crate::graphic::Graphic;
+use crate::graphic::{Graphic, Rung};
 use crate::keys::{self, Does, On, Want, may, must};
 use crate::markdown;
 use crate::model::{Display, Model, short};
-use crate::provenance::{Provenance, RUNGS, Source, Step, Story};
+use crate::provenance::{Provenance, Source, Step, Story};
+use crate::runs::{Ladder, StepRung};
 use crate::theme::Ink;
 use crate::words::counted;
 
@@ -128,19 +130,28 @@ fn status_words(p: &Provenance) -> String {
             Some(c) => format!("claimed · {}", c.agent),
             None => "claimed".to_owned(),
         },
-        Display::OnYou => "blocked on you".to_owned(),
+        Display::OnYou => match &p.asks {
+            Some(at) => format!("waits for your answer at {}", at.badge()),
+            None => "blocked on you".to_owned(),
+        },
         Display::Blocked => match t.blocked.as_ref().map(|b| b.on.to_string()) {
             Some(on) => format!("blocked on {on}"),
             None => "blocked".to_owned(),
         },
+        Display::Waiting if let Some(at) = &p.gate => at.waiting_in(usize::MAX),
         Display::Waiting if p.maybe_ready => crate::model::PAST_THE_LIST.to_owned(),
         other => other.name().to_owned(),
     }
 }
 
-/// The verdict chip: `evidence: 4 of 7 rungs`.
+/// The verdict chip: `evidence: 4 of 7 rungs`, or of a run `gates: 4 of 6 passed`.
 fn verdict(p: &Provenance) -> String {
-    format!("evidence: {} of {} rungs", p.evidence(), RUNGS.len())
+    let (done, of) = (p.evidence(), p.rungs.len());
+    if p.run.is_some() {
+        format!("gates: {done} of {of} passed")
+    } else {
+        format!("evidence: {done} of {of} rungs")
+    }
 }
 
 /// The status glyph's ink.
@@ -196,6 +207,14 @@ fn head(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16) {
     };
     items.push((when(m, time), Pen::new(Ink::Fg2)));
     items.push((verdict(p), Pen::bold(Ink::Pane).on(Ink::Fg)));
+    if p.rungs.contains(&Rung::Breached) {
+        let pen = Pen::bold(Ink::Pane).on(Ink::Alarm);
+        items.push(("run breached".to_owned(), pen));
+    }
+    if let Some(serves) = &t.serves {
+        let words = format!("serves {} · {} {}", serves.task, serves.step, serves.round);
+        items.push((words, Pen::new(Ink::Fg2)));
+    }
     if p.missed_audit {
         items.push((
             "missed audit".to_owned(),
@@ -263,6 +282,10 @@ fn held_and_lapsed(p: &Provenance) -> String {
 /// What [`held_and_lapsed`] is over when not every event was read.
 const OF_EVENTS_READ: &str = "in events read";
 
+/// What the acceptance criteria's marks stand for.
+const CRITERIA: &str = "claimed = the worker's report says so; verified = an audit, test or check \
+                        outside the worker: not recorded per criterion";
+
 /// The left column: the brief, acceptance, the report and the notes.
 fn brief(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, rows: u16) {
     let bottom = y + rows;
@@ -324,24 +347,95 @@ fn brief(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, 
         right(c, x, x + w, row, said, Pen::new(ink));
         row += 1;
     }
-    for line in markdown::wrap_plain(
-        "claimed = the worker's report says so; verified = an audit, test or check outside \
-         the worker: not recorded per criterion until procedures",
-        w,
-        2,
-    ) {
+    for line in markdown::wrap_plain(CRITERIA, w, 2) {
         if row < bottom {
             c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
             row += 1;
         }
     }
     row += 1;
+    if !t.decisions.is_empty() && row + 2 < bottom {
+        row = questions(m, c, p, x, row, w, bottom) + 1;
+    }
     if row + 2 < bottom {
         row = report(m, c, p, x, row, w, bottom);
     }
     if row + 2 < bottom {
         notes(m, c, p, x, row + 1, w, bottom);
     }
+}
+
+/// A question on the task as its two lines: its mark, whom it is to and who asked, with its
+/// ink; then the question, its options and its answer.
+fn question_lines(m: &Model<'_>, d: &DecisionView) -> (String, Ink, String) {
+    let to = match &d.to {
+        DecisionAddressee::Person => "you".to_owned(),
+        DecisionAddressee::Agent(agent) => agent.to_string(),
+    };
+    let (mark, ink) = match (&d.answer, &d.to) {
+        (Some(_), _) => ('✓', Ink::Fg2),
+        (None, DecisionAddressee::Person) => ('◆', Ink::You),
+        (None, DecisionAddressee::Agent(_)) => ('◇', Ink::Agent),
+    };
+    let head = format!("{mark} {} to {to} · {} · {}", d.n, d.by, m.ago(d.at));
+    let mut text = format!("“{}”", markdown::flat(&d.question));
+    if let Some(answer) = &d.answer {
+        let by = d.answered_by.as_ref();
+        let by = by.map_or_else(String::new, |by| format!("{by}: "));
+        text = format!("{text} → {by}{}", markdown::flat(answer));
+    } else if !d.options.is_empty() {
+        let options: Vec<String> = d.options.iter().map(|o| markdown::flat(o)).collect();
+        text = format!("{text} ({})", options.join(" / "));
+    }
+    (head, ink, text)
+}
+
+/// The task's questions: the open ones first, and of each the newest.
+fn asked(p: &Provenance) -> Vec<&DecisionView> {
+    let mut out: Vec<&DecisionView> = p.task.decisions.iter().collect();
+    out.sort_by_key(|d| (d.answer.is_some(), std::cmp::Reverse(d.n)));
+    out
+}
+
+/// How many of the task's questions are open: `1 open of 3`.
+fn questions_open(p: &Provenance) -> String {
+    let all = &p.task.decisions;
+    let open = all.iter().filter(|d| d.answer.is_none()).count();
+    format!("{open} open of {}", all.len())
+}
+
+/// The questions raised on the task, as many as fit; returns the row after them.
+fn questions(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    p: &Provenance,
+    x: u16,
+    y: u16,
+    w: u16,
+    bottom: u16,
+) -> u16 {
+    let open = questions_open(p);
+    section(c, x, y, w, "QUESTIONS", &[(&open, Pen::new(Ink::Fg2))]);
+    let mut row = y + 1;
+    let all = asked(p);
+    // They leave the report and the notes some rows.
+    let end = bottom.min(y + 2 + (bottom - y) / 2);
+    for (i, d) in all.iter().enumerate() {
+        let (head, ink, text) = question_lines(m, d);
+        let lines = markdown::wrap_plain(&text, w.saturating_sub(2), 2);
+        let rows = 1 + u16::try_from(lines.len()).unwrap_or(0);
+        if row + rows > end {
+            let more = format!("+{} more · t: every question", all.len() - i);
+            c.text_in(x, row, &more, w, Pen::new(Ink::Fg3));
+            return row + 1;
+        }
+        c.text_in(x, row, &head, w, Pen::new(ink));
+        for (line, y) in lines.iter().zip(row + 1..) {
+            c.text_in(x + 2, y, line, w.saturating_sub(2), Pen::new(Ink::Fg));
+        }
+        row += rows;
+    }
+    row
 }
 
 /// The report, quoted; returns the row after it.
@@ -460,8 +554,11 @@ fn links_unread(m: &Model<'_>, id: &TaskId) -> &'static str {
     }
 }
 
-/// What the ladder's audit check says, and its ink.
+/// What the ladder's audit check says, and its ink: of a run, `musterd`'s own verdict.
 fn staleness(p: &Provenance) -> (String, Ink) {
+    if let Some(run) = &p.run {
+        return (run.verdict.clone(), run.ink);
+    }
     let of = |a: &crate::provenance::Audit| {
         if p.audits.len() > 1 {
             format!("{} (newest of {} linked)", a.task, p.audits.len())
@@ -524,20 +621,38 @@ fn chain(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, 
         "PROVENANCE",
         &[("how this is backed", Pen::new(Ink::Fg3))],
     );
-    let pitch = (w / 7).min(7);
+    let names = p.names();
+    let count = u16::try_from(names.len()).unwrap_or(u16::MAX).max(1);
+    // A step's name may be longer than a rung's.
+    let widest = if p.run.is_some() { 11 } else { 7 };
+    let pitch = (w / count).clamp(1, widest);
     c.mark(
-        Rect::new(x, y + 1, pitch * 7 - 1, 1),
-        Graphic::Ladder { rungs: p.rungs },
+        Rect::new(x, y + 1, (pitch * count).saturating_sub(1).max(1), 1),
+        Graphic::Ladder {
+            rungs: p.rungs.clone(),
+        },
     );
-    for (i, name) in RUNGS.iter().enumerate() {
+    for (i, name) in names.iter().enumerate() {
         let at = x + pitch * u16::try_from(i).unwrap_or(0);
         c.text_in(at, y + 2, name, pitch.saturating_sub(1), Pen::new(Ink::Fg3));
     }
     let (words, ink) = staleness(p);
-    c.text_in(x, y + 3, &words, w, Pen::new(ink));
-    c.text_in(x, y + 4, &p.counts(), w, Pen::new(Ink::Fg3));
-    let top = y + 6;
     let bottom = y + rows;
+    let top = if let Some(run) = &p.run {
+        // What the run says of itself is never cut to a line: a breach says why there.
+        let mut row = y + 3;
+        for (words, ink) in [(words, ink), (p.counts(), Ink::Fg3)] {
+            for line in markdown::wrap_plain(&words, w, 2) {
+                c.text_in(x, row, &line, w, Pen::new(ink));
+                row += 1;
+            }
+        }
+        run_rows(m, c, run, x, row + 1, w, row + 1 + rows / 2) + 1
+    } else {
+        c.text_in(x, y + 3, &words, w, Pen::new(ink));
+        c.text_in(x, y + 4, &p.counts(), w, Pen::new(Ink::Fg3));
+        y + 6
+    };
     let fit = usize::from(bottom.saturating_sub(top) / 2);
     let (skip, cut) = if p.steps.len() > fit {
         (p.steps.len() + 1 - fit, true)
@@ -560,6 +675,75 @@ fn chain(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, 
         step(m, c, s, x, row, w);
         row += 2;
     }
+}
+
+/// A step's name with its round, once the run has entered it.
+fn step_name(s: &StepRung) -> String {
+    match s.round {
+        0 => s.name.clone(),
+        round => format!("{} {round}", s.name),
+    }
+}
+
+/// What a step's row says after its name: who says that it passed and with what, or what it waits
+/// for.
+fn step_words(s: &StepRung) -> String {
+    let fields = Some(s.fields.clone()).filter(|f| !f.is_empty());
+    let said = Some(s.said.clone()).filter(|w| !w.is_empty());
+    let parts: Vec<String> = [said, fields].into_iter().flatten().collect();
+    parts.join(" · ")
+}
+
+/// A row for each step of the run, down to `bottom`: its rung, its name and round, whether
+/// `musterd` enforced it or who reported it, its head, and when. Returns the row after them.
+fn run_rows(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    run: &Ladder,
+    x: u16,
+    y: u16,
+    w: u16,
+    bottom: u16,
+) -> u16 {
+    let name_w = run.steps.iter().map(|s| width(&step_name(s))).max();
+    let name_w = u16::try_from(name_w.unwrap_or(0)).unwrap_or(0).min(w / 3);
+    let mut row = y;
+    for (i, s) in run.steps.iter().enumerate() {
+        if row + 1 >= bottom && i + 1 < run.steps.len() {
+            let more = format!("+{} more · t: every step", run.steps.len() - i);
+            c.text_in(x + 2, row, &more, w.saturating_sub(2), Pen::new(Ink::Fg3));
+            return row + 1;
+        }
+        let (mark, ink) = s.rung.mark();
+        c.text(x, row, &mark.to_string(), Pen::bold(ink));
+        let reached = s.rung != Rung::Todo;
+        let name_ink = if reached { Ink::Fg } else { Ink::Fg3 };
+        c.text_in(x + 2, row, &step_name(s), name_w, Pen::new(name_ink));
+        let at = x + 2 + name_w + 2;
+        let clock = s.at.map_or_else(String::new, |at| m.clock(at));
+        let mut end = c.text_right(x + w, row, &clock, Pen::new(Ink::Fg3));
+        // The head it passed for keeps its place, whatever else is cut.
+        if let Some(head) = &s.head {
+            end = c.text_right(end.saturating_sub(1), row, head, Pen::new(Ink::Fg));
+        }
+        let at = s.source.map_or(at, |source| {
+            c.text(
+                at,
+                row,
+                &format!("{} ", source.glyph()),
+                Pen::new(source.ink()),
+            )
+        });
+        let ink = match s.rung {
+            Rung::Paused => Ink::You,
+            Rung::Breached => Ink::Alarm,
+            _ => Ink::Fg2,
+        };
+        let room = end.saturating_sub(at + 1);
+        c.text_in(at, row, &step_words(s), room, Pen::new(ink));
+        row += 1;
+    }
+    row
 }
 
 /// One step, on two rows: its mark, what and its detail; when, who, and its source.
@@ -598,7 +782,8 @@ fn facts(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, 
     let bottom = y + rows;
     section(c, x, y, w, "LINKS", &[]);
     let mut row = y + 1;
-    if p.links.is_empty() {
+    // What a run's step created is known without them.
+    if p.links.is_empty() || !p.read.links {
         let none = if p.read.links {
             "none"
         } else {
@@ -929,21 +1114,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
     if let Some(by) = &t.created_by {
         l.text(format!("created by {by}"), Pen::new(Ink::Fg2));
     }
-    let mut ladder = vec![("evidence ".to_owned(), Pen::new(Ink::Fg2))];
-    ladder.extend(text_runs(
-        &Graphic::Ladder { rungs: p.rungs },
-        u16::try_from(RUNGS.len()).unwrap_or(u16::MAX),
-    ));
-    ladder.push((
-        format!(" {} of {} · ", p.evidence(), RUNGS.len()),
-        Pen::bold(Ink::Fg),
-    ));
-    let (words, ink) = staleness(p);
-    ladder.push((words, Pen::new(ink)));
-    l.add(&ladder);
-    l.text(format!("  {}", RUNGS.join(" · ")), Pen::new(Ink::Fg3));
-    legend(&mut l);
-    l.text(p.counts(), Pen::new(Ink::Fg3));
+    narrow_ladder(m, &mut l, p);
     if let Some(why) = &p.failure {
         l.text(
             format!("▲ not all read in full: {why}"),
@@ -975,10 +1146,8 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
             (said.to_owned(), Pen::new(ink)),
         ]);
     }
-    l.text(
-        "claimed = the worker's report says so; verified = an audit, test or check outside the worker: not recorded per criterion until procedures",
-        Pen::new(Ink::Fg3),
-    );
+    l.text(CRITERIA, Pen::new(Ink::Fg3));
+    narrow_questions(m, &mut l, p);
     provenance_title(&mut l);
     for s in &p.steps {
         l.add(&[
@@ -999,6 +1168,81 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
     let most = sheet::scrolled(c, &l.lines, 2, scroll);
     own_row(c, On::Task, &NARROW_KEYS, &format!("@{}", t.id));
     most
+}
+
+/// The narrow form's evidence: the ladder, what it says, and what its marks stand for.
+fn narrow_ladder(m: &Model<'_>, l: &mut Lines, p: &Provenance) {
+    let mut ladder = vec![("evidence ".to_owned(), Pen::new(Ink::Fg2))];
+    ladder.extend(text_runs(
+        &Graphic::Ladder {
+            rungs: p.rungs.clone(),
+        },
+        u16::try_from(p.rungs.len()).unwrap_or(u16::MAX),
+    ));
+    ladder.push((
+        format!(" {} of {} · ", p.evidence(), p.rungs.len()),
+        Pen::bold(Ink::Fg),
+    ));
+    let (words, ink) = staleness(p);
+    ladder.push((words, Pen::new(ink)));
+    l.add(&ladder);
+    if let Some(run) = &p.run {
+        narrow_run(m, l, run);
+    } else {
+        l.text(format!("  {}", p.names().join(" · ")), Pen::new(Ink::Fg3));
+        legend(l);
+    }
+    l.text(p.counts(), Pen::new(Ink::Fg3));
+    if let Some(serves) = &p.task.serves {
+        let words = format!("serves {} · {} {}", serves.task, serves.step, serves.round);
+        l.text(words, Pen::new(Ink::Fg2));
+    }
+}
+
+/// The narrow form's questions, every one.
+fn narrow_questions(m: &Model<'_>, l: &mut Lines, p: &Provenance) {
+    if !p.task.decisions.is_empty() {
+        l.title("QUESTIONS", &questions_open(p));
+        for d in asked(p) {
+            let (head, ink, text) = question_lines(m, d);
+            l.text(head, Pen::new(ink));
+            l.text(format!("  {text}"), Pen::new(Ink::Fg));
+        }
+    }
+}
+
+/// The narrow form's steps of the run, a line each, and what their marks stand for.
+fn narrow_run(m: &Model<'_>, l: &mut Lines, run: &Ladder) {
+    for s in &run.steps {
+        let (mark, ink) = s.rung.mark();
+        let reached = s.rung != Rung::Todo;
+        let name_ink = if reached { Ink::Fg } else { Ink::Fg3 };
+        let mut spans = vec![
+            (format!("  {mark} "), Pen::bold(ink)),
+            (step_name(s), Pen::new(name_ink)),
+        ];
+        let words = step_words(s);
+        if !words.is_empty() {
+            let source = s
+                .source
+                .map_or_else(String::new, |s| format!("{} ", s.glyph()));
+            spans.push((format!("  {source}{words}"), Pen::new(Ink::Fg2)));
+        }
+        if let Some(head) = &s.head {
+            spans.push((format!(" · head {head}"), Pen::new(Ink::Fg)));
+        }
+        if let Some(at) = s.at {
+            spans.push((format!(" · {}", m.clock(at)), Pen::new(Ink::Fg3)));
+        }
+        l.add(&spans);
+    }
+    for group in [
+        &["■ passed", "◑ on it now", "◇ waits on you"][..],
+        &["□ not yet", "✕ breached"],
+        &["● musterd enforced it", "□ an agent reported it"],
+    ] {
+        whole_items(l, group);
+    }
 }
 
 /// The narrow ladder's legend: each glyph on a line with its words, at any width.

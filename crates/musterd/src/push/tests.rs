@@ -125,8 +125,8 @@ async fn stub() -> (Stub, String) {
 // ---- Fixtures -----------------------------------------------------------------------
 
 const BASE: &str = r#"
-bind = "100.99.23.103:7070"
-allowed_peers = ["alans-macbook-pro"]
+bind = "100.64.0.1:7070"
+allowed_peers = ["host-b"]
 machine_tokens = "/tmp/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
 database_user = "musterd"

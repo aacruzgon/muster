@@ -595,11 +595,11 @@ sha256 2d4794d97b154a91d0a67ebd0c9051a66a6eb11afb838f8300d38b2c8a67185b
         => [{"id": "duplicates:uszvj1ay2pqks6y88q50", "in": "task:['uwb', 1]", "out": "task:['uwb', 8]"}]
 [45] ERR RELATE task:['uwb', 1]->duplicates->task:['uwb', 999]
         !! The record 'task:['uwb', 999]' does not exist
-[46] OK  CREATE event SET actor = 'mac:alancruz-ad', machine = 'mac', verb = 'claim', before = NONE, after = { id: "task:['uwb', 1]", status: 'in_progress', claim: { agent: 'mac:alancruz-ad', epoch: 1 } }
-        => [{"actor": "mac:alancruz-ad", "after": {"claim": {"agent": "mac:alancruz-ad", "epoch": 1}, "id": "task:['uwb', 1]", "status": "in_progress"}, "id": "event:b0hycvxiz0fjoz513aoh", "machine": "mac", "verb": "claim"}]
+[46] OK  CREATE event SET actor = 'mac:orch-ad', machine = 'mac', verb = 'claim', before = NONE, after = { id: "task:['uwb', 1]", status: 'in_progress', claim: { agent: 'mac:orch-ad', epoch: 1 } }
+        => [{"actor": "mac:orch-ad", "after": {"claim": {"agent": "mac:orch-ad", "epoch": 1}, "id": "task:['uwb', 1]", "status": "in_progress"}, "id": "event:b0hycvxiz0fjoz513aoh", "machine": "mac", "verb": "claim"}]
 [47] ERR CREATE event SET verb = 'create'
         !! Couldn't coerce value for field `actor` of `event:i8r1mvqh39452iuz28kj`: Expected `string` but found `NONE`
-[48] ERR CREATE event SET actor = 'mac:alancruz-ad', machine = 'mac', verb = 'x', before = 5
+[48] ERR CREATE event SET actor = 'mac:orch-ad', machine = 'mac', verb = 'x', before = 5
         !! Couldn't coerce value for field ``before`` of `event:gbxa5sxipt1vxoh4qi1k`: Expected `none | object` but found `5`
 [49] OK  CREATE note SET task = task:['uwb', 1], kind = 'progress', body = 'first progress note'
         => [{"body": "first progress note", "id": "note:dbker7blzo8ovjph1j1z", "kind": "progress", "task": "task:['uwb', 1]"}]

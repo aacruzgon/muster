@@ -16,16 +16,16 @@
  RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO * design, not built ─────────────────  │ EVERY INBOX muster_inbox_unread ─────────
  kind              first to*  reaches you when      you respond   shelve* tier        │ agent                              unread
  ◆ blocked on per… orchestra… it can't decide it (… answer, unbl… no      QUEUE       │ mac:human                              21
- ● health fail     both       at once, unless quiet muster doctor 1 h     INTERRUPT   │ mac:uwb-fw-ota                          2
- ▲ health warn     orchestra… still warn at your n… schedule      yes     QUEUE       │ debian:codex-c4-run                     1
- ✕ expired         orchestra… twice in 6 h, same t… look at the … yes     QUEUE       │ mac:alancruz-ad                         0
- ● orchestrator s… UI rule    10 m silent with wor… open its pane no      INTERRUPT   │ mac:r4-notifier                         0
- ● can't vouch     UI rule    30 s without an answ… muster doctor no      SCREEN      │ push target and last push per agent: not
- · health ok · bl… orchestra… never: a recovery, a… —             —       RECORD      │ available yet · the API keeps them the
- · lease_expiring… the holder never: the holder's … —             —       RECORD      │ agent's own (DESIGN.md §8, item 6)
- · ready/claimed/… orchestra… never: debrief only   —             —       RECORD      │
- ◆ ask · later     orchestra… escalated, or due in… answer        no      QUEUE       │ SHELVED AND SCHEDULED ───────────────────
- ◆ close gate · l… orchestra… evidence short after… approve, reo… no      QUEUE       │ ◷ mus-132 deferred… Dec 08 18:00 deferral
+ ◆ question for y… you        at once: only you ma… decision ans… no      QUEUE       │ mac:uwb-fw-ota                          2
+ ◆ run breached    orchestra… a gate was gone arou… look, then c… no      QUEUE       │ debian:codex-c4-run                     1
+ ● health fail     both       at once, unless quiet muster doctor 1 h     INTERRUPT   │ mac:orch-ad                             0
+ ▲ health warn     orchestra… still warn at your n… schedule      yes     QUEUE       │ mac:r4-notifier                         0
+ ✕ expired         orchestra… twice in 6 h, same t… look at the … yes     QUEUE       │ push target and last push per agent: not
+ ● orchestrator s… UI rule    10 m silent with wor… open its pane no      INTERRUPT   │ available yet · the API keeps them the
+ ● can't vouch     UI rule    30 s without an answ… muster doctor no      SCREEN      │ agent's own (DESIGN.md §8, item 6)
+ · health ok · bl… orchestra… never: a recovery, a… —             —       RECORD      │
+ · lease_expiring… the holder never: the holder's … —             —       RECORD      │ SHELVED AND SCHEDULED ───────────────────
+ · ready/claimed/… orchestra… never: debrief only   —             —       RECORD      │ ◷ mus-132 deferred… Dec 08 18:00 deferral
  ▲ no_progress · … orchestra… second time for a cl… look          yes     AMBIENT     │ ◷ mus-133 defe… 2027-01-07 17:42 deferral
  tiers, not applied: INTERRUPT would push now · QUEUE would wait for your next look   │ not available yet · shelving, which expi…
  * Design, not built: shelving, and the routing in gray under first to (a holder's    │

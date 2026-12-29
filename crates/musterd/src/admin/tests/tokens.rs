@@ -79,7 +79,7 @@ async fn rotating_writes_the_file_at_600_and_the_old_token_stops_working_at_once
     let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let config = rig.loaded();
     let auth = Arc::new(Auth::for_config(
-        FixedPeers::new().with(peer, "alans-macbook-pro", Some(UserId(1))),
+        FixedPeers::new().with(peer, "host-b", Some(UserId(1))),
         &config,
         Arc::clone(&tokens),
     ));

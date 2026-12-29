@@ -26,7 +26,9 @@
   on 5 s to end and deletes the drill's plaintext, inside ExitTimeOut's 30 s. launchd's own
   default, 5 s on macOS 27, could kill it before the deletion.
 
-  To change a default (the PC's SSH name, the P7's directory), add the variable under
+  The PC's SSH name comes from ~/.config/muster/p7-ssh (docs/runbook.md, step 6).
+
+  To change a default (the P7's directory, say), add the variable under
   EnvironmentVariables; deploy/backup/p7.env.example lists them.
 -->
 <plist version="1.0">

@@ -16,16 +16,16 @@
  RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO * design, not built│ EVERY INBOX muster_inbox_unread
  kind         first to*reaches you when you responshelve*tier     │ not available: /metrics has no
  ◆ blocked o… orchest… it can't decide… answer, … no     QUEUE    │ unread count
- ● health fa… both     at once, unless… muster d… 1 h    INTER…   │ push target and last push per
- ▲ health wa… orchest… still warn at y… schedule  yes    QUEUE    │ agent: not available yet · the
- ✕ expired    orchest… twice in 6 h, s… look at … yes    QUEUE    │ API keeps them the agent's own
- ● orchestra… UI rule  10 m silent wit… open its… no     INTER…   │ (DESIGN.md §8, item 6)
- ● can't vou… UI rule  30 s without an… muster d… no     SCREEN   │
- · health ok… orchest… never: a recove… —         —      RECORD   │ SHELVED AND SCHEDULED ─────────
- · lease_exp… the hol… never: the hold… —         —      RECORD   │ ◷ mus-133 Dec 10 18:30 deferral
- · ready/cla… orchest… never: debrief … —         —      RECORD   │ ◷ mus-132 def… 2027-01-07 12:42
- ◆ ask · lat… orchest… escalated, or d… answer    no     QUEUE    │ ◷ uwb-150 … 2027-02-01 deferral
- ◆ close gat… orchest… evidence short … approve,… no     QUEUE    │ ◷ mus-97 G… 2027-06-30 deferral
+ ◆ question … you      at once: only y… decision… no     QUEUE    │ push target and last push per
+ ◆ run breac… orchest… a gate was gone… look, th… no     QUEUE    │ agent: not available yet · the
+ ● health fa… both     at once, unless… muster d… 1 h    INTER…   │ API keeps them the agent's own
+ ▲ health wa… orchest… still warn at y… schedule  yes    QUEUE    │ (DESIGN.md §8, item 6)
+ ✕ expired    orchest… twice in 6 h, s… look at … yes    QUEUE    │
+ ● orchestra… UI rule  10 m silent wit… open its… no     INTER…   │ SHELVED AND SCHEDULED ─────────
+ ● can't vou… UI rule  30 s without an… muster d… no     SCREEN   │ ◷ mus-133 Dec 10 18:30 deferral
+ · health ok… orchest… never: a recove… —         —      RECORD   │ ◷ mus-132 def… 2027-01-07 12:42
+ · lease_exp… the hol… never: the hold… —         —      RECORD   │ ◷ uwb-150 … 2027-02-01 deferral
+ · ready/cla… orchest… never: debrief … —         —      RECORD   │ ◷ mus-97 G… 2027-06-30 deferral
  ▲ no_progre… orchest… second time for… look      yes    AMBIE…   │ not available yet · shelving, …
  tiers, not applied: INTERRUPT would push · QUEUE would wait      │
  * Design, not built: shelving, and the routing in gray under     │

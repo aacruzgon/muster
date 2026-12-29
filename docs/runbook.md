@@ -16,9 +16,9 @@ The rehearsal onto the Mac was run from this page, block by block, on 2026-12-09
 
 A LaunchAgent on the Mac that, once a day, copies the newest backup from the PC to the P7, and once a week decrypts a copy and restores it into a throwaway database. After each it writes a [receipt](#the-receipt) to the PC.
 
-Before you start: the hourly backups run on the PC ([their install notes](../deploy/backup/README.md#install-on-the-pc)), the P7 is attached, and `ssh acruzgon@acruzdebian true` returns without asking for anything. Run the steps from a checkout of the repository on `main`.
+Before you start: the hourly backups run on the PC ([their install notes](../deploy/backup/README.md#install-on-the-pc)), the P7 is attached, and `ssh me@host-a true` returns without asking for anything. Run the steps from a checkout of the repository on `main`.
 
-The P7 job uses the hostname in `acruzgon@acruzdebian` because the PC's `sshd` listens on all interfaces.
+The P7 job uses the hostname in `me@host-a` because the PC's `sshd` listens on all interfaces.
 
 ### 1. Tools
 
@@ -56,7 +56,7 @@ The key is post-quantum (ML-KEM-768 + X25519), which `age-keygen` 1.4.0 makes by
 ```sh
 check_age() { awk '{ if ($1 == "MISSING:") { print; next } v = $1; sub(/^v/, "", v); split(v, p, "."); ok = p[1] > 1 || (p[1] == 1 && p[2] >= 3); print $1, (ok ? "OK" : "TOO OLD: age 1.3.0 or later is needed") }'; }
 { "$(brew --prefix)/bin/age" --version || echo "MISSING: no age on the Mac"; } | check_age
-ssh acruzgon@acruzdebian '/opt/muster/age --version || echo "MISSING: no age on the PC"' | check_age
+ssh me@host-a '/opt/muster/age --version || echo "MISSING: no age on the PC"' | check_age
 ```
 
 Both lines must say `OK`. Then, if you don't have a key yet:
@@ -104,19 +104,19 @@ test -e ~/.ssh/muster-p7 || ssh-keygen -t ed25519 -N '' -C muster-p7 -f ~/.ssh/m
 The PC's `~/.ssh/authorized_keys` needs this line, all of it on one line, ending with the contents of `~/.ssh/muster-p7.pub`:
 
 ```text
-from="100.98.238.83",restrict,command="/opt/muster/p7-gate" ssh-ed25519 AAAA… muster-p7
+from="100.64.0.2",restrict,command="/opt/muster/p7-gate" ssh-ed25519 AAAA… muster-p7
 ```
 
-`from=` admits the key only from the Mac's tailnet address, `100.98.238.83` (`tailscale ip -4` on the Mac). **If the Mac's tailnet address changes** (a new install of Tailscale, or the Mac removed from the tailnet and added again), the job fails with `Permission denied (publickey)` until you put the new address in this line on the PC. `restrict` refuses the key a terminal and any forwarding, and `command=` runs `p7-gate` whatever the client asks for. (If `backup.env` on the PC sets `MUSTER_EXPORT_DIR` to another directory, write `command="/opt/muster/p7-gate /that/directory"`.) This adds the line, signing in with your own key. Run it once:
+`from=` admits the key only from the Mac's tailnet address, which `tailscale ip -4` prints on the Mac (`100.64.0.2` stands for it here). **If the Mac's tailnet address changes** (a new install of Tailscale, or the Mac removed from the tailnet and added again), the job fails with `Permission denied (publickey)` until you put the new address in this line on the PC. `restrict` refuses the key a terminal and any forwarding, and `command=` runs `p7-gate` whatever the client asks for. (If `backup.env` on the PC sets `MUSTER_EXPORT_DIR` to another directory, write `command="/opt/muster/p7-gate /that/directory"`.) This adds the line, signing in with your own key. Run it once:
 
 ```sh
-printf 'from="100.98.238.83",restrict,command="/opt/muster/p7-gate" %s\n' "$(cat ~/.ssh/muster-p7.pub)" | ssh acruzgon@acruzdebian 'umask 077; f=.ssh/authorized_keys; if [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then echo >> "$f"; fi; cat >> "$f"'
+printf 'from="100.64.0.2",restrict,command="/opt/muster/p7-gate" %s\n' "$(cat ~/.ssh/muster-p7.pub)" | ssh me@host-a 'umask 077; f=.ssh/authorized_keys; if [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then echo >> "$f"; fi; cat >> "$f"'
 ```
 
 Check what the key can do:
 
 ```sh
-p7ssh() { ssh -i ~/.ssh/muster-p7 -o IdentitiesOnly=yes -o IdentityAgent=none -o ControlPath=none acruzgon@acruzdebian "$@"; }
+p7ssh() { ssh -i ~/.ssh/muster-p7 -o IdentitiesOnly=yes -o IdentityAgent=none -o ControlPath=none me@host-a "$@"; }
 p7ssh list && echo "READS OK"
 p7ssh id || echo "REFUSED, as it should be"
 ```
@@ -127,11 +127,14 @@ The first must list the backups and say `READS OK`. The second must print `p7-ga
 
 ```sh
 mkdir -p ~/.local/libexec/muster ~/Library/LaunchAgents ~/Library/Logs
+mkdir -p ~/.config/muster && echo me@host-a > ~/.config/muster/p7-ssh   # the PC's own SSH name
 install -m 755 deploy/backup/p7-backup ~/.local/libexec/muster/p7-backup
 deploy/backup/build-launcher.sh
 sed "s|__HOME__|$HOME|g" deploy/launchd/com.alancruz.muster-backup.plist > ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
 plutil -lint ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
 ```
+
+**`~/.config/muster/p7-ssh`** holds one line, the PC as `ssh` takes it (`me@host-a` stands for it here). The script has no default for it: with neither that file nor `MUSTER_P7_SSH` in its environment, every run fails and says so.
 
 The **launcher**, `~/.local/libexec/muster/Muster Backup.app`, is what the LaunchAgent starts ([why](#the-disk-permission)). The Command Line Tools' `clang` builds it, and it is signed with your keychain's Developer ID certificate if there is one, else Apple Development, else ad hoc. macOS may ask for your login password to let `codesign` use the certificate's key.
 
@@ -153,7 +156,7 @@ p7-backup: copied muster-20261209T180000Z.surql.zst.age, SHA-256 verified
 p7-backup: copied muster-daily-20261209.jsonl.zst.age, SHA-256 verified
 p7-backup: copy verified: muster-20261209T180000Z.surql.zst.age
 p7-backup: drill passed: muster-20261209T180000Z.surql.zst.age decrypts, imports and verifies
-p7-backup: receipt written to acruzgon@acruzdebian
+p7-backup: receipt written to me@host-a
 ```
 
 Later runs with nothing due log nothing.
@@ -165,6 +168,8 @@ By hand, whenever you like (`copy` and `drill` don't wait to be due). These run 
 /usr/bin/python3 -I ~/.local/libexec/muster/p7-backup drill
 /usr/bin/python3 -I ~/.local/libexec/muster/p7-backup status
 ```
+
+**A script installed before it read `~/.config/muster/p7-ssh` had the PC's name built in**: write that file before you install a newer one.
 
 After a change to the script, repeat the `install` line of step 6; there is nothing to reload. After a change to `deploy/macos-launcher/`, `deploy/backup/build-launcher.sh` or `deploy/backup/launcher-Info.plist`, run `build-launcher.sh` again (signed ad hoc, then allow it on the P7 again). After a change to the plist, repeat step 6 and then `launchctl bootout "gui/$(id -u)/com.alancruz.muster-backup"` before step 7, which is also how you turn the job off. **A job installed before the plist had `ExitTimeOut` needs that once**: until then launchd may kill a stopped drill after its default 5 s, before it has deleted its plaintext. `grep ExitTimeOut ~/Library/LaunchAgents/com.alancruz.muster-backup.plist` prints nothing for such a job. After a change to `p7-gate`, run `install-pc.sh` on the PC again ([step 5](#5-the-jobs-ssh-key)).
 
@@ -182,6 +187,7 @@ A job installed before the launcher runs `/usr/bin/python3` itself, with Full Di
 
    ```sh
    launchctl bootout "gui/$(id -u)/com.alancruz.muster-backup"
+   mkdir -p ~/.config/muster && echo me@host-a > ~/.config/muster/p7-ssh   # the PC's own SSH name
    install -m 755 deploy/backup/p7-backup ~/.local/libexec/muster/p7-backup
    deploy/backup/build-launcher.sh
    sed "s|__HOME__|$HOME|g" deploy/launchd/com.alancruz.muster-backup.plist > ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
@@ -261,7 +267,7 @@ Don't go on past a `STOP`: an import into a server that was already listening wo
 
 In a rehearsal there is nothing to stop: the PC keeps serving, and the `musterd` you start here is a separate one.
 
-> **Real run:** if the PC still answers, stop it and its hourly export: `ssh acruzgon@acruzdebian 'systemctl --user stop muster-backup.timer musterd'`.
+> **Real run:** if the PC still answers, stop it and its hourly export: `ssh me@host-a 'systemctl --user stop muster-backup.timer musterd'`.
 
 ### 3. Choose an export, check it, decrypt it
 
@@ -315,7 +321,7 @@ EOF
 cat "$R/config/musterd.toml"
 ```
 
-> **Real run:** list every machine that will connect in `allowed_peers`, for example `["alans-macbook-pro-1", "acruzdebian"]`.
+> **Real run:** list every machine that will connect in `allowed_peers`, for example `["host-b", "host-a"]`.
 
 ### 5. Start SurrealDB on an empty directory
 
@@ -428,7 +434,7 @@ The `surreal` and `musterd` started above stop when you close the terminal or re
 Do steps 1 and 3 above, with an `R` of your own to hold the decrypted export (`mkdir -p "$R"`). Then, in place of steps 4 and 5:
 
 ```text
-bash deploy/install-mac.sh
+MUSTER_ALLOWED_PEERS="host-a host-b" bash deploy/install-mac.sh   # the tailnet names of the PC and the Mac
 test -e ~/.local/share/muster/surreal && mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.alancruz.muster-surreal.plist
 ```
@@ -466,23 +472,23 @@ The same steps against the PC's services: after a bad write, or once a dead PC i
 set -o pipefail
 umask 077
 mkdir -p ~/muster-restore
-ssh acruzgon@acruzdebian 'ls .local/share/muster/exports/muster-2*.manifest.json | tail -n 10'
+ssh me@host-a 'ls .local/share/muster/exports/muster-2*.manifest.json | tail -n 10'
 ```
 
 ```sh
 export STAMP=20261209T180000Z
-scp "acruzgon@acruzdebian:.local/share/muster/exports/muster-$STAMP.*" ~/muster-restore/
+scp "me@host-a:.local/share/muster/exports/muster-$STAMP.*" ~/muster-restore/
 export MANIFEST="$HOME/muster-restore/muster-$STAMP.manifest.json"
 export FILE="$HOME/muster-restore/muster-$STAMP.surql.zst.age"
 echo "$(jq -r .sha256 "$MANIFEST")  $FILE" | shasum -a 256 -c - && security find-generic-password -s muster-backup-age-key -w | age -d -i - "$FILE" | zstd -d -q -o ~/muster-restore/export.surql && echo decrypted
 ```
 
 ```sh
-ssh acruzgon@acruzdebian 'mkdir -p -m 700 restore'
-scp ~/muster-restore/export.surql acruzgon@acruzdebian:restore/export.surql
-scp "$MANIFEST" acruzgon@acruzdebian:restore/manifest.json
+ssh me@host-a 'mkdir -p -m 700 restore'
+scp ~/muster-restore/export.surql me@host-a:restore/export.surql
+scp "$MANIFEST" me@host-a:restore/manifest.json
 rm -rf ~/muster-restore
-ssh -t acruzgon@acruzdebian
+ssh -t me@host-a
 ```
 
 **On the PC** (every `sudo` asks for your password there):
@@ -506,7 +512,7 @@ ssh -t acruzgon@acruzdebian
 3. Import, as root:
 
    ```sh
-   sudo sh -c 'SURREAL_USER=root SURREAL_PASS="$(cat /etc/muster/root.pass)" /opt/muster/surreal-4.0.1 import --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main /home/acruzgon/restore/export.surql' && echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
+   sudo sh -c 'SURREAL_USER=root SURREAL_PASS="$(cat /etc/muster/root.pass)" /opt/muster/surreal-4.0.1 import --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main /home/me/restore/export.surql' && echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
    ```
 
    **It must say `IMPORT OK`.** If not, the restore has failed and what it left is partial. Don't go on to `verify`: find out why (`sudo journalctl -u muster-surreal -n 50`), then empty the directory and go back to the import. This deletes only what the failed import made, not the data you moved aside:
@@ -520,13 +526,13 @@ ssh -t acruzgon@acruzdebian
 4. Define the users again, and verify:
 
    ```sh
-   sudo /home/acruzgon/.local/bin/musterd --config /home/acruzgon/.config/muster/musterd.toml admin define-users
+   sudo /home/me/.local/bin/musterd --config /home/me/.config/muster/musterd.toml admin define-users
    ~/.local/bin/musterd admin verify --manifest ~/restore/manifest.json && echo "VERIFY OK" || echo "VERIFY FAILED: do not start musterd"
    ```
 
 5. **Only after `VERIFY OK`:** expire every claim, delete the notifier's cursor, and start everything:
 
-   Point every client's `config.toml` back to the PC. Set `server` to `http://` followed by the PC's `bind` address from `~/.config/muster/musterd.toml`, for example `http://100.99.23.103:7070`.
+   Point every client's `config.toml` back to the PC. Set `server` to `http://` followed by the PC's `bind` address from `~/.config/muster/musterd.toml`, for example `http://musterd.example:7070`.
 
    ```sh
    ~/.local/bin/musterd admin expire-all --direct
@@ -579,8 +585,9 @@ The log is `~/Library/Logs/muster-backup.log`.
 
 | It says | What to do |
 | --- | --- |
+| `no SSH name for the PC` | Write it to `~/.config/muster/p7-ssh`: [step 6](#6-install-the-script-the-launcher-and-the-launchagent). |
 | `the P7 isn't mounted` | Nothing: attach it, and the next hourly run copies. |
-| `can't reach the PC` | Check that the PC is on and that `ssh acruzgon@acruzdebian true` works without a prompt. It retries every hour. If it ends `Permission denied (publickey)`, the PC doesn't have the job's key, or the Mac's tailnet address (`tailscale ip -4`) is no longer the one in the key's `from=`: [step 5](#5-the-jobs-ssh-key). |
+| `can't reach the PC` | Check that the PC is on and that `ssh me@host-a true` works without a prompt. It retries every hour. If it ends `Permission denied (publickey)`, the PC doesn't have the job's key, or the Mac's tailnet address (`tailscale ip -4`) is no longer the one in the key's `from=`: [step 5](#5-the-jobs-ssh-key). |
 | `the job's SSH key isn't at …` | Make it and add it to the PC: [step 5](#5-the-jobs-ssh-key). |
 | `` `list` failed on the PC `` | `p7-gate: … No such file or directory` naming the exports: the hourly backups aren't there, so see the PC's `journalctl --user -u muster-backup`. `no such file or directory: /opt/muster/p7-gate`: it isn't installed. `command not found`: the key's line in `authorized_keys` lacks `command=`. The last two: [step 5](#5-the-jobs-ssh-key). |
 | `no hourly export that passed its restore test` | Every backup on the PC is failing its own check. Look at the PC's journal now. |

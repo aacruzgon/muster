@@ -46,7 +46,7 @@ const OWNER: UserId = UserId(1001);
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The PC, whose address `musterd` binds: its own node is how the owner is known.
-const PC: Ipv4Addr = Ipv4Addr::new(100, 99, 23, 103);
+const PC: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
 
 /// The environment a command runs in, besides its arguments.
 #[derive(Debug, Default, Clone)]
@@ -436,9 +436,9 @@ fn serve_on_loopback(
 ) -> (SocketAddr, Arc<Vitals>) {
     let config = Config::parse(
         r#"
-bind = "100.99.23.103:7070"
-allowed_peers = ["alans-macbook-pro", "acruzdebian"]
-machine_tokens = "/home/acruzgon/.local/state/musterd/machine-tokens.toml"
+bind = "100.64.0.1:7070"
+allowed_peers = ["host-b", "host-a"]
+machine_tokens = "/home/me/.local/state/musterd/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
 database_user = "musterd"
 "#,
@@ -448,12 +448,8 @@ database_user = "musterd"
     .unwrap();
     let auth = Arc::new(Auth::for_config(
         FixedPeers::new()
-            .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))
-            .with(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                "alans-macbook-pro",
-                Some(OWNER),
-            ),
+            .with(IpAddr::V4(PC), "host-a", Some(OWNER))
+            .with(IpAddr::V4(Ipv4Addr::LOCALHOST), "host-b", Some(OWNER)),
         &config,
         Arc::new(MachineTokens::new([(
             "mac".parse().unwrap(),

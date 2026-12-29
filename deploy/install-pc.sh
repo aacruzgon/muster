@@ -18,7 +18,10 @@
 #   2. the root password, /etc/muster/root.pass (mode 600, root's), before SurrealDB first
 #      starts, since it creates the root user from it;
 #   3. the user's ~/.config/muster (mode 700): musterd.pass, admin.pass and backup.pass
-#      (mode 600) and musterd.toml, each only if missing;
+#      (mode 600) and musterd.toml, each only if missing. A new musterd.toml needs
+#      MUSTER_ALLOWED_PEERS, the tailnet names of the nodes allowed to connect
+#      (Node.ComputedName, as WhoIs answers it), this one among them:
+#      sudo MUSTER_ALLOWED_PEERS="host-a host-b" bash deploy/install-pc.sh;
 #   4. SurrealDB 4.0.1 at /opt/muster/surreal-4.0.1 (the release's tarball, checked against
 #      its SHA-256), the wrapper /opt/muster/muster-surreal-start, and
 #      muster-surreal.service, enabled with systemd-time-wait-sync.service, and started;
@@ -55,8 +58,6 @@ AGE_VERSION="1.4.0"
 # GitHub's asset digest of age-v1.4.0-linux-amd64.tar.gz.
 AGE_SHA256="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
 AGE_URL="https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/age-v$AGE_VERSION-linux-amd64.tar.gz"
-# The tailnet names of the nodes allowed to connect (Node.ComputedName, as WhoIs answers it).
-ALLOWED_PEERS='["alans-macbook-pro-1", "acruzdebian"]'
 SURREAL_PORT=8000
 MUSTERD_PORT=7070
 
@@ -93,6 +94,19 @@ note() { printf '   %s\n' "$*"; }
 die() {
   printf 'install-pc: %s\n' "$*" >&2
   exit 1
+}
+# "host-a host-b" as TOML's ["host-a", "host-b"]. The names of the nodes allowed to connect are
+# the user's own, so they aren't in the repository.
+peers_toml() {
+  local name names=() list=""
+  read -r -a names <<<"${MUSTER_ALLOWED_PEERS:-}"
+  ((${#names[@]})) ||
+    die "set MUSTER_ALLOWED_PEERS to the tailnet names of the nodes allowed to connect, such as MUSTER_ALLOWED_PEERS=\"host-a host-b\""
+  for name in "${names[@]}"; do
+    [[ "$name" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || die "MUSTER_ALLOWED_PEERS: \"$name\" isn't a node's name"
+    list+="${list:+, }\"$name\""
+  done
+  printf '[%s]' "$list"
 }
 # Runs a command that changes something, or prints it in a dry run.
 change() {
@@ -172,6 +186,8 @@ command -v tailscale >/dev/null || die "tailscale isn't installed"
 TAILNET_IP="$(tailscale ip -4 2>/dev/null | head -n 1)"
 [[ -n "$TAILNET_IP" ]] || die "tailscale ip -4 gave no address: is Tailscale up?"
 MUSTERD_ADDR="$TAILNET_IP:$MUSTERD_PORT"
+# Checked here, before anything is changed: step 3 writes a new musterd.toml with it.
+[[ -e "$CONF/musterd.toml" ]] || allowed_peers="$(peers_toml)"
 echo "Installing Muster's server for $TARGET_USER (home $UHOME, uid $UID_N) on $TAILNET_IP"
 if ((DRY_RUN)); then
   echo "Dry run: nothing is changed."
@@ -217,7 +233,7 @@ else
   cat >"$tmp" <<EOF
 # musterd's configuration (docs/operations.md, "Configuration"); written by install-pc.sh.
 bind = "$MUSTERD_ADDR"
-allowed_peers = $ALLOWED_PEERS
+allowed_peers = $allowed_peers
 database_url = "ws://127.0.0.1:$SURREAL_PORT"
 database_user = "musterd"
 EOF
@@ -418,9 +434,9 @@ fi
 say "Done. Left to you:"
 if [[ -e "$CONF/mac.token" ]] || ((DRY_RUN)); then
   note "- move the Mac's token: on the Mac,"
-  note "    mkdir -p -m 700 ~/.config/muster && scp $TARGET_USER@acruzdebian:.config/muster/mac.token ~/.config/muster/token && chmod 600 ~/.config/muster/token"
+  note "    mkdir -p -m 700 ~/.config/muster && scp $TARGET_USER@$(hostname -s):.config/muster/mac.token ~/.config/muster/token && chmod 600 ~/.config/muster/token"
   note "  then delete it here: rm $CONF/mac.token"
 fi
-note "- in the Tailscale admin console, disable key expiry for acruzdebian and alans-macbook-pro-1"
-note "  (they expire on 2027-04-04 and 2027-06-01; docs/operations.md, \"Install and update\")"
+note "- in the Tailscale admin console, disable key expiry for each node in allowed_peers"
+note "  (docs/operations.md, \"Install and update\")"
 note "- later builds: cargo xtask deploy, from the Mac"
