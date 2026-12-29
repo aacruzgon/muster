@@ -92,7 +92,7 @@ The runs that failed had several tests for each thread they could use, and the f
 
 The stripped `target/` was 9.0 GB on Linux and 9.8 GB on macOS. The Linux `test` jobs spent 31 s to 2 min 28 s of their time [making room on the disk](#the-disk-the-cache-and-the-security-settings).
 
-One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 3.5 to 4 minutes, so it starts among the first. Every shard builds the workspace for itself, so more shards than these would shorten only the tests.
+One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 3.5 to 4.5 minutes, longest on macOS, so it starts among the first. Every shard builds the workspace for itself, so more shards than these would shorten only the tests.
 
 The same command works by hand, where cargo-nextest is installed; plain `cargo test` still runs everything too. A test must not count on sharing a process, a `static` or a lock with another test: under nextest it shares none.
 
