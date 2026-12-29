@@ -1570,6 +1570,10 @@ impl View {
             Does::Panel => options.panel = !options.panel,
             _ => options.expand = !options.expand,
         }
+        if options.hops > hops {
+            // The closed work that far off may not have been read.
+            self.ask_graph();
+        }
         Step::Redraw
     }
 
@@ -1582,7 +1586,7 @@ impl View {
         if self.screen.view() == Screen::Graph && self.snapshot.answered_at.is_some() {
             let tasks = self.snapshot.tasks.clone();
             // The reader is gone only when the loop is ending.
-            let _ = tx.send((tasks, self.snapshot.unblocked()));
+            let _ = tx.send((tasks, self.snapshot.unblocked(), self.graph.options.hops));
         }
     }
 
@@ -2340,13 +2344,12 @@ fn spawn_focus(client: Client) -> (mpsc::Sender<FocusAsk>, Receiver<Dossiers>) {
 }
 
 /// What the graph reader is asked: the tasks and those that wait on no other
-/// ([`Snapshot::unblocked`]), as last listed.
-type GraphAsk = (Vec<TaskView>, Vec<TaskId>);
+/// ([`Snapshot::unblocked`]), as last listed, and how many hops are drawn.
+type GraphAsk = (Vec<TaskView>, Vec<TaskId>, u8);
 
-/// Starts the graph reader on its own thread: it reads, as the viewer, the graphs of the
-/// open tasks that wait on no other and of the epics, closed ones too
-/// ([`crate::frontier::roots`]), keeping those whose tasks haven't changed. It reads only when
-/// asked, the newest ask first.
+/// Starts the graph reader on its own thread: it reads, as the viewer, the graph of each
+/// project with open work ([`crate::frontier::read`]), keeping those whose tasks haven't
+/// changed. It reads only when asked, the newest ask first.
 fn spawn_graph(client: Client) -> (mpsc::Sender<GraphAsk>, Receiver<Answer<GraphRead>>) {
     let (ask_tx, ask_rx) = mpsc::channel::<GraphAsk>();
     let (tx, rx) = mpsc::channel();
@@ -2356,10 +2359,10 @@ fn spawn_graph(client: Client) -> (mpsc::Sender<GraphAsk>, Receiver<Answer<Graph
             while let Ok(newer) = ask_rx.try_recv() {
                 ask = newer;
             }
-            let (tasks, ready) = ask;
+            let (tasks, ready, hops) = ask;
             let mut snapshot = Snapshot::empty(Timestamp::now());
             (snapshot.tasks, snapshot.ready) = (tasks, ready);
-            let read = crate::frontier::read(&client, &snapshot, kept.as_ref());
+            let read = crate::frontier::read(&client, &snapshot, hops, kept.as_ref());
             if let Answer::Answered(read) = &read {
                 kept = Some(read.clone());
             }
@@ -2977,6 +2980,47 @@ mod tests {
         // Elsewhere the graph's keys do nothing.
         view.key('1');
         assert_eq!(view.key('+'), Step::Stay);
+    }
+
+    #[test]
+    fn one_more_hop_asks_for_the_graph_that_far_and_one_fewer_asks_nothing() {
+        let mut view = still(None, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        view.graph.ask = Some(tx);
+        view.snapshot.answered_at = Some(view.snapshot.taken_at);
+        view.key('2');
+        let asked = |rx: &std::sync::mpsc::Receiver<super::GraphAsk>| {
+            rx.try_iter().map(|(_, _, hops)| hops).collect::<Vec<_>>()
+        };
+        let hops = view.graph.options.hops;
+        assert_eq!(asked(&rx), [hops]);
+        view.key('+');
+        assert_eq!(asked(&rx), [hops + 1]);
+        view.key('-');
+        view.key('c');
+        assert_eq!(asked(&rx), [0_u8; 0]);
+        for _ in 0..10 {
+            view.key('+');
+        }
+        // Up to the most, and no more once there.
+        let last = crate::frontier::MOST_HOPS;
+        assert_eq!(asked(&rx), (hops + 1..=last).collect::<Vec<_>>());
+    }
+
+    /// The graph reader is asked for the graphs of the tasks at a gate too: the server lists them
+    /// as neither ready nor claimed, and the reader has no definition to tell them by.
+    #[test]
+    fn the_graph_reader_is_asked_for_the_tasks_at_a_gate() {
+        let world = include_str!("../../tests/fixtures/procedures.json");
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(world).expect("a snapshot");
+        let at_ci: muster_core::TaskId = "mus-93".parse().expect("an id");
+        assert!(!view.snapshot.ready.contains(&at_ci), "mus-93 waits at ci");
+        let (ask, asked) = std::sync::mpsc::channel();
+        view.graph.ask = Some(ask);
+        view.key('2');
+        let (_, roots, _) = asked.try_recv().expect("the graph is asked for");
+        assert!(roots.contains(&at_ci), "{roots:?}");
     }
 
     #[test]

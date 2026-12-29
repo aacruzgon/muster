@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
 use muster_core::{
-    BlockedOn, Claim, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, LastClaim, Priority, RenewMode,
-    Repeat, Revision, Status, Task, TaskKind, TaskParts, TaskState, Title,
+    BlockedOn, Claim, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, DisplayStatus, LastClaim,
+    Priority, RenewMode, Repeat, Revision, Status, Task, TaskKind, TaskParts, TaskState, Title,
 };
 use serde::de::DeserializeOwned;
 
@@ -806,6 +806,31 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
                 truncated: true,
             }),
             reread::<Graph>,
+        ),
+        (
+            "ProjectGraph",
+            v(&ProjectGraph {
+                project: "uwb".parse().unwrap(),
+                tasks: vec![ProjectGraphTask {
+                    id: "uwb-17".parse().unwrap(),
+                    title: Title::new("Ship the decoder").unwrap(),
+                    kind: TaskKind::Epic.into(),
+                    status: Status::Blocked.into(),
+                    display: DisplayStatus::OnPerson.into(),
+                    claimed_by: Some("mac:w-1".parse().unwrap()),
+                    blocked_on: Some(BlockedOn::Person.into()),
+                    downstream_open: 4,
+                    subtasks: Some(SubtaskCounts {
+                        closed: 2,
+                        total: 11,
+                    }),
+                }],
+                links: vec![link.clone()],
+                truncated: true,
+                chains_truncated: true,
+                closed_truncated: true,
+            }),
+            reread::<ProjectGraph>,
         ),
         (
             "EventPage",
@@ -1694,7 +1719,7 @@ fn serde_variants<T: DeserializeOwned + Debug>(probe: Value) -> Vec<String> {
 /// The places in `/v1` responses of the growing sets, after checking that
 /// `docs/versioning.md` still lists exactly these sets, each as worded here.
 fn growing_places() -> BTreeSet<&'static str> {
-    let declared: [(&str, &[&str]); 14] = [
+    let declared: [(&str, &[&str]); 15] = [
         (
             "a task's status, kind and outcome",
             &[
@@ -1703,13 +1728,20 @@ fn growing_places() -> BTreeSet<&'static str> {
                 "TaskView/properties/outcome",
                 "GraphTask/properties/status",
                 "GraphTask/properties/kind",
+                "ProjectGraphTask/properties/status",
+                "ProjectGraphTask/properties/kind",
             ],
+        ),
+        (
+            "a task's display status (in `GET /v1/projects/{key}/graph`)",
+            &["ProjectGraphTask/properties/display"],
         ),
         (
             "what a blocked task waits on",
             &[
                 "BlockedView/properties/on",
                 "GraphTask/properties/blocked_on",
+                "ProjectGraphTask/properties/blocked_on",
             ],
         ),
         ("a link's kind", &["LinkView/properties/kind"]),

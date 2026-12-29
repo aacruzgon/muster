@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Decides what ci.yml's `check` job runs, from the paths a pull request changes.
+"""Decides which jobs of ci.yml and macos.yml have something to do, from the paths a pull request
+changes.
 
-ci.yml's `scope` job runs it after a checkout with `fetch-depth: 2`:
+The `scope` job of each runs it after a checkout with `fetch-depth: 2`:
 
     python3 -I -B .github/scripts/ci_scope.py
 
@@ -13,8 +14,8 @@ It writes two outputs to GITHUB_OUTPUT, each `true` or `false`:
 `rust` is false only when every changed path is on the short list below: tools/, docs/, deploy/,
 and Markdown at the root and in .claude/, without the files there that Rust reads. Any path the
 list doesn't know, an empty diff, a checkout that isn't a pull request's merge commit, and every
-event but pull_request run everything, so a mistake here costs time and not a missed test. ci.yml
-also reads a missing output, from a scope job that failed, as `true`.
+event but pull_request run everything, so a mistake here costs time and not a missed test. Both
+workflows also read a missing output, from a scope job that failed, as `true`.
 
 test_ci_scope.py checks the list, and fails when a Rust source names a file the list calls light:
 such a file belongs in READ_BY_RUST.

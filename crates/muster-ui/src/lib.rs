@@ -217,7 +217,7 @@ fn read_once(focus: Option<&Focus>, graph: bool) -> anyhow::Result<Snapshot> {
     snapshot.you = Some(ForYou::fetch(&you, now));
     snapshot.history = Some(History::answer(&client, &snapshot, None));
     if graph {
-        snapshot.graph = Some(frontier::read(&client, &snapshot, None));
+        snapshot.graph = Some(frontier::read(&client, &snapshot, frontier::HOPS, None));
     }
     if let Some(focus) = focus {
         let wanted = focus::wanted(&snapshot, focus, now);

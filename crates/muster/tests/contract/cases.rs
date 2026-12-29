@@ -260,6 +260,15 @@ cases! {
         r.add_project("web");
         r.run(&["--json", "project", "list"])
     }
+    project_graph: "project-graph", "project-graph", 0, |r| {
+        two_tasks(r);
+        r.create("uwb", "Ship the release");
+        r.run(&["--json", "--project", "uwb", "create", "Relay", "--kind", "epic"]);
+        r.json(&["link", "uwb-4", "parent_of", "uwb-1"]);
+        r.json(&["link", "uwb-1", "blocks", "uwb-2"]);
+        r.json(&["link", "uwb-2", "blocks", "uwb-3"]);
+        r.run(&["--json", "project", "graph", "uwb", "--frontier", "ready", "--hops", "1"])
+    }
     project_map: "project-map", "project-map", 0, |r| {
         r.add_project("uwb");
         r.init_repo("git@github.com:aacruzgon/uwb.git");

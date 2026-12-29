@@ -4,15 +4,16 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use muster_api::{
-    CreateProjectBody, MapRepoBody, ProjectList, ProjectView, SubscribeBody, SubscriptionList,
-    SubscriptionView, UnsubscribeParams,
+    CreateProjectBody, LinkView, MapRepoBody, PROJECT_GRAPH_MAX_HOPS, ProjectGraph,
+    ProjectGraphParams, ProjectGraphTask, ProjectList, ProjectView, SubscribeBody,
+    SubscriptionList, SubscriptionView, SubtaskCounts, UnsubscribeParams,
 };
-use muster_core::{Project, RepoMatch, Subscription};
-use muster_store::Store;
+use muster_core::{DisplayStatus, Project, RepoMatch, Subscription};
+use muster_store::{ProjectGraphQuery, Store};
 
 use super::support::{ProjectPath, Query, Seen, Write, bad_input, json, no_content, reply, stored};
 use crate::AppState;
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 
 /// `GET /v1/projects`.
 pub(super) async fn list<S: Store + 'static>(
@@ -22,6 +23,101 @@ pub(super) async fn list<S: Store + 'static>(
     let projects = state.store().projects().await?;
     json(&ProjectList {
         projects: projects.iter().map(ProjectView::from).collect(),
+    })
+}
+
+/// The hops of a project's graph whose request names none: what the UI's graph opens with.
+const GRAPH_HOPS: u8 = 2;
+
+fn graph_params(mut q: Query) -> ApiResult<ProjectGraphParams> {
+    // By name, not through serde, whose message would offer `closed` too.
+    let frontier = q
+        .all::<String>("frontier")?
+        .iter()
+        .map(|name| {
+            if *name == DisplayStatus::Closed.to_string() {
+                return Err(bad_input("frontier: closed work is on no frontier"));
+            }
+            on_a_frontier()
+                .find(|status| status.to_string() == *name)
+                .ok_or_else(|| {
+                    let known: Vec<String> = on_a_frontier().map(|s| s.to_string()).collect();
+                    bad_input(format!("frontier is one of {}", known.join(", ")))
+                })
+        })
+        .collect::<ApiResult<_>>()?;
+    let hops = q
+        .number("hops")?
+        .map(|hops| {
+            u8::try_from(hops)
+                .ok()
+                .filter(|hops| *hops <= PROJECT_GRAPH_MAX_HOPS)
+                .ok_or_else(|| bad_input(format!("hops is at most {PROJECT_GRAPH_MAX_HOPS}")))
+        })
+        .transpose()?;
+    q.finish()?;
+    Ok(ProjectGraphParams { frontier, hops })
+}
+
+/// The display statuses a frontier can be asked for.
+fn on_a_frontier() -> impl Iterator<Item = DisplayStatus> {
+    let all = DisplayStatus::ALL.into_iter();
+    all.filter(|status| *status != DisplayStatus::Closed)
+}
+
+/// `GET /v1/projects/{key}/graph`: the project's frontier and what is near it, bounded. It takes
+/// a turn of the page gate's: it reads up to a few thousand tasks, as pages of `list` do.
+pub(super) async fn graph<S: Store + 'static>(
+    State(state): State<AppState<S>>,
+    _: Seen,
+    ProjectPath(project): ProjectPath,
+    query: Query,
+) -> ApiResult<Response> {
+    let mut params = graph_params(query)?;
+    if params.frontier.is_empty() {
+        params.frontier.extend(DisplayStatus::FRONTIER);
+    }
+    let query = ProjectGraphQuery {
+        project,
+        frontier: params.frontier,
+        hops: params.hops.unwrap_or(GRAPH_HOPS),
+    };
+    let _turn = state.pages().graph().await?;
+    let graph = state.store().project_graph(&query, state.now()).await?;
+    let count = |n: usize| u32::try_from(n).map_err(|e| ApiError::internal(e.to_string()));
+    let tasks = graph
+        .tasks
+        .into_iter()
+        .map(|t| {
+            let subtasks = t
+                .subtasks
+                .map(|s| {
+                    Ok::<_, ApiError>(SubtaskCounts {
+                        closed: count(s.closed)?,
+                        total: count(s.total)?,
+                    })
+                })
+                .transpose()?;
+            Ok(ProjectGraphTask {
+                id: t.task.id,
+                title: t.task.title,
+                kind: t.task.kind.into(),
+                status: t.task.status.into(),
+                display: t.display.into(),
+                claimed_by: t.task.claimed_by,
+                blocked_on: t.task.blocked_on.map(Into::into),
+                downstream_open: count(t.downstream_open)?,
+                subtasks,
+            })
+        })
+        .collect::<ApiResult<_>>()?;
+    json(&ProjectGraph {
+        project: query.project,
+        tasks,
+        links: graph.links.iter().map(LinkView::from).collect(),
+        truncated: graph.truncated,
+        chains_truncated: graph.chains_truncated,
+        closed_truncated: graph.closed_truncated,
     })
 }
 

@@ -5,7 +5,9 @@
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use muster_core::TaskId;
+use muster::client::ClientError;
+use muster_api::Problem;
+use muster_core::{ExitCode, TaskId};
 use muster_ui::Render;
 use muster_ui::attention::{Attention as Inbox, Tier};
 use muster_ui::canvas::{Canvas, Frame, Pixels, Target};
@@ -652,6 +654,32 @@ fn a_task_at_a_gate_is_on_the_frontier_and_waits_for_no_link() {
             .contains(&id("mus-93"))
     );
     assert!(!provenance(&cut, "mus-93").maybe_ready);
+}
+
+/// An older server has no project's graph, so each task's that waits on no other is read in its
+/// place: a task at a gate among them, or its links would be missing.
+#[test]
+fn an_older_server_is_asked_for_the_graph_of_a_task_at_a_gate() {
+    let s = fixture("procedures");
+    assert!(!s.ready.contains(&id("mus-93")));
+    let mut asked = Vec::new();
+    let read = frontier::read_either_with(
+        |_, _| {
+            let none = Problem::new(ExitCode::NotFound, "no such route").unwrap();
+            Err(ClientError::Server(none))
+        },
+        |root, _| {
+            asked.push(root.clone());
+            let graph = json!({"root": root, "tasks": [], "links": []});
+            Ok(serde_json::from_value(graph).unwrap())
+        },
+        &s,
+        2,
+        None,
+    );
+    let read = read.unwrap();
+    assert!(asked.contains(&id("mus-93")), "{asked:?}");
+    assert_eq!(read.projects, []);
 }
 
 /// With a full list of the ready, a task at a gate isn't what the list may have left out: not in
