@@ -1,0 +1,6 @@
+# False positives of .github/scripts/privacy_check.py, one per line, four fields separated by tabs:
+#   kind	path	text	why it is no detail of anyone's setup
+# For a commit's message, which can't be edited once pushed, the path is `commit` and the hash the
+# check prints. An entry allows that exact text, for that kind, in that one place; there are
+# no wildcards. Try a placeholder first (docs/development/privacy.md). A match on the private list can't be
+# allowed here.

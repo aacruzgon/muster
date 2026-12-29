@@ -27,6 +27,7 @@ docs are the source of truth, and this skill links to them.
 | The Mac and the PC, scratch servers, deploys | [references/machines.md](references/machines.md), then [Operations](../../../docs/operations.md) |
 | House style (types, errors, tests, commits) | [Rust house style](../../../docs/development/rust-style.md) |
 | How changes are audited | [Audit procedure](../../../docs/development/audit.md) |
+| Personal and setup details: the placeholders, the check, the private list | [Privacy](../../../docs/development/privacy.md) |
 | What the tests prove and against what | [Testing](../../../docs/testing.md) |
 | Which task comes next and which files each owns | [Roadmap](../../../docs/roadmap.md) |
 
@@ -55,8 +56,8 @@ the live SurrealDB and `musterd` and the four CI runners.
 ## Hard rules
 
 The standing rules (no kill by pattern, no merge or push to `main`, never the live database,
-no `sudo`, signed Conventional Commits with no AI attribution, no secrets, heavy cargo only
-under `mac-cargo-lock`, stay inside your task's files) are in
+no `sudo`, signed Conventional Commits with no AI attribution, no secrets, no personal or setup
+details, heavy cargo only under `mac-cargo-lock`, stay inside your task's files) are in
 [AGENTS.md](../../../AGENTS.md), which every agent has already read. This skill doesn't repeat
 them; it says how to do the work they govern.
 
@@ -113,6 +114,7 @@ replaces binaries and migrates, never units. A change to a unit needs
 | A test's stand-in script fails with `ETXTBSY`, "text file busy" (Linux, CI) | A thread spawning a child copied the file's write descriptor. Write scripts with `muster_testkit::script::write_executable`, never `std::fs::write` + chmod (#161) |
 | Merge refused: "N of 5 required status checks are expected" | The required checks' run is missing or superseded on the head. `gh pr update-branch <n>` starts a fresh `pull_request` run; the new head then needs a re-audit (#158, #160) |
 | `starts_answers_a_query_and_is_gone_after_drop` fails on the Mac | `/proc` read in the test (#93), fixed on `main` in #137: merge `origin/main` into an older branch |
+| `links` fails with "Personal detail" | A line, path, commit message, title or body of the pull request has a real address, name or home path. Write [a placeholder](../../../docs/development/privacy.md#placeholders) and push: re-running the job reads the old title and body. A pushed message can't be changed: [tell the orchestrator](../../../docs/development/privacy.md#the-check) |
 | clippy `too_many_lines` on a long test | Split the test, or `#[expect(clippy::too_many_lines, reason = "...")]`, never `#[allow]` ([rule 2](../../../docs/development/rust-style.md#structure)) |
 | `openapi` fails after a `/v1` change | Regenerate with `cargo xtask openapi`. Since Gate 3 no label lets a break in `/v1` through: keep the change additive, or it ships as a new version beside `/v1` ([Versioning](../../../docs/versioning.md#cli-and-server-compatibility)) |
 | A scratch server's `admin migrate` refuses: "the admin socket lock for /run/user/<uid>/musterd/admin.sock is held" | It found the live `musterd`, whatever `XDG_RUNTIME_DIR` says. Never stop the live server or work around the guard: migrate in a unit with an empty `/run/user/<uid>` ([Testing](../../../docs/testing.md#a-scratch-server-by-hand)) |

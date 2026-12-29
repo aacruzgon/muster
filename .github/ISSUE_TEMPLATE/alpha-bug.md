@@ -8,7 +8,8 @@ labels: ["type: fix"]
 <!--
 Thank you for trying Muster. Never paste a secret: not ~/.config/muster/token, not a *.pass
 file, not a claim token (MUSTER_TOKEN, or "token" in `muster claim --json`). Check what you
-paste; `muster doctor` and the logs don't print them.
+paste; `muster doctor` and the logs don't print them. They can hold host names, user
+names, home paths and addresses: replace those too (host-a, me, ~/..., 192.0.2.10).
 -->
 
 ## What happened

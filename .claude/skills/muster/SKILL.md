@@ -64,6 +64,10 @@ what to do and links to them.
 - **Never put a secret in Muster**: no token, password, key or credential in a task, note,
   report or block reason. Nothing scans for them yet: `muster doctor`'s secret scan is
   designed, not built.
+- **What you post outside Muster follows that repository's rules.** For Muster's own repository,
+  anything on GitHub (an issue, a comment, a pull request, a commit) uses placeholders, never a
+  real host, user, address or home path, and so does task text you copy into an issue
+  ([the placeholders](https://github.com/aacruzgon/muster/blob/main/docs/development/privacy.md#placeholders)).
 - **Never print or paste your claim token** (`MUSTER_TOKEN`) anywhere. Only `muster claim`
   prints a token.
 - **Exit 4 means stop.** The task is no longer yours. Don't renew, close, block or keep
