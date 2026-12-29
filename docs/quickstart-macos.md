@@ -105,7 +105,7 @@ It is read-only: what needs you, who holds what, the board, the checks ([The UI 
 
 ## 7. With Rex
 
-Rex is Muster's deepest integration: `rex-agent spawn --task` starts a worker on a task in its own pane, renews from the worker's hooks and releases the moment it dies ([rex-agent integration](rex-agent-integration.md)). `rex-agent` ships in the repository as `tools/rex-agent/`, with its own install script and generic defaults ([its README](https://github.com/aacruzgon/muster/blob/main/tools/rex-agent/README.md); [GitHub #222](https://github.com/aacruzgon/muster/issues/222), pull request [#223](https://github.com/aacruzgon/muster/pull/223)): from this checkout, `bash tools/rex-agent/install.sh --dry-run`, then without `--dry-run`. Until that is on `main`, `muster run` in a Rex pane does the same job for one agent.
+Rex is Muster's deepest integration: `rex-agent spawn --task` starts a worker on a task in its own pane, renews from the worker's hooks and releases the moment it dies ([rex-agent integration](rex-agent-integration.md)). `rex-agent` ships in the repository as `tools/rex-agent/`, with its own install script and generic defaults ([its README](../tools/rex-agent/README.md)): from this checkout, `bash tools/rex-agent/install.sh --dry-run`, then without `--dry-run`. Without it, `muster run` works in a Rex pane as in any other terminal.
 
 ## Upgrade
 
