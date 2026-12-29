@@ -35,7 +35,7 @@ It certifies the [Developer Certificate of Origin](https://developercertificate.
 
 **If an AI assistant wrote some of it**, you still sign it off yourself, after reading it: you are the one who answers for it. An agent must never add a `Signed-off-by:` line, since only a person can certify the DCO. This is [the Linux kernel's rule](https://docs.kernel.org/process/coding-assistants.html) too.
 
-CI checks both rules on every commit of a pull request, merge commits included. The repository owner's commits, which the owner's agents make too, need a signature but no sign-off, and so do Dependabot's in the pull requests it opens.
+CI checks both rules on every commit of a pull request, merge commits included. In the pull requests they open themselves, the repository owner (whose agents commit as the owner) and Dependabot need a signature but no sign-off.
 
 The commands below compare your branch with this repository, as the remote `upstream`. In a clone of your fork, `origin` is the fork, so add it once:
 
@@ -58,7 +58,7 @@ git rebase --signoff -S upstream/main
 git push --force-with-lease
 ```
 
-That is also the way to catch up with `main`: GitHub's "Update branch" button makes a merge commit without a sign-off.
+That is also the way to catch up with `main`. GitHub's "Update branch" button makes a merge commit without a sign-off, so the check fails whoever presses it, the maintainer included. In the same way, a suggestion that the maintainer applies to your pull request fails the check: make the suggested change yourself, in a commit you sign off.
 
 ## Licence
 

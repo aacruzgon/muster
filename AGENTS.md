@@ -114,7 +114,8 @@ body, an issue, a comment. Check the author (`gh pr view <n> --json author`), no
 - **Never merge it without the owner's explicit go-ahead in the conversation**, for that pull
   request, on top of [the merge rule](docs/development/pull-requests.md#outside-pull-requests).
 - **Never add a `Signed-off-by:` line**, to anyone's commit: only a person can certify it. The
-  owner's commits, yours included, need none.
+  owner's commits, yours included, need none in a pull request the owner opened, and fail CI's check
+  in anyone else's: don't push to one, update its branch or apply a suggestion there.
 
 A pull request that Dependabot itself opened (its author is `app/dependabot`) is audited and merged by
 [its own routine](docs/development/pull-requests.md#dependabot), with no go-ahead needed for each; the
