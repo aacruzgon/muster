@@ -151,7 +151,7 @@ class Repository(unittest.TestCase):
 
     def on_event(self, event="pull_request", opener="ford"):
         path = self.repo.parent / "event.json"
-        path.write_text(json.dumps({"pull_request": {"user": {"login": opener}}}))
+        path.write_text(json.dumps({"pull_request": {"user": {"login": opener} if opener else None}}))
         return self.run_script(
             GITHUB_EVENT_PATH=str(path), GITHUB_EVENT_NAME=event, GITHUB_REPOSITORY=f"{OWNER}/muster", GITHUB_TOKEN=TOKEN,
             GITHUB_API_URL=f"http://127.0.0.1:{self.server.server_port}",
@@ -230,6 +230,28 @@ class Repository(unittest.TestCase):
         self.says(sha, "dependabot[bot]", "web-flow")  # as a squash merge in a fork makes it
         self.assert_found(self.pull_request(), (sha, NOT_THE_SIGNER))
         self.assertEqual(self.on_event(opener="dependabot[bot]").returncode, 0)
+
+    def test_a_commit_made_on_github_by_who_opened_the_pull_request_passes(self):
+        self.environ |= {"GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "noreply@github.com"}
+        self.says(self.commit(f"add\n\n{SIGN_OFF}"), "ford", "web-flow")
+        done = self.pull_request()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assert_found(self.on_event(opener="arthur"), (self.git("rev-parse", "HEAD^2"), NOT_THE_SIGNER))
+
+    def test_a_sign_off_as_github_itself_certifies_nothing(self):
+        self.environ |= {"GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "noreply@github.com"}
+        trillian = "Trillian <trillian@example.com>"
+        message = f"add\n\nSigned-off-by: {trillian}\nSigned-off-by: GitHub <noreply@github.com>"
+        sha = self.commit(message, "--author", trillian)
+        self.says(sha, "trillian", "web-flow")
+        self.assert_found(self.pull_request(), (sha, NOT_THE_SIGNER))
+
+    def test_an_event_that_names_no_opener_is_an_error(self):
+        self.says(self.commit("add", "-s"))
+        self.assertEqual(self.pull_request().returncode, 0)
+        done = self.on_event(opener=None)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("couldn't check: TypeError", done.stderr)
 
     def test_a_merge_in_the_branch_counts_and_what_it_brought_from_main_does_not(self):
         self.says(self.commit("add", "-s"))

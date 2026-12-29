@@ -31,7 +31,7 @@ A sign-off is a line at the end of the commit message, which `git commit -s` wri
 Signed-off-by: Your Name <someone@example.com>
 ```
 
-It certifies the [Developer Certificate of Origin](https://developercertificate.org/), a short text worth reading once. In brief: you wrote the change or otherwise have the right to submit it under this project's licence, and you understand that the contribution and your sign-off are public and kept for good. The name and email address must be those of the commit's author; your GitHub `noreply` address is fine. To carry someone else's commit, keep them as its author, keep their sign-off and add your own below it.
+It certifies the [Developer Certificate of Origin](https://developercertificate.org/), a short text worth reading once. In brief: you wrote the change or otherwise have the right to submit it under this project's licence, and you understand that the contribution and your sign-off are public and kept for good. The name and email address must be those of the commit's author; your GitHub `noreply` address is fine. To carry someone else's commit, keep them as its author, keep their sign-off and add your own below it. A commit made on github.com must be by whoever opened the pull request, since GitHub signs it with its own key and not with its author's.
 
 **If an AI assistant wrote some of it**, you still sign it off yourself, after reading it: you are the one who answers for it. An agent must never add a `Signed-off-by:` line, since only a person can certify the DCO. This is [the Linux kernel's rule](https://docs.kernel.org/process/coding-assistants.html) too.
 
