@@ -1,5 +1,4 @@
-//! Whether this `/proc` hides processes, as on the CI runners (`ProtectProc=invisible` in
-//! `deploy/ci-runner/setup-runner.sh`).
+//! Whether this `/proc` hides processes, as in a systemd unit with `ProtectProc=invisible`.
 
 /// The `hidepid` mode this process's `/proc` is mounted with, `None` if it has none
 /// (`off`, `0`): `noaccess` (`1`), `invisible` (`2`) or `ptraceable` (`4`).

@@ -675,7 +675,7 @@ fn a_file_of_another_users_isnt_private_whatever_its_mode() {
     let home = Home::new("http://192.0.2.1:1");
     let mine = fs::metadata(home.program()).unwrap();
     assert!(is_private(&mine, mine.mode() & 0o777));
-    // Root's, or whoever they show as in a user namespace, where the CI runners' jobs are.
+    // Root's, or whoever they show as in a user namespace.
     let me = nix::unistd::geteuid().as_raw();
     let Some(theirs) = ["/", "/etc/passwd", "/dev/null", "/usr/bin/env"]
         .into_iter()
