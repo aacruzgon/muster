@@ -1,0 +1,4 @@
+# False positives of .github/scripts/privacy_check.py, one per line, four fields separated by tabs:
+#   kind	path	text	why it is no detail of anyone's setup
+# An entry allows that exact text, for that kind, in that one file; there are no wildcards. Try a
+# placeholder first (docs/development/privacy.md). A match on the private list can't be allowed here.

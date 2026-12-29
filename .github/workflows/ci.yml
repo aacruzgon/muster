@@ -365,9 +365,21 @@ jobs:
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || vars.CI_LIGHT_RUNS_ON || '["self-hosted","muster-ci"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # the pull request's merge commit, and main's head to compare it with
+      # In this job because it is short and required already (docs/development/privacy.md). The
+      # script reads the pull request's title and body from GITHUB_EVENT_PATH: put into this file
+      # with an expression, they would be code. The secret holds the names this repository can't
+      # list. It is empty where it isn't set, and in runs from a fork or by Dependabot; the
+      # script's own patterns still apply. The link steps run even if this one fails.
+      - name: No personal or setup details in what a pull request adds
+        env:
+          PRIVACY_NAMES: ${{ secrets.PRIVACY_NAMES }}
+        run: python3 -I -B .github/scripts/privacy_check.py
       # lychee itself, not lychee-action: v2.9.0's install step expects the binary at the top of
       # the archive, and lychee 0.24 puts it in a folder. The checksum is GitHub's asset digest.
       - name: Install lychee
+        if: ${{ !cancelled() }}
         env:
           LYCHEE_VERSION: "0.24.2"
           LYCHEE_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
@@ -380,4 +392,5 @@ jobs:
           tar -xzf "$dir/lychee.tar.gz" -C "$dir" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
           echo "$dir" >> "$GITHUB_PATH"
       - name: Relative links and anchors in the Markdown
+        if: ${{ !cancelled() }}
         run: lychee --offline --hidden --include-fragments --no-progress './**/*.md'
