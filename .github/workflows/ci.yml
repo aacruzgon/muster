@@ -366,7 +366,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2 # the pull request's merge commit, and main's head to compare it with
+          fetch-depth: 0 # the messages of the pull request's commits, and main's head
       # In this job because it is short and required already (docs/development/privacy.md). The
       # script reads the pull request's title and body from GITHUB_EVENT_PATH: put into this file
       # with an expression, they would be code. The secret holds the names this repository can't

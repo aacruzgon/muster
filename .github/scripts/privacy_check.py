@@ -2,12 +2,13 @@
 """Fails when a change adds a real detail of someone's setup: an address, a name, a home path.
 
 The rule and the placeholders to use instead are in docs/development/privacy.md. ci.yml's `links`
-job runs it on a pull request, after a checkout with `fetch-depth: 2`:
+job runs it on a pull request, after a checkout with `fetch-depth: 0`:
 
     python3 -I -B .github/scripts/privacy_check.py
 
-There it reads the lines the pull request adds, the paths it creates, and its title and body, the
-last two from the file GITHUB_EVENT_PATH names. On any other event it checks nothing. By hand:
+There it reads the lines the pull request adds, the paths it creates, the messages of its commits,
+and its title and body, the last two from the file GITHUB_EVENT_PATH names. On any other event it
+checks nothing. By hand:
 
     python3 -I -B .github/scripts/privacy_check.py --base origin/main   # before a push
     python3 -I -B .github/scripts/privacy_check.py --text body.md       # before posting a text
@@ -19,8 +20,8 @@ This repository can't list the names it must not contain, so the patterns here a
 names come from outside, one per line: the variable PRIVACY_NAMES (in CI, a repository secret) and
 the file ~/.config/muster/privacy-names, or the one PRIVACY_NAMES_FILE names. Neither is needed.
 
-It never prints what it matched, only where and which kind: CI's logs are as public as the
-repository. It exits 1 if it found something, and 2 if it couldn't check.
+It never prints what it matched, only where and which kind, with a match in a path replaced by its
+kind: CI's logs are as public as the repository. It exits 1 if it found something, and 2 if it couldn't check.
 """
 
 import argparse
@@ -61,14 +62,17 @@ TAILNET_V6_ALLOWED = re.compile(r"fd7a:115c:a1e0:(?::[0-9a-f]?:?)?", re.IGNORECA
 TAILNET_NAME = re.compile(r"(?<![\w-])([a-z0-9][a-z0-9-]*)\.ts\.net(?![\w-])", re.IGNORECASE)
 TAILNET_LABELS = {"example", "tail", "tailnet"}
 
-# /Users/<name>, and -Users-<name>, as Claude Code names a project's folder.
-HOME = re.compile(r"(?:(?<![\w.~-])/(?:Users|home)/|(?<![\w-])-(?:Users|home)-)([A-Za-z0-9][\w.]*)")
+# /Users/<name>, and -Users-<name>, as Claude Code names a project's folder. There a hyphen may
+# stand for the next slash, so it ends the name.
+HOME = re.compile(
+    r"(?<![\w.~-])/(?:Users|home)/([A-Za-z0-9][\w.-]*)|(?<![\w-])-(?:Users|home)-([A-Za-z0-9][\w.]*)"
+)
 # A single letter is a placeholder too. `runner` and `linuxbrew` are GitHub's and Homebrew's.
 HOME_ALLOWED = {"me", "someone", "user", "you", "name", "runner", "linuxbrew", "Shared"}
 
 # <host>:<user>-<two hex digits>, the name a Claude Code session gets from its user. Two decimal
 # digits may as well be a number (mac:build-12), so those are left to the private list.
-AGENT = re.compile(r"(?<![\w:/.-])[a-z][a-z0-9-]*:([a-z][a-z0-9._-]*)-(?!\d\d)[0-9a-f]{2}(?![\w-])")
+AGENT = re.compile(r"(?<![\w:.-])[A-Za-z][A-Za-z0-9-]*:([A-Za-z][\w.-]*)-(?!\d\d)[0-9a-f]{2}(?![\w-])")
 AGENT_ALLOWED = {"agent", "audit", "auditor", "author", "codex", "me", "orch", "someone", "user", "worker"}
 
 EMAIL = re.compile(r"(?<![\w.%+-])([\w.%+-]+)@((?:[a-z0-9-]+\.)+([a-z]{2,}))(?![\w-])", re.IGNORECASE)
@@ -81,7 +85,15 @@ NOT_A_DOMAIN = {
     "service", "socket", "timer", "slice", "scope", "target", "mount", "path", "png", "jpg", "svg", "webp",
 }
 
+DEPENDABOT = "dependabot[bot]"
+
 MIN_NAME = 3
+
+# Every setting of the user's git that would change what `git diff` prints is overridden here.
+DIFF_OPTIONS = (
+    "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "-M",
+    "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0",
+)
 
 
 def matches(text, prose):
@@ -105,7 +117,7 @@ def matches(text, prose):
         if m[1].lower() not in TAILNET_LABELS:
             yield "tailnet-name", m[0]
     for m in HOME.finditer(text):
-        name = m[1].rstrip(".")
+        name = (m[1] or m[2]).rstrip(".-")
         if len(name) > 1 and name not in HOME_ALLOWED:
             yield "home-path", m[0]
     for m in AGENT.finditer(text):
@@ -140,18 +152,33 @@ class Checker:
             kinds.append("name")
         self.findings += [(where, number, kind) for kind in dict.fromkeys(kinds)]
 
-    def text(self, where, text):
+    def redact(self, where):
+        """A place without what it matches: a path can hold a detail itself."""
+        for kind, match in matches(where, prose=True):
+            where = where.replace(match, f"[{kind}]")
+        return self.names.sub("[name]", where) if self.names else where
+
+    def text(self, where, text, path=None):
         """A text for GitHub, such as a pull request's body."""
         for number, line in enumerate(text.split("\n"), 1):
-            self.line(where, number, line, prose=True)
+            self.line(where, number, line, prose=True, path=path)
+
+    def messages(self, revisions):
+        """The messages of the commits in a range. A pushed message can't be edited, so the allow
+        file can name one: its path is `commit` and the hash as it is printed."""
+        log = git("log", "-z", "--no-show-signature", "--encoding=UTF-8", "--abbrev=12", "--format=%h%n%an%n%B", revisions)
+        for entry in filter(None, log.split("\0")):
+            commit, author, message = entry.split("\n", 2)
+            # Dependabot signs its messages off with an email address of GitHub's.
+            if author != DEPENDABOT:
+                self.text(f"the message of commit {commit}", message, path=f"commit {commit}")
 
     def diff(self, *revisions):
         """The lines a diff adds and the paths it creates. Returns the files git calls binary."""
-        options = ("--no-color", "--no-ext-diff", "--no-textconv", "-M")
-        new = git("diff", *options, "--name-only", "--diff-filter=AR", "-z", *revisions)
+        new = git("diff", *DIFF_OPTIONS, "--name-only", "--diff-filter=AR", "-z", *revisions)
         for path in filter(None, new.split("\0")):
             self.line(f"the path {path}", None, path, prose=False, path=path)
-        patch = git("diff", *options, "-U0", "--src-prefix=a/", "--dst-prefix=b/", *revisions)
+        patch = git("diff", *DIFF_OPTIONS, *revisions)
         binary = []
         for path, number, line in added_lines(patch, binary):
             self.line(path, number, line, prose=path.endswith(".md"), path=path)
@@ -168,13 +195,14 @@ def names_pattern(names):
 
 
 def private_names(environ):
-    """The private list: PRIVACY_NAMES and the local file, less comments and blank lines."""
+    """The private list: PRIVACY_NAMES and the local file, less blank lines and comments, which start
+    at a `#` that begins a line or follows a space."""
     texts = [environ.get("PRIVACY_NAMES", "")]
     path = Path(environ.get("PRIVACY_NAMES_FILE") or NAMES_FILE).expanduser()
     if path.is_file():
         texts.append(path.read_text(encoding="utf-8"))
-    lines = [line.strip() for text in texts for line in text.splitlines()]
-    lines = [line for line in lines if line and not line.startswith("#")]
+    lines = [re.sub(r"(?:^|\s)#.*", "", line).strip() for text in texts for line in text.splitlines()]
+    lines = [line for line in lines if line]
     names = {line for line in lines if len(line) >= MIN_NAME}
     if len(names) < len(set(lines)):
         print(f"warning: the private list has names under {MIN_NAME} characters, which are ignored")
@@ -211,7 +239,7 @@ def unquote(name):
 
 
 def added_lines(patch, binary):
-    """Every line a `-U0` patch adds, as (path, line number, text). Appends to `binary` the files the
+    """Every line a patch without context adds, as (path, line number, text). Appends to `binary` the files the
     patch has no lines for."""
     path, number, left = None, 0, 0
     for line in patch.split("\n"):
@@ -241,11 +269,13 @@ def repository_slug(environ):
 
 def check_pull_request(checker, event):
     """The merge commit GitHub checks out against its first parent, the base branch's head, and the
-    pull request's own text."""
-    git("rev-parse", "--verify", "--quiet", "HEAD^2")  # fails unless HEAD is a merge commit
+    pull request's own text and commits."""
+    if git("rev-parse", "--is-shallow-repository").strip() != "false":
+        raise ValueError("a shallow checkout doesn't hold the pull request's commits: use fetch-depth: 0")
+    checker.messages("HEAD^1..HEAD^2")  # fails unless HEAD is a merge commit
     pull = event["pull_request"]
     # Dependabot writes its bodies from the dependencies' public changelogs, names and all.
-    if pull["user"]["login"] != "dependabot[bot]":
+    if pull["user"]["login"] != DEPENDABOT:
         checker.text("the pull request's title", pull["title"])
         checker.text("the pull request's body", pull["body"] or "")
     return checker.diff("HEAD^1", "HEAD")
@@ -253,9 +283,7 @@ def check_pull_request(checker, event):
 
 def check_branch(checker, base):
     """What the working tree adds since the branch left `base`, and the branch's commit messages."""
-    for entry in git("log", "-z", "--format=%h%n%B", f"{base}..HEAD").split("\0"):
-        commit, _, message = entry.partition("\n")
-        checker.text(f"the message of commit {commit}", message)
+    checker.messages(f"{base}..HEAD")
     return checker.diff(git("merge-base", base, "HEAD").strip())
 
 
@@ -266,9 +294,9 @@ def printable(text):
 
 def report(checker, binary, in_ci):
     if binary:
-        print(f"Not checked, so look at them (images, databases): {printable(', '.join(binary))}")
+        print(f"Not checked, so look at them (images, databases): {printable(checker.redact(', '.join(binary)))}")
     for where, number, kind in checker.findings:
-        place = printable(where) + (f":{number}" if number else "")
+        place = printable(checker.redact(where)) + (f":{number}" if number else "")
         print(f"{'::error title=Personal detail::' if in_ci else ''}{place}: {kind}: {HINTS[kind]}")
     if checker.findings:
         print(f"{len(checker.findings)} found. The matches aren't printed. What to do: docs/development/privacy.md")

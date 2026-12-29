@@ -40,13 +40,14 @@ class Patterns(unittest.TestCase):
                 TAILNET_IP, f"http://{TAILNET_IP}:7070/v1", f"({TAILNET_IP}).", f"{TAILNET_IP}/32",
                 "100." + "64.1.0", "100." + "127.254.9", f"[{v6}::12:34]:80", f"{v6}:ab12::1", v6.upper() + "::12",
             ),
-            "tailnet-name": ("host-a.tail1a2b." + "ts.net", "tail1a2b." + "ts.net."),
+            "tailnet-name": ("host-a.tail1a2b." + "ts.net", "tail1a2b." + "ts.net.", "tail1a2b." + "TS.net"),
             "private-ip": (LAN_IP, "10." + "1.2.3:80", "172." + "31.0.9", "me@" + LAN_IP),
             "home-path": (
                 HOME, f"{HOME}/x", f"`{HOME}`", f"file://{HOME}/x", "/Users/" + "zaphod.b/src",
                 "~/.claude/projects/-Users-" + "zaphod-src", "PATH=/bin:" + HOME,
+                "/home/" + "user-zaphod/x", "/Users/" + "j-zaphod",
             ),
-            "agent-name": (SESSION, f"`{SESSION}`", "host-a:" + "zaphod-b-ad,"),
+            "agent-name": (SESSION, f"`{SESSION}`", "host-a:" + "zaphod-b-ad,", "/v1/agents/" + SESSION, "Mac:" + "Zaphod-5e"),
             "email": (EMAIL, f"<{EMAIL}>", "mailto:" + EMAIL, "z.b+x@" + "mail.heartofgold.co.uk"),
         }.items():
             for text in texts:
@@ -61,7 +62,7 @@ class Patterns(unittest.TestCase):
             "fd7a:115c:a1e0::/48", "[fd7a:115c:a1e0::1]:7070", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
             "172.32.0.1", "1.100.77.1.2", "100.77.1", "100.777.1.2", "*.ts.net", "<tailnet>.ts.net",
             "pc.tailnet.ts.net", "~/src", "$HOME/src", "/Users/me/src", "/home/me", "/home/someone.", "/Users/<name>/",
-            "/home/<name>/", "/home/a/x", "/Users/Shared", "https://site.example/home/page", "docs/home/page",
+            "/home/<name>/", "/home/a/x", "/home/me-", "-Users-me-src", "/Users/Shared", "https://site.example/home/page", "docs/home/page",
             "--home-dir", "mac:worker", "mac:orch-5e", "host-b:codex-c4", "mac:build-12", "sha256:ab-cd1",
             "someone@example.com", "x@mail.example.org", "t@example.invalid", "git@github.com:a/b.git",
             "12+x@users.noreply.github.com", "noreply@github.com", "user@1000.service", "icon@2x.png",
@@ -91,6 +92,10 @@ class PrivateList(unittest.TestCase):
         for text in ("zaphodesque", "2zaphod", "heart of gold", "heart-of-golden"):
             self.assertEqual(self.names(text), [], text)
 
+    def test_a_name_is_plain_text_not_a_pattern(self):
+        self.assertEqual(self.names("host.x", names=["host.x"]), ["name"])
+        self.assertEqual(self.names("hostax", names=["host.x"]), [])
+
     def test_the_repositorys_own_name_on_github_is_public(self):
         for text in (f"https://github.com/{SLUG}/issues/1", f"git@github.com:{SLUG}.git", f"repos/{SLUG.title()}"):
             self.assertEqual(self.names(text), [], text)
@@ -101,9 +106,9 @@ class PrivateList(unittest.TestCase):
     def test_the_list_comes_from_the_variable_and_the_file(self):
         with tempfile.TemporaryDirectory() as folder:
             file = Path(folder, "names")
-            environ = {"PRIVACY_NAMES": "# hosts\n\n zaphod \r\nxy\n", "PRIVACY_NAMES_FILE": str(file)}
+            environ = {"PRIVACY_NAMES": "# hosts\n\n zaphod \r\nford # a laptop\nc#sharp\t#x\nxy\n", "PRIVACY_NAMES_FILE": str(file)}
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(privacy_check.private_names(environ), {"zaphod"})
+                self.assertEqual(privacy_check.private_names(environ), {"zaphod", "ford", "c#sharp"})
             self.assertIn("under 3 characters", out.getvalue())
             self.assertNotIn("xy", out.getvalue())
             file.write_text("trillian\n", encoding="utf-8")
@@ -122,8 +127,10 @@ class AllowFile(unittest.TestCase):
         checker.line("a.rs", 2, TAILNET_IP + "3", prose=False, path="a.rs")
         checker.line("b.rs", 3, TAILNET_IP, prose=False, path="b.rs")
         checker.line("list", 4, HOME, prose=False, path=privacy_check.ALLOW_FILE)
+        checker.allowed = privacy_check.allow_entries(f"email\ta.rs\t{TAILNET_IP}\tanother kind\n")
+        checker.line("a.rs", 5, TAILNET_IP, prose=False, path="a.rs")
         checker.text("the pull request's body", TAILNET_IP)
-        self.assertEqual([kind for _, _, kind in checker.findings], ["tailnet-ip", "tailnet-ip", "home-path", "tailnet-ip"])
+        self.assertEqual([kind for _, _, kind in checker.findings], ["tailnet-ip", "tailnet-ip", "home-path", "tailnet-ip", "tailnet-ip"])
 
     def test_an_entry_never_allows_a_private_name(self):
         checker = privacy_check.Checker(["zaphod"], allowed=frozenset({("home-path", "a.rs", HOME)}))
@@ -169,9 +176,13 @@ class Repository(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", message)
 
-    def run_script(self, *args, stdin="", **environ):
+    def head(self):
+        out = subprocess.run(["git", "rev-parse", "--short=12", "HEAD"], cwd=self.repo, capture_output=True, text=True)
+        return out.stdout.strip()
+
+    def run_script(self, *args, stdin="", cwd=".", **environ):
         done = subprocess.run(
-            [sys.executable, "-I", "-B", SCRIPT, *args], cwd=self.repo, env={**self.environ, **environ},
+            [sys.executable, "-I", "-B", SCRIPT, *args], cwd=self.repo / cwd, env={**self.environ, **environ},
             input=stdin, capture_output=True, text=True,
         )
         for detail in (TAILNET_IP, HOME, SESSION, EMAIL, "trillian"):
@@ -182,6 +193,9 @@ class Repository(unittest.TestCase):
         """Runs it as CI does: on the merge commit of `work` into main, with the event's file."""
         self.git("checkout", "-q", "main")
         self.git("merge", "-q", "--no-ff", "-m", "merge", "work")
+        return self.on_event(title, body, login, **environ)
+
+    def on_event(self, title="a title", body="a body", login="zaphod", **environ):
         event = self.repo.parent / "event.json"
         event.write_text(json.dumps({"pull_request": {"title": title, "body": body, "user": {"login": login}}}))
         return self.run_script(GITHUB_EVENT_NAME="pull_request", GITHUB_EVENT_PATH=str(event), **environ)
@@ -210,12 +224,98 @@ class Repository(unittest.TestCase):
         self.git("mv", "old.md", "host-zaphod.md")
         self.commit("move")
         self.assertEqual(self.pull_request().returncode, 0)
-        self.assert_found(self.run_script("--base", "main~1", PRIVACY_NAMES="zaphod"), "the path host-zaphod.md: name")
+        self.assert_found(self.run_script("--base", "main~1", PRIVACY_NAMES="zaphod"), "the path host-[name].md: name")
+
+    def test_a_path_is_printed_without_what_it_matched(self):
+        self.write("fx/-Users-" + f"zaphod-src/{EMAIL}", "x\n")
+        self.write("host-Trillian.md", "on trillian\n")
+        self.write("Trillian.png", b"\0")
+        self.commit("add")
+        done = self.pull_request(PRIVACY_NAMES="trillian")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("the path host-[name].md: name", done.stdout)
+        self.assertIn("databases): [name].png\n", done.stdout)
+        for detail in ("zaphod", "trillian"):
+            self.assertNotIn(detail, (done.stdout + done.stderr).lower())
+
+    def test_a_path_cannot_write_a_line_of_its_own(self):
+        self.write("a\n::warning::b.md", TAILNET_IP)
+        self.write("a\n::warning::b.png", b"\0")
+        self.commit("add")
+        done = self.pull_request()
+        self.assertIn("::error title=Personal detail::a?::warning::b.md:1: tailnet-ip: ", done.stdout)
+        self.assertNotIn("\n::warning", done.stdout)
+
+    def test_the_users_git_settings_change_nothing(self):
+        config = self.repo.parent / "gitconfig"
+        config.write_text(
+            "[diff]\nmnemonicPrefix = true\ninterHunkContext = 50\ncontext = 9\nrelative = true\n"
+            "renames = false\nexternal = true\n[diff \"hide\"]\ntextconv = echo\n[color]\nui = always\n"
+            "[log]\nshowSignature = true\n"
+        )
+        self.write(".gitattributes", "*.md diff=hide\n")
+        self.write("old.md", f"one\n{HOME}\nthree, changed\nfour\nfive\n{TAILNET_IP}\n")
+        self.write("sub/x", "fine\n")
+        self.git("mv", "old.md", "moved.md")
+        self.commit("change")
+        for done in (
+            self.run_script("--base", "main", cwd="sub", GIT_CONFIG_GLOBAL=str(config)),
+            self.pull_request(GIT_CONFIG_GLOBAL=str(config)),
+        ):
+            self.assert_found(done, "moved.md:6: tailnet-ip")
 
     def test_a_removed_detail_and_a_removed_file_pass(self):
-        self.git("rm", "-q", "old.md")
+        self.git("checkout", "-q", "main")
+        self.write("shot.png", b"\0")
+        self.commit("image")
+        self.git("checkout", "-q", "work")
+        self.git("merge", "-q", "main")
+        self.git("rm", "-q", "old.md", "shot.png")
         self.commit("remove")
+        done = self.pull_request()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotIn("Not checked", done.stdout)
+
+    def test_what_main_added_since_does_not_count(self):
+        self.write("new.md", "fine\n")
+        self.commit("add")
+        self.git("checkout", "-q", "main")
+        self.write("other.md", TAILNET_IP)
+        self.commit(f"on main, {TAILNET_IP}")
+        done = self.pull_request()
+        self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_every_commits_message_is_read(self):
+        self.write("new.md", "fine\n")
+        self.commit(f"add\n\nran in {HOME}")
+        first = self.head()
+        self.write("new.md", "fine too\n")
+        self.commit("fix")
+        self.assert_found(self.pull_request(), f"the message of commit {first}:3: home-path")
+        self.git("reset", "-q", "--hard", "HEAD^1")
+        self.git("checkout", "-q", "work")
+        self.write(privacy_check.ALLOW_FILE, f"home-path\tcommit {first}\t{HOME}\tpushed, and nobody's\n")
+        self.commit("allow it")
         self.assertEqual(self.pull_request().returncode, 0)
+
+    def test_dependabots_messages_are_skipped(self):
+        self.write("new.md", "fine\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", f"bump\n\nSigned-off-by: {EMAIL}", "--author", "dependabot[bot] <a@example.com>")
+        self.assertEqual(self.pull_request().returncode, 0)
+
+    def test_a_shallow_checkout_is_refused(self):
+        self.write("new.md", "fine\n")
+        self.commit(f"add {HOME}")
+        self.write("new.md", "fine too\n")
+        self.commit("fix")
+        self.pull_request()
+        clone = self.repo.parent / "clone"
+        self.git("clone", "-q", "--depth", "2", f"file://{self.repo}", str(clone))
+        self.repo = clone
+        done = self.on_event()
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("fetch-depth: 0", done.stderr)
 
     def test_a_binary_file_is_named_not_read(self):
         self.write("shot.png", b"\0" + HOME.encode())
@@ -257,8 +357,7 @@ class Repository(unittest.TestCase):
         self.commit(f"add\n\nran in {HOME}")
         self.write("new.md", f"fine\n{EMAIL}\n")
         done = self.run_script("--base", "main")
-        head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=self.repo, capture_output=True, text=True)
-        self.assert_found(done, f"the message of commit {head.stdout.strip()}:3: home-path", "new.md:2: email")
+        self.assert_found(done, f"the message of commit {self.head()}:3: home-path", "new.md:2: email")
 
     def test_by_hand_what_main_changed_since_does_not_count(self):
         self.write("new.md", "fine\n")
@@ -289,10 +388,10 @@ class Repository(unittest.TestCase):
             ((), {}),
             (("--base", "no-such-ref"), {}),
             (("--text", "no-such-file"), {}),
-            # HEAD isn't a merge commit.
             ((), {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": os.devnull}),
         ):
             self.assertEqual(self.run_script(*args, **environ).returncode, 2, args)
+        self.assertEqual(self.on_event().returncode, 2)  # HEAD isn't a merge commit
 
     def test_a_push_has_nothing_to_check(self):
         done = self.run_script(GITHUB_EVENT_NAME="push")
