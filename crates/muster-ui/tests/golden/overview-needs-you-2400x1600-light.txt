@@ -6,7 +6,7 @@
  │ ◆ BLOCKED ON YOU  uwb-142            1h04m │ │                                                                │          answer, or they wait
  │ Anchor survey for lab B                    │ │ ▌ ◑ mac:uwb-fw-ota                                      2m     │ 17:44  ○ uwb-151 lease ends
  │                                            │ │ ▌   uwb-151  OTA image signing for anchor firmware             │          mac:uwb-fw-ota · unless renewed
- │ debian:uwb-anchor-cal blocked --on person: │ │ ▌                  lease ending · 1h35m                        │ 18:00  ○ mus-132 deferral ends
+ │ blocked --on person:                       │ │ ▌                  lease ending · 1h35m                        │ 18:00  ○ mus-132 deferral ends
  │ “Need measured heights of anchors 3 and 4; │ │ ▌   2m  progress lease_expiring seen; checking the pane        │          deferred work 0
  │ the CAD file and the survey differ by 40   │ │ ▌   58m progress signing key loaded from the keychain          │ projections not available yet · ready queue run-out
  │ cm.”                                       │ │ ─────────────────────────────────────────────────────────────  │
@@ -19,7 +19,7 @@
  │ ◆ BLOCKED ON YOU  mus-61               26m │ │   ◑ mac:pr71-audit                                      9m     │
  │ D3: the reaper, cleanup, clock guard, rea… │ │     mus-96  audit PR #71 (D7: compression both ways)           │
  │                                            │ │                    working · 22m                               │ write p95
- │ debian:pr59-audit-2 blocked --on person:   │ │     6m  finding zstd window over 8 MiB answered 413            │ 38 ms ≤ 100
+ │ blocked --on person:                       │ │     6m  finding zstd window over 8 MiB answered 413            │ 38 ms ≤ 100
  │ “read_password: strip every trailing       │ │     14m finding request bodies capped at 4 MiB decompressed    │
  │ newline (D3), or drop one \n and refuse    │ │ ─────────────────────────────────────────────────────────────  │
  │ more (D5)? The docs don't say; #59 and #61 │ │   ◑ mac:r4-notifier                                    11m     │

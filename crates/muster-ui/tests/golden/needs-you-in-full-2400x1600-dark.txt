@@ -15,14 +15,14 @@
 
  ◆ uwb-142 blocked on you · 1h04m
    Anchor survey for lab B
-   debian:uwb-anchor-cal blocked --on person · 1h04m
+   blocked --on person · 1h04m · last held by debian:uwb-anchor-cal
     “Need measured heights of anchors 3 and 4; the CAD file and the survey differ by 40 cm.”
      $ muster show uwb-142 --notes
    holding uwb-143, uwb-147
 
  ◆ mus-61 blocked on you · 26m
    D3: the reaper, cleanup, clock guard, real store
-   debian:pr59-audit-2 blocked --on person · 26m
+   blocked --on person · 26m · last held by debian:pr59-audit-2
     “read_password: strip every trailing newline (D3), or drop one \n and refuse more (D5)? The docs
      don't say; #59 and #61 must agree.”
      $ muster show mus-61 --notes

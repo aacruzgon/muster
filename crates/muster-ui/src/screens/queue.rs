@@ -212,17 +212,13 @@ fn whole(m: &Model<'_>, l: &mut Lines, item: &NeedsYou, style: Style) {
         }
     }
     if let Some(block) = &item.block {
-        let who = block.by.as_ref().map(|by| format!("{by} "));
-        l.add(&[
-            (
-                format!("  {}", who.unwrap_or_default()),
-                Pen::new(Ink::Agent),
-            ),
-            (
-                format!("blocked --on person · {}", m.ago(block.since)),
-                Pen::new(Ink::Fg2),
-            ),
-        ]);
+        let blocked = format!("  blocked --on person · {}", m.ago(block.since));
+        let mut line = vec![(blocked, Pen::new(Ink::Fg2))];
+        if let Some(agent) = &block.last_held_by {
+            line.push((" · last held by ".to_owned(), Pen::new(Ink::Fg2)));
+            line.push((agent.to_string(), Pen::new(Ink::Agent)));
+        }
+        l.add(&line);
         quote(l, &block.reason, style);
         l.text(format!("    {}", show(&item.id)), Pen::new(Ink::Fg2));
     }

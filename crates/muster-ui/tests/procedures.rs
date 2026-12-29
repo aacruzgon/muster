@@ -1249,9 +1249,9 @@ fn the_whole_queue_gives_only_a_block_on_you() {
 }
 
 /// A question's Markdown is set as its writer wrote it: a list's items a line each, in the
-/// column the question starts in. A block says who blocked the task.
+/// column the question starts in. A block says who held the task last, not who blocked it.
 #[test]
-fn the_whole_queue_sets_markdown_and_says_who_blocked() {
+fn the_whole_queue_sets_markdown_and_says_who_held_a_blocked_task() {
     let s = world(|v| {
         let t = task(v, "mus-93");
         t["decisions"] = json!([{"n": 1, "question": "Which of:\n\n- keep `a`\n- drop it",
@@ -1274,7 +1274,12 @@ fn the_whole_queue_sets_markdown_and_says_who_blocked() {
         ] {
             assert!(lines.contains(&said), "{said:?} at {cols}x{rows}: {text}");
         }
-        assert!(text.contains("mac:w-9 blocked --on person · "), "{text}");
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("blocked --on person · 1h04m · last held by mac:w-9"),
+            "{text}"
+        );
+        assert!(!flat.contains("mac:w-9 blocked"), "{text}");
     }
 }
 

@@ -378,17 +378,20 @@ fn card(m: &Model<'_>, c: &mut Canvas, item: &NeedsYou, x: u16, y: u16, w: u16) 
     row += 1;
     c.text_in(inner, row, &item.title, room, Pen::new(Ink::Fg));
     row += 2;
-    let who = item
-        .asked_by
-        .as_ref()
-        .map_or_else(|| "an agent".to_owned(), ToString::to_string);
-    let at = c.text_in(inner, row, &who, room, Pen::new(Ink::Agent));
+    let who = item.asked_by.as_ref().map(ToString::to_string);
+    let at = c.text_in(
+        inner,
+        row,
+        &who.unwrap_or_default(),
+        room,
+        Pen::new(Ink::Agent),
+    );
     c.text_in(
         at,
         row,
         &match item.questions.first() {
             Some(q) => format!(" asks, question {}:", q.n),
-            None => " blocked --on person:".to_owned(),
+            None => "blocked --on person:".to_owned(),
         },
         (inner + room).saturating_sub(at),
         Pen::new(Ink::Fg2),

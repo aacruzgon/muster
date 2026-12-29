@@ -6,7 +6,7 @@
  │ ◆ BLOCKED ON YOU  uwb-142        1h04m │ │
  │ Anchor survey for lab B                │ │ ▌ ◑ mac:uwb-fw-ota                                                            2m
  │                                        │ │ ▌   uwb-151  OTA image signing for anchor firmware
- │ debian:uwb-anchor-cal blocked --on pe… │ │ ▌                  lease ending · 1h35m
+ │ blocked --on person:                   │ │ ▌                  lease ending · 1h35m
  │ “Need measured heights of anchors 3    │ │ ▌   2m  progress lease_expiring seen; checking the pane
  │ and 4; the CAD file and the survey     │ │ ───────────────────────────────────────────────────────────────────────────────────
  │ differ by 40 cm.”                      │ │ ▌ ◑ debian:extra-03                                                           2m
@@ -19,7 +19,7 @@
  │ ◆ BLOCKED ON YOU  mus-61           26m │ │ ▌                  working · quiet 34m
  │ D3: the reaper, cleanup, clock guard,… │ │ ▌   34m progress local mode's socket dir: mode 700 check written
  │                                        │ │ ───────────────────────────────────────────────────────────────────────────────────
- │ debian:pr59-audit-2 blocked --on pers… │ │ ▌ ◑ debian:extra-04                                                          14m
+ │ blocked --on person:                   │ │ ▌ ◑ debian:extra-04                                                          14m
  │ “read_password: strip every trailing   │ │ ▌   mus-904  D6: peer-check modes (tailscale, local, token)
  │ newline (D3), or drop one \n and       │ │ ▌                  working · quiet 34m
  │ refuse more (D5)? The docs don't say;  │ │ ▌   34m progress local mode's socket dir: mode 700 check written

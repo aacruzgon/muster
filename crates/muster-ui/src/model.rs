@@ -135,8 +135,9 @@ pub enum Freshness {
 /// A task's block on you.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
-    /// The agent that held the task last, which blocked it, when the record says.
-    pub by: Option<AgentId>,
+    /// The agent that held the task last. Not who blocked it: anyone may block an open task, and
+    /// an orchestrator one that another holds.
+    pub last_held_by: Option<AgentId>,
     /// Its reason, in the agent's words.
     pub reason: String,
     /// Since when.
@@ -160,8 +161,7 @@ pub struct NeedsYou {
     pub block: Option<Block>,
     /// The `decision` step its run waits at for your answer, if it is at one.
     pub step: Option<At>,
-    /// Who asked: the question's asker, else the agent that held the task last, which blocked
-    /// it, when the record says.
+    /// Who asked its first question; none for a block, since a task doesn't say who blocked it.
     pub asked_by: Option<AgentId>,
     /// Since when: its oldest question, or the block.
     pub since: Timestamp,
@@ -177,7 +177,7 @@ impl NeedsYou {
         let questions: Vec<DecisionView> = runs::asked_of_you(task).cloned().collect();
         let block = task.blocked.as_ref().filter(|_| runs::blocked_on_you(task));
         let block = block.map(|b| Block {
-            by: task.last_claim.as_ref().map(|c| c.agent.clone()),
+            last_held_by: task.last_claim.as_ref().map(|c| c.agent.clone()),
             reason: b.reason.clone(),
             since: b.since,
         });
@@ -194,9 +194,7 @@ impl NeedsYou {
                 || block.as_ref().map(|b| b.reason.clone()).unwrap_or_default(),
                 |q| q.question.clone(),
             ),
-            asked_by: first
-                .map(|q| q.by.clone())
-                .or_else(|| block.as_ref()?.by.clone()),
+            asked_by: first.map(|q| q.by.clone()),
             block,
             step: runs::asks_at(snapshot, task),
             questions,
