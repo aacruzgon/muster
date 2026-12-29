@@ -574,7 +574,7 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   `other`, and the run keeps the kind chosen (`muster_kind` in `meta.json`). Muster records an
   agent's kind on its requests.
 - **Who orchestrates it (#522):** each worker also runs with `MUSTER_ORCHESTRATOR`, your Muster id
-  (`mac:alancruz-5e`): your `MUSTER_AGENT`, else your session's name, on this machine's name in
+  (`mac:orch-5e`): your `MUSTER_AGENT`, else your session's name, on this machine's name in
   Muster, or, for a `--host` spawn, on the machine you ran it on. `muster agents` shows it, and
   `muster-ui` names you as the worker's orchestrator from it. It is set at spawn and kept in
   `meta.json` (`muster_orchestrator`), so a session renamed later stays under its old name. A
@@ -622,9 +622,10 @@ rex-agent fanout --stop --name uwb                             # its workers go 
 ```
 
 Each worker is an ordinary `spawn --task`, named `fan-<fanout>-<task number>` (`fan-uwb-17`,
-`fan-uwb-audit-17`), and reports to you as any does. The loop runs in a tab `fanout-<name>` and never restarts itself; run the same command again to take up
-its workers. The whole design is in Muster's `docs/rex-agent-integration.md`, "Fan-out"; what you
-need to run one:
+`fan-uwb-audit-17`; `fan-uwb-17.2` for a second worker on the task), and reports to you as any
+does. The loop runs in a tab `fanout-<name>` and never restarts itself; run the same command again
+to take up its workers. The whole design is in Muster's `docs/rex-agent-integration.md`,
+"Fan-out"; what you need to run one:
 
 - **Only start it when the user asked for unattended work on that queue:** any agent can create a
   ready task. Look at `muster ready` first, and start small (`--max 2`).
@@ -767,7 +768,14 @@ rex-agent spawn --account work [--require-quota] ...
   rex-agent hooks to `~/.claude/settings.json`**: they would fire in main sessions.
 - Never send input to your own pane, and never paste (`rex send`, `send --paste`) into a worker
   that's `working`. `send` and `tell` through the inbox or Codex daemon are fine mid-turn.
-- **Workers can't kill by pattern.** A worker-only `PreToolUse` hook (`rex-agent hook guard`)
+- **What the guard hook sees.** The rules below that say "the guard" are one worker-only hook,
+  `rex-agent hook guard`. In a Claude worker it gets the command of every built-in tool that runs
+  one, Bash (in the background too), Monitor and PowerShell (`SHELL_TOOLS`), and, from Claude Code
+  2.1.332 on, a command that a skill runs as it loads (`PreSkillShellCommand`). A PowerShell
+  command is read as a shell's, so `Stop-Process -Name x` isn't seen. In an agy worker it gets
+  `run_command`, not what `manage_task` sends to a running one. An MCP tool that runs commands
+  isn't seen, and a Codex worker has no hook.
+- **Workers can't kill by pattern.** The guard
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
   the worker to `kill <pid>` a pid it recorded. A pid that `pgrep`, `pidof`, `ps` or `lsof` found
   earlier in the same command is refused too, through a variable, an array, a `for` or a `read`
@@ -795,8 +803,20 @@ rex-agent spawn --account work [--require-quota] ...
   (Muster has one), the guard refuses a worker's `gh pr merge` or `merge-pr`, a merge through `gh api`, and
   a `git push` naming `main` or `master`. Workers push their own branch, open a PR, report its
   number and stop; the orchestrator merges. Brief workers in such a repo to do exactly that.
+- **Public text uses placeholders:** a worker's commits, pull requests and comments must not carry
+  real host names, user names, addresses or home paths. The brief and the reports you relay are full
+  of them, so replace them before you put any of it on GitHub, and say so in the brief if the
+  repository has no rule of its own. Muster's is `docs/development/privacy.md`, with the
+  placeholders and a check.
 - **Workers never answer the user:** the guard refuses `muster decision answer` of a decision
   addressed to `person`, or whose addressee it can't read, from a Claude or agy worker.
+- **Workers never use `muster … --force`:** the guard refuses it from a Claude or agy worker, on any
+  task and against any server, and tells the worker to ask you. It ends or changes a task that
+  another agent holds with only the machine token, so it is yours or the user's. It reads the
+  command as the kill rule does, what `muster run -- …` runs included, and misses the same: a
+  script, text piped into a shell, or a `muster` or `--force` that a variable, a substitution or a
+  shell function supplies. A Codex worker has no hook. It stops a mistake, not a hostile agent
+  (Muster's `docs/security.md`, "What your own processes can do").
 - Workers count against the user's usage like any session. Start with 2–3 in parallel unless
   the user asks for more.
 - Workers may run `rex-agent tell` and `rex-agent peers`, but never `spawn`, so workers don't

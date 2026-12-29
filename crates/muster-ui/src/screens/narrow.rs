@@ -3,6 +3,7 @@
 //! is the text twin of `@overview`: what an agent reads with `rex capture`.
 
 use muster_api::{CheckLevel, DoctorCheck};
+use muster_core::AgentId;
 use muster_core::doctor::{READ_LATENCY_P95, WRITE_LATENCY_P95};
 use ratatui_core::layout::Rect;
 
@@ -10,8 +11,8 @@ use super::machines::{self, Form as MachineForm};
 use super::overview::UNREAD;
 use super::{
     Screen, Silent, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness,
-    more_marker, not_yet, push_words, responder_words, section, silent_lines, team, unread_words,
-    window,
+    more_marker, more_need_you, not_yet, push_words, responder_words, section, silent_lines, team,
+    unread_words, window,
 };
 use crate::canvas::{Canvas, List, Pen, Pixels, Target};
 use crate::graphic::{Axis, Graphic, Tone};
@@ -165,27 +166,42 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
             y + 1
         };
         let y = silent_lines(m, c, x, y, room);
-        let receipt = "0 blocked on a person · asks: not available yet";
+        let receipt = "0 blocked on a person · 0 questions for you";
         c.text_in(x, y, receipt, room, Pen::new(Ink::Fg3));
         return y + 2;
     }
     let n = m.needs_you.len().to_string();
     section(c, x, y, room, "NEEDS YOU", &[(&n, Pen::new(Ink::You))]);
     let mut y = y + 1;
-    for item in &m.needs_you {
+    // Three rows each and a blank between; where they don't all fit, the first and those that
+    // leave a row to count the rest.
+    let rows = usize::from((col.last + 1).saturating_sub(y));
+    let total = m.needs_you.len();
+    let shown = if total * 4 - 1 <= rows {
+        total
+    } else {
+        (rows.saturating_sub(1) / 4).clamp(1, total)
+    };
+    for item in &m.needs_you[..shown] {
         let at = c.spans(
             x,
             y,
             &[
                 ("◆ ", Pen::new(Ink::You)),
                 (&item.id.to_string(), Pen::bold(Ink::Fg)),
-                (" blocked on you", Pen::new(Ink::You)),
+                (
+                    &match &item.step {
+                        Some(step) => format!(" asks you at {}", step.badge()),
+                        None if item.questions.is_empty() => " blocked on you".to_owned(),
+                        None => " asks you".to_owned(),
+                    },
+                    Pen::new(Ink::You),
+                ),
             ],
         );
         let age = m.ago(item.since);
         c.text_right(col.end().max(at + 6), y, &age, Pen::new(Ink::You));
-        let question = crate::markdown::flat(&item.question);
-        c.text_in(x + 2, y + 1, &question, room - 2, Pen::new(Ink::Fg));
+        c.text_in(x + 2, y + 1, &item.asked(), room - 2, Pen::new(Ink::Fg));
         // One that holds nothing, as read in this poll, shows its title instead.
         let nothing = item.holding.as_ref().is_some_and(Vec::is_empty)
             && !m.snapshot.busy_notes.contains_key(&item.id);
@@ -197,6 +213,10 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         c.text_in(x + 2, y + 2, &holds, room - 2, Pen::new(Ink::Fg2));
         c.hot(Rect::new(x, y, room, 3), Target::Task(item.id.clone()));
         y += 4;
+    }
+    if shown < total {
+        more_need_you(c, x, y, room, total - shown);
+        y += 2;
     }
     y
 }
@@ -244,13 +264,15 @@ fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, rows: u16) -> u16 
     } else {
         let at = c.text(col.x, y, "first responder ", Pen::new(Ink::Fg3));
         let (responder, ink) = responder_words(m, true);
-        c.text_in(
-            at,
+        let end = asked(
+            m,
+            c,
+            team::named_first(m),
+            at + cells(&responder),
+            col.end(),
             y,
-            &responder,
-            col.end().saturating_sub(at),
-            Pen::new(ink),
         );
+        c.text_in(at, y, &responder, end.saturating_sub(at), Pen::new(ink));
     }
     c.drew_agents(List {
         area: Rect::new(col.x, top, col.room, (y + 1).saturating_sub(top)),
@@ -260,24 +282,42 @@ fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, rows: u16) -> u16 
     y + 2
 }
 
+/// The questions that wait on `agent`, at the right end of its line, with their tasks where
+/// there is room from `left`; returns where what is before them ends.
+fn asked(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    agent: Option<&AgentId>,
+    left: u16,
+    right: u16,
+    y: u16,
+) -> u16 {
+    let Some(asked) = agent.and_then(|a| m.asked.get(a)) else {
+        return right;
+    };
+    let words = team::asked_words(asked, right.saturating_sub(left + 1));
+    let start = c.text_right(right, y, &words, Pen::bold(Ink::Agent));
+    start.saturating_sub(1)
+}
+
 /// `orchestrator orchestrator build-box ops web · 3m`: a current orchestrator's name
 /// without its machine, the machine, its projects and how long ago it was seen. Where
 /// it doesn't all fit, the projects and the machine are cut, then the age goes.
 fn orchestrator(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, o: &Orchestrator) {
-    let cells = |s: &str| u16::try_from(crate::canvas::width(s)).unwrap_or(u16::MAX);
     let at = c.text(col.x, y, "orchestrator ", Pen::new(Ink::Fg3));
     let name = o.member.agent.name();
     let (second, projects) = team::answers(o);
     let mark = if second { " 2nd" } else { "" };
     let about = format!(" {} {}{mark}", o.member.agent.machine(), projects.join(" "));
     let age = format!(" · {}", team::age(m, &o.member));
-    let room = col.end().saturating_sub(at);
+    let right = asked(m, c, Some(&o.member.agent), at + cells(name), col.end(), y);
+    let room = right.saturating_sub(at);
     let age = if cells(name).saturating_add(cells(&age)) <= room {
         age
     } else {
         String::new()
     };
-    let end = col.end().saturating_sub(cells(&age));
+    let end = right.saturating_sub(cells(&age));
     let pen = Pen::new(team::ink(m, o));
     let next = c.text_in(at, y, name, end.saturating_sub(at), pen);
     let next = c.text_in(
@@ -288,6 +328,10 @@ fn orchestrator(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, o: &Orchestr
         Pen::new(Ink::Fg2),
     );
     c.text(next, y, &age, Pen::new(Ink::Fg2));
+}
+
+fn cells(text: &str) -> u16 {
+    u16::try_from(crate::canvas::width(text)).unwrap_or(u16::MAX)
 }
 
 /// Where a narrow strip's lease bar starts.
@@ -341,6 +385,10 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
     let second = match s.attention {
         Attention::Expired => "lease expired".to_owned(),
         Attention::LeaseEnding => format!("working {held} · lease ending"),
+        Attention::Waiting if let Some(gate) = &s.gate => {
+            let words = gate.waiting_in(usize::MAX);
+            format!("{words} · {}", crate::runs::at_for(m, gate))
+        }
         // A wait past its limit is quiet, and says what it waits for.
         Attention::Quiet | Attention::Waiting if let Some(w) = s.waiting => {
             format!("{} · {}", w.words(), m.ago(w.since))

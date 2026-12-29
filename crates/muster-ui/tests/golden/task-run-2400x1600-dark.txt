@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+  ◆ 4 need you     overview › mus-91
+
+ ◑ mus-91  K12: neutral agent names (launcher, run)
+    claimed · debian:k12-agents   p2   Dec 02 17:42   gates: 2 of 6 passed
+
+ BRIEF b: the whole task ──────────────────────────────────────── │PROVENANCE how this is backed ────────────────────────────── │LINKS ───────────────────────────────────
+ no brief                                                         │                                                             │awaits      ◑ mus-141 Audit PR #72: K12:…
+                                                                  │build     ci        audit     decisions merge     issue      │
+ ACCEPTANCE 0· who says it is met ─────────────────────────────── │at audit 2 for 38m · head 3f2a1c9 · 2 passed                 │CLAIMS epoch · agent · end ──────────────
+ none given                                                       │pr v3 · 0 enforced · 2 reported · earlier rounds: build 1,   │1  debian:k12-agents          14:42– held
+ claimed = the worker's report says so; verified = an audit, test │ci 1, audit 1                                                │held 3h00m · lapsed 0 s
+ or check outside the worker: not recorded per criterion          │                                                             │
+                                                                  │■ build 2    □ reported by debian:k12-agents … 3f2a1c9 16:52 │COST later: budgets ─────────────────────
+ QUESTIONS 0 open of 1 ────────────────────────────────────────── │■ ci 2       □ reported by mac:orch-ad         3f2a1c9 17:04 │not available yet · with the roadmap's b…
+ ✓ 1 to you · debian:k12-agents · 1h35m                           │◑ audit 2    waits on mus-141 · debian:pr72-audit-2          │
+   “Keep rex in the launcher's name?” → mac:human: No: any        │□ decisions                                                  │SOURCES ─────────────────────────────────
+   launcher's name is taken.                                      │□ merge                                                      │● Muster saw it (an event)
+                                                                  │□ issue                                                      │□ recorded evidence (shape-checked)
+ REPORT debian:k12-agents ─────────────────────────────────────── │                                                             │◌ an agent says so (the worker, the audi…
+ no report yet                                                    │  ⋮ 2 earlier steps · t: every step                          │○ looked up live, not stored
+                                                                  │                                                             │musterd never calls GitHub; the UI makes
+ NOTES 2· newest first ────────────────────────────────────────── │ ● claimed, epoch 1                                          │no live lookup yet
+ 17:33  report    opened PR #72; migration 0003 checked on 4.0.1  │   14:42 · debian:k12-agents                   Muster saw it │
+ 17:11  progress  migration 0005 written; rows checked on 4.0.1   │ ● question 1 to you: Keep rex in the launcher'…  a question │
+                                                                  │   16:07 · debian:k12-agents                   Muster saw it │
+                                                                  │ ● question 1 answered: No: any launcher's name …  an answer │
+                                                                  │   16:22 · mac:human                           Muster saw it │
+                                                                  │ ● build passed → ci 1                          head e80f6d1 │
+                                                                  │   16:24 · debian:k12-agents                   Muster saw it │
+                                                                  │ ● ci passed → audit 1                                       │
+                                                                  │   16:28 · mac:orch-ad                         Muster saw it │
+                                                                  │ ● audit failed → build 2: Must-fix: migration 0005 drops…   │
+                                                                  │   16:36 · mac:pr72-audit                      Muster saw it │
+                                                                  │ ● audit 1: mus-140 closed done               the run's task │
+                                                                  │   16:38 · mac:pr72-audit                      Muster saw it │
+                                                                  │ ● build passed → ci 2                          head 3f2a1c9 │
+                                                                  │   16:52 · debian:k12-agents                   Muster saw it │
+                                                                  │ ● ci passed → audit 2                                       │
+                                                                  │   17:04 · mac:orch-ad                         Muster saw it │
+                                                                  │ ◌ report: opened PR #72; migration 0003 checked on…  a note │
+                                                                  │   17:33 · debian:k12-agents                      agent says │
+                                                                  │ ◌ PR #72 named                           its holders' notes │
+                                                                  │   17:33                                          agent says │
+                                                                  │ ● audit 2: mus-141 claimed                   the run's task │
+                                                                  │   17:37 · debian:pr72-audit-2                 Muster saw it │
+
+ LANE 10 events · rev 3 · @mus-91.lane ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                                                                                                                                  claimed
+                                                                                                                                                                 created
+ time
+       17:42                                 05:42                                    17:42                                   05:42                                17:42
+       renewals are not events (they extend a live lease): the lane shows them only as the claim bar
+
+ WHO WAS TOLD notices this task caused · and whether they arrived ────────────────────────────────────────────────────────────────────────────────────────────────────────
+ no notice of yours about it is unread
+  b  brief    a  its agent    t  text form    esc  back    r  read now    q  quit                                                                               at @mus-91

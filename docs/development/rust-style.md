@@ -50,6 +50,7 @@ They are adapted from the house style of `uwb-positioning` (its roadmap's "Libra
 ## Commits
 
 20. **One concern per commit**, in the form `feat(core): ...`, `fix(store): ...`, `test(musterd): ...`, `docs: ...`. Docs go in their own commit; a schema migration goes in its own commit. Bodies say what changed and why. **No AI attribution** in commits or PRs. *(uwb 11)*
+21. **No personal or setup details** in code, tests, goldens, fixtures, commits or pull requests. A host, a user, an address or a home path in one is [a placeholder](privacy.md#placeholders).
 
 ## Checks
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Sets up the four self-hosted runners that run Muster's CI
+# RETIRED: Muster's CI runs on GitHub-hosted runners (README.md). It refuses a public repository.
+#
+# Sets up the four self-hosted runners that ran Muster's CI
 # (.github/workflows/ci.yml) for aacruzgon/muster on the Debian PC, the machine
-# that also runs musterd and SurrealDB. It is the CI runner setup of
-# cs4471-dynamism (deploy/ci-runner/setup-runner.sh, 2026-11-23), with Muster's
-# names, caps and hidden paths; see docs/development/pull-requests.md.
+# that also runs musterd and SurrealDB; see docs/development/pull-requests.md.
 #
 #   sudo bash setup-runner.sh [--instance 1|2|3|4] [TOKEN_FILE]
 #   bash setup-runner.sh --dry-run [--instance 1|2|3|4]  # preview DNS files
@@ -130,9 +130,6 @@ DNS_HIDE_AVAHI="-/run/avahi-daemon"
 # The host's own Tailscale daemon (InaccessiblePaths= in step 8 hides it).
 TAILSCALED_DIR="/run/tailscale"
 TAILSCALED_SOCKET="$TAILSCALED_DIR/tailscaled.sock"
-# This server's own addresses in the personal tailnet (not the team tailnet).
-HOST_TAILNET_IP="100.99.23.103"
-HOST_TAILNET_IP6="fd7a:115c:a1e0::6439:1768"
 # The server has 62 GB and 16 threads. A cargo build of the workspace stays
 # under this; a job that needs more fails instead of slowing the user's work.
 # 14G since 2026-12-08, when ci.yml went from 4 build jobs to 8: a cold check
@@ -150,8 +147,7 @@ RUNNER_IO_WEIGHT="20"
 # with a child slice per project. A dash in a slice name is a level of the
 # tree (systemd.slice(5)), so ci-muster.slice is a child of ci.slice, and its
 # memory counts in ci.slice's too. GitHub schedules each repository's jobs on
-# its own, so without a shared parent the projects' caps only add up: on
-# 2026-11-24 they came to more than the PC's 62 GB.
+# its own, so without a shared parent the projects' caps only add up.
 #
 # ci.slice is shared, so this script installs it only if it is missing and
 # never rewrites it: the budget is changed on the host with
@@ -169,8 +165,8 @@ PARENT_IO_WEIGHT="20"
 # check peaks at 6.8 GiB of anonymous memory, 9.9 GiB with the page cache its
 # linkers read (measured on the PC with 4 build jobs, 2026-11-24), and two run
 # at once on the heavy runners. ci.yml sets CARGO_BUILD_JOBS=8 since
-# 2026-12-08, once the other projects' CI on the PC had finished: 16 rustc and
-# linker processes between the two heavy jobs, the PC's 16 threads. That is an
+# 2026-12-08: 16 rustc and linker processes between the two heavy jobs, the
+# PC's 16 threads. That is an
 # estimated 13 GiB a job with its page cache, so 32G holds two of them and the
 # light jobs, where 20G was sized for 4 build jobs. At 16 processes per job,
 # three jobs filled the old 16G slice on 2026-11-24, and the links stalled while
@@ -255,6 +251,11 @@ if "$DRY_RUN"; then
 fi
 
 [[ $EUID -eq 0 ]] || die "run this script with sudo"
+# Anyone's pull request to a public repository could run its own code on a runner registered for it
+# (README.md). Asked with no credentials, GitHub answers 404 for a private one.
+visible="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "https://api.github.com/repos/$REPO")" || visible=""
+[[ "$visible" == 404 ]] \
+  || die "$REPO is public, or GitHub didn't say (${visible:-no answer}): never run a CI runner for a public repository"
 for file in job-started.sh ci-netns.sh; do
   [[ -f "$SCRIPT_DIR/$file" ]] || die "$file not found next to this script"
 done
@@ -266,6 +267,12 @@ done
 (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) \
   || die "Bash 5.1 or later is needed"
 check_resolv_conf_path
+# This server's own addresses in its tailnet, which the checks below must find
+# blocked. Without both there is nothing to check, so the setup stops.
+HOST_TAILNET_IP="$(tailscale ip -4 | sed -n 1p)" || HOST_TAILNET_IP=""
+HOST_TAILNET_IP6="$(tailscale ip -6 | sed -n 1p)" || HOST_TAILNET_IP6=""
+[[ "$HOST_TAILNET_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ && "$HOST_TAILNET_IP6" =~ ^[0-9a-f:]+:[0-9a-f:]+$ ]] \
+  || die "tailscale ip gave no IPv4 or no IPv6 address: is Tailscale up?"
 
 # 1. Dedicated user -----------------------------------------------------------
 step "User $RUNNER_USER"
@@ -300,10 +307,9 @@ as_user() {
 }
 
 # 2. Egress firewall ----------------------------------------------------------
-# First, so that the downloads below already run under it. The same rule as
-# cs4471-dynamism's CI runner's, in its own table and for this user. The namespace's connections
-# are opened on the host by slirp4netns, which runs as the CI user, so the
-# rule's skuid match covers them.
+# First, so that the downloads below already run under it. The namespace's
+# connections are opened on the host by slirp4netns, which runs as the CI user,
+# so the rule's skuid match covers them.
 step "Egress firewall for $RUNNER_USER"
 install -d -m 0755 "$(dirname "$EGRESS_RULES")"
 cat > "$EGRESS_RULES" <<EOF
@@ -562,7 +568,7 @@ echo "$PARENT_SLICE: $(systemctl show -p MemoryHigh -p MemoryMax -p CPUWeight -p
 # 8. Sandbox ------------------------------------------------------------------
 install_runner_dns
 
-# /srv holds another project, and part of it is world-readable. Muster's
+# /srv may hold another project's files, world-readable ones too. Muster's
 # system paths (MUSTER_PATHS below) hold SurrealDB's data and root password.
 # ProtectHome= also hides musterd's own state, configuration and admin socket.
 # /run/tailscale holds the host's tailscaled socket, which is world-writable.
@@ -750,9 +756,10 @@ fi
 in_sandbox test ! -e "$TAILSCALED_SOCKET" \
   || die "a job can see $TAILSCALED_SOCKET, which gets it past the egress rule"
 echo "not there for a job: $TAILSCALED_SOCKET"
+# The system daemon's, and every rootless daemon's that is running.
 docker_sockets=(/var/run/docker.sock)
-for user in dynamism-runner dynamism-ci dynamism-images gh-runner; do
-  if id "$user" &>/dev/null; then docker_sockets+=("/run/user/$(id -u "$user")/docker.sock"); fi
+for path in /run/user/*/docker.sock; do
+  if [[ -S "$path" ]]; then docker_sockets+=("$path"); fi
 done
 for path in "${docker_sockets[@]}"; do
   if in_sandbox curl -fsS --max-time 5 --unix-socket "$path" http://docker/_ping >/dev/null; then

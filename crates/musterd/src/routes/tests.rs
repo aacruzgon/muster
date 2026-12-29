@@ -4,8 +4,8 @@
 //! `OPERATIONS`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
@@ -34,12 +34,13 @@ mod indexed;
 mod reads;
 mod validation;
 mod versions;
+mod write_memory;
 mod writes;
 
 const OWNER: UserId = UserId(1001);
 /// The PC, which the server runs on.
-const PC: Ipv4Addr = Ipv4Addr::new(100, 99, 23, 103);
-const MAC: Ipv4Addr = Ipv4Addr::new(100, 120, 115, 53);
+const PC: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+const MAC: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
 
 fn config() -> Config {
     config_with("")
@@ -50,9 +51,9 @@ fn config_with(extra: &str) -> Config {
     Config::parse(
         &(extra.to_owned()
             + r#"
-bind = "100.99.23.103:7070"
-allowed_peers = ["alans-macbook-pro", "acruzdebian"]
-machine_tokens = "/home/acruzgon/.local/state/musterd/machine-tokens.toml"
+bind = "100.64.0.1:7070"
+allowed_peers = ["host-b", "host-a"]
+machine_tokens = "/home/me/.local/state/musterd/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
 database_user = "musterd"
 
@@ -74,8 +75,8 @@ fn t0() -> Timestamp {
 fn auth(config: &Config) -> Arc<Auth<FixedPeers>> {
     Arc::new(Auth::for_config(
         FixedPeers::new()
-            .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))
-            .with(IpAddr::V4(MAC), "alans-macbook-pro", Some(OWNER)),
+            .with(IpAddr::V4(PC), "host-a", Some(OWNER))
+            .with(IpAddr::V4(MAC), "host-b", Some(OWNER)),
         config,
         Arc::new(MachineTokens::new([
             ("mac".parse().unwrap(), TokenHash::of("mac-token")),

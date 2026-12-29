@@ -618,12 +618,18 @@ impl Client {
             Method::Get => self.policy.busy_retries,
             _ => 0,
         };
+        let mut cut_off = false;
         loop {
-            let reply = self.exchange(&request, &mut false)?.decompressed()?;
+            let reply = self.exchange(&request, &mut cut_off)?.decompressed()?;
             match interpret(&reply) {
                 Err(e) if retries > 0 && e.exit_code() == ExitCode::Busy => {
                     retries -= 1;
                     std::thread::sleep(self.policy.busy_pause);
+                }
+                Err(ClientError::Server(p))
+                    if cut_off && method != Method::Get && p.code() == ExitCode::Busy =>
+                {
+                    return Err(ClientError::Server(may_have_committed(p)));
                 }
                 answer => return answer,
             }
@@ -1391,6 +1397,22 @@ fn interpret<T: DeserializeOwned>(reply: &Reply) -> Result<T, ClientError> {
         .map_err(|e| ResponseError::Unreadable(e).into());
     }
     error_reply(reply)
+}
+
+/// A busy answer to a write one of whose attempts got no answer: it refused only the last one.
+fn may_have_committed(busy: Problem) -> Problem {
+    let detail = format!(
+        "{}. An earlier attempt of this command got no answer and may have committed: check \
+         before sending it again",
+        busy.detail()
+    );
+    let Ok(problem) = Problem::new(ExitCode::Busy, detail) else {
+        return busy;
+    };
+    match busy.task() {
+        Some(task) => problem.with_task(task.clone()),
+        None => problem,
+    }
 }
 
 fn error_reply<T>(reply: &Reply) -> Result<T, ClientError> {
@@ -2533,7 +2555,7 @@ mod tests {
         client(&server)
             .write_empty_with_query::<()>(
                 Method::Delete,
-                "/subscriptions/mac:alancruz-ad",
+                "/subscriptions/mac:orch-ad",
                 &[("project", "uwb")],
             )
             .unwrap();
@@ -2542,7 +2564,7 @@ mod tests {
         for s in &seen {
             assert_eq!(
                 (s.method.as_str(), s.target.as_str()),
-                ("DELETE", "/v1/subscriptions/mac:alancruz-ad?project=uwb")
+                ("DELETE", "/v1/subscriptions/mac:orch-ad?project=uwb")
             );
             assert!(!s.headers.contains_key("content-type"));
         }
@@ -3396,6 +3418,61 @@ mod tests {
         let e = c.read::<serde_json::Value>("/tasks", &[]).unwrap_err();
         assert_eq!(e.exit_code(), ExitCode::Busy, "{e}");
         assert_eq!(server.seen().len(), 1);
+    }
+
+    /// The attempt that was refused wrote nothing, but an earlier one with no answer may have.
+    #[test]
+    fn a_busy_write_after_an_unanswered_attempt_says_it_may_have_committed() {
+        for (script, says) in [
+            (vec![answered_busy()], false),
+            (vec![Act::Hang, answered_busy()], true),
+        ] {
+            let server = TestServer::start(script);
+            let e = client(&server)
+                .write::<_, serde_json::Value>(Method::Post, "/tasks", &serde_json::json!({}))
+                .unwrap_err();
+            let ClientError::Server(problem) = e else {
+                panic!("{e:?}");
+            };
+            assert_eq!(problem.code(), ExitCode::Busy);
+            let detail = problem.detail();
+            assert!(detail.starts_with("busy"), "{detail}");
+            assert_eq!(detail.contains("may have committed"), says, "{detail}");
+        }
+    }
+
+    /// Only a busy write is told so, and the problem still names its task.
+    #[test]
+    fn only_a_busy_write_is_told_of_its_unanswered_attempt() {
+        let refused = |code| {
+            let task = "uwb-17".parse().unwrap();
+            let problem = Problem::new(code, "no").unwrap().with_task(task);
+            Act::Answer {
+                status: problem.status(),
+                headers: vec![("Content-Type", "application/problem+json".into())],
+                body: serde_json::to_string(&problem).unwrap(),
+            }
+        };
+        for (code, read, says) in [
+            (ExitCode::Busy, false, true),
+            (ExitCode::Busy, true, false),
+            (ExitCode::BadInput, false, false),
+        ] {
+            let server = TestServer::start(vec![Act::Hang, refused(code)]);
+            let c = client(&server).with_busy_retries(0);
+            let answer = if read {
+                c.read::<serde_json::Value>("/tasks", &[])
+            } else {
+                c.write(Method::Post, "/tasks", &serde_json::json!({}))
+            };
+            let ClientError::Server(problem) = answer.unwrap_err() else {
+                panic!("{code:?} wasn't the server's answer");
+            };
+            assert_eq!(problem.code(), code);
+            assert_eq!(problem.detail() != "no", says, "{}", problem.detail());
+            let task = problem.task().map(ToString::to_string);
+            assert_eq!(task.as_deref(), Some("uwb-17"));
+        }
     }
 
     #[test]

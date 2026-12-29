@@ -12,7 +12,7 @@ set -euo pipefail
 RUSTUP_VERSION="1.29.3"
 RUSTUP_SHA256="63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f"
 # surreal-v4.0.1.darwin-arm64.tgz: GitHub's asset digest of the release. A new pin changes this
-# with ci.yml's SURREAL_VERSION and muster-testkit's PINNED_VERSION.
+# with .github/scripts/install-tools.sh's version and muster-testkit's PINNED_VERSION.
 SURREAL_VERSION="4.0.1"
 SURREAL_SHA256="82ef9da958ccccbf13a7d8574208dbeec2ebf4f8732a510246c8d73ef6e3947d"
 

@@ -103,9 +103,9 @@ DEFINE EVENT IF NOT EXISTS append_only ON event
   WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND $before.at > time::now() - 365d)
   THEN { THROW 'events are append-only' };
 
--- subscription:['mac:alancruz-ad', project:uwb], or [address, NONE] for every project
+-- subscription:['mac:orch-ad', project:uwb], or [address, NONE] for every project
 DEFINE TABLE IF NOT EXISTS subscription SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS address    ON subscription TYPE string;   -- 'mac:alancruz-ad'
+DEFINE FIELD IF NOT EXISTS address    ON subscription TYPE string;   -- 'mac:orch-ad'
 DEFINE FIELD IF NOT EXISTS project    ON subscription TYPE option<record<project>>;  -- none: every project
 DEFINE FIELD IF NOT EXISTS notices    ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired'>;
 DEFINE FIELD IF NOT EXISTS expires_at ON subscription TYPE option<datetime>;

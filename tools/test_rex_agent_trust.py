@@ -2234,19 +2234,26 @@ class CodexWatcherRestartTest(DeliverBase):
 class RealPidNamespaceTest(Base):
     """On the real /proc: a user's own unreadable processes (systemd --user) are always there."""
 
+    def cannot(self, why):
+        """Skips, or fails where the machine must allow this (`MUSTER_REQUIRE_USERNS=1`, set in
+        CI's Linux jobs)."""
+        if os.environ.get("MUSTER_REQUIRE_USERNS") == "1":
+            self.fail(f"MUSTER_REQUIRE_USERNS=1 but {why}")
+        self.skipTest(why)
+
     def test_a_real_sandbox_holds_while_it_lives_and_not_after(self):
         if self.ra.pid_namespace() != self.ra.INIT_PIDNS:
-            self.skipTest("not in the initial pid namespace")
+            self.cannot("this isn't the initial pid namespace")
         cmd = ["unshare", "-rpf", "--kill-child", "sh", "-c", "readlink /proc/self/ns/pid; read x"]
         try:
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.DEVNULL, text=True)
         except OSError:
-            self.skipTest("no unshare")
+            self.cannot("there is no unshare")
         with p:
             ns = p.stdout.readline().strip()
             if not ns:
-                self.skipTest("unprivileged user namespaces are off")
+                self.cannot("unprivileged user namespaces are off")
             self.assertFalse(self.ra.pidns_ended(ns))
             p.stdin.close()
             p.wait(10)

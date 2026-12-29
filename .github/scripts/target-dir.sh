@@ -27,7 +27,7 @@
 # runner's target directory itself, gets the CACHEDIR.TAG that cargo writes only into a target
 # directory it creates, so backup tools skip them and the hook recognises the directory.
 #
-# On a runner with no CARGO_TARGET_DIR (GitHub-hosted, vars.CI_RUNS_ON), it does nothing.
+# No workflow uses it any more: it goes when deploy/ci-runner/ does.
 set -euo pipefail
 
 KEEP=3

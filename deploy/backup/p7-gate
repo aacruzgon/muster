@@ -5,7 +5,7 @@
 deploy/install-pc.sh puts it at /opt/muster/p7-gate, and the key's line in
 ~/.ssh/authorized_keys makes it the key's forced command:
 
-  from="100.98.238.83",restrict,command="/opt/muster/p7-gate" ssh-ed25519 AAAA... muster-p7
+  from="100.64.0.2",restrict,command="/opt/muster/p7-gate" ssh-ed25519 AAAA... muster-p7
 
 sshd then runs it whatever the client asked for, and passes what was asked for in
 SSH_ORIGINAL_COMMAND. Three requests are answered, and every other one is refused:

@@ -1,8 +1,8 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 0 s  17:00:00
-  ◆ 2 need you   ● silent    7 working ready 8 claimed 7 blocked 2 (2 on you) deferred 3 closed today 36 health ok · 2 warn  1st mac:alancruz-ad · quiet 4h18m
+  ◆ 2 need you   ● silent    7 working ready 8 claimed 7 blocked 2 (2 on you) deferred 3 closed today 36 health ok · 2 warn  1st mac:orch-ad · quiet 4h18m
 
  NEEDS YOU 2 ────────────────────────────────── │ AGENTS 7 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
- ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:alancruz-ad · claude · quiet 4h18m     │ now    ◆ 2 need you
+ ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:orch-ad · claude · quiet 4h18m         │ now    ◆ 2 need you
  │ ◆ BLOCKED ON YOU  uwb-142            5h21m │ │                                                                │          answer, or they wait
  │ Anchor survey for lab B                    │ │ ▌ ◑ mac:uwb-fw-ota                                  -4h15m     │ 18:00  ○ mus-133 deferral ends
  │                                            │ │ ▌   uwb-151  OTA image signing for anchor firmware             │          deferred work 1
@@ -42,7 +42,7 @@
  5h05m  claimed  mus-91 by debian:k12-agents    │ ▌   4h26m report opened PR #72; migration 0003 checked on      │ push     ✓ rex
  5h14m  closed   uwb-3                          │ ▌                4.0.1                                         │ health   ✓ mac:human watches health until 19:00
  5h14m  closed   gfs-302                        │ ▌   4h48m progress migration 0005 written; rows checked on…    │ inbox    2 unread
- 5h14m  claimed  gfs-208 by debian:gfs-walk-ti… │ ─────────────────────────────────────────────────────────────  │ 1st      mac:alancruz-ad · claude · quiet 4h18m
+ 5h14m  claimed  gfs-208 by debian:gfs-walk-ti… │ ─────────────────────────────────────────────────────────────  │ 1st      mac:orch-ad · claude · quiet 4h18m
  handled for you  not available yet             │ ▌ ◑ debian:d6-peer-modes                            -4h03m     │
                                                 │ ▌   mus-92  D6: peer-check modes (tailscale, local, token)     │ CHECKS 28 of 30 ok ────────────────────────────────────
  BOARD ──────────────────────────────────────── │ ▌                  lease expired 4h03m …                       │ ▲ clock skew          4h17m between this host and must…

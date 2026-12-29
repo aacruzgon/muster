@@ -50,7 +50,7 @@ use serde_json::{Value, json};
 
 const A: &str = "mac:w-build-3";
 const B: &str = "debian:w-other-1";
-const ORCH: &str = "mac:alancruz-ad";
+const ORCH: &str = "mac:orch-ad";
 
 // ---------------------------------------------------------------------------------------------
 // The server, the store, and root's view of the database

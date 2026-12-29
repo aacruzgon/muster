@@ -65,7 +65,7 @@
 <rect x="8.0" y="206.8" width="1426.0" height="152.0" rx="10" fill="none" stroke="var(--agent)" stroke-width="4"/>
 <rect x="14.0" y="180.8" width="195.4" height="26.0" rx="5" fill="var(--agent)"/>
 <text x="22.0" y="199.8" class="m wh" text-anchor="start" style="font-size:19px;font-weight:600;">@uwb-151.lane</text>
-<text x="244.0" y="200.8" class="s agent" text-anchor="start" style="font-size:18px;">pointed by mac:alancruz-ad · 17:42:31 · fades when you look away</text>
+<text x="244.0" y="200.8" class="s agent" text-anchor="start" style="font-size:18px;">pointed by mac:orch-ad · 17:42:31 · fades when you look away</text>
 <line x1="42.0" y1="285.6" x2="1414.0" y2="285.6" stroke="var(--line2)" stroke-width="2" stroke-linecap="butt"/>
 <rect x="63.1" y="275.6" width="1350.9" height="20.0" rx="10" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
 <line x1="63.1" y1="301.6" x2="63.1" y2="311.6" stroke="var(--fg3)" stroke-width="1.5" stroke-linecap="butt"/>
@@ -203,7 +203,7 @@
 <rect x="1452.0" y="0.0" width="8.0" height="1596.0" rx="0" fill="var(--line2)"/>
 <rect x="1460.0" y="0.0" width="938.0" height="28.0" rx="0" fill="var(--panel)"/>
 <text x="1470.0" y="20.0" class="m fg b" text-anchor="start">claude</text>
-<text x="1554.0" y="20.0" class="m agent" text-anchor="start">  mac:alancruz-ad · orchestrator</text>
+<text x="1554.0" y="20.0" class="m agent" text-anchor="start">  mac:orch-ad · orchestrator</text>
 <rect x="1470.0" y="52.0" width="910.0" height="36.0" rx="4" fill="var(--panel2)"/>
 <text x="1484.0" y="76.0" class="m fg3" text-anchor="start">&gt; </text>
 <text x="1512.0" y="76.0" class="m fg" text-anchor="start">why did uwb-151 stall?</text>

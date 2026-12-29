@@ -1285,9 +1285,8 @@ def main():
         p.add_argument("--max-swap-growth", type=int, default=512,
                        help="stop the run when swap in use grows by more than this, MiB")
         p.add_argument("--ci-repo", action="append",
-                       default=["aacruzgon/muster", "aacruzgon/hfs-Cassandra-CS4411",
-                                "aacruzgon/cs4471-dynamism", "aacruzgon/cs4470-ed-simulation"],
-                       help="repositories whose CI runs on this host, for the conditions")
+                       default=["aacruzgon/muster"],
+                       help="another repository whose CI runs on this host, for the conditions")
 
     p = sub.add_parser("run")
     load_args(p)

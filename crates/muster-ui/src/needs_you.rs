@@ -25,11 +25,12 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
 use muster_api::{CheckLevel, CheckResult, DoctorReport, Growing, TaskView};
-use muster_core::{BlockedOn, DecisionAddressee, NoticeDetail};
+use muster_core::NoticeDetail;
 use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::model::stale_after;
+use crate::runs::{asked_of_you, blocked_on_you};
 use crate::snapshot::every_task;
 use crate::words::counted;
 
@@ -197,12 +198,8 @@ fn waiting(tasks: &[TaskView]) -> Vec<Record> {
     let mut found: Vec<(Timestamp, Record)> = tasks
         .iter()
         .filter_map(|t| {
-            let blocked = t.blocked.as_ref().filter(|b| b.on == BlockedOn::Person);
-            let open = || {
-                t.decisions
-                    .iter()
-                    .filter(|d| d.answer.is_none() && d.to == DecisionAddressee::Person)
-            };
+            let blocked = t.blocked.as_ref().filter(|_| blocked_on_you(t));
+            let open = || asked_of_you(t);
             let since = open().map(|d| d.at).chain(blocked.map(|b| b.since)).min()?;
             // A question has the words to answer; a block on the same task is most often the
             // worker that waits for that answer.
@@ -227,13 +224,11 @@ fn asks(tasks: &[TaskView]) -> BTreeMap<(String, String), bool> {
     let mut asks = BTreeMap::new();
     for t in tasks {
         let mut open = false;
-        for d in &t.decisions {
-            if d.answer.is_none() && d.to == DecisionAddressee::Person {
-                open = true;
-                asks.insert((t.id.to_string(), format!("question {}", d.n)), true);
-            }
+        for d in asked_of_you(t) {
+            open = true;
+            asks.insert((t.id.to_string(), format!("question {}", d.n)), true);
         }
-        if let Some(b) = t.blocked.as_ref().filter(|b| b.on == BlockedOn::Person) {
+        if let Some(b) = t.blocked.as_ref().filter(|_| blocked_on_you(t)) {
             let block = format!("block {} {}", b.since, b.reason);
             asks.insert((t.id.to_string(), block), !open);
         }
@@ -400,7 +395,6 @@ impl NeedsYou {
         if count > MOST {
             let more = wanted.split_off(MOST - 1).len();
             let title = format!("{more} more need you");
-            // No screen of the UI has the open decisions yet (GitHub #547).
             let msg = "muster list --json has every task's block and decisions";
             wanted.push(Record::new("more", Why::Waits, &title, &title, msg));
         }

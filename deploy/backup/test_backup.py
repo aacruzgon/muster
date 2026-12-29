@@ -833,6 +833,9 @@ class SignalHandlingTests(unittest.TestCase):
                 mb._install_signal_handlers(hold=hold)
                 previous = sys.gettrace()
                 raised = False
+                # Python 3.12 reports instructions only if a frame asked for them before the
+                # tracer is set: the first run saw none there.
+                sys._getframe().f_trace_opcodes = True
                 try:
                     sys.settrace(trace)
                     step()
@@ -875,6 +878,27 @@ class SignalHandlingTests(unittest.TestCase):
         with mock.patch.object(mb, "STOP_GRACE_SECONDS", 0.2):
             mb._stop_procs(proc)
         self.assertEqual(proc.returncode, -signal.SIGKILL)
+
+
+class RunSubprocessTests(unittest.TestCase):
+    def test_input_reaches_the_child_and_both_outputs_come_back(self) -> None:
+        proc = mb._run_subprocess(
+            ["sh", "-c", "cat; echo problem >&2; exit 3"], input=b"fed", capture_output=True
+        )
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (3, b"fed", b"problem\n"))
+
+    def test_a_stream_given_twice_is_refused_before_anything_starts(self) -> None:
+        for given in (
+            {"input": b"", "stdin": subprocess.DEVNULL},
+            {"capture_output": True, "stdout": subprocess.DEVNULL},
+            {"capture_output": True, "stderr": subprocess.DEVNULL},
+        ):
+            with self.subTest(given=sorted(given)), mock.patch.object(
+                mb.subprocess, "Popen"
+            ) as popen:
+                with self.assertRaises(TypeError):
+                    mb._run_subprocess(["true"], **given)
+                popen.assert_not_called()
 
 
 # Runs the script, and sends it the second argument's signal as it prints the line that starts

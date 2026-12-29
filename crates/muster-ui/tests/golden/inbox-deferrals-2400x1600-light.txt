@@ -16,16 +16,16 @@
  RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO * design, not built ────────────────────────────────────────────  │ EVERY INBOX muster_inbox_unread ───────────────────────
  kind                    first to*      reaches you when             you respond       shelve*    tier           │ not available: /metrics has no unread count
  ◆ blocked on person     orchestrator   it can't decide it (names y… answer, unblock   no         QUEUE          │ push target and last push per agent: not available yet
- ● health fail           both           at once, unless quiet        muster doctor     1 h        INTERRUPT      │ · the API keeps them the agent's own (DESIGN.md §8,
- ▲ health warn           orchestrator   still warn at your next look schedule          yes        QUEUE          │ item 6)
- ✕ expired               orchestrator   twice in 6 h, same task      look at the work… yes        QUEUE          │
- ● orchestrator silent   UI rule        10 m silent with work waiti… open its pane     no         INTERRUPT      │ SHELVED AND SCHEDULED ─────────────────────────────────
- ● can't vouch           UI rule        30 s without an answer       muster doctor     no         SCREEN         │ ◷ mus-133 deferred work 1         Dec 10 18:30 deferral
- · health ok · blocked   orchestrator   never: a recovery, a task's… —                 —          RECORD         │ ◷ mus-132 deferred work 0     2027-01-07 12:42 deferral
- · lease_expiring etc.   the holder     never: the holder's own      —                 —          RECORD         │ ◷ uwb-150 field test, lab B         2027-02-01 deferral
- · ready/claimed/closed  orchestrator   never: debrief only          —                 —          RECORD         │ ◷ mus-97 Gate 3 dry run             2027-06-30 deferral
- ◆ ask · later           orchestrator   escalated, or due in < 30 m  answer            no         QUEUE          │ not available yet · shelving, which expires and record…
- ◆ close gate · later    orchestrator   evidence short after 2 tries approve, reopen   no         QUEUE          │
+ ◆ question for you      you            at once: only you may answer decision answer   no         QUEUE          │ · the API keeps them the agent's own (DESIGN.md §8,
+ ◆ run breached          orchestrator   a gate was gone around       look, then close  no         QUEUE          │ item 6)
+ ● health fail           both           at once, unless quiet        muster doctor     1 h        INTERRUPT      │
+ ▲ health warn           orchestrator   still warn at your next look schedule          yes        QUEUE          │ SHELVED AND SCHEDULED ─────────────────────────────────
+ ✕ expired               orchestrator   twice in 6 h, same task      look at the work… yes        QUEUE          │ ◷ mus-133 deferred work 1         Dec 10 18:30 deferral
+ ● orchestrator silent   UI rule        10 m silent with work waiti… open its pane     no         INTERRUPT      │ ◷ mus-132 deferred work 0     2027-01-07 12:42 deferral
+ ● can't vouch           UI rule        30 s without an answer       muster doctor     no         SCREEN         │ ◷ uwb-150 field test, lab B         2027-02-01 deferral
+ · health ok · blocked   orchestrator   never: a recovery, a task's… —                 —          RECORD         │ ◷ mus-97 Gate 3 dry run             2027-06-30 deferral
+ · lease_expiring etc.   the holder     never: the holder's own      —                 —          RECORD         │ not available yet · shelving, which expires and record…
+ · ready/claimed/closed  orchestrator   never: debrief only          —                 —          RECORD         │
  ▲ no_progress · later   orchestrator   second time for a claim      look              yes        AMBIENT        │
  tiers, not applied: INTERRUPT would push now · QUEUE would wait for your next look                              │
  * Design, not built: shelving, and the routing in gray under first to (a holder's own notices do go to it       │

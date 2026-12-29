@@ -350,18 +350,11 @@ async fn dropping_a_killed_server_still_removes_its_data() {
 /// password only in its environment, a `STRICT` database, and users whose token and session
 /// durations are written out.
 ///
-/// It reads the server's command line from `/proc`, so it runs on Linux only; elsewhere it
-/// skips, with a message, even under `MUSTER_REQUIRE_SURREAL=1`, since that variable says the
-/// `surreal` binary must be there, not that every platform has `/proc`.
+/// It reads the server's command line from `/proc`, so it exists on Linux only: elsewhere a run
+/// doesn't count it as passed.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_server_is_configured_as_production_is() {
-    if !cfg!(target_os = "linux") {
-        eprintln!(
-            "skipping the_server_is_configured_as_production_is: it reads the server's command \
-             line from /proc, which this platform doesn't have"
-        );
-        return;
-    }
     let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
         return;
     };

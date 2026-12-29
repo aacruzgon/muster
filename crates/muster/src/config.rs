@@ -266,7 +266,7 @@ pub struct Settings {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
-    /// The server, such as `http://100.99.23.103:7070`.
+    /// The server, such as `http://musterd.example:7070`.
     server: String,
     /// This machine, such as `mac`.
     machine: Machine,

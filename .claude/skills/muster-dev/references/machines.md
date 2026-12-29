@@ -31,17 +31,18 @@ An Apple-silicon MacBook with 18 GiB of memory.
 
 ## The PC
 
-A Debian 13 machine, x86_64 with 16 threads, always on: `ssh acruzgon@acruzdebian`.
+A Debian 13 machine, x86_64 with 16 threads, always on. `MUSTER_DEPLOY_HOST` holds its SSH name, which the docs write as
+`me@host-a`.
 
 - **The live services** ([Operations](../../../../docs/operations.md#services-on-the-pc)):
   `muster-surreal.service` (a system unit, SurrealDB on `127.0.0.1:8000`), `musterd.service`
-  (a user unit, on `100.99.23.103:7070`), the hourly backup timer. **Never touch them** or
+  (a user unit, on port 7070 of the PC's tailnet address), the hourly backup timer. **Never touch them** or
   their data, config or passwords.
-- **The CI runners:** four sandboxed self-hosted runners (user `muster-ci`) under a memory
-  budget that every project's CI on the PC shares ([HOST-CI-BUDGET.md](../../../../deploy/ci-runner/HOST-CI-BUDGET.md)).
+- **No CI:** Muster's checks run on GitHub-hosted runners. The repository is public, so never
+  register a runner here for it ([why](../../../../docs/development/pull-requests.md#ci)).
 - **Checkout:** `~/Github/muster`. Workers may run here too (`rex-agent --host debian spawn`).
 - **Builds:** `CARGO_BUILD_JOBS=8`, one workspace build at a time
-  (`pgrep -af 'cargo (test|build|clippy)'` first); the runners' builds share the machine.
+  (`pgrep -af 'cargo (test|build|clippy)'` first); other projects' CI shares the machine.
 
 ## Scratch servers
 
@@ -70,7 +71,8 @@ SurrealDB and `musterd` on the PC:
   scratch server from `target/debug`.
 - **Point a CLI at it** with its own config directory: `XDG_CONFIG_HOME=<dir> muster status`,
   with `<dir>/muster/config.toml` and the token beside it. `rex-agent` takes another `muster`
-  through `REX_AGENT_MUSTER`.
+  through `REX_AGENT_MUSTER`. `rex-agent`'s guard refuses a worker's `muster ... --force` there
+  too, since it can't tell which server a command reaches: test `--force` in a Rust test.
 - [The N4 spike](../../../../docs/spikes/n4-memory-and-links.md) ran this way.
 
 ## Deploys
@@ -79,6 +81,7 @@ Every deploy needs the user's approval for that deploy. From the Mac's main chec
 up-to-date `main` with a clean tree:
 
 ```sh
+export MUSTER_DEPLOY_HOST=me@host-a   # the PC's real SSH name; or pass --host
 cargo xtask deploy --dry-run   # prints the steps, runs none
 cargo xtask deploy
 ```
@@ -93,8 +96,8 @@ Agents see exit 6 while `musterd` is down; leases outlast it. A failed migration
 `install-pc.sh`) needs, once merged, on the PC from an up-to-date checkout:
 
 ```sh
-sudo bash deploy/install-pc.sh --skip-runners --dry-run
-sudo bash deploy/install-pc.sh --skip-runners
+sudo bash deploy/install-pc.sh --dry-run
+sudo bash deploy/install-pc.sh
 ```
 
 The user types these: give them the commands, never run `sudo` yourself.

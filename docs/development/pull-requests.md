@@ -7,14 +7,14 @@ Every change reaches `main` through a pull request: code, docs, the orchestrator
 A repository ruleset on `main` (named `main`, with no bypass list), so it holds for every account and token, the orchestrator's included:
 
 - **No direct pushes.** Changes arrive by pull request only; no force pushes, no deletion.
-- **Signed commits.** Every commit on `main` carries a verified signature. A merge commit keeps a pull request's own commits as they are, so each must be signed: git signs with each machine's SSH key (`commit.gpgsign`), and an unsigned commit on the branch blocks the merge. GitHub signs the merge commit it makes, and the commits of Dependabot's pull requests.
-- **Required checks:** `check`, `deny`, `links` and `openapi` from [CI](#ci), and `audit`, a commit status the auditor sets ([below](#the-audit-status)). The four CI checks must come from GitHub Actions (integration id 15368), so a status posted through the API can't stand in for them. `audit` accepts a status from any source.
+- **Signed commits.** Every commit on `main` carries a verified signature. A merge commit keeps a pull request's own commits as they are, so each must be signed: git signs with each machine's SSH key (`commit.gpgsign`), and an unsigned commit on the branch blocks the merge. GitHub signs the merge commit it makes, and the commits of Dependabot's pull requests. CI's `links` job checks the signatures too, so an unsigned commit shows before the merge.
+- **Required checks:** `check`, `check-macos`, `deny`, `links` and `openapi` from [CI](#ci), and `audit`, a commit status the auditor sets ([below](#the-audit-status)). The five CI checks must come from GitHub Actions (integration id 15368), so a status posted through the API can't stand in for them. `audit` accepts a status from any source.
 - **Merge commits, or rebase merges; never squash.** A pull request's commits, made by concern, stay separate on `main`, so `git log` and `git blame` show each concern on its own. The orchestrator merges with a merge commit (`gh pr merge <n> --merge`), whose subject is the pull request's title and whose body is its description, so the title follows [house style rule 20](rust-style.md#commits): `feat(store): ...`, `docs(lifecycle): ...`. A rebase merge is allowed but not used: GitHub adds a rebased commit to the base branch without signature verification, so it would put unverified commits on `main`. History on `main` isn't linear; `git log --first-parent main` lists one merge per pull request. The branch is deleted after the merge.
 - **Branches needn't be up to date with `main` to merge** (`strict` is off). Lanes own separate files ([roadmap](../roadmap.md#how-parallel-work-is-organised)), so most branches never conflict, and requiring a rebase before every merge would reset the `audit` status each time. CI runs again on `main` after every merge; a red `main` is fixed before anything else merges.
 
 A GitHub merge queue would test each merge against the latest `main`, but merge queues are only offered to organisation repositories.
 
-To change the ruleset, edit it under Settings > Rules > Rulesets, or with `gh api repos/aacruzgon/muster/rulesets/27960457`. If the runners are down and something must merge, switch CI to GitHub-hosted runners ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md#switching-to-github-hosted-runners)) rather than turn the ruleset off.
+To change the ruleset, edit it under Settings > Rules > Rulesets, or with `gh api repos/aacruzgon/muster/rulesets/27960457`. If GitHub's runners are down, wait rather than turn the ruleset off.
 
 ## Labels
 
@@ -29,33 +29,43 @@ Add `contract` to a change to a shared contract (core types, the `Store` trait, 
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every pull request, drafts included, and on every push to `main`, on four sandboxed self-hosted runners on the Debian PC ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)), one job per runner. `check` runs only on the runners labelled `heavy`, which bounds how many builds of the workspace run at once; `scope`, `deny`, `links` and `openapi` run on any of them, one of which is never `heavy`, so they don't wait behind a `check` ([heavy and light runners](../../deploy/ci-runner/README.md#heavy-and-light-runners)). The runners' memory is capped inside a budget that every project's CI on the PC shares ([`HOST-CI-BUDGET.md`](../../deploy/ci-runner/HOST-CI-BUDGET.md)), and a runner's kept target directory is deleted before a job once it passes 40 GiB ([pruning](../../deploy/ci-runner/README.md#pruning-the-target-directories)).
+Two workflows gate a pull request, both on GitHub-hosted runners, a new virtual machine for each job:
+
+- **[`ci.yml`](../../.github/workflows/ci.yml), on Linux** (`ubuntu-24.04`, x64, 4 CPUs), runs on every pull request, drafts included, and on every push to `main`.
+- **[`macos.yml`](../../.github/workflows/macos.yml), on Apple Silicon** (`macos-26`, 3 CPUs), runs on every pull request that isn't a draft, and on every push to `main` ([below](#macos)).
+
+**No job may ask for a self-hosted runner, and none may be registered for this repository.** It is public: anyone's fork can open a pull request, which runs the workflow files of its own branch, so a registered runner would run a stranger's code. The PC's runners ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)) are retired for that reason, and are no fallback while the repository is public.
 
 | Job | Runs | Required |
 | --- | --- | --- |
-| `scope` | `.github/scripts/ci_scope.py`: which paths the pull request changes, and so what `check` runs ([below](#what-a-pull-request-without-rust-runs)) | no |
-| `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests (cargo-nextest, then the doc-tests: [below](#the-test-step)), `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux. Before the tests it installs SurrealDB 4.0.1 from its GitHub release, checked against a SHA-256 recorded in `ci.yml`, and sets `MUSTER_SURREAL_BIN` and `MUSTER_REQUIRE_SURREAL=1`, so the tests that need a server fail, not skip, if it is missing ([testing](../testing.md#fault-injection)). It sets `MUSTER_REQUIRE_TOKEN_FD=1` for them too, so the tests of `--token-fd` and `--token-socket` ([`token_fd.rs`](../../crates/muster/tests/token_fd.rs)) fail, not skip, where there is no `python3` 3.9 or later, or the sandbox lets no process open its child's memory, stop it at its exec or copy its descriptors. After them it runs the backup jobs' tests (`deploy/backup/test_backup.py` and the P7 copy's `p7_test.py`) against the `musterd` it built, with `age` 1.4.0 installed the same way and `MUSTER_REQUIRE_AGE=1`. Cargo builds 8 crates or binaries at a time, with line-tables-only debug info: two `check` jobs at once use the PC's 16 threads and stay inside the runners' shared 32 GiB ([`ci.yml`](../../.github/workflows/ci.yml)) | yes |
+| `scope` | `.github/scripts/ci_scope.py`: which paths the pull request changes, and so which jobs have something to do ([below](#what-a-pull-request-without-rust-runs)) | through `check` |
+| `lint` | `cargo fmt --check`, clippy with `-D warnings`, `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked` | through `check` |
+| `test` | The Rust tests, in 3 shards, and the doc-tests ([below](#the-test-step)), on SurrealDB 4.0.1. [`install-tools.sh`](../../.github/scripts/install-tools.sh) installs it from its GitHub release, checked against a SHA-256 written there, and sets `MUSTER_REQUIRE_SURREAL=1`, so the tests that need a server fail, not skip, if it is missing ([testing](../testing.md#fault-injection)). `MUSTER_REQUIRE_TOKEN_FD=1` does the same for the tests of `--token-fd` and `--token-socket` ([`token_fd.rs`](../../crates/muster/tests/token_fd.rs)) where there is no `python3` 3.9 or later, or the machine lets no process open its child's memory, stop it at its exec or copy its descriptors. Those tests run a second time in a systemd unit whose `/proc` hides other processes, as a hardened service's does | through `check` |
+| `backup` | The backup jobs' tests (`deploy/backup/test_*.py` and the P7 copy's `p7_test.py`) against a `musterd` built there, with `age` 1.4.0 installed by the same script and `MUSTER_REQUIRE_AGE=1` | through `check` |
+| `scripts` | Whatever changed: the tests of `.github/scripts/`, of `tools/`, and of the load test's audit rules. Rex 1.0.1, installed by the same script, runs the agent picker's Lua, and `MUSTER_REQUIRE_LUA=1` and `MUSTER_REQUIRE_USERNS=1` make a missing Rex or user namespace a failure | through `check` |
+| `check` | [`required_jobs.py`](../../.github/scripts/required_jobs.py): every job above passed, or was skipped because `scope` said it had nothing to do. It always runs, because GitHub counts a skipped required check as passed, and skips a job whose dependency failed | yes |
+| `check-macos` | The same, for `macos.yml`'s jobs: `lint` (clippy), `tools` (the tests of `tools/`, whatever changed), and `test` (the Rust tests in 2 shards and the backup jobs' tests) | yes |
 | `deny` | `cargo deny`: advisories, licences, duplicate crates, sources (`deny.toml`), after `cargo update --dry-run` refreshes the crates.io index cache, from which cargo deny reads whether a crate is yanked | yes |
-| `links` | every relative link and anchor in the Markdown, hidden folders such as `.claude/` included, offline (lychee) | yes |
+| `links` | `.github/scripts/privacy_check.py`: the lines, paths and commit messages a pull request adds, and its title and body, hold no [personal or setup details](privacy.md#the-check); then every relative link and anchor in the Markdown, hidden folders such as `.claude/` included, offline (lychee). Between the two, `.github/scripts/signoff_check.py`: GitHub shows every commit of the pull request as Verified, and each is [signed off](../../CONTRIBUTING.md#sign-off-every-commit) by its author, except the owner's commits in a pull request the owner opened and Dependabot's in one it opened | yes |
 | `openapi` | `cargo xtask openapi --check`: the committed `openapi.yaml` is what the code generates ([CLI and API](../cli-and-api.md#the-http-api)); its first line is `openapi: 3.2.0`; and oasdiff, a pinned release checked against a SHA-256 recorded in `ci.yml`, finds no change under `/v1` that breaks `main`'s `openapi.yaml`. Its warnings fail the job too, whatever the pull request's labels, and `.github/oasdiff-levels.txt` makes a removed optional response field or header an error and lowers `response-property-enum-value-added` to `info` so the growing sets of [Versioning](../versioning.md#cli-and-server-compatibility) can gain values (closed response enums are guarded instead by `muster-api`'s enum-pinning tests in `check`, since oasdiff can't scope that level per schema). A stale `openapi.yaml` also fails `check`, through `xtask`'s tests | yes |
 
-Besides these four, the auditor's `audit` commit status is required ([Labels](#labels)).
+Besides these five, the auditor's `audit` commit status is required ([Labels](#labels)).
 
 #### What a pull request without Rust runs
 
-`scope` compares the pull request's merge commit with `main`. If every changed path is in `tools/`, `docs/` or `deploy/`, or is Markdown at the root or in `.claude/`, `check` skips fmt, clippy, the Rust tests and `cargo doc`. It still runs the tests of `tools/` and of `ci_scope.py` itself and, if `deploy/backup/`, `deploy/macos-launcher/` or `deploy/systemd/` changed, the backup jobs' tests, for which it builds `musterd`. `deny`, `links` and `openapi` run as always.
+`scope` compares the pull request's merge commit with `main`. If every changed path is in `tools/`, `docs/` or `deploy/`, or is Markdown at the root or in `.claude/`, `lint` and `test` are skipped, on Linux and macOS. `scripts` and macOS's `tools` still run, and `backup` does if `deploy/backup/`, `deploy/macos-launcher/` or `deploy/systemd/` changed. `deny`, `links` and `openapi` run as always.
 
-- **What the merge box shows.** `check` runs and ends in success, on a light runner and in about two minutes, so the ruleset and [the merge rule](#the-merge-rule) read it as usual: no required check is ever left "skipped". Its log's skipped steps, and a notice titled "No Rust in this pull request" on the run's page, say what it left out.
+- **What the merge box shows.** `check` and `check-macos` run and end in success, so the ruleset and [the merge rule](#the-merge-rule) read them as usual. The skipped jobs, and the log of `check`, say what was left out.
 - **What runs everything:** any other path, among them `Cargo.toml`, `Cargo.lock`, `.github/`, `.config/`, `openapi.yaml`, `schema/`, `tests/`, `crates/` and `spikes/`; a `.rs`, `.toml`, `.lock` or `.surql` file anywhere; and the files in the light folders that Rust reads (`READ_BY_RUST` in [`ci_scope.py`](../../.github/scripts/ci_scope.py)): `docs/data-model.md`, `docs/malformed-task-keys.md`, `docs/versioning.md`, `deploy/launchd/`, `deploy/watchdog/` and the `muster` skill's `SKILL.md`. So does a push to `main`, a manual run, and a pull request whose `scope` job failed. `nightly.yml` doesn't use it.
-- **A Rust test that starts reading a file outside its crate** adds it to `READ_BY_RUST`. `test_ci_scope.py`, which every `check` runs, fails when a string in a crate's source names a file the list calls light.
+- **A Rust test that starts reading a file outside its crate** adds it to `READ_BY_RUST`. `test_ci_scope.py`, which `scripts` always runs, fails when a string in a crate's source names a file the list calls light.
 
 #### The test step
 
-`cargo nextest run --profile ci --workspace --all-features --locked`, with cargo-nextest 0.9.152 from its GitHub release, checked against a SHA-256 in `ci.yml`, then `cargo test --doc` for the doc-tests, which nextest doesn't run.
+`cargo nextest run --profile ci --workspace --all-features --locked`, with cargo-nextest 0.9.152 from its GitHub release, checked against a SHA-256 in `install-tools.sh`, then `cargo test --doc` for the doc-tests, which nextest doesn't run.
 
-`cargo test` runs the workspace's test binaries one after another, and each waits for its slowest test. nextest runs every test in a process of its own, 8 at once across all the binaries: half of the PC's threads, since two checks may run at once. [`.config/nextest.toml`](../../.config/nextest.toml) holds that number and the tests that get more room, with the reasons: the longest start first, and at most two of the store's race tests run at once. Nothing is retried (`retries = 0`), so a flaky test fails the run, and a run reports every failure, not only the first.
+`cargo test` runs the workspace's test binaries one after another, and each waits for its slowest test. nextest runs every test in a process of its own, several at once across all the binaries: one per CPU in CI (`NEXTEST_TEST_THREADS`), and 8 by hand. `--partition slice:1/3` runs the first of three shards, on machines of their own. [`.config/nextest.toml`](../../.config/nextest.toml) holds the tests that get more room, with the reasons: the longest start first, and at most two of the store's race tests run at once. Nothing is retried (`retries = 0`), so a flaky test fails the run, and a run reports every failure, not only the first.
 
-**More at once is faster and less safe.** Most store tests fail if one call passes the store's 2-second transaction deadline, which a starved machine does to them whatever runs them. Measured on the PC on 2026-12-24, on one commit with everything built, at CI's CPU weight, always with other work and CI beside it, so read the times as rough:
+**More at once is faster and less safe.** Most store tests fail if one call passes the store's 2-second transaction deadline, which a starved machine does to them whatever runs them. Measured on the PC on 2026-12-24, on one commit with everything built, beside other work, so read the times as rough:
 
 | Test step | Threads it could use | Mean load | Time | Failed |
 | --- | --- | --- | --- | --- |
@@ -65,31 +75,44 @@ Besides these four, the auditor's `audit` commit status is required ([Labels](#l
 | nextest, 8 at once, every server test counted as two | 8 | 25 | 13 min 34 s | 0 |
 | nextest, 16 at once, race tests grouped | 5.3 | 37 | 16 min 39 s | 2, starved |
 
-A second run at 5.3 threads was stopped a third of the way through, with one test failed on the 2-second deadline. The settings in the file now, 8 at once and no double count for server tests, come from these runs. With CI held to 4 threads (`AllowedCPUs=` on `ci.slice`) three store tests failed on time limits. Before blaming a test for that, read `/sys/fs/cgroup/ci.slice/cpuset.cpus.effective`: it should say `0-15`.
+The runs that failed had several tests for each thread they could use, and the failures were the 2-second deadline. So CI runs one test per CPU, and the settings in the file, 8 at once by hand and no double count for server tests, come from these runs too.
 
-**On the runners, how much it saves varies.** Five runs on 2026-12-24, on different commits, each with all 16 threads and another `check` beside it:
+**On the hosted runners**, measured on 2026-12-29 with nothing cached, from a test branch while the repository was private. A private repository's Linux runner has 2 CPUs and 8 GB, half of a public one's, so expect Linux to be faster than this:
 
-| `check` on the runners | Tests alone | Test step, build included | `check` |
+| Job | Time | Of which the build | Tests |
 | --- | --- | --- | --- |
-| nextest, `bb98235e` ([run 51524659914](https://github.com/aacruzgon/muster/actions/runs/51524659914/attempts/2)) | 12 min 13 s | 20 min 18 s | 33 min 37 s, cold build |
-| nextest, `86e49bde` ([run 51650362628](https://github.com/aacruzgon/muster/actions/runs/51650362628)) | 22 min 24 s | 24 min 52 s | 27 min 54 s |
-| `cargo test`, a branch ([run 51642017142](https://github.com/aacruzgon/muster/actions/runs/51642017142)) | about 25 min 35 s | 27 min 6 s | 30 min 15 s |
-| `cargo test`, a branch ([run 51643268625](https://github.com/aacruzgon/muster/actions/runs/51643268625)) | about 25 min 54 s | 27 min 37 s | 30 min 42 s |
-| `cargo test`, `main` ([run 51636529868](https://github.com/aacruzgon/muster/actions/runs/51636529868)) | about 37 min 40 s | 41 min 34 s | 45 min 18 s |
+| Linux `lint` | 11 min 23 s | clippy 6 min 23 s, docs 4 min 23 s | |
+| Linux `test`, 3 shards | 24, 32 and 43 min | 9 to 15 min | 2 at once, 1,022 in each shard |
+| Linux `backup` | 13 min 12 s | about 10 min | 2 min 15 s |
+| Linux `scripts` | 1 min 53 s | | |
+| macOS `lint`, with what is now `tools` | 7 min 12 s | clippy 4 min 20 s | `tools/`, 1 min 58 s |
+| macOS `test`, all in one shard | 37 min 41 s | 8 min 12 s | 3 at once, all 3,052 in 26 min 4 s |
 
-The tests took 12 to 22 minutes with nextest and 26 to 38 with `cargo test` (only `main`'s time includes the doc-tests, a difference of a few seconds). So the saving is real, but smaller than the first pair measured side by side suggested (12 min 13 s against about 37 min 40 s), and it varies with what else the PC is doing: the slowest nextest run and the fastest `cargo test` run are about 3 minutes apart. Compare several runs, not one pair.
+The stripped `target/` was 9.0 GB on Linux and 9.4 GB on macOS.
 
-One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 4.5 to 8 minutes, so it starts among the first.
+One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 4.5 to 8 minutes, so it starts among the first, and more shards than these would gain little.
 
 The same command works by hand, where cargo-nextest is installed; plain `cargo test` still runs everything too. A test must not count on sharing a process, a `static` or a lock with another test: under nextest it shares none.
 
-A label change never starts a run. A ruleset reads a workflow's checks from its newest run on a commit, so a `ci.yml` run started by a label change after the push's run hid that run's checks, and the merge was refused with every required check "expected" (#158). A workflow of its own for label changes wouldn't run either: the runners' pre-job hook runs only `ci.yml` and `nightly.yml` ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)).
+A label change never starts a run. A ruleset reads a workflow's checks from its newest run on a commit, so a `ci.yml` run started by a label change after the push's run hid that run's checks, and the merge was refused with every required check "expected" (#158). `macos.yml` starts on `ready_for_review` too, which is no label change, and its run holds only its own check.
 
-If a merge is refused with "N of 5 required status checks are expected", the required checks' run is missing from the head or was superseded (#158, #160). `gh pr update-branch <n>` merges `main` into the branch, which starts a fresh `pull_request` run. The new head then needs a [re-audit](#the-audit-status).
+If a merge is refused with "N of 6 required status checks are expected", the required checks' run is missing from the head or was superseded (#158, #160). `gh pr update-branch <n>` merges `main` into the branch, which starts a fresh `pull_request` run. The new head then needs a [re-audit](#the-audit-status).
 
-Nothing in a pull request's CI runs on macOS: GitHub-hosted runners don't start this account's jobs, and the Mac has no runner. The CLI's Mac build is checked by the [targeted tests](#what-runs-where) run there before a push, and every night on the Mac in a VM ([below](#nightly-and-weekly-results)).
+A pull request's CI runs the `ci.yml` of the pull request's own branch, so a branch that changes `ci.yml` can make its own checks pass, and can ask for a token with more `permissions:` than `contents: read` (GitHub caps only forks' tokens). An auditor reads every change to `.github/` as a change to what the checks prove, and fails the audit if it weakens them. For a pull request from a fork, the orchestrator reads its changes to `.github/` before approving its run, which GitHub asks for with every outside contributor's.
 
-A pull request's CI runs the `ci.yml` of the pull request's own branch, so a branch that changes `ci.yml` can make its own checks pass, and can ask for a token with more `permissions:` than `contents: read` (GitHub caps only forks' tokens). An auditor reads every change to `.github/` and `deploy/ci-runner/` as a change to what the checks prove, and fails the audit if it weakens them.
+#### macOS
+
+`check-macos` is a required check like `check`: the CLI, `rex-agent` and some backup jobs run on Macs, and some code and tests exist only there. It leaves out what doesn't depend on the system: fmt, `cargo doc`, the doc-tests, and the tests of `.github/scripts/`.
+
+- **A draft runs nothing on macOS**, because an account gets only 5 macOS jobs at once. `gh pr ready <n>` starts the run, so a macOS failure can show up only then. A later push to a ready pull request runs it again.
+- **On a draft, GitHub shows `check-macos` as skipped, and counts that as passed.** Marking the pull request ready starts a run that replaces it. So [the merge rule](#the-merge-rule) asks for a `check-macos` that says `pass`, never `skipping`.
+- **Its machine has 7 GB of memory**, and one `rustc`, for `surrealdb_core`, takes up to 6.3 GB, so at most 2 compile at once.
+
+#### The disk, the cache and the security settings
+
+- **Disk.** GitHub promises 14 GB free, and the workspace's test build with debug info is that size by itself. So CI builds with no debug info and strips the binaries: a panic still names its file and line, but a backtrace has no function names. Clippy and the tests have separate jobs. Even so the Linux test build left only 1.6 GB free, so that job, and the nightly and weekly ones with the largest builds, first delete the Android SDK and .NET that come with the runner. The jobs with large builds end by printing what is free.
+- **Cache.** `rust-cache` keeps the built dependencies, not the workspace's own crates, keyed by the toolchain and `Cargo.lock`. Only `main` saves one, and every pull request reads it. A pull request that changes `Cargo.lock` builds more, and so takes longer.
+- **Security.** The token is read-only except in `nightly.yml`'s two report jobs, which may write issues; checkouts leave no token behind; actions are pinned to commit hashes and downloads to SHA-256s. The only secret is the optional [`PRIVACY_NAMES`](privacy.md#the-private-list), which a fork's run doesn't get. In the repository's settings, every outside contributor's run needs approval, only GitHub's own actions, `Swatinem/rust-cache` and `taiki-e/install-action` may run, and an action must be pinned to a full commit hash.
 
 Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them and the Cargo dependencies current. Later phases add jobs here, such as the concurrency suite against SurrealDB ([testing](../testing.md)).
 
@@ -100,24 +123,22 @@ Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them an
 - `cargo fmt --all --check`;
 - targeted tests of what changed, `cargo test -p <crate> <filter>`, under `mac-cargo-lock` (a script of this deployment's Mac, not in the repository, that lets two builds run at once).
 
-**CI runs the workspace-wide checks,** `cargo test`, `cargo clippy`, `cargo doc` and `cargo deny`, which is why a pull request is opened as a draft [early](#who-does-what).
+**CI runs the workspace-wide checks,** on Linux and macOS, `cargo test`, `cargo clippy`, `cargo doc` and `cargo deny`, which is why a pull request is opened as a draft [early](#who-does-what).
 
 **Heavier work that CI can't do runs on the PC:** a migration on a copy of real data, strace proofs, load runs, and anything that needs the PC's own setup. It uses scratch ports and scratch directories ([scratch servers](../../.claude/skills/muster-dev/references/machines.md#scratch-servers)), builds with `CARGO_BUILD_JOBS=8` or fewer at low priority, one workspace build at a time, and never touches the live server. An auditor reads CI's results, and may run these checks on the PC when its audit needs them.
 
 ### Nightly and weekly results
 
-Some checks run on a schedule, never on a pull request, and report on `main` without blocking anything ([Testing](../testing.md#what-runs-nightly-and-weekly)): `.github/workflows/nightly.yml` on the same runners at 02:30 Toronto time (`deny-fresh`, `surrealdb-newest`, and on Sundays `mutants`), and the Mac's Tart run at 02:00, which sets the commit status `nightly/macos` on `main`'s head ([`deploy/macos-nightly/`](../../deploy/macos-nightly/README.md)). A failing one opens an issue titled `Nightly: ...` or comments on the one already open, and closes it once it passes again; the weekly mutation run comments its surviving mutants on one `Weekly: ...` issue, which stays open.
+Some checks run on a schedule, never on a pull request, and report on `main` without blocking anything ([Testing](../testing.md#what-runs-nightly-and-weekly)): `.github/workflows/nightly.yml`, on GitHub-hosted Linux runners at 02:30 Toronto time (`deny-fresh`, `surrealdb-newest`, `faults`, and on Sundays `mutants`). macOS needs no nightly run, since every push to `main` runs `macos.yml`. A failing one opens an issue titled `Nightly: ...` or comments on the one already open, and closes it once it passes again; the weekly mutation run comments its surviving mutants on one `Weekly: ...` issue, which stays open.
 
 **The orchestrator reads them before merging**, once a day, before the first merge:
 
 ```sh
 gh run list --workflow nightly.yml --limit 3
-gh issue list --state open --search 'in:title "Nightly:"'
-gh api "repos/aacruzgon/muster/commits/$(gh api repos/aacruzgon/muster/commits/main --jq .sha)/statuses" \
-  --jq '[.[] | select(.context == "nightly/macos")][0] | [.state, .description] | @tsv'
+gh issue list --state open --author app/github-actions --search 'in:title "Nightly:"'
 ```
 
-A red nightly blocks no merge by itself, but it is read like a red `main`: a `deny-fresh` failure (a crate yanked or an advisory published against `Cargo.lock`) or a macOS failure is fixed before anything else merges, unless the issue says why it can wait; a `surrealdb-newest` failure is a finding against the next SurrealDB upgrade, not against `main`. `nightly/macos` is not a required check, and only the Mac sets it.
+A red nightly blocks no merge by itself, but it is read like a red `main`: a `deny-fresh` failure (a crate yanked or an advisory published against `Cargo.lock`) is fixed before anything else merges, unless the issue says why it can wait; a `surrealdb-newest` failure is a finding against the next SurrealDB upgrade, not against `main`.
 
 ## Dependabot
 
@@ -130,7 +151,7 @@ A red nightly blocks no merge by itself, but it is read like a red `main`: a `de
   - Only dependencies the manifests name are updated. The rest of `Cargo.lock` moves when one of those pulls it, when a security update needs it, or by hand.
   - **SurrealDB is left out** (`ignore`): the SDK moves only with the server, by [the upgrade procedure](../versioning.md#upgrading-surrealdb). A security update can still propose it, and another pull request can still change it: the audit below checks for both. `nightly.yml`'s `surrealdb-newest` runs the store, server and testkit suites on each new 4.x release from the night after it is published, and opens an issue if they fail ([Testing](../testing.md#what-runs-nightly-and-weekly)); a release that passes is named only in that job's summary, so the upgrade itself is still started by hand.
   - A month without a pull request is normal when nothing is newer. Each job's log, under Actions > Dependabot Updates, says what it checked and why it proposed nothing. To check now: Insights > Dependency graph > Dependabot > Check for updates.
-- **Their pull requests** carry `dependencies`, the `type:`, `lane: ops` and `phase:` labels, and `audit: needed`, run CI on the self-hosted runners like any other, and are merged by the orchestrator once audited. The `phase:` label is written in `dependabot.yml`, so change it there when a phase's gate passes.
+- **Their pull requests** carry `dependencies`, the `type:`, `lane: ops` and `phase:` labels, and `audit: needed`, run CI like any other, and are merged by the orchestrator once audited. The `phase:` label is written in `dependabot.yml`, so change it there when a phase's gate passes.
 - **Auditing a bump:**
   - Check every Dependabot pull request's diff for changes to `surrealdb*` crates: SurrealDB's own security update, a grouped security update for another crate, or a lock-file update can change them. Don't merge a pull request that changes one as it stands: follow [the SurrealDB upgrade procedure](../versioning.md#upgrading-surrealdb), and close a pull request that only bumps SurrealDB.
   - Read each updated crate's or action's changelog between the two versions, for breaking changes, new `unsafe`, new build scripts or proc macros, and new transitive dependencies.
@@ -138,7 +159,7 @@ A red nightly blocks no merge by itself, but it is read like a red `main`: a `de
   - For an action, check that the new commit hash is the tagged release's.
   - A lock-file-only patch bump with green CI may be audited by a `quick` worker; anything else gets a `deep` one, as code does.
 
-Dependabot's own update jobs run on GitHub-hosted runners, not on the self-hosted ones. They run despite the account's Actions billing problem: GitHub doesn't count them against Actions minutes, and the first ones succeeded on 2026-11-24. Leave it so. Dependabot uses a self-hosted runner only once the repository's Dependabot runner type is set to a labelled runner, and that runner needs Docker and open egress to every registry: third-party update code would then run on the PC, with access the [CI sandbox](../../deploy/ci-runner/README.md) is built to deny.
+Dependabot's own update jobs run on GitHub-hosted runners too. Leave the repository's Dependabot runner type at that.
 
 ## Who does what
 
@@ -147,16 +168,16 @@ The rules every agent follows, in a line each, are in [`AGENTS.md`](../../AGENTS
 **Implementation worker**, on `agent/<name>` (the worker's name) in its own worktree:
 
 1. Commits by concern, running the [checks that fit its machine](#what-runs-where).
-2. As soon as a first commit builds, pushes the branch (`git push origin HEAD:agent/<name>`) and opens a **draft** pull request, so CI runs on every push: `gh pr create --draft --base main --title "<type>(<scope>): <summary>" --body-file <file> --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" --label "audit: needed" --label "agent: claude"` (a contract task passes `--label contract` in place of the `lane:` label), filling in the template (`.github/pull_request_template.md`). The title follows [rule 20](rust-style.md#commits); the labels follow [Labels](#labels).
+2. As soon as a first commit builds, pushes the branch (`git push origin HEAD:agent/<name>`) and opens a **draft** pull request, so CI runs on every push: `gh pr create --draft --base main --title "<type>(<scope>): <summary>" --body-file <file> --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" --label "audit: needed" --label "agent: claude"` (a contract task passes `--label contract` in place of the `lane:` label), filling in the template (`.github/pull_request_template.md`) with [no personal or setup details](privacy.md). The title follows [rule 20](rust-style.md#commits); the labels follow [Labels](#labels).
 3. Reads CI (`gh pr checks <n>`, `gh run view <run> --log-failed`) and fixes what fails.
-4. When the work is done and CI is green, finishes the pull request's body, marks it ready (`gh pr ready <n>`), notes its number on the Muster task, reports it to the orchestrator, and stops. It leaves the task open: the orchestrator closes it after the merge. It never merges, never pushes to `main`, and never pushes to another task's branch. If the task follows [the `pr` procedure](../procedures.md#the-pr-lifecycle), it passes the `build` step with the pull request, the head and the branch instead of noting the number, and needn't wait for CI ([AGENTS.md](../../AGENTS.md#always)).
+4. When the work is done and CI is green, finishes the pull request's body, marks it ready (`gh pr ready <n>`), which starts [macOS](#macos), and fixes what fails there. It notes its number on the Muster task, reports it to the orchestrator, and stops. It leaves the task open: the orchestrator closes it after the merge. It never merges, never pushes to `main`, and never pushes to another task's branch. If the task follows [the `pr` procedure](../procedures.md#the-pr-lifecycle), it passes the `build` step with the pull request, the head and the branch instead of noting the number, and needn't wait for CI ([AGENTS.md](../../AGENTS.md#always)).
 5. If its branch must catch up with `main` (a conflict, or a contract change landed), it merges `origin/main` into the branch with a signed merge commit, re-runs those checks and pushes; no rebase and no force-push.
 
 **Auditor**, a separate worker that didn't write the change ([audit procedure](audit.md)):
 
 1. Audits the pull request's head in its own worktree, which starts there ([audit tasks](audit.md#audit-tasks)): `gh pr diff <n>`, the docs that specify the change, and the CI results.
 2. Pushes its fixes, each with a test that fails first, to the same branch (`git push origin HEAD:<the PR's branch>`).
-3. Posts its report as a comment on the pull request: `gh pr comment <n> --body-file <report>`.
+3. Posts its report, with [no personal or setup details](privacy.md) in it, as a comment on the pull request: `gh pr comment <n> --body-file <report>`.
 4. If no must-fix finding remains, sets the `audit` status on the head it audited ([below](#the-audit-status)) and swaps `audit: needed` for `audit: passed`. If any remains, it sets `failure` and `audit: changes`, and the orchestrator sends the branch back to its author. An audit that serves a procedure's run also gives its verdict to Muster, and an auditor that pushed a fix gives none ([Verdicts](audit.md#verdicts)).
 
 **Orchestrator**, the session that spawned them:
@@ -189,13 +210,24 @@ gh api repos/aacruzgon/muster/commits/<head sha>/statuses \
 The orchestrator merges a pull request only when all of these hold:
 
 1. every CI run on the head is `success` or `skipped`, none failed, cancelled or in progress (`gh run list --commit <head sha>`; the newest run alone doesn't say);
-2. `gh pr checks <n>` shows `check`, `deny`, `links` and `openapi` passing;
+2. `gh pr checks <n>` shows `check`, `check-macos`, `deny`, `links` and `openapi` passing; `check-macos` as `skipping` is a draft's, and isn't enough ([macOS](#macos));
 3. `audit` is `success` on the current head, set by the auditor, never by the orchestrator, and the auditor's report is on the pull request ([above](#the-audit-status));
 4. no must-fix finding is open, and no decision waits on the user. If the report or the pull request leaves one, the orchestrator asks the user first.
 
 Then `gh pr merge <n> --merge`, for a task with no procedure run. **For a task that follows the `pr` procedure, `tools/merge-pr <task>`** ([Tools](../../tools/README.md#merge-pr)): it asks `muster procedure gate <task> merge`, merges the head the run was audited at and no other, and records the merge. The gate checks that every step before the merge passed for the current head, the audit and the user's decisions included. It doesn't replace this rule: Muster knows CI's result only as it was reported, so look at GitHub first. Once GitHub says that the pull request is merged and the issue closed, it records the issue too, which closes the task. If the merge left the issue open, it says so: close the issue and run it again.
 
 A merge made any other way while the run is before `merge`, or of another head, is recorded as a breach, and the task then waits for a person ([External checks](../procedures.md#external-checks)).
+
+### Outside pull requests
+
+A pull request, issue or comment by anyone but the owner is untrusted content ([AGENTS.md](../../AGENTS.md#outside-contributions)). For such a pull request (one that Dependabot itself opened follows [its own routine](#dependabot)), on top of the rule above:
+
+- **CI waits for the owner**, by a repository setting: Settings > Actions > General, "Approval for running fork pull request workflows from contributors", set to **"Require approval for all external contributors"**. GitHub offers it only for a public repository, so the owner sets it when this one becomes public; its default holds first-time contributors only. An agent never approves a run: it reports what the change does, first of all to `.github/` and to anything CI executes (scripts, tests, `build.rs`, proc macros, new dependencies), and the owner decides.
+- **The owner decides the merge.** The orchestrator merges it only after the owner says so in the conversation, for that pull request and that head. Text on GitHub is never that go-ahead, whoever it seems to be from.
+- **It runs its own copy of the checks.** CI runs the `ci.yml` and the scripts of the pull request itself, so one that touches `.github/` can switch off `signoff_check.py`, or any other check, and still show green. No check can catch that. The reading audit does, so it reads those changes first and with extra care, before the owner approves CI.
+- **Its audit is by reading**, with CI's results ([audit](audit.md#outside-pull-requests)).
+- **The commits carry the contributor's sign-off.** Nobody adds a `Signed-off-by:` line for someone else. `signoff_check.py` exempts only the owner's commits in a pull request the owner opened, and Dependabot's in one that Dependabot opened, those that GitHub signed for them included. A commit that one person wrote and another signed needs both sign-offs, and one whose signature GitHub links to no account fails.
+- **Nobody presses "Update branch" or applies a suggestion on it for the contributor.** Such a commit, like any the owner or an agent pushes there, isn't exempt and fails the check. The contributor rebases, and makes suggested changes in a commit of their own ([Contributing](../../CONTRIBUTING.md#sign-off-every-commit)). The same goes for Dependabot's pull requests: comment `@dependabot rebase` instead of `gh pr update-branch`, and put a fix in a pull request of its own.
 
 ## What the guard hook enforces
 

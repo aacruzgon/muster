@@ -1,4 +1,4 @@
-# The Muster server: a user unit, as acruzgon, with lingering on (docs/operations.md,
+# The Muster server: a user unit, as your user, with lingering on (docs/operations.md,
 # "Services on the PC"). Installed by deploy/install-pc.sh as
 # ~/.config/systemd/user/musterd.service; the binary is ~/.local/bin/musterd, which
 # `cargo xtask deploy` replaces.

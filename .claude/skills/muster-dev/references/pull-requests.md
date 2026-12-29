@@ -5,19 +5,22 @@ The rules are in [Pull requests and CI](../../../../docs/development/pull-reques
 
 ## Checks
 
-CI ([`ci.yml`](../../../../.github/workflows/ci.yml)) runs on every pull request, drafts
-included, and on every push to `main`, on four sandboxed self-hosted runners on the PC.
-A new push cancels the pull request's older run. A label change starts no run.
+CI runs on GitHub-hosted runners: [`ci.yml`](../../../../.github/workflows/ci.yml) on Linux for every
+pull request, drafts included, and [`macos.yml`](../../../../.github/workflows/macos.yml) on Apple
+Silicon once a pull request is ready. Both run on every push to `main`. A new push cancels the
+pull request's older run. A label change starts no run.
 
 | Job | Runs | Required |
 | --- | --- | --- |
-| `scope` | reads which paths the pull request changes, for `check` | no |
-| `check` | fmt, clippy `-D warnings`, the tests (cargo-nextest, then the doc-tests) with SurrealDB 4.0.1 and `MUSTER_REQUIRE_SURREAL=1`, the backup tests, `cargo doc -D warnings`. In a pull request that changes nothing Rust reads, only the tools' and, if they changed, the backup jobs' tests, and it still reports success ([which paths](../../../../docs/development/pull-requests.md#what-a-pull-request-without-rust-runs)) | yes |
+| `scope` | reads which paths the pull request changes, for the jobs after it | through `check` |
+| `lint`, `test` (3 shards), `backup`, `scripts` | fmt, clippy `-D warnings` and `cargo doc -D warnings`; the tests (cargo-nextest, then the doc-tests) with SurrealDB 4.0.1 and `MUSTER_REQUIRE_SURREAL=1`; the backup jobs' tests; the tests of `tools/` and the CI scripts. In a pull request that changes nothing Rust reads, only `scripts` and, if they changed, `backup` ([which paths](../../../../docs/development/pull-requests.md#what-a-pull-request-without-rust-runs)) | through `check` |
+| `check` | whether each job above passed or had nothing to do | yes |
+| `check-macos` | the same for macOS's clippy and tests; skipped on a draft ([macOS](../../../../docs/development/pull-requests.md#macos)) | yes |
 | `deny` | `cargo deny` | yes |
-| `links` | every relative link and anchor in the Markdown (lychee, offline) | yes |
+| `links` | [no personal or setup details](../../../../docs/development/privacy.md#the-check) in what a pull request adds, its commit messages, title and body included; every commit [signed, and signed off](../../../../CONTRIBUTING.md#sign-off-every-commit), except the owner's in a pull request the owner opened; every relative link and anchor in the Markdown (lychee, offline) | yes |
 | `openapi` | `openapi.yaml` is what the code generates, is 3.2.0, and oasdiff finds no break in `/v1` | yes |
 
-`audit`, the auditor's commit status, is the fifth required check.
+`audit`, the auditor's commit status, is the sixth required check.
 
 **What runs where** ([Pull requests and CI](../../../../docs/development/pull-requests.md#what-runs-where)):
 
@@ -41,9 +44,8 @@ fewer at low priority, one workspace build at a time (check
 `pgrep -af 'cargo (test|build|clippy)'` first), and never touches the live server. An auditor reads CI's results, and may run these
 checks on the PC when its audit needs them.
 
-Nothing in a pull request's CI runs on macOS; the Mac's build is checked by the targeted tests
-you run there and by the nightly Mac VM run ([Nightly](../../../../docs/development/pull-requests.md#nightly-and-weekly-results)).
-Without a PR, `gh workflow run ci.yml --ref agent/<name>` runs CI on a branch.
+A draft's CI runs nothing on macOS: `gh pr ready <n>` starts it, or, before that,
+`gh workflow run macos.yml --ref agent/<name>`. Without a PR, the same with `ci.yml` runs Linux.
 
 **Reading CI:**
 
@@ -72,6 +74,9 @@ the `musterd` binary starts it with `muster_testkit::sandbox::Sandbox::command`
 ## Opening the pull request
 
 ```sh
+python3 -I -B .github/scripts/privacy_check.py --base origin/main   # what you are about to push
+python3 -I -B .github/scripts/privacy_check.py --text <file>        # the body, and any comment later
+python3 -I -B .github/scripts/signoff_check.py --base origin/main --owner   # every commit is signed
 git push origin HEAD:agent/<name>
 gh pr create --draft --base main --title "<type>(<scope>): <summary>" --body-file <file> \
   --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" \
@@ -84,7 +89,8 @@ subject on `main`. Write long text to a file and pass `--body-file`: in double q
 runs any backticks or `$(...)` in it, and `rex-agent`'s guard hook refuses a merge or a kill by
 pattern found there.
 
-When the work is done and CI is green: finish the body, then `gh pr ready <n>`.
+When the work is done and CI is green: finish the body, then `gh pr ready <n>`, which starts the
+macOS run. Fix what fails there too.
 
 ## A task that follows the `pr` procedure
 
@@ -150,7 +156,8 @@ usually a short one of what changed. Only auditors set `audit`; the orchestrator
 
 1. every CI run on the head is `success` or `skipped`: none failed, cancelled or in progress
    (`gh run list --commit <sha>`); never judge by the newest run alone;
-2. `gh pr checks <n>` shows `check`, `deny`, `links` and `openapi` passing;
+2. `gh pr checks <n>` shows `check`, `check-macos`, `deny`, `links` and `openapi` passing; a
+   `check-macos` that says `skipping` is a draft's, and isn't enough;
 3. `audit` is `success` on the current head, created by the account, not by
    `github-actions[bot]`, and the auditor's report is on the PR:
 
@@ -161,6 +168,10 @@ usually a short one of what changed. Only auditors set `audit`; the orchestrator
 
 4. no must-fix finding is open, and nothing in the report is a decision for the user (if one
    is, ask the user first).
+
+A pull request opened by anyone but the owner or Dependabot also needs the owner's explicit go-ahead
+in the conversation, and is only read, never checked out or run
+([outside pull requests](../../../../docs/development/pull-requests.md#outside-pull-requests)).
 
 Then `gh pr merge <n> --merge` (a merge commit; never squash), or `tools/merge-pr <task>` for a task
 that follows the `pr` procedure ([Tools](../../../../tools/README.md#merge-pr)). Watch `main`'s CI, and close the

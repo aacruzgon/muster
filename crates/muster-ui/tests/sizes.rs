@@ -56,6 +56,7 @@ fn every_screen_draws_on_a_pane_of_any_size() {
             (task.clone(), None),
             (None, task.map(Focus::Task)),
             (None, agent.map(Focus::Agent)),
+            (None, Some(Focus::NeedsYou)),
         ];
         for &screen in &screens {
             // Every width to past the narrowest one laid out, at a few heights; then
