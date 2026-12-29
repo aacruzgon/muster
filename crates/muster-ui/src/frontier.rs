@@ -1325,7 +1325,7 @@ mod tests {
     use muster_core::{ExitCode, TaskId};
     use serde_json::json;
 
-    use super::{Edges, GraphRead, downstream, frontier, or_kept, read_with};
+    use super::{Edges, GraphRead, downstream, frontier, or_kept, read_with, unread_now};
     use crate::model::Model;
     use crate::snapshot::{Answer, Snapshot};
 
@@ -1408,6 +1408,29 @@ mod tests {
         assert_eq!((epic.closed, epic.waiting), (Some((0, 2)), 1));
         // One hop fewer folds one more.
         assert_eq!(frontier(&m, 1, false).nodes.len(), 2);
+    }
+
+    /// From an older server: the graph of a task at a gate, which the server lists as neither
+    /// ready nor claimed, is counted as not read when it wasn't.
+    #[test]
+    fn the_graph_of_a_task_at_a_gate_is_missed_when_it_was_not_read() {
+        let world = include_str!("../tests/fixtures/procedures.json");
+        let mut s: Snapshot = serde_json::from_str(world).expect("a snapshot");
+        // The file was read in one go: no poll since the graphs.
+        s.answered_at = Some(s.taken_at);
+        let at_ci = id("mus-93");
+        assert!(!s.ready.contains(&at_ci), "mus-93 waits at ci");
+        // Its graph is cut: one read whole explains its root whichever list counts it.
+        let alone = |root: &TaskId, _: u32| {
+            let mut read = graph(&root.to_string(), &[]);
+            read.truncated = *root == at_ci;
+            Ok(read)
+        };
+        let all = read_with(alone, &s.tasks, &s.unblocked(), s.taken_at, None).expect("read");
+        assert!(all.roots.iter().any(|r| r.root == at_ci), "{:?}", all.roots);
+        let mut without = all.clone();
+        without.roots.retain(|r| r.root != at_ci);
+        assert_eq!(unread_now(&s, &without), unread_now(&s, &all) + 1);
     }
 
     #[test]
