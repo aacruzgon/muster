@@ -478,7 +478,7 @@ fn agent_detail_recorded_orchestrator_dark() {
     r.focus = Some(Focus::Agent("mac:r4-notifier".parse().unwrap()));
     check_snapshot(
         "agent-detail-orchestrator-1820x1400-dark",
-        &orchestrated_by(Some("mac:alancruz-ad")),
+        &orchestrated_by(Some("mac:orch-ad")),
         &r,
     );
 }

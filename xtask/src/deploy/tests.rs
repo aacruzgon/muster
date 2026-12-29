@@ -5,7 +5,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use super::{REMOTE, shell_quote};
+use clap::{Args as _, FromArgMatches as _};
+
+use super::{Args, REMOTE, shell_quote};
 
 /// A home directory with a built `musterd` and `muster` in the build directory, a
 /// `musterd.toml`, and stand-ins on `PATH`.
@@ -26,7 +28,7 @@ impl Server {
         fs::create_dir_all(root.join(".config/muster")).unwrap();
         fs::write(
             root.join(".config/muster/musterd.toml"),
-            "# the server\n  bind = \"100.99.23.103:7070\"\nallowed_peers = [\"acruzdebian\"]\n",
+            "# the server\n  bind = \"100.64.0.1:7070\"\nallowed_peers = [\"host-a\"]\n",
         )
         .unwrap();
         let log = root.join("calls");
@@ -136,7 +138,7 @@ fn a_deploy_stops_migrates_with_the_new_binary_starts_and_waits_for_readyz() {
             "systemctl --user reset-failed musterd XDG_RUNTIME_DIR=/run/user/UID",
             "systemctl --user start musterd XDG_RUNTIME_DIR=/run/user/UID",
             "systemctl --user show -p ActiveState --value musterd XDG_RUNTIME_DIR=/run/user/UID",
-            "curl -s -o /dev/null -w %{http_code} -m 2 http://100.99.23.103:7070/readyz",
+            "curl -s -o /dev/null -w %{http_code} -m 2 http://100.64.0.1:7070/readyz",
         ]
     );
     assert!(server.installed("musterd") && server.installed("muster"));
@@ -214,4 +216,17 @@ fn a_quoted_word_reaches_the_shell_unchanged() {
             .unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), text);
     }
+}
+
+#[test]
+fn without_a_host_nothing_runs_and_the_error_says_how_to_name_one() {
+    let matches = Args::augment_args(clap::Command::new("deploy"))
+        .try_get_matches_from(["deploy", "--dry-run"])
+        .unwrap();
+    let mut args = Args::from_arg_matches(&matches).unwrap();
+    // The machine that runs the test may have MUSTER_DEPLOY_HOST set.
+    args.host = None;
+    let error = super::run(&args).unwrap_err().to_string();
+    assert!(error.contains("--host"), "{error}");
+    assert!(error.contains("MUSTER_DEPLOY_HOST"), "{error}");
 }

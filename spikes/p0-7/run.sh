@@ -104,7 +104,7 @@ EOF
   [ -e "$X/f" ] && rm -f "${X:?}/f"
   [ -d "$X" ] && rmdir "$X"
 done
-echo "######## 6 linger"; loginctl show-user acruzgon -p Linger -p State -p Name
+echo "######## 6 linger"; loginctl show-user "$(id -un)" -p Linger -p State -p Name
 echo "######## cleanup"
 systemctl --user stop $U 2>/dev/null; systemctl --user disable $U 2>&1 | tail -1; systemctl --user reset-failed $U 2>/dev/null
 rm -f "${CFG:?}/pass" "${CFG:?}/pass.gone"; rmdir "$CFG"

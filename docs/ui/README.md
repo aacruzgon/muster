@@ -6,20 +6,34 @@
 
 ```sh
 cargo build --release -p muster-ui
-muster-ui                       # the live view in this pane
-muster-ui --screen health       # start on health (or graph, agents, inbox, debrief)
-muster-ui --theme dark          # pinned; it follows the terminal's colour scheme when absent
-muster-ui --style quiet         # the task view in gray for this run; vivid, or ui.toml's, when absent
-muster-ui --images off          # text forms only, as in a terminal without graphics
-muster-ui render overview --size 2400x1600 --out overview.png [--dark] [--snapshot FILE] [--tz UTC]
-muster-ui render debrief --size 2400x1600 --out debrief.png      # or inbox, graph, agents; below 100 columns, their text forms
-muster-ui render task --task mus-74 --size 2400x1600 --out task.png      # a task's detail (05)
-muster-ui render agent --agent mac:r4-notifier --size 2400x1600 --out agent.png   # an agent's (06)
-muster-ui render needs-you --size 2400x1600 --out queue.png      # everything that needs you, in full
-muster-ui render overview --size 2400x1600 --out show.png --task mus-88 [--style quiet]   # the task as `b` shows it
+# the live view in this pane
+muster-ui
+# start on health, or on graph, agents, inbox or debrief
+muster-ui --screen health
+# a pinned theme, where the default follows the colour scheme of the terminal
+muster-ui --theme dark
+# the task view in gray for this run, where the default is vivid, or the style in ui.toml
+muster-ui --style quiet
+# text forms only, as in a terminal without graphics
+muster-ui --images off
+# a PNG of a screen
+muster-ui render overview --size 2400x1600 --out overview.png
+# or inbox, graph or agents, each in its text form below 100 columns
+muster-ui render debrief --size 2400x1600 --out debrief.png
+# the detail of a task, wireframe 05
+muster-ui render task --task mus-74 --size 2400x1600 --out task.png
+# the detail of an agent, wireframe 06
+muster-ui render agent --agent mac:r4-notifier --size 2400x1600 --out agent.png
+# everything that needs you, in full
+muster-ui render needs-you --size 2400x1600 --out queue.png
+# the task as the key b shows it
+muster-ui render overview --size 2400x1600 --out show.png --task mus-88
 muster-ui snapshot --out snapshot.json
-muster-ui needs-you             # the status pane: what needs you, as the terminal's own notifications
+# the status pane, which tells the terminal what needs you, for its own notifications
+muster-ui needs-you
 ```
+
+Every `render` also takes `--dark`, `--style quiet`, `--snapshot FILE` to draw a snapshot instead of the server, and `--tz UTC` for the time zone.
 
 It reads `musterd` with the CLI's own client and `config.toml` ([CLI and API](../cli-and-api.md)), as its own agent, `<machine>:muster-ui`, every 10 seconds (`--every`). While a poll fails it asks less often: the next after `--every`, then twice as long each time, up to 30 seconds (or `--every`, if that is longer), with the tries of one request half a second apart, and no detail or graph read is started after a failed poll; `r` still reads at once, and the first answer brings the usual pace back. It sends no kind, so until K12 the server records it as `human` and then as `other` ([CLI and API](../cli-and-api.md#the-http-api)); its name keeps its polling from making `<machine>:human` look present. It only reads: `GET /v1/status`, `/v1/projects`, `/v1/tasks`, `/v1/ready`, `/v1/doctor`, `/v1/agents`, `/v1/tasks/{id}?notes=true` for each claimed task and each task blocked on a person, and `/metrics`; for the debrief, `/v1/tasks/{id}?events=true` for each task changed since your last look ([below](#the-debrief-since-you-left)); and, only while a detail screen is open, `/v1/tasks/{id}?notes=true&events=true` with every page followed for the task it shows, or for an agent's claims and its record ([below](#agent-detail)), on a thread of its own, each task read again only when its revision moved; and, only while the graph is open, `/v1/projects/{key}/graph` for each project with open work ([below](#the-dependency-graph)), on another.
 

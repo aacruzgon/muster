@@ -182,7 +182,7 @@ fn only_an_open_question_for_a_person_is_on_you() {
     // mus-90 is closed.
     assert!(has(ask("person", None), "mus-90").is_some());
     assert!(has(ask("person", Some("this")), "mus-90").is_none());
-    assert!(has(ask("mac:alancruz-ad", None), "mus-90").is_none());
+    assert!(has(ask("mac:orch-ad", None), "mus-90").is_none());
     // Beside a block, the question has the words, and the older of the two the age.
     let both = has(ask("person", None), "mus-61").unwrap();
     assert!(both.blocked);
@@ -329,7 +329,7 @@ fn the_orchestrators_band_has_the_questions_for_it() {
     // With its task where there is room for it.
     let wide = screen(&s, Screen::Overview, 200, 57);
     assert!(wide.contains("◇ 1 question: mus-88"), "{wide}");
-    let wide = screen(&s, Screen::Overview, 171, 57);
+    let wide = screen(&s, Screen::Overview, 160, 57);
     assert!(wide.contains("◇ 1 question "), "{wide}");
     let narrow = screen(&s, Screen::Narrow, 54, 90);
     assert!(narrow.contains("◇ 1"), "{narrow}");
@@ -383,7 +383,7 @@ fn a_run_that_waits_for_your_answer_is_on_you() {
     // Asked of an agent, the run waits, and not on you.
     let other = world(|v| {
         for q in task(v, "mus-95")["decisions"].as_array_mut().unwrap() {
-            q["to"] = json!("mac:alancruz-ad");
+            q["to"] = json!("mac:orch-ad");
         }
     });
     assert_eq!(display(&model(&other), "mus-95"), Display::Claimed);
@@ -481,7 +481,7 @@ fn the_ladder_is_the_run_each_rung_marked_by_who_says_so() {
     assert_eq!(build.said, "reported by debian:k12-agents");
     assert_eq!(build.head.as_deref(), Some("3f2a1c9"));
     assert_eq!(build.fields, "branch agent/k12-agents · pr 72");
-    assert_eq!(ci.said, "reported by mac:alancruz-ad");
+    assert_eq!(ci.said, "reported by mac:orch-ad");
     assert_eq!((audit.source, audit.round), (None, 2));
     assert_eq!(audit.said, "waits on mus-141 · debian:pr72-audit-2");
     assert_eq!((decisions.round, decisions.said.as_str()), (0, ""));

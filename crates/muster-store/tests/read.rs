@@ -772,7 +772,8 @@ async fn numbers_read(server: &muster_testkit::surreal::ScratchServer, sql: &str
 
 /// The rule the walk test rests on, on a range 4.0.1 does cut: `ord`'s bare range of `n` tasks
 /// (no `WHERE`), read without a `LIMIT`, holds them all but comes back out of order within 50
-/// reads, since at this size 4.0.1 cuts it into morsels and merges them as they finish; the same
+/// reads, since at this size 4.0.1 cuts it into morsels and merges them as they finish. That takes
+/// a worker, and a read gets one only from the third CPU on (`exec/vm/morsel/places.rs`). The same
 /// range with a `LIMIT`, `u32::MAX` or a page, comes back in key order on all 50 reads, since
 /// 4.0.1 never cuts a paged read of a record range (`paging_replayable` in
 /// `exec/ir/phys/facts.rs`). The store's own filter keeps 4.0.1 from cutting even the unpaged
@@ -795,7 +796,8 @@ async fn only_a_paged_range_keeps_its_order(
     }
     assert!(
         disordered,
-        "the unpaged range came back in order on every read"
+        "the unpaged range came back in order on every read (it must on a machine of fewer than \
+         3 CPUs, where 4.0.1 has no worker for its morsels)"
     );
     for (limit, want) in [(u32::MAX, &all[..]), (501, &all[..501])] {
         for read in 0..50 {

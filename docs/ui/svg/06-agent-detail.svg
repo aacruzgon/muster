@@ -154,7 +154,7 @@
 <text x="112.0" y="881.0" class="m fg2" text-anchor="start">progress </text>
 <text x="238.0" y="881.0" class="m fg2" text-anchor="start">read ADR 0004, 0006; starting the reader</text>
 <text x="14.0" y="921.6" class="m fg3" text-anchor="start">the question at 15:22 was answered by </text>
-<text x="546.0" y="921.6" class="m agent" text-anchor="start">mac:alancruz-ad</text>
+<text x="546.0" y="921.6" class="m agent" text-anchor="start">mac:orch-ad</text>
 <text x="14.0" y="986.0" class="m fg2 b" text-anchor="start">PEEK</text>
 <text x="84.0" y="986.0" class="m fg3" text-anchor="start">last lines of its Rex pane · rex capture</text>
 <line x1="658.0" y1="980.0" x2="826.0" y2="980.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
@@ -342,7 +342,7 @@
 <line x1="1414.0" y1="1442.0" x2="2366.0" y2="1442.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
 <text x="882.0" y="1487.2" class="m fg3" text-anchor="start">#1843</text>
 <text x="980.0" y="1487.2" class="m fg2" text-anchor="start">note_added     </text>
-<text x="1190.0" y="1487.2" class="m fg2" text-anchor="start">mus-88: “one batch per recipient” by mac:alancruz-ad</text>
+<text x="1190.0" y="1487.2" class="m fg2" text-anchor="start">mus-88: “one batch per recipient” by mac:orch-ad</text>
 <text x="2226.0" y="1487.2" class="m fg3" text-anchor="start">read 15:23</text>
 <text x="882.0" y="1518.0" class="m fg3" text-anchor="start">no lease_expiring, taken_back or expired since the claim</text>
 <circle cx="2372.0" cy="1442.0" r="17" fill="var(--ann)"/>

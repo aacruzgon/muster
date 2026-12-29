@@ -6,7 +6,8 @@ Runs the real Lua module with a lightweight `rex` API harness using:
   1. Lua 5.1 (`luajit` or `lua5.1`), when on PATH; else
   2. Rex's own embedded Lua 5.1 via `rex config check` (used on CI's Linux runners); else
   3. Any other `lua` binary on PATH.
-When `CI=true` or `MUSTER_REQUIRE_LUA=1`, missing all of them fails instead of skipping.
+When `MUSTER_REQUIRE_LUA=1`, which CI's jobs that have Rex set, missing all of them fails instead
+of skipping. `CI=true` alone doesn't: a CI machine need not have Rex.
 
 Also checks `rex config check` against scratch configs loading `agents.lua` standalone
 and alongside `deploy/rex/muster.lua`.
@@ -27,9 +28,9 @@ AGENTS_LUA = os.path.join(HERE, "rex-agent", "rex", "agents.lua")
 MUSTER_LUA = os.path.join(REPO, "deploy", "rex", "muster.lua")
 
 
-def ci_or_required(environ=None):
+def lua_required(environ=None):
     env = os.environ if environ is None else environ
-    return env.get("CI", "").lower() in ("true", "1") or env.get("MUSTER_REQUIRE_LUA") == "1"
+    return env.get("MUSTER_REQUIRE_LUA") == "1"
 
 
 def find_rex(which=shutil.which):
@@ -69,14 +70,14 @@ def find_lua_runner(which=shutil.which, find_rex_fn=None):
 
 
 def resolve_runner_or_skip(which=shutil.which, find_rex_fn=None, environ=None):
-    """Return `(kind, path)` or fail (in CI / MUSTER_REQUIRE_LUA) / skip (locally)."""
+    """Return `(kind, path)`, or fail (`MUSTER_REQUIRE_LUA=1`) or skip."""
     runner = find_lua_runner(which=which, find_rex_fn=find_rex_fn)
     if runner:
         return runner
     msg = "no Lua interpreter (luajit/lua) or rex binary found"
-    if ci_or_required(environ):
-        raise AssertionError(f"{msg} (CI=true / MUSTER_REQUIRE_LUA=1 forbids skipping)")
-    raise unittest.SkipTest(f"{msg} (set CI=true or MUSTER_REQUIRE_LUA=1 to fail)")
+    if lua_required(environ):
+        raise AssertionError(f"{msg} (MUSTER_REQUIRE_LUA=1 forbids skipping)")
+    raise unittest.SkipTest(f"{msg} (set MUSTER_REQUIRE_LUA=1 to fail)")
 
 
 # Pure Lua 5.1 test harness: implements the `rex` global (json, exec, call, client, ui,
@@ -496,25 +497,20 @@ class RunnerSelectionTest(unittest.TestCase):
             ("lua", "/bin/lua"),
         )
 
-    def test_ci_fails_instead_of_skipping_when_no_lua_or_rex(self):
-        with self.assertRaises(AssertionError):
-            resolve_runner_or_skip(
-                which=lambda _: None,
-                find_rex_fn=lambda: None,
-                environ={"CI": "true"},
-            )
+    def test_a_required_lua_fails_instead_of_skipping_when_there_is_no_lua_or_rex(self):
         with self.assertRaises(AssertionError):
             resolve_runner_or_skip(
                 which=lambda _: None,
                 find_rex_fn=lambda: None,
                 environ={"MUSTER_REQUIRE_LUA": "1"},
             )
-        with self.assertRaises(unittest.SkipTest):
-            resolve_runner_or_skip(
-                which=lambda _: None,
-                find_rex_fn=lambda: None,
-                environ={},
-            )
+        for environ in ({}, {"CI": "true"}):
+            with self.subTest(environ=environ), self.assertRaises(unittest.SkipTest):
+                resolve_runner_or_skip(
+                    which=lambda _: None,
+                    find_rex_fn=lambda: None,
+                    environ=environ,
+                )
 
 
 class AgentsLuaTest(unittest.TestCase):
@@ -1578,8 +1574,8 @@ class RexConfigCheckTest(unittest.TestCase):
         cls.rex_bin = find_rex()
         if not cls.rex_bin:
             msg = "rex binary not installed on this machine"
-            if ci_or_required():
-                raise AssertionError(f"{msg} (CI=true / MUSTER_REQUIRE_LUA=1 forbids skipping)")
+            if lua_required():
+                raise AssertionError(f"{msg} (MUSTER_REQUIRE_LUA=1 forbids skipping)")
             raise unittest.SkipTest(msg)
 
     def test_rex_config_check_loads_agents_lua_standalone_and_with_muster_lua(self):

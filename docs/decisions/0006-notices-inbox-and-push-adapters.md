@@ -38,7 +38,7 @@ Decided by the user on 2026-11-26. [Notices](../notices.md) is the full descript
 - F14 covers both kinds of recipient, and a new requirement, F16, says notices don't depend on any one terminal or tool ([Requirements](../requirements.md)).
 - The schema gains a seventh main table, `notice`, and `counter:notices`; a subscription's id and its agent field change; the agent record gains a push target and a read position ([Data model](../data-model.md)). That is a contract change of its own, K11, the first task of Phase 3, before R4 builds the notifier on it ([Roadmap](../roadmap.md#phase-3-rex-agent-integration)).
 - A notice is no longer lost when its recipient is away: it waits up to 30 days. `muster ready` stays the source of truth for what can be started; the inbox is the record of what an agent was told.
-- `musterd` still runs as `acruzgon`, because the `rex` adapter runs `rex-agent tell`, which needs that user's SSH keys and Claude Code session sockets ([Operations](../operations.md)). The webhook adapter needs neither.
+- `musterd` still runs as `me`, because the `rex` adapter runs `rex-agent tell`, which needs that user's SSH keys and Claude Code session sockets ([Operations](../operations.md)). The webhook adapter needs neither.
 - `musterd.toml` now holds secrets, the webhooks', so it is kept at mode 600, and a leaked secret is rotated there ([Risks](../risks.md)).
 - A slow or failing push can't hold up an inbox: the rows are written first, each push has a timeout, and the cursor is saved when the pushes have finished or timed out.
 - Notice ids replace event ids as what a recipient drops repeats by, since some notices (`lease_expiring`, and `ready` when a deferral ends) come from no event.

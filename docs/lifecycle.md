@@ -52,7 +52,7 @@ A claim that ends by release, close, block or `--force` moves to `last_claim` as
 
 Closing as `done` needs a claim or `--force`: the holder closes as done with its token, and an orchestrator or you with `--force`, whether another agent holds the task or nobody does.
 
-"Who may make it" is a convention between agents. The server can't tell an orchestrator from a worker: it enforces only the machine token, the claim token and `--force` ([Security](security.md)).
+"Who may make it" is a convention between agents. The server can't tell an orchestrator from a worker: it enforces only the machine token, the claim token and `--force`, which any process of the user on either machine can use ([Security](security.md#what-your-own-processes-can-do)). `rex-agent` refuses `--force` to its Claude and Antigravity workers.
 
 - **Deferral** isn't a status either. A task with `defer_until` in the future stays `open` but isn't ready. Deferring a parent hides its subtasks from `ready` too; only the direct parent's deferral counts, not a grandparent's. `muster defer ID --clear` removes a deferral.
 - **Waiting on another task** isn't `blocked`. That is what a `blocks` edge expresses, and readiness already accounts for it. `blocked` is for waiting on something Muster can't see: a person's answer, a review, an outside service. `--on task` means a task Muster doesn't track, such as an issue in another tracker.

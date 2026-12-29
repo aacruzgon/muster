@@ -95,7 +95,7 @@ fn config(dir: &Path) -> Config {
     std::fs::write(cgroup.join("memory.max"), "1610612736\n").unwrap();
     let text = format!(
         r#"
-bind = "100.99.23.103:7070"
+bind = "100.64.0.1:7070"
 allowed_peers = ["ui"]
 machine_tokens = "{dir}/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
@@ -150,7 +150,7 @@ fn start() -> Option<(Server, String)> {
         // The server's own node (`bind`) and the caller's: they must have one owner.
         let owner = Some(UserId(1001));
         let peers = FixedPeers::new()
-            .with(IpAddr::V4(Ipv4Addr::new(100, 99, 23, 103)), "pc", owner)
+            .with(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), "pc", owner)
             .with(IpAddr::V4(Ipv4Addr::LOCALHOST), "ui", owner);
         let tokens = MachineTokens::new([("mac".parse().unwrap(), TokenHash::of(TOKEN))]);
         let auth = Arc::new(Auth::for_config(peers, state.config(), Arc::new(tokens)));
