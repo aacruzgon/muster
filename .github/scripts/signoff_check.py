@@ -7,8 +7,9 @@ with `fetch-depth: 0` and with the job's read-only GITHUB_TOKEN:
     python3 -I -B .github/scripts/signoff_check.py
 
 It reads the commits from git, who opened the pull request from the file GITHUB_EVENT_PATH names,
-and asks GitHub which commits it shows as Verified and whose accounts wrote them. The token needs only `contents: read`, which a pull request from a fork has
-too. On any event but pull_request it checks nothing. By hand, before a push:
+and asks GitHub which commits it shows as Verified and whose accounts wrote them. The token needs
+only `contents: read`, which a pull request from a fork has too. On any event but pull_request it
+checks nothing. By hand, before a push:
 
     python3 -I -B .github/scripts/signoff_check.py --base origin/main
     python3 -I -B .github/scripts/signoff_check.py --base origin/main --owner   # the owner's agents
@@ -19,12 +20,17 @@ will verify it.
 A sign-off is a `Signed-off-by: NAME <EMAIL>` trailer with the author's name and email address,
 whatever their case and spacing. The author's own noreply address at GitHub counts as theirs. If
 another account signed the commit, that account signs it off too. If GitHub signed it, the author must
-be who opened the pull request.
+be who opened the pull request. Every signature must belong to an account.
 
-The repository owner's commits need no sign-off, only the signature, and neither do Dependabot's in a
-pull request that Dependabot opened. A commit is theirs only if GitHub verified its signature and
-links it to their account as its author and, unless GitHub itself made the commit, as its committer:
-anyone can write another's address into a commit.
+In a pull request that the repository's owner opened, the owner's commits need no sign-off, only the
+signature, and in one that Dependabot opened, neither do Dependabot's. In anyone else's pull request
+both need one, a commit GitHub signed included: "Update branch" pressed by the owner fails there. A
+commit is theirs only if GitHub verified its signature and links it to their account as its author
+and, unless GitHub itself made the commit, as its committer: anyone can write another's address into
+a commit.
+
+A pull request runs its own copy of this script and of ci.yml, so one that changes them can switch
+the check off. Reading the change before CI is approved covers that (docs/development/audit.md).
 
 It exits 1 if a commit fails, and 2 if it couldn't check.
 """
@@ -88,7 +94,10 @@ def folded(text):
 
 
 def signed_off(commit, login=""):
-    """Whether the commit's author signed it off. `login` is their account, if GitHub said."""
+    """Whether the commit's author signed it off. `login` is their account, if GitHub said. A name
+    without a letter or a digit, such as an empty one, names nobody."""
+    if not any(c.isalnum() for c in commit.name):
+        return False
     author = folded(commit.email)
     noreply = NOREPLY.fullmatch(author)
     logins = {login.casefold(), noreply[1] if noreply else ""} - {""}
@@ -104,11 +113,13 @@ def signed_off(commit, login=""):
 
 
 def needs_sign_off(verdict, owner, opener):
-    """Whether the commit is anyone's but the owner's or, in a pull request Dependabot opened, its own.
-    In a fork, anyone can squash their own changes into a commit that GitHub signs as Dependabot's."""
+    """Whether the commit is anyone's but the opener's own, where that is the owner or Dependabot. A
+    squash merge in someone else's repository can put that person's changes into a commit that GitHub
+    signs and that names another as its author, so in anyone else's pull request nobody is exempt."""
     author, committer = verdict.author.casefold(), verdict.committer.casefold()
-    exempt = {owner.casefold(), DEPENDABOT if opener == DEPENDABOT else ""} - {""}
-    return not (verdict.verified and author in exempt and committer in (author, GITHUB_ITSELF))
+    exempt = opener == DEPENDABOT or (opener and opener.casefold() == owner.casefold())
+    own = author == opener.casefold() and committer in (author, GITHUB_ITSELF)
+    return not (verdict.verified and exempt and own)
 
 
 def signer_signed_off(commit, verdict, opener):
@@ -183,6 +194,8 @@ def check_pull_request(environ):
         verdict = said[commit.sha]
         if not verdict.verified:
             problems.append((commit.sha, f"not signed, or GitHub can't verify it (reason: {verdict.reason})"))
+        elif not verdict.committer:
+            problems.append((commit.sha, "GitHub links who signed it to no account"))
         if not needs_sign_off(verdict, slug.split("/")[0], opener):
             continue
         if not signed_off(commit, verdict.author):

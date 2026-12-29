@@ -49,6 +49,12 @@ class SignOff(unittest.TestCase):
             self.assertFalse(self.check(value), value)
         self.assertFalse(self.check())
 
+    def test_a_name_that_names_nobody_signs_nothing_off(self):
+        for name in ("", " ", "\t\u00a0", "\u200b", "-"):
+            for value in (f"<{EMAIL}>", f"{name}<{EMAIL}>", f"{name} <{EMAIL}>"):
+                commit = signoff_check.Commit("", name, EMAIL, name, EMAIL, [value])
+                self.assertFalse(signoff_check.signed_off(commit, "ford"), (name, value))
+
     def test_the_noreply_address_counts_only_for_its_own_account(self):
         for address in (NOREPLY, "ford@users.noreply.github.com", "42+Ford@users.noreply.github.com"):
             value = f"{NAME} <{address}>"
@@ -60,28 +66,27 @@ class SignOff(unittest.TestCase):
 
 
 class Exemption(unittest.TestCase):
-    def needs(self, author, committer, verified=True, owner=OWNER, opener="dependabot[bot]"):
+    def needs(self, author, committer, opener, verified=True, owner=OWNER):
         return signoff_check.needs_sign_off(signoff_check.Verdict(verified, "", author, committer), owner, opener)
 
-    def test_the_owner_and_dependabot_are_exempt(self):
+    def test_the_owner_and_dependabot_are_exempt_in_their_own_pull_requests_only(self):
         for author, committer in (
             (OWNER, OWNER), ("Zaphod", "zaphod"), (OWNER, "web-flow"),
             ("dependabot[bot]", "web-flow"), ("dependabot[bot]", "dependabot[bot]"),
         ):
-            self.assertFalse(self.needs(author, committer), (author, committer))
+            self.assertFalse(self.needs(author, committer, opener=author), (author, committer))
+            for opener in ("ford", "", "Dependabot[bot]", "dependabot[bot]" if author.casefold() == OWNER else OWNER):
+                self.assertTrue(self.needs(author, committer, opener=opener), (author, committer, opener))
 
     def test_a_commit_that_only_names_them_is_not(self):
         for author, committer in (
             ("ford", "ford"), (OWNER, "ford"), ("ford", OWNER), (OWNER, ""), ("", ""), ("", "web-flow"),
             ("ford", "web-flow"), ("dependabot[bot]", "ford"), (OWNER, "dependabot[bot]"), ("dependabot", "web-flow"),
         ):
-            self.assertTrue(self.needs(author, committer), (author, committer))
-        self.assertTrue(self.needs(OWNER, OWNER, verified=False))
-        self.assertTrue(self.needs("", "", owner=""))
-
-    def test_dependabot_is_exempt_only_in_its_own_pull_request(self):
-        self.assertTrue(self.needs("dependabot[bot]", "web-flow", opener="ford"))
-        self.assertFalse(self.needs(OWNER, "web-flow", opener="ford"))
+            for opener in (OWNER, "dependabot[bot]", "ford"):
+                self.assertTrue(self.needs(author, committer, opener), (author, committer, opener))
+        self.assertTrue(self.needs(OWNER, OWNER, OWNER, verified=False))
+        self.assertTrue(self.needs("", "", "", owner=""))
 
 
 class GitHub(http.server.BaseHTTPRequestHandler):
@@ -199,13 +204,21 @@ class Repository(unittest.TestCase):
 
     def test_the_owner_needs_only_the_signature(self):
         self.says(self.commit("add"), OWNER, OWNER)
-        self.assertEqual(self.pull_request().returncode, 0)
+        self.assertEqual(self.pull_request(opener=OWNER).returncode, 0)
         self.server.entries.clear()
         self.git("checkout", "-q", "work")
         unsigned = self.commit("add more")
         self.says(self.git("rev-parse", "HEAD^"), OWNER, OWNER)
         self.says(unsigned, OWNER, OWNER, verified=False, reason="unsigned")
-        self.assert_found(self.pull_request(), (unsigned, "not signed"), (unsigned, NO_SIGN_OFF))
+        self.assert_found(self.pull_request(opener=OWNER), (unsigned, "not signed"), (unsigned, NO_SIGN_OFF))
+
+    def test_the_owners_commit_in_anothers_pull_request_needs_a_sign_off(self):
+        by_key = self.commit("add")
+        self.says(by_key, OWNER, OWNER)
+        on_github = self.commit("squashed in someone's repository, or by Update branch")
+        self.says(on_github, OWNER, "web-flow")
+        self.assert_found(self.pull_request(), (by_key, NO_SIGN_OFF), (on_github, NO_SIGN_OFF))
+        self.assertEqual(self.on_event(opener=OWNER).returncode, 0)
 
     def test_the_owners_address_on_anothers_commit_exempts_nothing(self):
         sha = self.commit("add", "--author", "Zaphod <zaphod@example.com>")
@@ -230,6 +243,12 @@ class Repository(unittest.TestCase):
         self.says(sha, "dependabot[bot]", "web-flow")  # as a squash merge in a fork makes it
         self.assert_found(self.pull_request(), (sha, NOT_THE_SIGNER))
         self.assertEqual(self.on_event(opener="dependabot[bot]").returncode, 0)
+
+    def test_a_signer_without_an_account_fails(self):
+        trillian = "Trillian <trillian@example.com>"
+        sha = self.commit(f"add\n\nSigned-off-by: {trillian}", "--author", trillian)
+        self.says(sha, "", "")
+        self.assert_found(self.pull_request(), (sha, "GitHub links who signed it to no account"))
 
     def test_a_commit_made_on_github_by_who_opened_the_pull_request_passes(self):
         self.environ |= {"GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "noreply@github.com"}
