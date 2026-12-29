@@ -13,6 +13,8 @@
 //!   `MUSTER_PROJECT`.
 //! - **The claim token** is `--token`, then `MUSTER_TOKEN`, but `MUSTER_TOKEN` only
 //!   for the task `MUSTER_TASK` names ([`EnvClaim`]).
+//! - **The helper** (docs/cli-and-api.md, "The connection helper") is `MUSTER_HELPER`, then the
+//!   file's `helper`, else `auto` ([`HelperMode`]).
 //!
 //! The process environment is read once, into an [`Environment`], so the rules above
 //! are tested on plain values.
@@ -41,6 +43,8 @@ pub struct Environment {
     pub xdg_config_home: Option<PathBuf>,
     /// `XDG_CACHE_HOME`.
     pub xdg_cache_home: Option<PathBuf>,
+    /// `XDG_STATE_HOME`.
+    pub xdg_state_home: Option<PathBuf>,
     /// `MUSTER_PROJECT`, as given.
     pub project: Option<String>,
     /// `MUSTER_AGENT`, as given: the name `--agent` doesn't give.
@@ -55,6 +59,14 @@ pub struct Environment {
     pub run: Option<String>,
     /// `MUSTER_ORCHESTRATOR`, as given.
     pub orchestrator: Option<String>,
+    /// `MUSTER_HELPER`, as given.
+    pub helper: Option<String>,
+    /// Whether `SSL_CERT_FILE` or `SSL_CERT_DIR` is set: the roots an HTTPS server is checked
+    /// against are then this process's own.
+    pub own_roots: bool,
+    /// This process's program, which a helper is started from. None, as in a test that makes
+    /// its own environment, and none is started or used.
+    pub program: Option<PathBuf>,
 }
 
 impl Environment {
@@ -72,6 +84,7 @@ impl Environment {
             home: std::env::var_os("HOME").map(PathBuf::from),
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
             xdg_cache_home: std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+            xdg_state_home: std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
             project: text("MUSTER_PROJECT"),
             agent: text("MUSTER_AGENT"),
             claim: EnvClaim::new(text("MUSTER_TASK"), text("MUSTER_TOKEN")),
@@ -79,6 +92,11 @@ impl Environment {
             launcher: text("MUSTER_LAUNCHER"),
             run: text("MUSTER_RUN"),
             orchestrator: text("MUSTER_ORCHESTRATOR"),
+            helper: text("MUSTER_HELPER"),
+            own_roots: ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+                .iter()
+                .any(|name| std::env::var_os(name).is_some()),
+            program: std::env::current_exe().ok(),
         }
     }
 
@@ -109,6 +127,44 @@ impl Environment {
             .or_else(|| absolute(&self.home).map(|home| home.join(".cache")))
             .map(|dir| dir.join("muster"))
     }
+
+    /// The directory of the CLI's state: `$XDG_STATE_HOME/muster`, or `~/.local/state/muster`,
+    /// by the rules of [`Environment::cache_dir`].
+    pub fn state_dir(&self) -> Option<PathBuf> {
+        let absolute = |dir: &Option<PathBuf>| dir.clone().filter(|p| p.is_absolute());
+        absolute(&self.xdg_state_home)
+            .or_else(|| absolute(&self.home).map(|home| home.join(".local").join("state")))
+            .map(|dir| dir.join("muster"))
+    }
+
+    /// Whether requests go through the helper: `MUSTER_HELPER`, else what the config file says
+    /// (`file`), else [`HelperMode::Auto`]. An empty `MUSTER_HELPER` is unset.
+    ///
+    /// # Errors
+    /// [`ConfigError::BadHelper`] when `MUSTER_HELPER` is none of the modes.
+    pub fn helper_mode(&self, file: Option<HelperMode>) -> Result<HelperMode, ConfigError> {
+        match self.helper.as_deref() {
+            None | Some("") => Ok(file.unwrap_or_default()),
+            Some("auto") => Ok(HelperMode::Auto),
+            Some("off") => Ok(HelperMode::Off),
+            Some("always") => Ok(HelperMode::Always),
+            Some(other) => Err(ConfigError::BadHelper(other.to_owned())),
+        }
+    }
+}
+
+/// When a command's requests go through the connection helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperMode {
+    /// For ordinary requests to a server on another machine.
+    #[default]
+    Auto,
+    /// Never: every command opens its own connection.
+    Off,
+    /// As [`HelperMode::Auto`], and also for a server on this machine reached over TCP: for
+    /// tests and measurements, since a local connection costs nothing to open.
+    Always,
 }
 
 /// The claim `rex-agent` hands a worker spawned from a task: `MUSTER_TASK` names the
@@ -202,6 +258,8 @@ pub struct Settings {
     pub machine: Machine,
     /// This machine's token, sent as `Authorization: Bearer`.
     pub token: MachineToken,
+    /// Whether to use the connection helper, if the file says.
+    pub helper: Option<HelperMode>,
 }
 
 /// The file's text. Unknown keys are errors, so a misspelling isn't silently ignored.
@@ -215,6 +273,40 @@ struct FileConfig {
     /// The token file; `~/.config/muster/token` when absent. A `~/` prefix is this
     /// user's home, and another relative path is relative to the config directory.
     token_path: Option<PathBuf>,
+    /// Whether to use the connection helper: `auto` (when absent), `off` or `always`.
+    helper: Option<HelperMode>,
+}
+
+impl FileConfig {
+    /// Parses the file's `text`, read from `path`, and the server it names.
+    fn parse(
+        text: &str,
+        path: &Path,
+        home: Option<&Path>,
+    ) -> Result<(Self, ServerUrl), ConfigError> {
+        let file: Self = toml::from_str(text).map_err(|source| ConfigError::ParseConfig {
+            path: path.to_owned(),
+            source,
+        })?;
+        if file.machine.as_str() == "musterd" {
+            return Err(ConfigError::ReservedMachine);
+        }
+        let server =
+            ServerUrl::with_home(&file.server, home).map_err(|source| ConfigError::Server {
+                value: file.server.clone(),
+                source,
+            })?;
+        Ok((file, server))
+    }
+}
+
+/// The text of `config.toml` in `dir`, and its path.
+fn config_text(dir: &Path) -> Result<(String, PathBuf), ConfigError> {
+    let path = dir.join("config.toml");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok((text, path)),
+        Err(source) => Err(ConfigError::ReadConfig { path, source }),
+    }
 }
 
 impl Settings {
@@ -225,12 +317,18 @@ impl Settings {
     /// or the token file is missing, empty or readable by others.
     pub fn load(env: &Environment) -> Result<Self, ConfigError> {
         let dir = env.config_dir()?;
-        let path = dir.join("config.toml");
-        let text = std::fs::read_to_string(&path).map_err(|source| ConfigError::ReadConfig {
-            path: path.clone(),
-            source,
-        })?;
+        let (text, path) = config_text(&dir)?;
         Self::from_text(&text, &path, &dir, env.home.as_deref())
+    }
+
+    /// The server `config.toml` names now, without reading the token: the only one the helper
+    /// forwards to.
+    ///
+    /// # Errors
+    /// As [`Settings::load`], but for the token file.
+    pub(crate) fn server(env: &Environment) -> Result<ServerUrl, ConfigError> {
+        let (text, path) = config_text(&env.config_dir()?)?;
+        FileConfig::parse(&text, &path, env.home.as_deref()).map(|(_, server)| server)
     }
 
     /// Parses the file's `text`, read from `path`, and reads the token it names.
@@ -240,18 +338,7 @@ impl Settings {
         dir: &Path,
         home: Option<&Path>,
     ) -> Result<Self, ConfigError> {
-        let file: FileConfig = toml::from_str(text).map_err(|source| ConfigError::ParseConfig {
-            path: path.to_owned(),
-            source,
-        })?;
-        if file.machine.as_str() == "musterd" {
-            return Err(ConfigError::ReservedMachine);
-        }
-        let server =
-            ServerUrl::with_home(&file.server, home).map_err(|source| ConfigError::Server {
-                value: file.server,
-                source,
-            })?;
+        let (file, server) = FileConfig::parse(text, path, home)?;
         let token_path = match file.token_path {
             None => dir.join("token"),
             Some(p) => match (p.strip_prefix("~"), home) {
@@ -263,6 +350,7 @@ impl Settings {
             server,
             machine: file.machine,
             token: MachineToken::read(&token_path)?,
+            helper: file.helper,
         })
     }
 }
@@ -333,6 +421,31 @@ impl ServerUrl {
     /// The filesystem destination, when this server is reached through a Unix socket.
     pub(crate) fn socket_path(&self) -> Option<&Path> {
         self.0.starts_with('/').then(|| Path::new(&self.0))
+    }
+
+    /// Whether the server is on this machine: a Unix socket, `localhost`, or a loopback address
+    /// or another of this machine's own. Another name isn't looked up, and counts as remote.
+    pub(crate) fn is_local(&self) -> bool {
+        if self.socket_path().is_some() {
+            return true;
+        }
+        let Ok(uri) = self.0.parse::<ureq::http::Uri>() else {
+            return false;
+        };
+        let host = uri.host().unwrap_or_default();
+        let name = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        if name == "localhost" || name.ends_with(".localhost") {
+            return true;
+        }
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let Ok(address) = bare.parse::<std::net::IpAddr>() else {
+            return false;
+        };
+        let address = address.to_canonical();
+        // Only an address of this machine can be bound, and binding sends nothing.
+        address.is_loopback()
+            || address.is_unspecified()
+            || std::net::UdpSocket::bind((address, 0)).is_ok()
     }
 
     /// The address without a trailing slash.
@@ -496,6 +609,9 @@ pub enum ConfigError {
     /// `MUSTER_AGENT_KIND` names no kind the CLI knows.
     #[error("MUSTER_AGENT_KIND {0:?} isn't claude, codex, agy, human or other")]
     BadAgentKind(String),
+    /// `MUSTER_HELPER` names no mode.
+    #[error("MUSTER_HELPER {0:?} isn't auto, off or always")]
+    BadHelper(String),
     /// `MUSTER_LAUNCHER` or `MUSTER_RUN` holds what its request header can't carry: a
     /// character outside printable ASCII, or more than its bound.
     #[error("{0} must be at most {1} printable ASCII characters")]
@@ -984,6 +1100,72 @@ mod tests {
     }
 
     #[test]
+    fn the_state_directory_is_xdg_state_home_else_home_dot_local_state() {
+        let dir = |xdg: Option<&str>, home: Option<&str>| {
+            Environment {
+                xdg_state_home: xdg.map(PathBuf::from),
+                home: home.map(PathBuf::from),
+                ..Environment::default()
+            }
+            .state_dir()
+        };
+        let some = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(dir(Some("/x"), Some("/h")), some("/x/muster"));
+        assert_eq!(dir(Some("x"), Some("/h")), some("/h/.local/state/muster"));
+        assert_eq!(dir(None, Some("h")), None);
+    }
+
+    #[test]
+    fn the_helper_is_the_environments_then_the_files_then_auto() {
+        let mode = |env: Option<&str>, file| {
+            Environment {
+                helper: env.map(str::to_owned),
+                ..Environment::default()
+            }
+            .helper_mode(file)
+        };
+        assert_eq!(mode(None, None).unwrap(), HelperMode::Auto);
+        assert_eq!(mode(Some(""), None).unwrap(), HelperMode::Auto);
+        let off = Some(HelperMode::Off);
+        assert_eq!(mode(None, off).unwrap(), HelperMode::Off);
+        assert_eq!(mode(Some("auto"), off).unwrap(), HelperMode::Auto);
+        assert_eq!(mode(Some("always"), off).unwrap(), HelperMode::Always);
+        assert_eq!(mode(Some("off"), None).unwrap(), HelperMode::Off);
+        for bad in ["on", "OFF", "0"] {
+            let e = mode(Some(bad), None).unwrap_err();
+            assert!(matches!(&e, ConfigError::BadHelper(v) if v == bad), "{e}");
+            assert_eq!(e.exit_code(), ExitCode::BadInput);
+        }
+    }
+
+    #[test]
+    fn a_server_on_this_machine_is_local_and_another_isnt() {
+        let local = |s: &str| s.parse::<ServerUrl>().unwrap().is_local();
+        for here in [
+            "http://127.0.0.1:7070",
+            "http://127.8.8.8:7070",
+            "http://localhost:7070",
+            "http://LOCALHOST.:7070",
+            "https://muster.localhost",
+            "http://[::1]:7070",
+            "http://[::ffff:127.0.0.1]:7070",
+            "http://0.0.0.0:7070",
+            "/run/musterd/api.sock",
+        ] {
+            assert!(local(here), "{here}");
+        }
+        // 192.0.2.0/24 and 2001:db8::/32 are for documentation, so no machine has them.
+        for elsewhere in [
+            "http://192.0.2.1:7070",
+            "https://[2001:db8::1]:7070",
+            "http://musterd.example:7070",
+            "https://localhost.example.com",
+        ] {
+            assert!(!local(elsewhere), "{elsewhere}");
+        }
+    }
+
+    #[test]
     fn a_mapping_that_fails_stops_the_lookup() {
         let env = Environment {
             project: Some("c".into()),
@@ -1048,6 +1230,24 @@ mod tests {
             assert_eq!(s.machine.as_str(), "mac");
             assert_eq!(s.token.expose(), TOKEN);
             assert_eq!(format!("{:?}", s.token), "MachineToken(..)");
+            assert_eq!(s.helper, None);
+        }
+
+        #[test]
+        fn the_file_can_turn_the_helper_off_and_only_with_a_known_mode() {
+            let with = |line: &str| setup(&format!("{CONFIG}{line}\n"), Some((TOKEN, 0o600)));
+            let (_tmp, env) = with("helper = \"off\"");
+            assert_eq!(Settings::load(&env).unwrap().helper, Some(HelperMode::Off));
+            let (_tmp, env) = with("helper = \"on\"");
+            let e = Settings::load(&env).unwrap_err();
+            assert!(matches!(e, ConfigError::ParseConfig { .. }), "{e}");
+        }
+
+        #[test]
+        fn the_server_is_read_without_the_token() {
+            let (_tmp, env) = setup(CONFIG, None);
+            let server = Settings::server(&env).unwrap();
+            assert_eq!(server.as_str(), "http://musterd.example:7070");
         }
 
         #[test]

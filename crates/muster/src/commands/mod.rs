@@ -83,10 +83,18 @@ impl Context {
             agent_id(settings.machine, name).map_err(crate::config::ConfigError::BadAgent)?;
         let kind = crate::config::agent_kind(&identity, environment)?;
         let launch = crate::config::Launch::from_env(environment)?;
+        let helper = environment.helper_mode(settings.helper)?;
+        #[cfg(unix)]
+        let helper = crate::helper::Relay::to(&settings.server, helper, environment);
+        #[cfg(not(unix))]
+        let _ = helper;
+        let client = Client::new(settings.server.clone(), settings.token, identity, kind)
+            .with_launch(launch);
+        #[cfg(unix)]
+        let client = client.with_helper(helper);
         Ok(Self {
-            server: settings.server.clone(),
-            client: Client::new(settings.server, settings.token, identity, kind)
-                .with_launch(launch),
+            server: settings.server,
+            client,
             output: if globals.json {
                 Output::Json
             } else {
@@ -150,7 +158,19 @@ impl Context {
 pub fn run(cli: &Cli, environment: &Environment) -> Result<(), CliError> {
     // Each arm loads the settings itself: `schema` is answered from this binary alone,
     // so it needs none.
-    let ctx = || Context::load(&cli.globals, environment);
+    let ctx = || {
+        let ctx = Context::load(&cli.globals, environment)?;
+        #[cfg(unix)]
+        if cli.token_by_descriptor() {
+            // The caller keeps the claim token from its user's other processes, any of which
+            // could stand where the helper does.
+            return Ok(Context {
+                client: ctx.client.with_helper(None),
+                ..ctx
+            });
+        }
+        Ok::<_, CliError>(ctx)
+    };
     match &cli.command {
         Command::Ready(a) => ready::run(&ctx()?, a),
         Command::Show(a) => show::run(&ctx()?, a),
@@ -193,5 +213,9 @@ pub fn run(cli: &Cli, environment: &Environment) -> Result<(), CliError> {
         Command::Status => status::run(&ctx()?),
         Command::Doctor => doctor::run(&ctx()?),
         Command::Schema(a) => schema::run(a),
+        #[cfg(unix)]
+        Command::Helper(a) => crate::helper::run(environment, a),
+        #[cfg(not(unix))]
+        Command::Helper(_) => Err(CliError::NotBuilt { command: "helper" }),
     }
 }

@@ -60,6 +60,17 @@ Such a process, on either machine, can:
 
 **Not decided:** whether forcing a live claim should need a person's approval.
 
+## The helper's socket
+
+[The connection helper](cli-and-api.md#the-connection-helper) carries requests, and so the machine token and claim tokens, over a Unix socket between processes of one user. It moves no trust boundary: any process of that user can already read the machine token's file.
+
+- **Only the user can reach it.** The directory is mode 0700, the socket and its lock are mode 0600, and both the CLI and the helper check them, their owner and that none is a symbolic link. The CLI refuses what doesn't pass and goes directly. Each end also checks the other's user id with the kernel (`SO_PEERCRED` on Linux, `getpeereid` on macOS) before it says anything.
+- **No credential is sent before the greeting,** which shows a helper of the same protocol version ([Versioning](versioning.md#the-helpers-protocol)).
+- **The helper holds a request's credentials only in memory, and doesn't wipe them.** A kept connection's buffers can hold the last request and its answer, the tokens included, after the command is done, until the next request overwrites them or the connection is dropped. The helper has no credentials of its own. None is in its arguments, environment, files or its `--verbose` lines. It starts with only `HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` in its environment, closes every descriptor it inherited but the standard three, and writes no core file. On Linux it makes itself non-dumpable, so the user's other processes can't read its memory.
+- **It isn't a general proxy.** It forwards only to the server that `config.toml` names, which it reads again for each request, and only paths under `/v1/`. A sandboxed process that can open the socket can therefore reach `musterd`, as `muster` itself can, and nothing else, and needs the machine token to be answered. A sandbox that must keep a process from `musterd` has to keep it from this directory too.
+- **The connection to the server is the CLI's own kind:** no proxy, no redirect, and for HTTPS the certificate checked against the operating system's store. `musterd` still checks the peer and the token on every request, not once per connection.
+- **A hostile process of the same user could stand in for the helper.** It could read the machine token's file anyway, but a claim token passed by `--token-fd` or `--token-socket` is hidden from such a process, so commands with those flags never use the helper.
+
 ## Webhook destinations
 
 - Only the server operator can define the URL and payload format in `musterd.toml`. `muster push webhook:<name>` and the API accept an existing name only. Notice content cannot supply a URL for `musterd` to post to. The HTTP client follows no redirects, so a receiver's 3xx response fails the push. Each configured destination can receive notice content from any agent able to select that name. [Configuration](operations.md#configuration).

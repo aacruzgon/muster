@@ -30,6 +30,11 @@
 //!   once more as it is, under the same key, and every later one uncompressed.
 //! - **Problems become errors.** An error response's `application/problem+json`
 //!   body is a `muster_api::Problem`; its code is the exit code.
+//! - **An attempt may go through the helper** (docs/cli-and-api.md, "The connection helper"),
+//!   which sends it over a connection it keeps open (`helper`). Everything above stays
+//!   here, in the CLI: the helper sends one attempt's bytes once. A helper that can't take the
+//!   attempt leaves it to this client's own connection, within the same limits. Waits, imports
+//!   and streamed answers never go through it.
 //! - **A streamed answer is read as it comes** ([`Client::stream_ndjson`], `muster export`):
 //!   its request is retried as any other until the answer's headers arrive, then its body
 //!   is given 6 minutes and never retried, since its lines are already passed on. An
@@ -103,7 +108,9 @@ pub struct Policy {
     pub deadline: Duration,
     /// The longest the CLI keeps trying to connect while no attempt has reached the
     /// server (N7: a server that can't be connected to is exit 6 within 3 s). It bounds
-    /// resolving and connecting only. Once an attempt has connected, `deadline` rules.
+    /// resolving and connecting only. Once an attempt has connected, `deadline` rules, and
+    /// so it does once the helper wrote the request to a connection it had kept, though that
+    /// had died and the server is gone (N7's exception): the request may have arrived.
     pub unreachable: Duration,
     /// The pause between attempts, jittered by half either way.
     pub backoff: Duration,
@@ -148,11 +155,22 @@ impl Policy {
 
 /// What one attempt is given.
 #[derive(Debug, Clone, Copy)]
-struct Limits {
+pub(crate) struct Limits {
     /// For all of it, from resolving the name to the last byte of the answer.
-    whole: Duration,
+    pub(crate) whole: Duration,
     /// For resolving the name, and again for opening the connection.
-    connect: Duration,
+    pub(crate) connect: Duration,
+}
+
+#[cfg(unix)]
+impl Limits {
+    /// What is left of them once `spent` has gone on a helper that didn't take the attempt.
+    fn less(self, spent: Duration) -> Self {
+        Self {
+            whole: self.whole.saturating_sub(spent).max(SHORTEST_CONNECT),
+            ..self
+        }
+    }
 }
 
 /// Whether a client's reads record its agent, as every request does by default.
@@ -183,6 +201,10 @@ pub struct Client {
     policy: Policy,
     /// Set once the server has refused a compressed body.
     send_plain: AtomicBool,
+    /// The way to the helper that keeps a connection open. None, and every attempt is made
+    /// over this client's own.
+    #[cfg(unix)]
+    helper: Option<crate::helper::Relay>,
 }
 
 impl Client {
@@ -219,19 +241,7 @@ impl Client {
         policy: Policy,
         roots: RootCerts,
     ) -> Self {
-        let config = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .proxy(None)
-            .tls_config(
-                TlsConfig::builder()
-                    .provider(TlsProvider::Rustls)
-                    .root_certs(roots)
-                    .build(),
-            )
-            .user_agent(format!("muster/{CLI_VERSION}"))
-            .build();
+        let config = agent_config(roots).build();
         Self {
             agent: agent_for(&server, config),
             server,
@@ -242,7 +252,18 @@ impl Client {
             reads: Reads::Recorded,
             policy,
             send_plain: AtomicBool::new(false),
+            #[cfg(unix)]
+            helper: None,
         }
+    }
+
+    /// This client, making its ordinary attempts through `helper`, or over its own connection
+    /// with none.
+    #[cfg(unix)]
+    #[must_use]
+    pub(crate) fn with_helper(mut self, helper: Option<crate::helper::Relay>) -> Self {
+        self.helper = helper;
+        self
     }
 
     /// This client, naming `launch`'s launcher, run and orchestrator on every request: what
@@ -283,7 +304,8 @@ impl Client {
 
     /// This client, giving each attempt and the whole request `extra` more time: for a read
     /// the server holds open, `GET /v1/inbox`'s `wait`. Connecting is bounded as before, so a
-    /// server that can't be reached is still exit 6 within 3 seconds (N7).
+    /// server that can't be reached is still exit 6 within 3 seconds (N7). It never goes through
+    /// the helper, whose places are for calls that end soon.
     #[must_use]
     pub fn waiting(&self, extra: Duration) -> Self {
         Self {
@@ -300,6 +322,8 @@ impl Client {
                 ..self.policy
             },
             send_plain: AtomicBool::new(self.send_plain.load(Ordering::Relaxed)),
+            #[cfg(unix)]
+            helper: None,
         }
     }
 
@@ -755,37 +779,21 @@ impl Client {
         if compressed.is_some() {
             builder = builder.header(http::header::CONTENT_ENCODING, ZSTD);
         }
-        let mut response = if let Some(body) = compressed.or(request.body.as_deref()) {
-            let http = builder
-                .header(http::header::CONTENT_TYPE, request.content_type)
-                .body(body)?;
-            self.agent.run(
-                self.agent
-                    .configure_request(http)
-                    .timeout_global(Some(limits.whole))
-                    .timeout_resolve(Some(limits.connect))
-                    .timeout_connect(Some(limits.connect))
-                    .build(),
-            )?
+        let body = compressed.or(request.body.as_deref());
+        if body.is_some() {
+            builder = builder.header(http::header::CONTENT_TYPE, request.content_type);
+        }
+        #[cfg(unix)]
+        let limits = if let Some(helper) = &self.helper {
+            let began = Instant::now();
+            if let Some(answer) = helper.attempt(self.origin(), &builder, body, limits) {
+                return answer.map(Reply::from);
+            }
+            limits.less(began.elapsed())
         } else {
-            let http = builder.body(())?;
-            self.agent.run(
-                self.agent
-                    .configure_request(http)
-                    .timeout_global(Some(limits.whole))
-                    .timeout_resolve(Some(limits.connect))
-                    .timeout_connect(Some(limits.connect))
-                    .build(),
-            )?
+            limits
         };
-        let (status, versions, zstd) = head(&response);
-        let body = response.body_mut().read_to_vec()?;
-        Ok(Reply {
-            status,
-            versions,
-            zstd,
-            body,
-        })
+        send_once(&self.agent, builder, body, limits).map(Reply::from)
     }
 
     /// One attempt at a streamed answer, a `GET` with no body: the request out and the
@@ -844,8 +852,59 @@ impl Client {
     }
 }
 
+/// How an agent of a `musterd` is set up, the CLI's and the helper's: no redirect, no proxy, and
+/// HTTPS through rustls, checked against `roots`.
+pub(crate) fn agent_config(
+    roots: RootCerts,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .proxy(None)
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::Rustls)
+                .root_certs(roots)
+                .build(),
+        )
+        .user_agent(user_agent())
+}
+
+/// The `User-Agent` of every request.
+pub(crate) fn user_agent() -> String {
+    format!("muster/{CLI_VERSION}")
+}
+
+/// Sends one request over `agent`, once, and reads its whole answer, within `limits`: what the
+/// CLI does over its own connection, and the helper over the one it keeps.
+pub(crate) fn send_once(
+    agent: &ureq::Agent,
+    request: http::request::Builder,
+    body: Option<&[u8]>,
+    limits: Limits,
+) -> Result<http::Response<Vec<u8>>, ureq::Error> {
+    macro_rules! limited {
+        ($request:expr) => {
+            agent
+                .configure_request($request)
+                .timeout_global(Some(limits.whole))
+                .timeout_resolve(Some(limits.connect))
+                .timeout_connect(Some(limits.connect))
+                .build()
+        };
+    }
+    let response = match body {
+        Some(body) => agent.run(limited!(request.body(body)?))?,
+        None => agent.run(limited!(request.body(())?))?,
+    };
+    let (head, mut body) = response.into_parts();
+    let body = body.read_to_vec()?;
+    Ok(http::Response::from_parts(head, body))
+}
+
 /// An answer's status, version headers, and whether its body is zstd.
-fn head(response: &http::Response<ureq::Body>) -> (u16, Versions, bool) {
+fn head<B>(response: &http::Response<B>) -> (u16, Versions, bool) {
     let header = |name: &str| {
         response
             .headers()
@@ -892,6 +951,18 @@ struct Reply {
     /// Whether `body` is still zstd, as it arrived.
     zstd: bool,
     body: Vec<u8>,
+}
+
+impl From<http::Response<Vec<u8>>> for Reply {
+    fn from(response: http::Response<Vec<u8>>) -> Self {
+        let (status, versions, zstd) = head(&response);
+        Self {
+            status,
+            versions,
+            zstd,
+            body: response.into_body(),
+        }
+    }
 }
 
 impl Reply {
@@ -962,7 +1033,7 @@ fn agent_for(server: &ServerUrl, config: ureq::config::Config) -> ureq::Agent {
 /// may have been applied. An error's kind can't say it: a name that doesn't resolve, a
 /// refused certificate and a reset after the request all come as I/O errors. The record is
 /// this thread's, since ureq connects and writes on the thread that sends the request.
-mod wire {
+pub(crate) mod wire {
     use std::cell::Cell;
 
     use ureq::Error;
@@ -984,8 +1055,9 @@ mod wire {
         WRITTEN.get()
     }
 
-    /// Records a write, before it is made: one that fails part-way may have sent enough.
-    pub(super) fn record() {
+    /// Records a write, before it is made: one that fails part-way may have sent enough. The
+    /// helper's side of the CLI ([`crate::helper`]) records the one the helper says it makes.
+    pub(crate) fn record() {
         WRITTEN.set(true);
     }
 
@@ -1038,7 +1110,7 @@ mod wire {
 }
 
 #[cfg(unix)]
-mod unix_http {
+pub(crate) mod unix_http {
     use std::io::{self, Read as _, Write as _};
     use std::net::Ipv4Addr;
     use std::os::unix::net::UnixStream;
@@ -1168,14 +1240,14 @@ mod unix_http {
         }
     }
 
-    fn remaining(timeout: NextTimeout) -> Result<Option<Duration>, Error> {
+    pub(crate) fn remaining(timeout: NextTimeout) -> Result<Option<Duration>, Error> {
         if timeout.after.is_zero() {
             return Err(Error::Timeout(timeout.reason));
         }
         Ok(timeout.not_zero().map(|duration| *duration))
     }
 
-    fn io_error(error: io::Error, timeout: NextTimeout) -> Error {
+    pub(crate) fn io_error(error: io::Error, timeout: NextTimeout) -> Error {
         match error.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Error::Timeout(timeout.reason),
             _ => Error::Io(error),

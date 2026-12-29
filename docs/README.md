@@ -49,6 +49,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [0007](decisions/0007-muster-outside-this-setup.md) | No guarantee depends on Rex, Tailscale or one host: any Linux or macOS host, `muster run`, neutral agent names, peer-check modes; the API compresses both ways, zstd first; `/v1` ships at Gate 3 |
 | [0008](decisions/0008-observability-and-health-notices.md) | Latency measured against N2 and N3, metrics and checks for quiet failures, and `health` notices from a timer in `musterd`; no Prometheus server, no tracing |
 | [0010](decisions/0010-procedures.md) | *Accepted, partly built:* a task may follow a procedure, a versioned graph of steps whose gates `musterd` enforces in the task's transaction; agent work in it (an audit) is a task of its own, outside facts (CI, merges) are reported evidence, and the first procedure is the PR lifecycle |
+| [0011](decisions/0011-connection-helper.md) | One `muster helper` per user and machine keeps connections to a remote `musterd` open for every `muster` command; the CLI keeps the retries, keys and deadlines, and goes directly whenever the helper can't serve it |
 
 ## Phase 0 spikes
 
