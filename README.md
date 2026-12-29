@@ -58,4 +58,4 @@ Alan Cruz, Muster's copyright holder, licenses every version of Muster's own cod
 
 The `muster` CLI and `muster-ui` contain no SurrealDB code. Other dependencies keep their own licences, and so do the Hack font in `muster-ui` ([its licence](crates/muster-ui/fonts/LICENSE-Hack.txt)) and a few lines there adapted from terminal-browser ([`NOTICE`](NOTICE)).
 
-**Contributions:** issues are welcome, but code contributions aren't accepted for now ([Contributing](CONTRIBUTING.md)).
+**Contributions:** issues and code are welcome. Every commit must be signed, and signed off under the [Developer Certificate of Origin](https://developercertificate.org/) ([Contributing](CONTRIBUTING.md)).

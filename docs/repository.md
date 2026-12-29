@@ -20,7 +20,7 @@ muster/
 ├─ docs/                the design, ADRs (decisions/), development/ (house style, audits, pull requests)
 ├─ .github/             CI workflow, pull request template, Dependabot
 ├─ AGENTS.md, CLAUDE.md the rules every agent follows (CLAUDE.md imports AGENTS.md); .claude/skills/ holds the muster and muster-dev skills
-├─ LICENSE, NOTICE      Apache-2.0, and the notices that go with it; CONTRIBUTING.md says what is accepted
+├─ LICENSE, NOTICE      Apache-2.0, and the notices that go with it; CONTRIBUTING.md has the rules for contributions
 ├─ deny.toml            cargo deny: licences, advisories, sources
 └─ xtask/               build, deploy, release
 ```
