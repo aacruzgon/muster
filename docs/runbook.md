@@ -127,7 +127,8 @@ The first must list the backups and say `READS OK`. The second must print `p7-ga
 
 ```sh
 mkdir -p ~/.local/libexec/muster ~/Library/LaunchAgents ~/Library/Logs
-mkdir -p ~/.config/muster && echo me@host-a > ~/.config/muster/p7-ssh   # the PC's own SSH name
+# write the real SSH name of the PC in place of me@host-a
+mkdir -p ~/.config/muster && echo me@host-a > ~/.config/muster/p7-ssh
 install -m 755 deploy/backup/p7-backup ~/.local/libexec/muster/p7-backup
 deploy/backup/build-launcher.sh
 sed "s|__HOME__|$HOME|g" deploy/launchd/com.alancruz.muster-backup.plist > ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
@@ -187,7 +188,8 @@ A job installed before the launcher runs `/usr/bin/python3` itself, with Full Di
 
    ```sh
    launchctl bootout "gui/$(id -u)/com.alancruz.muster-backup"
-   mkdir -p ~/.config/muster && echo me@host-a > ~/.config/muster/p7-ssh   # the PC's own SSH name
+   # write the real SSH name of the PC in place of me@host-a
+   mkdir -p ~/.config/muster && echo me@host-a > ~/.config/muster/p7-ssh
    install -m 755 deploy/backup/p7-backup ~/.local/libexec/muster/p7-backup
    deploy/backup/build-launcher.sh
    sed "s|__HOME__|$HOME|g" deploy/launchd/com.alancruz.muster-backup.plist > ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
