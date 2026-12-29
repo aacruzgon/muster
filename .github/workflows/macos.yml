@@ -55,7 +55,7 @@ jobs:
         id: scope
         run: python3 -I -B .github/scripts/ci_scope.py
 
-  # Clippy, for the code only macOS compiles, and the tests of tools/, which the Mac runs.
+  # Clippy, for the code only macOS compiles.
   lint:
     needs: scope
     if: ${{ !cancelled() && !github.event.pull_request.draft && needs.scope.outputs.rust != 'false' }}
@@ -73,11 +73,20 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  # The tests of tools/, which the Macs run (rex-agent), whatever the pull request changes: scope's
+  # `rust` says nothing about tools/, so a pull request that changes only tools/ still runs them.
+  tools:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rex
-        if: ${{ !cancelled() }}
         run: .github/scripts/install-tools.sh rex
       - name: Tools tests
-        if: ${{ !cancelled() }}
         run: python3 -I -B -m unittest discover -s tools -p 'test_*.py' -v
 
   test:
@@ -121,7 +130,7 @@ jobs:
 
   # The required check for the jobs above.
   check-macos:
-    needs: [scope, lint, test]
+    needs: [scope, lint, test, tools]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
