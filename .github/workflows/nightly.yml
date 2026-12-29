@@ -311,10 +311,11 @@ jobs:
         id: mutants
         run: .github/scripts/mutants.sh
 
+  # Only for main, as nightly-report.
   mutants-report:
     name: mutants-report
     needs: [mutants]
-    if: always() && needs.mutants.result != 'skipped'
+    if: always() && github.ref == 'refs/heads/main' && needs.mutants.result != 'skipped'
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
     timeout-minutes: 10
     permissions:
