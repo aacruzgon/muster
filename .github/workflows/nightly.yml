@@ -117,6 +117,11 @@ jobs:
         with:
           shared-key: test
           save-if: "false" # ci.yml's `test` saves it
+      # As in ci.yml's test job: without this the workspace's test build left 1.6 GB of the disk.
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          df -h /
       # The newest release whose tag is v4.<minor>.<patch>, neither a draft nor a prerelease. The
       # checksum is the one the release publishes: GitHub's SHA-256 digest of the asset, the same
       # source as install-tools.sh's pin. A release without a digest fails the job rather than run
@@ -162,6 +167,9 @@ jobs:
           MUSTER_CONCURRENCY_LONG: "1"
           MUSTER_FAULTS: "1"
         run: cargo test --package muster-store --package musterd --package muster-testkit --all-features --locked
+      - name: Disk
+        if: always()
+        run: df -h / && du -sh target
 
   # X1's fault-injection suite (docs/testing.md, "Fault injection") on the pinned SurrealDB, as
   # ci.yml's check installs it: SurrealDB killed with SIGKILL during commits, a lost commit
@@ -241,9 +249,23 @@ jobs:
   # has a wall-clock cap; what was tested by then is still reported. Surviving mutants and timeouts
   # are reported, not failed on: only a run that couldn't test (a failing baseline, a usage or
   # internal error) fails the job. At most 4 run at once, which leaves runners for pull requests.
+  mutants-week:
+    name: mutants-week
+    if: github.event.schedule == '30 2 * * 0' || inputs.run == 'weekly'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      week: ${{ steps.week.outputs.week }}
+    steps:
+      # Once for the run: its jobs start hours apart, and a run dispatched on a Wednesday would
+      # otherwise see the week change, on Thursdays at 00:00 UTC, and test other shards.
+      - name: Weeks since 1970
+        id: week
+        run: echo "week=$(( $(date -u +%s) / 604800 ))" >> "$GITHUB_OUTPUT"
+
   mutants:
     name: mutants (${{ matrix.part }})
-    if: github.event.schedule == '30 2 * * 0' || inputs.run == 'weekly'
+    needs: mutants-week
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -253,6 +275,7 @@ jobs:
     timeout-minutes: 330
     env:
       PART: ${{ matrix.part }}
+      SHARD_WEEK: ${{ needs.mutants-week.outputs.week }}
       STORE_SHARDS: "80"
       STORE_SHARDS_A_WEEK: "8" # store-0 to store-7
       CAP_MINUTES: "240"
@@ -266,6 +289,11 @@ jobs:
         with:
           shared-key: test
           save-if: "false" # ci.yml's `test` saves it
+      # As in ci.yml's test job: without this the workspace's test build left 1.6 GB of the disk.
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          df -h /
       # As in ci.yml: the store's tests that need a server get the testkit's throwaway SurrealDB.
       - name: Install SurrealDB
         run: .github/scripts/install-tools.sh surreal
@@ -288,6 +316,9 @@ jobs:
           "$bin" mutants --version
       - name: Mutants
         run: .github/scripts/mutants.sh
+      - name: Disk
+        if: always()
+        run: df -h / && du -sh target
       # The jobs of a matrix overwrite each other's outputs, so each report is a file.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -300,7 +331,7 @@ jobs:
   # Only for main, as nightly-report.
   mutants-report:
     name: mutants-report
-    needs: [mutants]
+    needs: [mutants-week, mutants]
     if: always() && github.ref == 'refs/heads/main' && needs.mutants.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 10

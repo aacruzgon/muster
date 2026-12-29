@@ -58,6 +58,10 @@ class Mutants(unittest.TestCase):
                 for crate, shard in self.run_part(part, week)[1] if crate == "muster-store"]
         self.assertEqual(sorted(seen), sorted(f"{n}/80" for n in range(80)))
 
+    def test_every_job_of_a_run_gets_the_same_week(self):
+        self.assertIn("      SHARD_WEEK: ${{ needs.mutants-week.outputs.week }}\n", NIGHTLY)
+        self.assertEqual(self.run_part("store-0", week=""), (1, []))
+
     def test_survivors_pass_and_a_run_that_could_not_test_fails(self):
         for status, code in ((0, 0), (2, 0), (3, 0), (124, 0), (4, 1), (1, 1)):
             with self.subTest(status=status):

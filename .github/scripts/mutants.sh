@@ -5,15 +5,16 @@
 # others' and posts on the issue.
 #
 # Environment: PART (core, or store-N, the Nth of the week's store shards from 0), STORE_SHARDS,
-# STORE_SHARDS_A_WEEK, CAP_MINUTES; RUNNER_TEMP and GITHUB_STEP_SUMMARY from the runner.
-# SHARD_WEEK overrides the week number (weeks since 1970-01-01, UTC) that picks the store's shards.
+# STORE_SHARDS_A_WEEK, CAP_MINUTES; SHARD_WEEK, the week number (weeks since 1970-01-01, UTC) that
+# picks the store's shards, the same for every job of a run; RUNNER_TEMP and GITHUB_STEP_SUMMARY
+# from the runner.
 #
 # Exits non-zero only when a crate couldn't be tested: a failing baseline (cargo-mutants exit 4),
 # a usage or internal error. Missed mutants (2), timeouts (3) and the wall-clock cap (124) are
 # results, and are reported.
 set -euo pipefail
 
-week="${SHARD_WEEK:-$(( $(date -u +%s) / 604800 ))}"
+week="${SHARD_WEEK:?}"
 out_root="${RUNNER_TEMP:?}/mutants"
 report="$RUNNER_TEMP/mutants-report.md"
 mkdir -p "$out_root"
