@@ -2,7 +2,7 @@
 # Installs Muster's server on the Debian PC: every privileged step of docs/operations.md,
 # "Install and update", in order, and the checks roadmap task O1 runs under the units.
 #
-#   sudo bash deploy/install-pc.sh [--dry-run] [--user NAME] [--skip-runners]
+#   sudo bash deploy/install-pc.sh [--dry-run] [--user NAME]
 #   bash deploy/install-pc.sh --watchdog [--dry-run] [--interval SECONDS] [--uninstall]
 #
 # --watchdog does none of the server's steps below and runs without sudo: it installs only
@@ -40,9 +40,6 @@
 #      (mode 600): the PC's token, into ~/.config/muster/token, and the Mac's, into
 #      ~/.config/muster/mac.token for you to move to the Mac, each only if missing.
 #      Write the PC's client config pointing to the listener if it is missing;
-#  10. deploy/ci-runner/setup-runner.sh again for each of the retired CI runners 1 to 4 that is
-#      still set up, now that /var/lib/muster and /etc/muster exist, so CI's jobs can't see them
-#      (issue #9).
 #
 # What it leaves to you is printed at the end: the Mac's token, and the Tailscale admin
 # console's key expiry for both nodes.
@@ -67,13 +64,12 @@ if [[ "${1:-}" == --watchdog ]]; then
 fi
 
 usage() {
-  echo "usage: sudo bash $0 [--dry-run] [--user NAME] [--skip-runners]" >&2
+  echo "usage: sudo bash $0 [--dry-run] [--user NAME]" >&2
   echo "       bash $0 --watchdog [--dry-run] [--interval SECONDS] [--uninstall]" >&2
   exit 2
 }
 DRY_RUN=0
 TARGET_USER="${SUDO_USER:-}"
-SKIP_RUNNERS=0
 while (($#)); do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
@@ -82,7 +78,7 @@ while (($#)); do
       TARGET_USER="$2"
       shift
       ;;
-    --skip-runners) SKIP_RUNNERS=1 ;;
+    --skip-runners) ;; # The CI runners it left alone are retired: accepted, does nothing.
     *) usage ;;
   esac
   shift
@@ -414,22 +410,6 @@ else
   change install -o "$UID_N" -g "$GID_N" -m 600 "$tmp" "$CONF/config.toml"
   ((DRY_RUN)) && sed 's/^/     | /' "$tmp"
   rm -f "$tmp"
-fi
-
-say "10. the CI runners again, so their jobs can't see /var/lib/muster and /etc/muster (issue #9)"
-if ((SKIP_RUNNERS)); then
-  note "skipped (--skip-runners)"
-else
-  for instance in 1 2 3 4; do
-    # The runners are retired (deploy/ci-runner/README.md): only one still set up is set up again,
-    # and none is registered.
-    if ((instance == 1)); then suffix=""; else suffix="-$instance"; fi
-    if [ ! -e "/etc/systemd/system/actions.runner.aacruzgon-muster.debian-muster-ci$suffix.service" ]; then
-      note "instance $instance isn't set up: skipped"
-      continue
-    fi
-    change bash "$REPO/deploy/ci-runner/setup-runner.sh" --instance "$instance"
-  done
 fi
 
 say "Done. Left to you:"

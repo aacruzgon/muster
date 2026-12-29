@@ -96,8 +96,8 @@ Agents see exit 6 while `musterd` is down; leases outlast it. A failed migration
 `install-pc.sh`) needs, once merged, on the PC from an up-to-date checkout:
 
 ```sh
-sudo bash deploy/install-pc.sh --skip-runners --dry-run
-sudo bash deploy/install-pc.sh --skip-runners
+sudo bash deploy/install-pc.sh --dry-run
+sudo bash deploy/install-pc.sh
 ```
 
 The user types these: give them the commands, never run `sudo` yourself.

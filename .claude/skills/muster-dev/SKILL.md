@@ -106,7 +106,7 @@ From the Mac's main checkout, on a clean, up-to-date `main`, and **only with the
 approval for that deploy**, with the PC's SSH name in `MUSTER_DEPLOY_HOST`:
 `cargo xtask deploy --dry-run`, then `cargo xtask deploy`. It
 replaces binaries and migrates, never units. A change to a unit needs
-`sudo bash deploy/install-pc.sh --skip-runners` on the PC, which the user types
+`sudo bash deploy/install-pc.sh` on the PC, which the user types
 ([machines.md](references/machines.md#deploys)).
 
 ## Known traps
