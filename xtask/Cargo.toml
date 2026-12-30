@@ -20,7 +20,7 @@ anyhow.workspace = true
 jiff.workspace = true
 thiserror.workspace = true
 # The diff `openapi --check` prints.
-similar = "2.7.0"
+similar = "3.3.0"
 
 [dev-dependencies]
 # Reads openapi.yaml back; the same YAML crate utoipa writes it with.
