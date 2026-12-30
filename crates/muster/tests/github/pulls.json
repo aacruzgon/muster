@@ -1,0 +1,29 @@
+{
+ "data": {
+  "repository": {
+   "p1": {
+    "number": 1177,
+    "state": "OPEN",
+    "isDraft": false,
+    "isCrossRepository": false,
+    "mergeable": "UNKNOWN",
+    "headRefName": "agent/m-reporter",
+    "headRefOid": "b1af6d5c6186c30382d2bd3f445ec58eb183f7bc"
+   },
+   "p2": {
+    "number": 1176,
+    "state": "MERGED",
+    "isDraft": false,
+    "isCrossRepository": false,
+    "mergeable": "UNKNOWN",
+    "headRefName": "agent/m-ci-events",
+    "headRefOid": "fed256e0ac2f9167df5b81b917b4b153c3668b04"
+   }
+  },
+  "rateLimit": {
+   "cost": 1,
+   "remaining": 4971,
+   "resetAt": "2026-12-30T00:21:37Z"
+  }
+ }
+}

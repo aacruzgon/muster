@@ -1,0 +1,95 @@
+{
+ "total_count": 9,
+ "jobs": [
+  {
+   "id": 162869453666,
+   "run_id": 52631116414,
+   "run_attempt": 1,
+   "name": "links",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:50:57Z",
+   "completed_at": "2026-12-29T22:51:08Z"
+  },
+  {
+   "id": 162869454065,
+   "run_id": 52631116414,
+   "run_attempt": 1,
+   "name": "scripts",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:50:56Z",
+   "completed_at": "2026-12-29T22:52:51Z"
+  },
+  {
+   "id": 162869454138,
+   "run_id": 52631116414,
+   "run_attempt": 1,
+   "name": "scope",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:50:57Z",
+   "completed_at": "2026-12-29T22:51:05Z"
+  },
+  {
+   "id": 162869454203,
+   "run_id": 52631116414,
+   "run_attempt": 1,
+   "name": "openapi",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:50:56Z",
+   "completed_at": "2026-12-29T22:51:20Z"
+  },
+  {
+   "id": 162869454257,
+   "run_id": 52631116414,
+   "run_attempt": 1,
+   "name": "deny",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:50:57Z",
+   "completed_at": "2026-12-29T22:51:25Z"
+  },
+  {
+   "id": 162869560512,
+   "run_id": 52631116414,
+   "run_attempt": 1,
+   "name": "backup",
+   "status": "completed",
+   "conclusion": "skipped",
+   "started_at": "2026-12-29T22:51:06Z",
+   "completed_at": "2026-12-29T22:51:05Z"
+  },
+  {
+   "id": 162869560546,
+   "run_id": 52631116414,
+   "run_attempt": 1,
+   "name": "lint",
+   "status": "completed",
+   "conclusion": "skipped",
+   "started_at": "2026-12-29T22:51:06Z",
+   "completed_at": "2026-12-29T22:51:05Z"
+  },
+  {
+   "id": 162869561360,
+   "run_id": 52631116414,
+   "run_attempt": 1,
+   "name": "test",
+   "status": "completed",
+   "conclusion": "skipped",
+   "started_at": "2026-12-29T22:51:06Z",
+   "completed_at": "2026-12-29T22:51:05Z"
+  },
+  {
+   "id": 162870488355,
+   "run_id": 52631116414,
+   "run_attempt": 1,
+   "name": "check",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:52:54Z",
+   "completed_at": "2026-12-29T22:52:59Z"
+  }
+ ]
+}

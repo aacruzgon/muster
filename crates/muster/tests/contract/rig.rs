@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use jiff::SignedDuration;
-use muster_store::{ConnectOptions, Connection, Credentials, Password, Store, migrate};
+use muster_store::{
+    ConnectOptions, Connection, Credentials, Password, Store, SurrealStore, migrate,
+};
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use musterd::auth::{Auth, FixedPeers, MachineTokens, TokenHash, UserId};
@@ -85,17 +87,18 @@ enum Backend {
     Mem(Arc<MemStore>),
     /// The real store on a throwaway SurrealDB 4.0.1, which `muster procedure`, `step` and
     /// `decision` need: the server lives as long as the rig.
-    Surreal(
+    Surreal {
         #[expect(dead_code, reason = "held so the database lives as long as the rig")]
-        Box<ScratchServer>,
-    ),
+        server: Box<ScratchServer>,
+        store: Arc<SurrealStore>,
+    },
 }
 
 /// A server, a clock and a throwaway home for the binary.
 #[derive(Debug)]
 pub(crate) struct Rig {
     /// Runs the server for as long as the rig lives.
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
     server: String,
     clock: MemClock,
     store: Backend,
@@ -166,12 +169,14 @@ impl Rig {
                 .await
                 .unwrap()
         });
-        let addr = serve_on_loopback(&runtime, &clock, Arc::new(store));
+        let store = Arc::new(store);
+        let addr = serve_on_loopback(&runtime, &clock, Arc::clone(&store));
+        let server = Box::new(server);
         Some(Self::serving(
             runtime,
             clock,
             addr,
-            Backend::Surreal(Box::new(server)),
+            Backend::Surreal { server, store },
         ))
     }
 
@@ -182,7 +187,7 @@ impl Rig {
         store: Backend,
     ) -> Self {
         let mut rig = Self {
-            _runtime: runtime,
+            runtime,
             server: format!("http://{addr}"),
             clock,
             store,
@@ -199,7 +204,7 @@ impl Rig {
 
     /// Where a command that is given this rig's home, and nothing else, finds its helper: the
     /// rig's own, whatever environment a test runs the command in.
-    fn state(&self) -> PathBuf {
+    pub(crate) fn state(&self) -> PathBuf {
         self.home.path().join(".local/state")
     }
 
@@ -271,6 +276,31 @@ impl Rig {
                 }),
             ),
         ]);
+    }
+
+    /// Writes a `step` notice about `task` into `agent`'s inbox on the real store, as the
+    /// notifier would.
+    pub(crate) fn step_notice_for(&self, agent: &str, task: &str) {
+        let Backend::Surreal { store, .. } = &self.store else {
+            panic!("a rig over MemStore has `notices_for`");
+        };
+        let notice = muster_core::NewNotice {
+            agent: agent.parse().unwrap(),
+            kind: muster_core::NoticeKind::Step,
+            task: Some(task.parse().unwrap()),
+            event: None,
+            source: "a test".into(),
+            created_at: self.clock.now(),
+            health: None,
+            detail: Some(muster_core::NoticeDetail::new("pr: build → ci")),
+        };
+        let written = self.runtime.block_on(store.write_notices(vec![notice]));
+        assert_eq!(written.unwrap().len(), 1);
+    }
+
+    /// The server's clock.
+    pub(crate) fn now(&self) -> jiff::Timestamp {
+        self.clock.now()
     }
 
     /// The rig's own server, `http://127.0.0.1:PORT`.

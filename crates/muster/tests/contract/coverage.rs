@@ -30,6 +30,8 @@ fn commands() -> BTreeSet<String> {
     names.remove("run");
     // It prints none either: it serves the other commands (`tests/helper.rs`).
     names.remove("helper");
+    // What it prints is its own and no answer of the API's, so it has no schema (`report`).
+    names.remove("report-github");
     names
 }
 

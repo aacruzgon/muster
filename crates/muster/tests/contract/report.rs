@@ -1,0 +1,850 @@
+//! See `main.rs`. `muster report github` (docs/ci-events.md, "Testing"): over `musterd`'s routes
+//! and the real store, with a stand-in `gh` that answers from files. Nothing here asks GitHub.
+//!
+//! Most of these run the binary, with `--once`. What takes time runs in this process instead, on
+//! a clock that jumps ahead whenever nothing happens.
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use jiff::Timestamp;
+use muster::cli::{Globals, ReportGithubArgs};
+use muster::commands::Context;
+use muster::commands::report::{Clock, Surroundings, Wake, direct, execute};
+use muster::commands::shared::Host;
+use muster::config::Environment;
+use muster_testkit::script::write_executable;
+use nix::errno::Errno;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use serde_json::{Value, json};
+
+use super::procedures::{H1, H2, at_ci, defined};
+use super::rig::{Rig, Run, THROUGH_HELPER};
+
+const TOKEN: &str = "stand-in-token-of-the-reporter";
+
+/// Stands in for `gh`: logs its arguments and what it was given to sign in with, then answers
+/// from the files beside it.
+const GH: &str = r#"#!/bin/sh
+here="$(dirname "$0")"
+echo "$*" >> "$here/calls"
+echo "${GH_TOKEN-none} ${GH_CONFIG_DIR-none} ${GITHUB_TOKEN-none} ${GH_HOST-none} ${GH_DEBUG-none}" >> "$here/given"
+answer() {
+  if [ -e "$here/$1" ]; then cat "$here/$1"; else echo "no answer $1 $GH_TOKEN" >&2; exit 1; fi
+}
+case "$*" in
+  "event listen"*)
+    if [ -e "$here/refused" ]; then cat "$here/refused" >&2; exit 1; fi
+    echo $$ > "$here/listener"
+    cat "$here/attached" >&2
+    while [ ! -e "$here/end" ]; do
+      if [ -e "$here/event" ]; then cat "$here/event"; rm "$here/event"; fi
+      sleep 0.02
+    done
+    exit 0;;
+  *" graphql "*) answer pulls;;
+  *"/actions/runs?"*)
+    n=$(($(cat "$here/listed" 2>/dev/null || echo 0) + 1)); echo "$n" > "$here/listed"
+    if [ -x "$here/before-$n" ]; then "$here/before-$n" >&2; fi
+    answer runs;;
+  *"/actions/runs/"*"/jobs?filter="*)
+    all="$*"; run="${all##*/actions/runs/}"; answer "jobs-${run%%/*}";;
+  *"--method DELETE event-subscriptions/"*) printf 'HTTP/2.0 204 No Content\n\r\n';;
+  *"event-subscriptions?"*) answer subscriptions;;
+  *) echo "unexpected: $*" >&2; exit 2;;
+esac
+"#;
+
+fn attached() -> String {
+    github("listen-attached.txt")
+}
+
+/// A recorded file.
+fn github(name: &str) -> String {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/github");
+    std::fs::read_to_string(dir.join(name)).unwrap()
+}
+
+/// GitHub, as the stand-in shows it.
+struct Hub {
+    dir: tempfile::TempDir,
+}
+
+impl Hub {
+    /// Pull request 17 of `someone/project` at [`H1`], with no workflow runs.
+    fn new() -> Self {
+        let hub = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        write_executable(&hub.gh(), GH);
+        hub.put("attached", &attached());
+        hub.pull(H1, &json!({}));
+        hub.flows(H1, &[]);
+        hub.answer("subscriptions", 200, &json!({"subscriptions": []}));
+        hub
+    }
+
+    fn gh(&self) -> PathBuf {
+        self.dir.path().join("gh")
+    }
+
+    /// Puts a file in place at once, so the stand-in never reads half of it.
+    fn put(&self, name: &str, text: &str) {
+        let temporary = self.dir.path().join("being-written");
+        std::fs::write(&temporary, text).unwrap();
+        std::fs::rename(temporary, self.dir.path().join(name)).unwrap();
+    }
+
+    fn remove(&self, name: &str) {
+        std::fs::remove_file(self.dir.path().join(name)).unwrap();
+    }
+
+    /// An answer as `gh api --include` prints it.
+    fn answer(&self, name: &str, status: u16, body: &Value) {
+        self.put(
+            name,
+            &format!("HTTP/2.0 {status} X\nServer: x\r\n\r\n{body}"),
+        );
+    }
+
+    /// The pull request at `head`, with `change` of its fields.
+    fn pull(&self, head: &str, change: &Value) {
+        let mut pull = json!({
+            "number": 17, "state": "OPEN", "isDraft": false, "isCrossRepository": false,
+            "mergeable": "MERGEABLE", "headRefName": "fix-relay", "headRefOid": head,
+        });
+        for (field, value) in change.as_object().unwrap() {
+            pull[field] = value.clone();
+        }
+        let body = json!({"data": {"repository": {"id": "R", "p17": pull}}});
+        self.answer("pulls", 200, &body);
+    }
+
+    /// The workflow runs on `head`: the one job of each that is a check, and how both ended,
+    /// or `None` for a run that is still going.
+    fn flows(&self, head: &str, flows: &[(&str, Option<&str>)]) {
+        let mut runs = Vec::new();
+        for (id, (check, conclusion)) in (1..).zip(flows) {
+            let status = conclusion.map_or("in_progress", |_| "completed");
+            runs.push(json!({
+                "id": id, "workflow_id": id, "event": "pull_request", "head_branch": "fix-relay",
+                "head_sha": head, "run_attempt": 1, "status": status, "conclusion": conclusion,
+                "created_at": "2026-11-24T00:00:00Z", "updated_at": "2026-11-24T00:00:00Z",
+                "head_repository": {"full_name": "someone/project"},
+            }));
+            let job = json!({"name": check, "run_attempt": 1, "status": status,
+                             "conclusion": conclusion});
+            self.answer(&format!("jobs-{id}"), 200, &json!({"jobs": [job]}));
+        }
+        self.answer("runs", 200, &json!({"workflow_runs": runs}));
+    }
+
+    fn green(&self) {
+        let done = Some("success");
+        self.flows(H1, &[("check", done), ("check-macos", done)]);
+    }
+
+    fn lines(&self, name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// How many calls had `part` among their arguments.
+    fn called(&self, part: &str) -> usize {
+        self.lines("calls")
+            .iter()
+            .filter(|c| c.contains(part))
+            .count()
+    }
+
+    /// A file with the token, of this mode.
+    fn token(&self, mode: u32) -> String {
+        let path = self.dir.path().join(format!("token-{mode:o}"));
+        std::fs::write(&path, format!("{TOKEN}\n")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(&path, mode).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// `PATH` with the stand-in first.
+    fn path(&self) -> String {
+        let rest = std::env::var("PATH").unwrap();
+        format!("{}:{rest}", self.dir.path().display())
+    }
+
+    /// Runs `muster report github args` as `ci-reporter`, with the stand-in.
+    fn report(&self, r: &Rig, args: &[&str]) -> Run {
+        self.report_with(r, args, &[])
+    }
+
+    fn report_with(&self, r: &Rig, args: &[&str], env: &[(&str, &str)]) -> Run {
+        let mut all = vec![
+            "--agent",
+            "ci-reporter",
+            "--project",
+            "uwb",
+            "report",
+            "github",
+        ];
+        all.extend_from_slice(args);
+        if !args.contains(&"--repo") {
+            all.extend(["--repo", "someone/project"]);
+        }
+        let path = self.path();
+        let mut with = vec![("PATH", path.as_str())];
+        with.extend_from_slice(env);
+        r.run_with(&all, "", &with)
+    }
+}
+
+/// `uwb-1` with its run.
+fn run_of(r: &Rig) -> Value {
+    r.json(&["show", "uwb-1"])["task"]["procedure"].clone()
+}
+
+/// Whether Muster has ever seen the reporter.
+fn seen(r: &Rig) -> bool {
+    r.json(&["agents"])["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["agent"] == "mac:ci-reporter")
+}
+
+/// The reason of the run's last failure.
+fn failed_for(r: &Rig) -> String {
+    let detail = r.json(&["show", "uwb-1", "--events"]);
+    let events = detail["events"].as_array().unwrap();
+    let failed = events.iter().rfind(|e| e["verb"] == "step_failed").unwrap();
+    assert_eq!(failed["actor"]["agent"], "mac:ci-reporter");
+    let after = failed["after"].to_string();
+    assert!(after.contains(H1), "{after}");
+    after
+}
+
+// ---- the binary, once --------------------------------------------------------------------
+
+/// The reporter holds no task and names none, so its word on the checks isn't an author's. Its
+/// requests are its own: none goes through the helper, whatever the configuration says.
+#[test]
+fn green_checks_pass_the_step() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.green();
+    let forwarded = r.forwarded().len();
+    let did = hub.report(&r, &["--once", "--json"]);
+    assert_eq!(r.forwarded().len(), forwarded);
+    assert_eq!(forwarded > 0, THROUGH_HELPER);
+    assert_eq!(
+        did.document(),
+        json!({
+            "repository": "someone/project", "dry_run": false,
+            "runs": [{
+                "task": "uwb-1", "step": "ci", "pull_request": 17, "head": H1,
+                "merge": "mergeable", "report": "pass",
+                "checks": [
+                    {"name": "check", "state": "green", "detail": "passed"},
+                    {"name": "check-macos", "state": "green", "detail": "passed"},
+                ],
+            }],
+        })
+    );
+    let run = run_of(&r);
+    assert_eq!(run["step"], "audit");
+    assert_eq!(run["evidence"]["ci"]["by"], "mac:ci-reporter");
+    assert_eq!(run["evidence"]["ci"]["fields"], json!({"head": H1}));
+    assert_eq!(run["authors"], json!(["mac:w-1"]));
+    // The workflow runs were read twice, and never by another way than reading.
+    assert_eq!(hub.called("/actions/runs?"), 2);
+    assert_eq!(hub.called("--method"), 0);
+
+    // Once more: the run is past its checks, and nothing is reported.
+    let again = hub.report(&r, &["--once", "--json"]).document();
+    assert_eq!(again["runs"][0]["report"], "nothing");
+    assert_eq!(run_of(&r)["round"], run["round"]);
+}
+
+#[test]
+fn a_red_check_sends_the_run_back_with_the_reason() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.flows(
+        H1,
+        &[("check", Some("success")), ("check-macos", Some("failure"))],
+    );
+    let did = hub.report(&r, &["--once"]);
+    assert_eq!(did.code, 0, "{did:?}");
+    let why = format!("{H1}: check-macos failed; check passed");
+    assert_eq!(
+        did.stdout,
+        format!(
+            "uwb-1 at ci: pull request #17, head {H1}, mergeable\n  check: green, passed\n  \
+             check-macos: red, failed\n  reported: fail ({why})\n"
+        )
+    );
+    assert_eq!(run_of(&r)["step"], "build");
+    assert!(failed_for(&r).contains(&why));
+}
+
+/// It leaves no trace in Muster: the agent isn't recorded, and nothing moves. And it may run
+/// beside the reporter.
+#[test]
+fn a_dry_run_reports_nothing_and_leaves_no_trace() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.green();
+    let lock = r.state().join("muster/report-github/uwb.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = std::fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+
+    let did = hub.report(&r, &["--dry-run"]);
+    assert_eq!(did.code, 0, "{did:?}");
+    assert!(did.stdout.ends_with("  would report: pass\n"), "{did:?}");
+    assert_eq!(run_of(&r)["step"], "ci");
+    assert!(!seen(&r));
+
+    let second = hub.report(&r, &["--once"]);
+    assert_eq!(second.code, 1, "{second:?}");
+    assert!(second.stderr.contains("another reporter"), "{second:?}");
+    drop(held);
+    assert_eq!(hub.report(&r, &["--once"]).code, 0);
+    assert!(seen(&r));
+}
+
+#[test]
+fn a_dry_run_names_a_check_that_never_reported() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.flows(H1, &[("check", Some("success"))]);
+    let did = hub.report(&r, &["--dry-run"]);
+    let line = "check-macos: pending, has never reported, and every workflow run has completed";
+    assert!(did.stdout.contains(line), "{did:?}");
+    assert!(did.stdout.contains("would report: nothing"), "{did:?}");
+}
+
+/// `gh` has the token in its environment, with a private configuration and none of the caller's
+/// ways to sign in or to print its requests. It is in no argument, and in nothing printed.
+#[test]
+fn only_gh_gets_the_token() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.green();
+    let file = hub.token(0o600);
+    let env = [
+        ("GITHUB_TOKEN", "another"),
+        ("GH_HOST", "example.com"),
+        ("GH_DEBUG", "api"),
+    ];
+    let did = hub.report_with(&r, &["--once", "--token-file", &file], &env);
+    assert_eq!(did.code, 0, "{did:?}");
+    let config = r.state().join("muster/report-github/gh");
+    let given = format!("{TOKEN} {} none none none", config.display());
+    let lines = hub.lines("given");
+    assert!(
+        !lines.is_empty() && lines.iter().all(|l| *l == given),
+        "{lines:?}"
+    );
+    let mode = std::fs::metadata(&config).unwrap().permissions();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+        0o700
+    );
+    assert_eq!(hub.called(TOKEN), 0);
+    assert!(!format!("{did:?}").contains(TOKEN), "{did:?}");
+}
+
+#[test]
+fn a_token_that_is_open_to_others_is_refused_before_gh_runs() {
+    let Some(r) = defined() else { return };
+    let hub = Hub::new();
+    let did = hub.report(&r, &["--once", "--token-file", &hub.token(0o640)]);
+    assert_eq!(did.code, 8, "{did:?}");
+    assert!(did.stderr.contains("accessible to others"), "{did:?}");
+    assert!(hub.lines("calls").is_empty());
+}
+
+#[test]
+fn what_github_refuses_has_its_exit_code_and_never_shows_the_token() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    let file = hub.token(0o600);
+    let fails = |code: i32, says: &str| {
+        let did = hub.report(&r, &["--once", "--dry-run", "--token-file", &file]);
+        assert_eq!(did.code, code, "{did:?}");
+        assert!(did.stderr.contains(says), "{says}: {did:?}");
+        assert!(!format!("{did:?}").contains(TOKEN), "{did:?}");
+    };
+    hub.answer(
+        "pulls",
+        401,
+        &json!({"message": format!("Bad credentials {TOKEN}")}),
+    );
+    fails(8, "GitHub refused the token (401)");
+    hub.answer("pulls", 502, &json!({}));
+    fails(6, "HTTP 502");
+    // No answer at all, and `gh` says something with the token in it.
+    hub.remove("pulls");
+    fails(6, "no answer from GitHub: no answer pulls ***");
+}
+
+#[test]
+fn a_person_or_a_worker_cant_be_the_reporter() {
+    let Some(r) = defined() else { return };
+    let hub = Hub::new();
+    let person = r.run(&["--project", "uwb", "report", "github", "--dry-run"]);
+    assert_eq!(person.code, 1, "{person:?}");
+    assert!(person.stderr.contains("a name of its own"), "{person:?}");
+    for variable in ["MUSTER_TASK", "MUSTER_TOKEN"] {
+        let worker = hub.report_with(&r, &["--dry-run"], &[(variable, "uwb-1")]);
+        assert_eq!(worker.code, 1, "{worker:?}");
+        assert!(worker.stderr.contains("a worker can't be"), "{worker:?}");
+    }
+    assert!(hub.lines("calls").is_empty());
+}
+
+#[test]
+fn the_repository_is_the_one_the_project_maps() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.green();
+    let path = hub.path();
+    let report = || {
+        let args = [
+            "--agent",
+            "ci-reporter",
+            "--project",
+            "uwb",
+            "report",
+            "github",
+            "--once",
+        ];
+        r.run_with(&args, "", &[("PATH", &path)])
+    };
+    let none = report();
+    assert_eq!(none.code, 1, "{none:?}");
+    assert!(none.stderr.contains("maps no repository"), "{none:?}");
+    r.init_repo("git@github.com:Someone/Project.git");
+    r.json(&["project", "map", "uwb"]);
+    let did = report();
+    assert_eq!(did.code, 0, "{did:?}");
+    assert_eq!(run_of(&r)["step"], "audit");
+    assert!(hub.called("repos/someone/project/actions/runs?") > 0);
+}
+
+/// Another head is reported between the two reads of the workflow runs: what was judged is
+/// thrown away, and nothing is reported of it.
+#[test]
+fn a_run_that_moves_between_the_reads_is_judged_again() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.green();
+    let muster = env!("CARGO_BIN_EXE_muster");
+    let push =
+        format!("#!/bin/sh\nexec '{muster}' --agent orch step head uwb-1 --head {H2} >/dev/null\n");
+    write_executable(&hub.dir.path().join("before-2"), &push);
+    let did = hub.report(&r, &["--once", "--json"]);
+    assert_eq!(did.code, 0, "{did:?}");
+    let run = run_of(&r);
+    assert_eq!((&run["step"], &run["head"]), (&json!("ci"), &json!(H2)));
+    assert_eq!(run["evidence"].get("ci"), None);
+}
+
+/// A second reporter, under another name, was first: its pass stands, and this one has nothing
+/// to add.
+#[test]
+fn a_second_reporter_changes_nothing() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.green();
+    let muster = env!("CARGO_BIN_EXE_muster");
+    let first = format!(
+        "#!/bin/sh\nexec '{muster}' --agent other step pass uwb-1 ci --evidence head={H1} \
+         >/dev/null\n"
+    );
+    write_executable(&hub.dir.path().join("before-2"), &first);
+    let did = hub.report(&r, &["--once"]);
+    assert_eq!(did.code, 0, "{did:?}");
+    let run = run_of(&r);
+    assert_eq!(run["evidence"]["ci"]["by"], "mac:other");
+    assert_eq!(run["rounds"]["audit"], 1);
+}
+
+/// As systemd and launchd stop it: it exits 0, and leaves no `gh` behind.
+#[test]
+fn sigterm_ends_the_reporter_and_its_streams() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    let mut reporter = Command::new(env!("CARGO_BIN_EXE_muster"))
+        .args([
+            "--agent",
+            "ci-reporter",
+            "--project",
+            "uwb",
+            "report",
+            "github",
+        ])
+        .args(["--repo", "someone/project"])
+        .env_clear()
+        .env("PATH", hub.path())
+        .env("HOME", r.config_home())
+        .env("XDG_CONFIG_HOME", r.config_home())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("a stream", || !hub.lines("listener").is_empty());
+    let pid = |text: &str| Pid::from_raw(text.parse().unwrap());
+    let listener = pid(&hub.lines("listener")[0]);
+    kill(listener, None).unwrap();
+    kill(pid(&reporter.id().to_string()), Signal::SIGTERM).unwrap();
+    let mut log = String::new();
+    let mut stderr = reporter.stderr.take().unwrap();
+    std::io::Read::read_to_string(&mut stderr, &mut log).unwrap();
+    assert_eq!(reporter.wait().unwrap().code(), Some(0), "{log}");
+    assert_eq!(kill(listener, None), Err(Errno::ESRCH));
+    assert!(log.trim_end().ends_with("\"event\":\"stopped\"}"), "{log}");
+}
+
+// ---- in this process, on a clock that jumps ----------------------------------------------
+
+/// The rig's own time. While it may run, each wait that brings nothing takes its whole length.
+struct Jumping<'r> {
+    rig: &'r Rig,
+}
+
+/// What the test and the reporter share.
+#[derive(Default)]
+struct Time {
+    both: Mutex<(Timestamp, Duration)>,
+    runs: AtomicBool,
+    ends: AtomicBool,
+}
+
+impl Clock for Time {
+    fn now(&self) -> Timestamp {
+        self.both.lock().unwrap().0
+    }
+
+    fn steady(&self) -> Duration {
+        self.both.lock().unwrap().1
+    }
+
+    fn wait(&self, wakes: &Receiver<Wake>, at_most: Duration) -> Option<Wake> {
+        if self.ends.load(Ordering::SeqCst) {
+            return Some(Wake::Stop);
+        }
+        if let Ok(wake) = wakes.recv_timeout(Duration::from_millis(20)) {
+            return Some(wake);
+        }
+        if self.runs.load(Ordering::SeqCst) {
+            let mut both = self.both.lock().unwrap();
+            both.0 += at_most;
+            both.1 += at_most;
+        }
+        None
+    }
+}
+
+/// What the reporter logged.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl Written {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A reporter that runs in this process until the test is done with it.
+struct Running {
+    time: Arc<Time>,
+    written: Written,
+}
+
+impl Running {
+    /// How often `event` was logged.
+    fn logged(&self, event: &str) -> usize {
+        let text = self.written.text();
+        let line = |l: &str| serde_json::from_str::<Value>(l).unwrap();
+        text.lines().filter(|l| line(l)["event"] == event).count()
+    }
+
+    fn let_time_run(&self) {
+        self.time.runs.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Ends the reporter when the test fails, too: the scope waits for it.
+struct End<'t>(&'t Time, &'t Written);
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        self.0.ends.store(true, Ordering::SeqCst);
+        if std::thread::panicking() {
+            eprintln!("{}", self.1.text());
+        }
+    }
+}
+
+impl Jumping<'_> {
+    /// Runs `test` beside a reporter with the stand-in `gh`, then ends the reporter.
+    fn report(&self, hub: &Hub, test: impl FnOnce(&Running)) {
+        let home = PathBuf::from(self.rig.config_home());
+        let environment = Environment {
+            home: Some(home.clone()),
+            xdg_config_home: Some(home),
+            program: Some(env!("CARGO_BIN_EXE_muster").into()),
+            ..Environment::default()
+        };
+        let globals = Globals {
+            json: false,
+            project: Some("uwb".parse().unwrap()),
+            agent: Some("ci-reporter".to_owned()),
+        };
+        let args = ReportGithubArgs {
+            repo: Some("someone/project".parse().unwrap()),
+            token_file: Some(hub.token(0o600).into()),
+            once: false,
+            dry_run: false,
+        };
+        let time = Arc::new(Time::default());
+        *time.both.lock().unwrap() = (self.rig.now(), Duration::from_hours(1));
+        let running = Running {
+            time: Arc::clone(&time),
+            written: Written::default(),
+        };
+        let around = Surroundings {
+            gh: hub.gh(),
+            clock: Arc::<Time>::clone(&time),
+            log: Box::new(running.written.clone()),
+            signals: false,
+            poll: Duration::from_secs(1),
+        };
+        std::thread::scope(|scope| {
+            let reporter = scope.spawn(move || {
+                let ctx = direct(Context::load(&globals, &environment).unwrap());
+                let dir = std::env::temp_dir();
+                let mut host = Host {
+                    stdin: &mut std::io::empty(),
+                    stdout: &mut std::io::sink(),
+                    stderr: &mut std::io::sink(),
+                    dir: &dir,
+                    cache: None,
+                };
+                execute(&ctx, &args, &mut host, around).map_err(|e| e.problem())
+            });
+            {
+                let _end = End(&time, &running.written);
+                test(&running);
+            }
+            reporter.join().unwrap().unwrap();
+        });
+        let log = running.written.text();
+        assert!(!log.contains(TOKEN), "{log}");
+    }
+}
+
+/// Waits for `what`, two minutes at most, which ends a hang and proves nothing.
+#[track_caller]
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let began = std::time::Instant::now();
+    while !done() {
+        assert!(began.elapsed() < Duration::from_mins(2), "never: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn listened(hub: &Hub) -> usize {
+    hub.called("event listen")
+}
+
+/// The clock stands still, so no sweep finds the result: the event does. When the run has left
+/// the step, its stream is ended and its subscription deleted, and nobody else's.
+#[test]
+fn an_event_brings_the_result_at_once_and_the_subscription_goes_with_the_step() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    let url = "https://github.com/someone/project/pull/17";
+    let types = [
+        "com.github.pull_request.state.changed.v1",
+        "com.github.pull_request.head.changed.v1",
+        "com.github.pull_request.check_suite.status.changed.v1",
+    ];
+    let subscriptions = json!({"subscriptions": [
+        {"id": "sub_theirs", "resource_url": url, "event_types": [types[2]]},
+        {"id": "sub_ours", "resource_url": url, "event_types": types},
+        {"id": "sub_other", "resource_url": format!("{url}0"), "event_types": types},
+    ]});
+    hub.answer("subscriptions", 200, &subscriptions);
+    Jumping { rig: &r }.report(&hub, |reporter| {
+        until("a stream", || listened(&hub) == 1);
+        until("a read after it attached", || reporter.logged("wake") == 1);
+        hub.green();
+        hub.put("event", &github("event-check-suite.jsonl"));
+        until("the pass", || run_of(&r)["step"] == "audit");
+        until("the end of the subscription", || hub.called("DELETE") == 1);
+        assert_eq!(
+            hub.called("--method DELETE event-subscriptions/sub_ours"),
+            1
+        );
+        assert_eq!(listened(&hub), 1);
+    });
+    let listen = hub.lines("calls");
+    let listen = listen.iter().find(|c| c.starts_with("event")).unwrap();
+    assert!(
+        listen.contains(&format!("--follow --resource {url} --event ")),
+        "{listen}"
+    );
+}
+
+/// The preview is off for the account: each result comes with the sweep instead, and the log
+/// says why once.
+#[test]
+fn without_event_streams_the_sweep_does_the_whole_job() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.put("refused", &github("listen-refused-422.txt"));
+    Jumping { rig: &r }.report(&hub, |reporter| {
+        reporter.let_time_run();
+        until("three tries", || listened(&hub) >= 3);
+        assert_eq!(reporter.logged("stream_ended"), 1);
+        assert_eq!(run_of(&r)["step"], "ci");
+        hub.green();
+        until("the pass", || run_of(&r)["step"] == "audit");
+    });
+}
+
+/// The stream ends, and then the machine sleeps: each time there is a new one, and after the
+/// sleep at once, though the steady clock hasn't moved.
+#[test]
+fn a_stream_is_started_again_after_it_ended_and_after_a_sleep() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    Jumping { rig: &r }.report(&hub, |reporter| {
+        until("a stream", || reporter.logged("wake") >= 1);
+        hub.put("end", "");
+        until("its end", || reporter.logged("stream_ended") == 1);
+        hub.remove("end");
+        assert_eq!(listened(&hub), 1);
+        reporter.let_time_run();
+        until("another", || listened(&hub) == 2);
+        reporter.time.runs.store(false, Ordering::SeqCst);
+        until("a read after it attached", || reporter.logged("wake") >= 2);
+        reporter.time.both.lock().unwrap().0 += Duration::from_hours(8);
+        until("a third", || listened(&hub) == 3);
+        assert_eq!(reporter.logged("woke"), 1);
+    });
+}
+
+/// `check-macos` was skipped, since the pull request is a draft.
+#[test]
+fn a_stopped_check_sends_the_run_back_after_10_minutes() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.pull(H1, &json!({"isDraft": true}));
+    hub.flows(
+        H1,
+        &[("check", Some("success")), ("check-macos", Some("skipped"))],
+    );
+    Jumping { rig: &r }.report(&hub, |reporter| {
+        let began = reporter.time.now();
+        until("a judgement", || reporter.logged("judged") >= 1);
+        assert_eq!(run_of(&r)["step"], "ci");
+        reporter.let_time_run();
+        until("the failure", || run_of(&r)["step"] == "build");
+        let took = reporter.time.now().duration_since(began);
+        assert!(took >= jiff::SignedDuration::from_mins(10) - jiff::SignedDuration::from_secs(1));
+    });
+    assert!(failed_for(&r).contains("check-macos was skipped: the pull request is a draft"));
+}
+
+/// A push that nobody reported, once two reads agree. The audit is void, and the new head's
+/// checks are judged.
+#[test]
+fn a_new_head_is_reported_and_then_judged() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.green();
+    Jumping { rig: &r }.report(&hub, |reporter| {
+        until("the pass", || run_of(&r)["step"] == "audit");
+        hub.pull(H2, &json!({}));
+        hub.flows(H2, &[("check", Some("failure"))]);
+        reporter.let_time_run();
+        until("the failure", || run_of(&r)["step"] == "build");
+    });
+    let run = run_of(&r);
+    assert_eq!(
+        (&run["head"], &run["rounds"]["ci"]),
+        (&json!(H2), &json!(2))
+    );
+    // The reporter wrote neither head, as far as the run is concerned.
+    assert_eq!(run["authors"], json!(["mac:w-1"]));
+}
+
+/// While GitHub can't be read the reporter only makes passive reads, so nothing makes it look
+/// alive: not its polls, and not a notice. After a good read it subscribes, is seen, and moves
+/// its inbox on.
+#[test]
+fn a_reporter_that_cant_read_github_isnt_seen() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    r.step_notice_for("mac:ci-reporter", "uwb-1");
+    let unread = || {
+        r.json(&["--agent", "ci-reporter", "inbox", "--peek"])["notices"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let hub = Hub::new();
+    let pulls = std::fs::read_to_string(hub.dir.path().join("pulls")).unwrap();
+    hub.remove("pulls");
+    Jumping { rig: &r }.report(&hub, |reporter| {
+        reporter.let_time_run();
+        until("its notice", || reporter.logged("wake") >= 1);
+        until("many failures", || reporter.logged("read_failed") >= 8);
+        assert!(!seen(&r));
+        // The notice woke it once: it keeps its place without a write.
+        assert_eq!(reporter.logged("wake"), 1);
+        hub.put("pulls", &pulls);
+        until("it to be seen", || seen(&r));
+        until("its notice to be read", || unread() == 0);
+    });
+    let watches = r.json(&["--agent", "ci-reporter", "watch", "--show"]);
+    assert_eq!(watches["subscriptions"][0]["notices"], json!(["step"]));
+    assert_eq!(watches["subscriptions"][0]["project"], "uwb");
+}

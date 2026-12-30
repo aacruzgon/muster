@@ -1,0 +1,2 @@
+invalid subscription request: HTTP 422: Unsupported event types: com.github.check_suite.status.changed.v1 (https://api.github.com/event-subscriptions)
+EventSubscription.event_types unsupported
