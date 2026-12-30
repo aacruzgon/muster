@@ -15,7 +15,7 @@ use std::time::Duration;
 use jiff::SignedDuration;
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
-use muster_core::{Lease, LeasePolicy, NoticeKind, WebhookName};
+use muster_core::{AgentId, Lease, LeasePolicy, NoticeKind, WebhookName};
 use serde::Deserialize;
 
 /// Where the configuration lives when `--config` isn't given.
@@ -550,6 +550,9 @@ pub struct HealthConfig {
     /// Whether this host should receive P7 receipts. When it should, both P7 checks fail
     /// if the receipt is missing; otherwise an absent receipt leaves them unlisted.
     pub p7_expected: bool,
+    /// The agents that report outside checks (docs/ci-events.md), as `<machine>:<name>`. The
+    /// `reporters` check watches for them, and isn't listed while there are none.
+    pub reporters: Vec<AgentId>,
 }
 
 impl Default for HealthConfig {
@@ -558,6 +561,7 @@ impl Default for HealthConfig {
             surreal_cgroup: PathBuf::from("/sys/fs/cgroup/system.slice/muster-surreal.service"),
             backups_expected: false,
             p7_expected: false,
+            reporters: Vec::new(),
         }
     }
 }
@@ -1540,6 +1544,26 @@ lease = "PT20M"
         let p7 = parse(&format!("{FULL}\n[health]\np7_expected = true")).unwrap();
         assert!(p7.health.p7_expected);
         assert!(!p7.health.backups_expected);
+    }
+
+    #[test]
+    fn the_reporters_to_watch_for_are_agents_and_none_by_default() {
+        assert_eq!(parse(FULL).unwrap().health.reporters, []);
+        let of = |list: &str| parse(&format!("{FULL}\n[health]\nreporters = {list}"));
+        let named = of(r#"["pc:ci-reporter", "mac:ci-reporter"]"#).unwrap();
+        let named: Vec<String> = named
+            .health
+            .reporters
+            .iter()
+            .map(AgentId::to_string)
+            .collect();
+        assert_eq!(named, ["pc:ci-reporter", "mac:ci-reporter"]);
+        for wrong in [r#""pc:ci-reporter""#, r#"["ci-reporter"]"#, r#"["pc:"]"#] {
+            assert!(
+                matches!(of(wrong), Err(ConfigError::Parse { .. })),
+                "{wrong}"
+            );
+        }
     }
 
     #[test]

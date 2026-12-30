@@ -1070,6 +1070,7 @@ fn the_board_lists_live_runs() {
         assert_eq!(unknown.exit_code(), ExitCode::NotFound);
         let all = store.list_runs(&RunFilter::default()).await.unwrap();
         assert_eq!((all[1].round, all[1].since), (2, later(60)));
+        assert_eq!(all[1].version.get(), 1);
     });
 }
 

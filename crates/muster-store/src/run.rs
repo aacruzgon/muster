@@ -61,8 +61,8 @@ pub(super) const SPAWNED_BY_TOKEN: &str = "SELECT VALUE record::id(id) FROM task
 /// What the board shows of a live run.
 macro_rules! live_run {
     () => {
-        "SELECT record::id(id) AS key, procedure.name AS name, procedure.step AS step, \
-         procedure.round AS round, procedure.since AS since FROM task WHERE "
+        "SELECT record::id(id) AS key, procedure.name AS name, procedure.version AS version, \
+         procedure.step AS step, procedure.round AS round, procedure.since AS since FROM task WHERE "
     };
 }
 macro_rules! live_run_filter {
@@ -404,6 +404,7 @@ pub(crate) async fn list_runs(
     struct Row {
         key: (String, u32),
         name: String,
+        version: NonZeroU32,
         step: String,
         round: u32,
         since: Timestamp,
@@ -436,6 +437,7 @@ pub(crate) async fn list_runs(
                 Ok(LiveRun {
                     task: task_id(row.key)?,
                     name: row.name,
+                    version: row.version,
                     step: row.step,
                     round: row.round,
                     since: row.since,

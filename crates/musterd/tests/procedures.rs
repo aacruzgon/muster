@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -15,7 +15,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, header};
 use http_body_util::BodyExt as _;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use muster_core::Versionstamp;
 use muster_store::{ConnectOptions, Connection, Credentials, Password, SurrealStore, migrate};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
@@ -50,6 +50,8 @@ struct Rig {
     app: Router,
     state: AppState<SurrealStore>,
     spec: Value,
+    /// How many minutes `musterd`'s clock is ahead of the real one: none, unless a test says so.
+    ahead: Arc<AtomicI64>,
 }
 
 /// `None` to skip.
@@ -95,7 +97,11 @@ async fn rig_on(extra: &str, max_reply: Option<usize>) -> Option<Rig> {
     );
     let tokens = MachineTokens::new([("mac".parse().unwrap(), TokenHash::of("mac-token"))]);
     let auth = Arc::new(Auth::for_config(peers, &config, Arc::new(tokens)));
-    let state = AppState::new(Arc::new(store), config);
+    let ahead = Arc::new(AtomicI64::new(0));
+    let minutes = Arc::clone(&ahead);
+    let state = AppState::new(Arc::new(store), config).with_clock(Arc::new(move || {
+        Timestamp::now() + SignedDuration::from_mins(minutes.load(Ordering::Relaxed))
+    }));
     let app = router(state.clone(), auth);
     let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../openapi.yaml");
     let spec = yaml_serde::from_str(&std::fs::read_to_string(spec).unwrap()).unwrap();
@@ -105,6 +111,7 @@ async fn rig_on(extra: &str, max_reply: Option<usize>) -> Option<Rig> {
         app,
         state,
         spec,
+        ahead,
     };
     let project = json!({"key": "uwb", "name": "UWB"});
     rig.call(ORCH, "addProject", "/projects", Some(project), 201)
@@ -868,6 +875,16 @@ impl Rig {
         self.report(ORCH, task, "ci", body, 200).await;
     }
 
+    /// The level and the detail of the doctor's `reporters` check.
+    async fn reporters(&self) -> (String, String) {
+        let report = self.call(ORCH, "doctor", "/doctor", None, 200).await;
+        let checks = report["checks"].as_array().unwrap().iter();
+        let mut of = checks.filter(|check| check["check"] == json!("reporters"));
+        let check = of.next().unwrap();
+        let text = |key: &str| check[key].as_str().unwrap().to_owned();
+        (text("level"), text("detail"))
+    }
+
     async fn raise(&self, task: &str, question: &str, to: &str) {
         let path = format!("/tasks/{task}/decisions");
         let body = json!({"question": question, "to": to});
@@ -937,6 +954,7 @@ async fn a_run_tells_its_subscribers_its_holder_and_who_decides_once_each() {
         [
             "sent_back: uwb-1: sent back to build (round 2): clippy fails",
             "answered: uwb-1: decision 3 answered: no",
+            "step: uwb-1 pr: ci → audit (head 2222222)",
             "answered: uwb-1: decision 2 answered: no",
             "answered: uwb-1: decision 1 answered: yes",
             "taken_back: uwb-1: the claim was taken back",
@@ -1029,8 +1047,10 @@ async fn a_run_sent_back_is_ready_again_and_a_voided_audit_tells_its_holder() {
     assert_eq!(
         rig.inbox(WORKER).await,
         [
+            "step: uwb-5 pr: ci → audit (head 1111111)",
             "answered: uwb-5: decision 1 answered, and the run sent back: rename it",
             "sent_back: uwb-5: sent back to build (round 2): rename it",
+            "step: uwb-5 pr: ci → audit (head 1111111)",
         ]
     );
     // uwb-1 once when it was made and once when it was sent back, held by nobody; uwb-5, which
@@ -1072,7 +1092,8 @@ async fn a_failure_through_a_decision_step_sends_the_holder_back_to_work() {
 
 /// A run sent back that waits at a `decision` step: the answer that lets it on to its `work`
 /// step tells the holder why it is back there, or says the task is ready if nobody holds it. A
-/// later `work` step the run comes to is ready too, and isn't news to who holds the task.
+/// later `work` step the run comes to is ready too; who holds the task hears only that the check
+/// before it passed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_waited_on_an_answer_tells_who_is_to_work_again() {
     let Some(rig) = rig().await else {
@@ -1120,6 +1141,7 @@ async fn a_run_that_waited_on_an_answer_tells_who_is_to_work_again() {
         [
             "answered: uwb-1: decision 1 answered: so",
             "sent_back: uwb-1: sent back to build (round 2): red",
+            "step: uwb-1 asks: ci → polish",
             "answered: uwb-2: decision 1 answered: so",
         ]
     );
@@ -1164,6 +1186,79 @@ async fn a_history_past_the_reply_limit_is_told_to_who_held_the_task_then() {
     rig.told("mac:late", last).await;
     assert_eq!(rig.inbox("mac:late").await, [last]);
     assert_eq!(rig.inbox(WORKER).await, told);
+}
+
+/// `reporters` warns while a run has waited over 15 minutes at a step that names `checks` and no
+/// listed reporter was seen in that time. A step that names none, a run at another step and a
+/// reporter that asked for anything since are all quiet.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_doctor_warns_of_a_run_that_waits_with_no_reporter_seen() {
+    let Some(rig) = rig_with("health.reporters = [\"mac:ci-reporter\"]\n").await else {
+        return;
+    };
+    let found = async || rig.reporters().await;
+    let quiet = "no run has waited over 15 min at a step that names checks";
+    let quiet = ("ok".to_owned(), quiet.to_owned());
+    rig.quiet(&[]).await;
+    let mut plain = pr();
+    plain["name"] = json!("plain");
+    plain["step"][1].as_object_mut().unwrap().remove("checks");
+    let path = "/projects/uwb/procedures";
+    rig.call(ORCH, "defineProcedure", path, Some(plain), 200)
+        .await;
+    let task = json!({"project": "uwb", "title": "Plain", "procedure": "plain",
+        "evidence": {"issue": 9}});
+    rig.call(ORCH, "createTask", "/tasks", Some(task), 201)
+        .await;
+    rig.built("uwb-1", HEAD, None).await;
+    rig.follow("Fix it").await;
+    rig.ahead.store(20, Ordering::Relaxed);
+    assert_eq!(found().await, quiet, "no waiting run's step names checks");
+    rig.built("uwb-2", HEAD, None).await;
+    rig.ahead.store(34, Ordering::Relaxed);
+    assert_eq!(found().await, quiet, "it has waited 14 minutes");
+
+    let waits = "1 run has waited over 15 min for checks (up to 10 shown): uwb-2 at ci";
+    rig.ahead.store(36, Ordering::Relaxed);
+    let never = format!("mac:ci-reporter never seen, or not for 30 days; {waits}");
+    assert_eq!(found().await, ("warn".to_owned(), never));
+    rig.call("mac:ci-reporter", "listRuns", "/runs", None, 200)
+        .await;
+    let seen = format!("mac:ci-reporter last seen 0 min ago; {waits}");
+    until("the reporter is seen", async || {
+        found().await == ("ok".to_owned(), seen.clone())
+    })
+    .await;
+    rig.ahead.store(52, Ordering::Relaxed);
+    let gone = format!("mac:ci-reporter last seen 16 min ago; {waits}");
+    assert_eq!(found().await, ("warn".to_owned(), gone));
+    rig.green("uwb-2", HEAD).await;
+    assert_eq!(found().await, quiet, "it went on to a step without checks");
+}
+
+/// `reporters` reads the version each run pinned: a later one that names no checks doesn't quiet
+/// a run that waits for them, nor does an earlier one that names some speak for a later run.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_doctor_judges_a_waiting_run_by_the_version_it_pinned() {
+    let Some(rig) = rig_with("health.reporters = [\"mac:ci-reporter\"]\n").await else {
+        return;
+    };
+    rig.quiet(&[]).await;
+    rig.follow("On version 1").await;
+    rig.built("uwb-1", HEAD, None).await;
+    let mut second = pr();
+    second["step"][1].as_object_mut().unwrap().remove("checks");
+    let path = "/projects/uwb/procedures";
+    let defined = rig
+        .call(ORCH, "defineProcedure", path, Some(second), 200)
+        .await;
+    assert_eq!(defined["version"], json!(2));
+    rig.follow("On version 2").await;
+    rig.built("uwb-2", HEAD, None).await;
+    rig.ahead.store(16, Ordering::Relaxed);
+    let only = "mac:ci-reporter never seen, or not for 30 days; \
+                1 run has waited over 15 min for checks (up to 10 shown): uwb-1 at ci";
+    assert_eq!(rig.reporters().await, ("warn".to_owned(), only.to_owned()));
 }
 
 /// A webhook that takes only urgent notices gets a decision and a breach, and no other step.

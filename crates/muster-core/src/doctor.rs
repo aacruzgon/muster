@@ -52,6 +52,10 @@ pub const COMPACTION_WARN_AGE: SignedDuration = SignedDuration::from_hours(45 * 
 /// A machine silent for longer has stopped reporting, or sleeps, and drops out.
 pub const MACHINES_HEARD_WITHIN: SignedDuration = SignedDuration::from_hours(1);
 
+/// How long a run may wait at a step that names `checks`, and how long the reporters of
+/// `[health] reporters` may go unseen, before `reporters` warns (15 min).
+pub const REPORTERS_SEEN_WITHIN: SignedDuration = SignedDuration::from_mins(15);
+
 /// Clock skew between a client host and `musterd` above which `clock_skew` warns (2 s).
 pub const CLOCK_SKEW_TOLERANCE: SignedDuration = SignedDuration::from_secs(2);
 
@@ -62,5 +66,6 @@ mod tests {
     #[test]
     fn machines_heard_within_is_one_hour() {
         assert_eq!(MACHINES_HEARD_WITHIN, SignedDuration::from_hours(1));
+        assert_eq!(REPORTERS_SEEN_WITHIN, SignedDuration::from_mins(15));
     }
 }
