@@ -4053,10 +4053,10 @@ _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
 _WRAPPER_ARGS = {"timeout": 1, "gtimeout": 1, "flock": 1, "chrt": 1, "taskset": 1}  # theirs first
 _SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "$SHELL", "${SHELL}"}
 # bash's long options, which it takes with one dash too, before its short flags.
-_LONG_FLAGS = {"-norc", "-noprofile", "-posix", "-login"}
-_BASH_LONG = _LONG_FLAGS | {
-    "-debug", "-debugger", "-dump-po-strings", "-dump-strings", "-help", "-noediting",
-    "-pretty-print", "-protected", "-restricted", "-verbose", "-version", "-wordexp"}
+_BASH_LONG = {
+    "-debug", "-debugger", "-dump-po-strings", "-dump-strings", "-help", "-login", "-noediting",
+    "-noprofile", "-norc", "-posix", "-pretty-print", "-protected", "-restricted", "-verbose",
+    "-version", "-wordexp"}
 _BASH_FILE = {"--rcfile", "--init-file", "-rcfile", "-init-file"}  # those with a value, any word
 _KEYWORDS = {"!", "{", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc"}
 _SSH_VALUES = {"-" + x for x in "BbcDEeFIiJLlmOoPpQRSWw"}  # ssh's flags that take a value
@@ -4399,10 +4399,26 @@ def _shell_reads_stdin(prog, words, stdin):
             return False
         # bash reads what it is fed for `+s` too.
         flag = words[k].replace("+", "-", 1) if prog == "bash" else words[k]
-        if _short_flags(flag, "s") and k >= short:
+        if (_short_flags(flag, "s") and k >= short
+                or prog == "zsh" and _zsh_reads_stdin_flag(words, k)):
             return True
         k = _after_flag(prog, words, k, short)
     return k >= len(words) or words[k] in stdin  # else a script file
+
+
+def _zsh_reads_stdin_flag(words, k):
+    """Whether zsh's flag words[k] turns SHIN_STDIN (or its alias STDIN) on: `--shin-stdin`,
+    `-o shinstdin`, `-eoshinstdin`, `+o noshinstdin`, `+eonoshinstdin`, ignoring case and
+    underscores (and dashes in `--...`)."""
+    flag = words[k]
+    if flag.startswith("--"):
+        return flag[2:].replace("_", "").replace("-", "").lower() in ("shinstdin", "stdin")
+    o = flag.find("o", 1)
+    if o < 0 or (o > 1 and not flag[1:o].isalnum()):
+        return False
+    name = flag[o + 1:] or (words[k + 1] if k + 1 < len(words) else "")
+    name = name.replace("_", "").lower()
+    return name in (("shinstdin", "stdin") if flag[0] == "-" else ("noshinstdin", "nostdin"))
 
 
 def _short_flags(word, flag):
@@ -4430,7 +4446,7 @@ def _after_flag(prog, words, k, short):
         return k + 2  # the shell to emulate, before the other flags
     if flag in _BASH_FILE and (k < short or flag.startswith("--")):
         return k + 2  # any word, `-` too. As a cluster, -rcfile has a c that runs the next word
-    if k < short or flag.startswith("--") or flag in _LONG_FLAGS and flag != "-posix":
+    if k < short or flag.startswith("--"):
         n = 0
     elif prog in ("zsh", "ksh"):
         n = int(flag.find("o", 1) == len(flag) - 1)
