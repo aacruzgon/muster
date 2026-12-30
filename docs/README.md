@@ -17,6 +17,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Search index](search-index.md) | The tantivy index `musterd` keeps for `muster search`: its analyzer (SurrealDB's), ranking, the note cap, building it, recovery, measured at N4 |
 | [Notices](notices.md) | Who is told what: the holder and subscribers, notice kinds, `health` notices, the inbox, fetching, push adapters, delivery guarantees |
 | [Procedures](procedures.md) | *Accepted, partly built* ([ADR 0010](decisions/0010-procedures.md); the UI is still to come): a declared graph of steps inside a task, whose gates `musterd` enforces, starting with the PR lifecycle |
+| [The living roadmap](living-roadmap.md) | *Accepted, not built* ([ADR 0013](decisions/0013-living-roadmap.md)): a project's plan as its epic tree in a kept order, how it changes, how agents use it, and where the plan and the work disagree |
 | [CI results as events](ci-events.md) | *Being built* ([ADR 0012](decisions/0012-ci-results-as-events.md)): the server's part and the reporter are there, its installation isn't yet. A reporter that turns GitHub's check results into a run's evidence, so agents get a notice instead of polling, and people's comments on a pull request into notes; and a sketch of an optional webhook listener |
 | [rex-agent integration](rex-agent-integration.md) | Spawning from tasks, worker events, what `rex-agent` does with notices |
 | [Quick start on macOS](quickstart-macos.md) | One Mac, your own server, no sudo: install, a first task closed by an agent, the UI, upgrade, backups and restore, uninstall |
@@ -29,7 +30,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Runbook](runbook.md) | Installing the P7 copy job, restoring onto the Mac or the PC, the restore drill log |
 | [Versioning and migrations](versioning.md) | SurrealDB upgrades, schema migrations, API compatibility |
 | [Testing strategy](testing.md) | Test layers, the concurrency tests, fault injection |
-| [UI design](ui/DESIGN.md) | The supervisory UI: principles, eleven wireframes, what the API would need |
+| [UI design](ui/DESIGN.md) | The supervisory UI: principles, thirteen wireframes, what the API would need |
 | [The UI app](ui/README.md) | `muster-ui`: running it in a pane, PNGs, snapshots, what it shows and what it can't yet |
 | [Repository layout](repository.md) | Crates, dependencies, choices behind the layout |
 | [Development roadmap](roadmap.md) | Gates, phases and the parallel lanes for `rex-agent` workers |
@@ -52,6 +53,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [0010](decisions/0010-procedures.md) | *Accepted, partly built:* a task may follow a procedure, a versioned graph of steps whose gates `musterd` enforces in the task's transaction; agent work in it (an audit) is a task of its own, outside facts (CI, merges) are reported evidence, and the first procedure is the PR lifecycle |
 | [0011](decisions/0011-connection-helper.md) | One `muster helper` per user and machine keeps connections to a remote `musterd` open for every `muster` command; the CLI keeps the retries, keys and deadlines, and goes directly whenever the helper can't serve it |
 | [0012](decisions/0012-ci-results-as-events.md) | *Proposed:* CI results reach a run as evidence from a client, `muster report github`, which GitHub's events wake, and people's comments reach its task as notes; a webhook listener outside `musterd` is only sketched, and not built now |
+| [0013](decisions/0013-living-roadmap.md) | *Accepted, not built:* the roadmap is the project's epic tree under a root the project names, ordered by a rank on each task; gates are advisory, drift is computed, and the document's live part is generated from Muster |
 
 ## Phase 0 spikes
 

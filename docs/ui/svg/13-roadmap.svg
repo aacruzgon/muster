@@ -1,0 +1,866 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="mw" viewBox="0 0 2496 4930" width="2496" height="4930" role="img" aria-label="13 Roadmap: where the project is">
+<title>13 Roadmap: where the project is</title>
+<style>
+.mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+@media (prefers-color-scheme: dark){.mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}}
+[data-theme=light] .mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+[data-theme=dark] .mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}
+.mw text{white-space:pre}
+.mw .m{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:23px}
+.mw .s{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif}
+.mw .b{font-weight:650}
+.mw .i{font-style:italic}
+.mw .fg{fill:var(--fg)}.mw .fg2{fill:var(--fg2)}.mw .fg3{fill:var(--fg3)}
+.mw .you{fill:var(--you)}.mw .alarm{fill:var(--alarm)}.mw .warn{fill:var(--warn)}.mw .agent{fill:var(--agent)}
+.mw .ann{fill:var(--ann)}.mw .wh{fill:var(--white)}
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg2)"/></marker><marker id="arrd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg)"/></marker><marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--agent)"/></marker><marker id="arry" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--you)"/></marker></defs>
+<rect x="0" y="0" width="2496" height="4930" rx="0" fill="var(--bg)"/>
+<text x="48" y="70" class="s fg3" style="font-size:30px;font-weight:600;letter-spacing:2px">MUSTER UI · WIREFRAME 13</text>
+<text x="48" y="118" class="s fg" text-anchor="start" style="font-size:44px;font-weight:700">Roadmap: where the project is</text>
+<text x="48" y="154" class="s fg2" text-anchor="start" style="font-size:26px">Every project's roadmap first, a line each; then one, opened: its phases in order, the gates, what is in flight and next, and where plan and work disagree. Design, not built.</text>
+<text x="2448" y="118" class="s fg3" text-anchor="end" style="font-size:20px">Rex pane · 2400×1600 px · 171×57 cells of 14×28 px</text>
+<rect x="47" y="169" width="2402" height="642" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<svg x="48" y="170" width="2400" height="640" viewBox="0 0 2400 640" overflow="hidden">
+<rect x="0" y="0" width="2400" height="28" rx="0" fill="var(--panel)"/>
+<text x="14" y="20" class="m fg b" text-anchor="start">muster</text>
+<text x="126" y="20" class="m fg2" text-anchor="start">all projects</text>
+<text x="336" y="20" class="m fg2" text-anchor="start">1 Overview</text>
+<text x="686" y="20" class="m fg2" text-anchor="start">3 Graph</text>
+<text x="826" y="20" class="m fg2" text-anchor="start">4 Agents</text>
+<text x="980" y="20" class="m fg2" text-anchor="start">5 Inbox</text>
+<text x="1120" y="20" class="m fg2" text-anchor="start">6 Health</text>
+<text x="1274" y="20" class="m fg2" text-anchor="start">7 Debrief</text>
+<rect x="504" y="0" width="154" height="28" rx="0" fill="var(--pane)"/>
+<line x1="504" y1="26" x2="658" y2="26" stroke="var(--fg)" stroke-width="3"/>
+<text x="518" y="20" class="m fg b" text-anchor="start">2 Roadmap</text>
+<circle cx="2079" cy="14" r="4.1" fill="var(--fg2)"/>
+<text x="2100" y="20" class="m fg2" text-anchor="start">live · 2 s  17:42:08</text>
+<rect x="14" y="45" width="196" height="22" rx="5" fill="var(--you)"/>
+<polygon points="26.6,48.7 33.9,56 26.6,63.3 19.3,56" fill="var(--white)"/>
+<text x="48" y="62" class="m wh b" text-anchor="start">1 needs you</text>
+<text x="280" y="62" class="m fg" text-anchor="start">5 working</text>
+<text x="448" y="62" class="m fg2" text-anchor="start">ready</text>
+<text x="532" y="62" class="m fg" text-anchor="start">9</text>
+<text x="588" y="62" class="m fg2" text-anchor="start">blocked</text>
+<text x="700" y="62" class="m fg" text-anchor="start">1</text>
+<text x="728" y="62" class="m you" text-anchor="start">(1 on you)</text>
+<text x="910" y="62" class="m fg2" text-anchor="start">health</text>
+<text x="1008" y="62" class="m fg" text-anchor="start">ok</text>
+<text x="1722" y="62" class="m fg2" text-anchor="start">1st responder</text>
+<text x="1918" y="62" class="m agent" text-anchor="start">mac:orchestrator</text>
+<text x="2156" y="62" class="m fg2" text-anchor="start">for app +1</text>
+<rect x="0" y="608" width="2400" height="28" rx="0" fill="var(--panel)"/>
+<rect x="14" y="611" width="70" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="28" y="628" class="m fg" text-anchor="start">j k</text>
+<text x="98" y="628" class="m fg2" text-anchor="start">move</text>
+<rect x="196" y="611" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="210" y="628" class="m fg" text-anchor="start">⏎</text>
+<text x="252" y="628" class="m fg2" text-anchor="start">open</text>
+<rect x="350" y="611" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="364" y="628" class="m fg" text-anchor="start">d</text>
+<text x="406" y="628" class="m fg2" text-anchor="start">drift</text>
+<rect x="518" y="611" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="532" y="628" class="m fg" text-anchor="start">t</text>
+<text x="574" y="628" class="m fg2" text-anchor="start">text form</text>
+<rect x="742" y="611" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="756" y="628" class="m fg" text-anchor="start">y</text>
+<text x="798" y="628" class="m fg2" text-anchor="start">copy address</text>
+<text x="2380" y="628" class="m agent" text-anchor="end">@roadmap</text>
+<text x="2254" y="628" class="m fg3" text-anchor="end">at</text>
+<text x="14" y="118" class="m fg2 b" text-anchor="start">ROADMAPS</text>
+<text x="140" y="118" class="m fg3" text-anchor="start">4 projects · one line each, click or ⏎ opens it</text>
+<line x1="812" y1="112" x2="2346" y2="112" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="2363" cy="112" r="17" fill="var(--ann)"/>
+<text x="2363" y="119.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">1</text>
+<text x="42" y="154" class="m fg3" text-anchor="start">project</text>
+<text x="440" y="154" class="m fg3" text-anchor="start">answers for it</text>
+<text x="860" y="154" class="m fg3" text-anchor="start">current phase</text>
+<text x="1290" y="154" class="m fg3" text-anchor="start">its progress</text>
+<text x="1800" y="154" class="m fg3" text-anchor="start">in flight</text>
+<text x="1968" y="154" class="m fg3" text-anchor="start">on you</text>
+<text x="2380" y="154" class="m fg3" text-anchor="end">drift</text>
+<rect x="6" y="168" width="2388" height="82" rx="6" fill="var(--sel)"/>
+<path d="M18.5,187 L25.5,193 L18.5,199" fill="none" stroke="var(--fg3)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="200" class="m fg b" text-anchor="start">app</text>
+<text x="98" y="200" class="m fg" text-anchor="start">App</text>
+<text x="440" y="200" class="m agent" text-anchor="start">mac:orchestrator</text>
+<text x="440" y="230" class="m fg3" text-anchor="start">1st, 23 s</text>
+<text x="860" y="200" class="m fg" text-anchor="start">Phase 2 of 3</text>
+<text x="860" y="230" class="m fg2" text-anchor="start">every gateway</text>
+<rect x="1290" y="187" width="196" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
+<rect x="1290" y="187" width="98.0" height="12" rx="0" fill="var(--fg2)"/>
+<rect x="1388.0" y="187" width="21.8" height="12" rx="0" fill="var(--fg3)"/>
+<text x="1500" y="200" class="m fg2" text-anchor="start">9 done · 9 open</text>
+<text x="1290" y="230" class="m fg3" text-anchor="start">next app-46 Drop counters</text>
+<circle cx="1807" cy="193" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M1807,186.5 A6.5,6.5 0 0 1 1807,199.5 Z" fill="var(--fg)"/>
+<text x="1828" y="200" class="m fg" text-anchor="start">3</text>
+<polygon points="1975,185 1983,193 1975,201 1967,193" fill="var(--you)"/>
+<text x="1996" y="200" class="m you" text-anchor="start">1</text>
+<text x="2380" y="200" class="m fg" text-anchor="end">5</text>
+<text x="2380" y="230" class="m fg3" text-anchor="end">3 unplaced · 1 done but open · 1 stale</text>
+<line x1="14" y1="254" x2="2380" y2="254" stroke="var(--line)" stroke-width="1.5"/>
+<path d="M18.5,281 L25.5,287 L18.5,293" fill="none" stroke="var(--fg3)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="294" class="m fg b" text-anchor="start">ops</text>
+<text x="98" y="294" class="m fg" text-anchor="start">Operations</text>
+<text x="440" y="294" class="m agent" text-anchor="start">host-a:orchestrator</text>
+<text x="440" y="324" class="m fg3" text-anchor="start">1st, 3m</text>
+<text x="860" y="294" class="m fg" text-anchor="start">Phase 1 of 2</text>
+<text x="860" y="324" class="m fg2" text-anchor="start">backups proven</text>
+<rect x="1290" y="281" width="196" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
+<rect x="1290" y="281" width="154.0" height="12" rx="0" fill="var(--fg2)"/>
+<rect x="1444.0" y="281" width="28.0" height="12" rx="0" fill="var(--fg3)"/>
+<text x="1500" y="294" class="m fg2" text-anchor="start">11 done · 3 open</text>
+<text x="1290" y="324" class="m fg3" text-anchor="start">next ops-31 Restore drill</text>
+<circle cx="1807" cy="287" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M1807,280.5 A6.5,6.5 0 0 1 1807,293.5 Z" fill="var(--fg)"/>
+<text x="1828" y="294" class="m fg" text-anchor="start">2</text>
+<text x="2380" y="294" class="m fg3" text-anchor="end">0</text>
+<text x="2380" y="324" class="m fg3" text-anchor="end">none</text>
+<line x1="14" y1="348" x2="2380" y2="348" stroke="var(--line)" stroke-width="1.5"/>
+<path d="M18.5,375 L25.5,381 L18.5,387" fill="none" stroke="var(--fg3)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="388" class="m fg b" text-anchor="start">lab</text>
+<text x="98" y="388" class="m fg" text-anchor="start">Lab bench</text>
+<text x="440" y="388" class="m fg3" text-anchor="start">mac:orch-lab</text>
+<text x="440" y="418" class="m fg3" text-anchor="start">quiet 5 d</text>
+<text x="860" y="388" class="m fg" text-anchor="start">Phase 3 of 3</text>
+<text x="860" y="418" class="m fg2" text-anchor="start">field trial</text>
+<rect x="1290" y="375" width="196" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
+<rect x="1290" y="375" width="71.3" height="12" rx="0" fill="var(--fg2)"/>
+<rect x="1361.3" y="375" width="17.8" height="12" rx="0" fill="var(--line)"/>
+<text x="1500" y="388" class="m fg2" text-anchor="start">4 done · 6 open</text>
+<text x="1290" y="418" class="m fg3" text-anchor="start">paused · next lab-88 Cable the rig</text>
+<text x="2380" y="388" class="m fg" text-anchor="end">2</text>
+<text x="2380" y="418" class="m fg3" text-anchor="end">2 stale</text>
+<line x1="14" y1="442" x2="2380" y2="442" stroke="var(--line)" stroke-width="1.5"/>
+<path d="M18.5,469 L25.5,475 L18.5,481" fill="none" stroke="var(--fg3)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="482" class="m fg2 b" text-anchor="start">web</text>
+<text x="98" y="482" class="m fg2" text-anchor="start">Web</text>
+<text x="440" y="482" class="m fg3" text-anchor="start">no orchestrator</text>
+<text x="440" y="512" class="m fg3" text-anchor="start"></text>
+<text x="860" y="482" class="m fg3" text-anchor="start">no roadmap</text>
+<text x="860" y="512" class="m fg3" text-anchor="start">12 open tasks</text>
+<text x="1290" y="512" class="m fg3" text-anchor="start">muster roadmap init "Web" --adopt --project web</text>
+<text x="2380" y="482" class="m fg3" text-anchor="end"></text>
+<text x="2380" y="512" class="m fg3" text-anchor="end"></text>
+<line x1="14" y1="536" x2="2380" y2="536" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="412" cy="193" r="17" fill="var(--ann)"/>
+<text x="412" y="200.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">2</text>
+<circle cx="2052" cy="193" r="17" fill="var(--ann)"/>
+<text x="2052" y="200.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">3</text>
+<circle cx="252" cy="475" r="17" fill="var(--ann)"/>
+<text x="252" y="482.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">4</text>
+<text x="42" y="580" class="m fg3" text-anchor="start">+ 1 project with nothing open and no roadmap</text>
+<text x="672" y="580" class="m fg3" text-anchor="start">e</text>
+</svg>
+<text x="48" y="844" class="s fg3" text-anchor="start" style="font-size:20px">The list, with several projects (a pane cut short here). With one project the tab opens straight into its roadmap.</text>
+<g transform="translate(0,770)">
+<text x="48" y="154" class="s fg3" text-anchor="start" style="font-size:22px">One roadmap, opened from the list</text>
+<rect x="47" y="169" width="2402" height="1602" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<svg x="48" y="170" width="2400" height="1600" viewBox="0 0 2400 1600" overflow="hidden">
+<rect x="0" y="0" width="2400" height="28" rx="0" fill="var(--panel)"/>
+<text x="14" y="20" class="m fg b" text-anchor="start">muster</text>
+<text x="126" y="20" class="m fg2" text-anchor="start">all projects</text>
+<text x="336" y="20" class="m fg2" text-anchor="start">1 Overview</text>
+<text x="686" y="20" class="m fg2" text-anchor="start">3 Graph</text>
+<text x="826" y="20" class="m fg2" text-anchor="start">4 Agents</text>
+<text x="980" y="20" class="m fg2" text-anchor="start">5 Inbox</text>
+<text x="1120" y="20" class="m fg2" text-anchor="start">6 Health</text>
+<text x="1274" y="20" class="m fg2" text-anchor="start">7 Debrief</text>
+<rect x="504" y="0" width="154" height="28" rx="0" fill="var(--pane)"/>
+<line x1="504" y1="26" x2="658" y2="26" stroke="var(--fg)" stroke-width="3"/>
+<text x="518" y="20" class="m fg b" text-anchor="start">2 Roadmap</text>
+<circle cx="2079" cy="14" r="4.1" fill="var(--fg2)"/>
+<text x="2100" y="20" class="m fg2" text-anchor="start">live · 2 s  17:42:08</text>
+<rect x="14" y="45" width="196" height="22" rx="5" fill="var(--you)"/>
+<polygon points="26.6,48.7 33.9,56 26.6,63.3 19.3,56" fill="var(--white)"/>
+<text x="48" y="62" class="m wh b" text-anchor="start">1 needs you</text>
+<text x="280" y="62" class="m fg" text-anchor="start">5 working</text>
+<text x="448" y="62" class="m fg2" text-anchor="start">ready</text>
+<text x="532" y="62" class="m fg" text-anchor="start">9</text>
+<text x="588" y="62" class="m fg2" text-anchor="start">blocked</text>
+<text x="700" y="62" class="m fg" text-anchor="start">1</text>
+<text x="728" y="62" class="m you" text-anchor="start">(1 on you)</text>
+<text x="910" y="62" class="m fg2" text-anchor="start">health</text>
+<text x="1008" y="62" class="m fg" text-anchor="start">ok</text>
+<text x="1722" y="62" class="m fg2" text-anchor="start">1st responder</text>
+<text x="1918" y="62" class="m agent" text-anchor="start">mac:orchestrator</text>
+<text x="2156" y="62" class="m fg2" text-anchor="start">for app +1</text>
+<rect x="0" y="1568" width="2400" height="28" rx="0" fill="var(--panel)"/>
+<rect x="14" y="1571" width="70" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="28" y="1588" class="m fg" text-anchor="start">esc</text>
+<text x="98" y="1588" class="m fg2" text-anchor="start">all roadmaps</text>
+<rect x="308" y="1571" width="70" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="322" y="1588" class="m fg" text-anchor="start">j k</text>
+<text x="392" y="1588" class="m fg2" text-anchor="start">move</text>
+<rect x="490" y="1571" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="504" y="1588" class="m fg" text-anchor="start">⏎</text>
+<text x="546" y="1588" class="m fg2" text-anchor="start">open</text>
+<rect x="644" y="1571" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="658" y="1588" class="m fg" text-anchor="start">e</text>
+<text x="700" y="1588" class="m fg2" text-anchor="start">expand</text>
+<rect x="826" y="1571" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="840" y="1588" class="m fg" text-anchor="start">f</text>
+<text x="882" y="1588" class="m fg2" text-anchor="start">graph</text>
+<rect x="994" y="1571" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1008" y="1588" class="m fg" text-anchor="start">g</text>
+<text x="1050" y="1588" class="m fg2" text-anchor="start">by step</text>
+<rect x="1190" y="1571" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1204" y="1588" class="m fg" text-anchor="start">d</text>
+<text x="1246" y="1588" class="m fg2" text-anchor="start">drift</text>
+<rect x="1358" y="1571" width="70" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1372" y="1588" class="m fg" text-anchor="start">[ ]</text>
+<text x="1442" y="1588" class="m fg2" text-anchor="start">time</text>
+<rect x="1540" y="1571" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1554" y="1588" class="m fg" text-anchor="start">t</text>
+<text x="1596" y="1588" class="m fg2" text-anchor="start">text form</text>
+<rect x="1764" y="1571" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1778" y="1588" class="m fg" text-anchor="start">y</text>
+<text x="1820" y="1588" class="m fg2" text-anchor="start">copy address</text>
+<text x="2380" y="1588" class="m agent" text-anchor="end">@roadmap/app</text>
+<text x="2198" y="1588" class="m fg3" text-anchor="end">at</text>
+<line x1="630" y1="96" x2="630" y2="1552" stroke="var(--line)" stroke-width="1.5"/>
+<path d="M24.5,105 L17.5,111 L24.5,117" fill="none" stroke="var(--fg)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="118" class="m fg b" text-anchor="start">all roadmaps</text>
+<text x="224" y="118" class="m fg3" text-anchor="start">esc, or a click</text>
+<circle cx="587" cy="112" r="17" fill="var(--ann)"/>
+<text x="587" y="119.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">5</text>
+<rect x="6" y="139" width="600" height="28" rx="4" fill="var(--sel)"/>
+<text x="21" y="160" class="m fg b" text-anchor="start">app</text>
+<text x="98" y="160" class="m fg" text-anchor="start">Phase 2 of 3</text>
+<text x="604" y="160" class="m fg2" text-anchor="end">3 in flight</text>
+<polygon points="390,145 398,153 390,161 382,153" fill="var(--you)"/>
+<text x="404" y="160" class="m you" text-anchor="start">1</text>
+<text x="21" y="188" class="m fg2" text-anchor="start">ops</text>
+<text x="98" y="188" class="m fg2" text-anchor="start">Phase 1 of 2</text>
+<text x="604" y="188" class="m fg2" text-anchor="end">2 in flight</text>
+<text x="21" y="216" class="m fg2" text-anchor="start">lab</text>
+<text x="98" y="216" class="m fg3" text-anchor="start">Phase 3 of 3</text>
+<text x="604" y="216" class="m fg3" text-anchor="end">paused</text>
+<text x="21" y="244" class="m fg2" text-anchor="start">web</text>
+<text x="98" y="244" class="m fg3" text-anchor="start">no roadmap</text>
+<text x="604" y="244" class="m fg3" text-anchor="end">12 open</text>
+<text x="14" y="308" class="m fg2 b" text-anchor="start">FOCUS</text>
+<text x="98" y="308" class="m fg3" text-anchor="start">where its workers are</text>
+<line x1="406" y1="302" x2="570" y2="302" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="587" cy="302" r="17" fill="var(--ann)"/>
+<text x="587" y="309.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">6</text>
+<text x="14" y="350" class="m agent" text-anchor="start">mac:orchestrator</text>
+<text x="42" y="380" class="m fg" text-anchor="start">Frame path</text>
+<text x="280" y="380" class="m fg2" text-anchor="start">2 workers · Phase 2</text>
+<text x="42" y="408" class="m fg" text-anchor="start">Upkeep</text>
+<text x="280" y="408" class="m fg2" text-anchor="start">1 worker</text>
+<text x="14" y="472" class="m fg2 b" text-anchor="start">NEXT</text>
+<text x="84" y="472" class="m fg3" text-anchor="start">ready, in plan order</text>
+<line x1="378" y1="466" x2="570" y2="466" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="587" cy="466" r="17" fill="var(--ann)"/>
+<text x="587" y="473.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">7</text>
+<circle cx="21" cy="507" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="42" y="514" class="m fg" text-anchor="start">app-46</text>
+<text x="140" y="514" class="m fg2" text-anchor="start">Drop counters</text>
+<text x="604" y="514" class="m fg3" text-anchor="end">Phase 2</text>
+<circle cx="21" cy="535" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="42" y="542" class="m fg" text-anchor="start">app-61</text>
+<text x="140" y="542" class="m fg2" text-anchor="start">Bump the TLS crate</text>
+<text x="604" y="542" class="m fg3" text-anchor="end">Upkeep</text>
+<circle cx="21" cy="563" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="42" y="570" class="m fg" text-anchor="start">app-63</text>
+<text x="140" y="570" class="m fg2" text-anchor="start">Log line on boot</text>
+<text x="604" y="570" class="m fg3" text-anchor="end">unplaced</text>
+<circle cx="21" cy="591" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="42" y="598" class="m fg" text-anchor="start">app-64</text>
+<text x="140" y="598" class="m fg2" text-anchor="start">Typo in the wizard</text>
+<text x="604" y="598" class="m fg3" text-anchor="end">unplaced</text>
+<text x="14" y="662" class="m fg2 b" text-anchor="start">DRIFT</text>
+<text x="98" y="662" class="m fg3" text-anchor="start">plan and work disagree</text>
+<line x1="420" y1="656" x2="570" y2="656" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="587" cy="656" r="17" fill="var(--ann)"/>
+<text x="587" y="663.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">8</text>
+<text x="14" y="704" class="m fg" text-anchor="start">3</text>
+<text x="42" y="704" class="m fg2" text-anchor="start">unplaced</text>
+<text x="604" y="704" class="m fg3" text-anchor="end">app-63 app-64 app-66</text>
+<text x="14" y="732" class="m fg" text-anchor="start">1</text>
+<text x="42" y="732" class="m fg2" text-anchor="start">all done but open</text>
+<text x="604" y="732" class="m fg3" text-anchor="end">app-20</text>
+<text x="14" y="760" class="m fg" text-anchor="start">1</text>
+<text x="42" y="760" class="m warn" text-anchor="start">stale 16 d</text>
+<text x="604" y="760" class="m fg3" text-anchor="end">app-48</text>
+<text x="14" y="788" class="m fg3" text-anchor="start">none empty, none under a closed epic</text>
+<text x="14" y="852" class="m fg2 b" text-anchor="start">CHANGED</text>
+<text x="126" y="852" class="m fg3" text-anchor="start">since Dec 16</text>
+<line x1="308" y1="846" x2="570" y2="846" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="587" cy="846" r="17" fill="var(--ann)"/>
+<text x="587" y="853.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">9</text>
+<text x="14" y="894" class="m fg" text-anchor="start">3 added</text>
+<text x="168" y="894" class="m fg3" text-anchor="start">app-46 app-47 app-48</text>
+<text x="14" y="922" class="m fg" text-anchor="start">2 moved</text>
+<text x="168" y="922" class="m fg3" text-anchor="start">app-31 app-52</text>
+<text x="14" y="950" class="m fg" text-anchor="start">1 split</text>
+<text x="168" y="950" class="m fg3" text-anchor="start">app-38: app-41 app-44</text>
+<text x="14" y="978" class="m fg" text-anchor="start">1 dropped</text>
+<text x="168" y="978" class="m fg3" text-anchor="start">app-33</text>
+<text x="14" y="1028" class="m fg2 b" text-anchor="start">LEGEND</text>
+<line x1="112" y1="1022" x2="604" y2="1022" stroke="var(--line)" stroke-width="1.5"/>
+<path d="M14.5,1063 L18.8,1067.5 L27.5,1057.8" fill="none" stroke="var(--fg3)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42" y="1070" class="m fg2" text-anchor="start">done</text>
+<circle cx="273" cy="1063" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-dasharray="2 2.6"/>
+<text x="294" y="1070" class="m fg2" text-anchor="start">waits on a task</text>
+<circle cx="21" cy="1091" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21,1084.5 A6.5,6.5 0 0 1 21,1097.5 Z" fill="var(--fg)"/>
+<text x="42" y="1098" class="m fg2" text-anchor="start">claimed</text>
+<circle cx="273" cy="1091" r="6.5" fill="none" stroke="var(--fg2)" stroke-width="2"/>
+<path d="M273,1087 L273,1091 L276.5,1091" fill="none" stroke="var(--fg2)" stroke-width="1.8" stroke-linecap="round"/>
+<text x="294" y="1098" class="m fg2" text-anchor="start">later, or deferred</text>
+<circle cx="21" cy="1119" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="42" y="1126" class="m fg2" text-anchor="start">ready</text>
+<polygon points="273,1111 281,1119 273,1127 265,1119" fill="var(--you)"/>
+<text x="294" y="1126" class="m fg2" text-anchor="start">on you</text>
+<rect x="14" y="1141" width="112" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
+<rect x="14" y="1141" width="56.0" height="12" rx="0" fill="var(--fg2)"/>
+<rect x="70.0" y="1141" width="11.2" height="12" rx="0" fill="var(--line)"/>
+<rect x="81.2" y="1141" width="11.2" height="12" rx="0" fill="var(--fg3)"/>
+<text x="154" y="1154" class="m fg3" text-anchor="start">done  dropped  held  open</text>
+<rect x="14" y="1169" width="14" height="12" rx="0" fill="var(--fg3)"/>
+<rect x="34" y="1169" width="14" height="12" rx="0" fill="var(--fg3)"/>
+<rect x="54" y="1169" width="14" height="12" rx="0" fill="var(--fg)"/>
+<rect x="75" y="1170" width="12" height="10" rx="0" fill="none" stroke="var(--line2)" stroke-width="1.5"/>
+<rect x="95" y="1170" width="12" height="10" rx="0" fill="none" stroke="var(--line2)" stroke-width="1.5"/>
+<text x="154" y="1182" class="m fg3" text-anchor="start">the run's steps, the one it is at</text>
+<text x="664" y="118" class="m fg b" text-anchor="start">APP</text>
+<text x="720" y="118" class="m fg3" text-anchor="start">the plan, in order</text>
+<text x="1480" y="118" class="m fg3" text-anchor="start">step</text>
+<text x="1760" y="118" class="m fg3" text-anchor="start">held by</text>
+<text x="2380" y="118" class="m fg3" text-anchor="end">state</text>
+<line x1="664" y1="130" x2="2380" y2="130" stroke="var(--line)" stroke-width="1.5"/>
+<line x1="673" y1="176" x2="673" y2="876" stroke="var(--line2)" stroke-width="3"/>
+<line x1="673" y1="890" x2="673" y2="1116" stroke="var(--line2)" stroke-width="3" stroke-dasharray="3 7"/>
+<text x="706" y="176" class="m fg2 b" text-anchor="start">app-2</text>
+<text x="790" y="176" class="m fg2" text-anchor="start">Phase 1: one gateway</text>
+<text x="1480" y="176" class="m fg3" text-anchor="start">passed Dec 9</text>
+<rect x="1760" y="163" width="224" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
+<rect x="1760" y="163" width="210.4" height="12" rx="0" fill="var(--fg2)"/>
+<rect x="1970.4" y="163" width="13.6" height="12" rx="0" fill="var(--line)"/>
+<text x="2380" y="176" class="m fg2" text-anchor="end">31 done · 2 dropped</text>
+<rect x="650" y="262" width="1744" height="560" rx="6" fill="var(--panel)"/>
+<text x="706" y="292" class="m fg b" text-anchor="start">app-3</text>
+<text x="790" y="292" class="m fg b" text-anchor="start">Phase 2: every gateway</text>
+<text x="1480" y="292" class="m fg" text-anchor="start">current</text>
+<rect x="1760" y="279" width="224" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
+<rect x="1760" y="279" width="112.0" height="12" rx="0" fill="var(--fg2)"/>
+<rect x="1872.0" y="279" width="24.9" height="12" rx="0" fill="var(--fg3)"/>
+<text x="2380" y="292" class="m fg2" text-anchor="end">9 done · 9 open</text>
+<circle cx="673" cy="169" r="11" fill="var(--pane)"/>
+<path d="M666.5,169 L670.8,173.5 L679.5,163.8" fill="none" stroke="var(--fg3)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="673" y1="260" x2="673" y2="822" stroke="var(--line2)" stroke-width="3"/>
+<circle cx="673" cy="285" r="10" fill="var(--fg)"/>
+<circle cx="650" cy="262" r="17" fill="var(--ann)"/>
+<text x="650" y="269.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">10</text>
+<rect x="658" y="205" width="30" height="7" fill="var(--fg2)"/>
+<text x="706" y="218" class="m fg3" text-anchor="start">gate passed</text>
+<text x="902" y="218" class="m fg3" text-anchor="start">one gateway ran a week with no lost frame · report on app-2</text>
+<text x="790" y="324" class="m fg3" text-anchor="start">+3 since Dec 16</text>
+<path d="M714,357.5 L720,364.5 L726,357.5" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="748" y="368" class="m fg2" text-anchor="start">app-20</text>
+<text x="846" y="368" class="m fg" text-anchor="start">Importer</text>
+<rect x="1760" y="355" width="140" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
+<rect x="1760" y="355" width="140.0" height="12" rx="0" fill="var(--fg2)"/>
+<text x="2380" y="368" class="m fg2" text-anchor="end">6 done · all done, still open</text>
+<circle cx="692" cy="361" r="17" fill="var(--ann)"/>
+<text x="692" y="368.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">11</text>
+<path d="M714,405.5 L720,412.5 L726,405.5" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="748" y="416" class="m fg2" text-anchor="start">app-21</text>
+<text x="846" y="416" class="m fg" text-anchor="start">Frame path</text>
+<rect x="1760" y="403" width="140" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
+<rect x="1760" y="403" width="60.0" height="12" rx="0" fill="var(--fg2)"/>
+<rect x="1820.0" y="403" width="40.0" height="12" rx="0" fill="var(--fg3)"/>
+<text x="2380" y="416" class="m fg2" text-anchor="end">3 done · 4 open</text>
+<circle cx="769" cy="443" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M769,436.5 A6.5,6.5 0 0 1 769,449.5 Z" fill="var(--fg)"/>
+<text x="790" y="450" class="m fg b" text-anchor="start">app-41</text>
+<text x="888" y="450" class="m fg" text-anchor="start">Move frames off the interrupt</text>
+<rect x="1480" y="437" width="14" height="12" rx="0" fill="var(--fg3)"/>
+<rect x="1500" y="437" width="14" height="12" rx="0" fill="var(--fg3)"/>
+<rect x="1520" y="437" width="14" height="12" rx="0" fill="var(--fg)"/>
+<rect x="1541" y="438" width="12" height="10" rx="0" fill="none" stroke="var(--line2)" stroke-width="1.5"/>
+<rect x="1561" y="438" width="12" height="10" rx="0" fill="none" stroke="var(--line2)" stroke-width="1.5"/>
+<text x="1592" y="450" class="m fg2" text-anchor="start">audit 2</text>
+<text x="1760" y="450" class="m fg2" text-anchor="start">mac:app-frames</text>
+<text x="2346" y="450" class="m fg2" text-anchor="end">11m</text>
+<circle cx="2370" cy="443" r="9" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M2370,434 A9,9 0 1 1 2361.4,445.8" fill="none" stroke="var(--fg2)" stroke-width="3.5"/>
+<circle cx="1462" cy="443" r="17" fill="var(--ann)"/>
+<text x="1462" y="450.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">12</text>
+<circle cx="769" cy="473" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M769,466.5 A6.5,6.5 0 0 1 769,479.5 Z" fill="var(--fg)"/>
+<text x="790" y="480" class="m fg b" text-anchor="start">app-44</text>
+<text x="888" y="480" class="m fg" text-anchor="start">Ring buffer sizes</text>
+<rect x="1480" y="467" width="14" height="12" rx="0" fill="var(--fg)"/>
+<rect x="1501" y="468" width="12" height="10" rx="0" fill="none" stroke="var(--line2)" stroke-width="1.5"/>
+<rect x="1521" y="468" width="12" height="10" rx="0" fill="none" stroke="var(--line2)" stroke-width="1.5"/>
+<rect x="1541" y="468" width="12" height="10" rx="0" fill="none" stroke="var(--line2)" stroke-width="1.5"/>
+<rect x="1561" y="468" width="12" height="10" rx="0" fill="none" stroke="var(--line2)" stroke-width="1.5"/>
+<text x="1592" y="480" class="m fg2" text-anchor="start">build</text>
+<text x="1760" y="480" class="m fg2" text-anchor="start">host-a:app-ring</text>
+<text x="2346" y="480" class="m fg2" text-anchor="end">9m</text>
+<circle cx="2370" cy="473" r="9" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M2370,464 A9,9 0 1 1 2364.7,480.3" fill="none" stroke="var(--fg2)" stroke-width="3.5"/>
+<rect x="748" y="489" width="1640" height="28" rx="4" fill="var(--you-bg)"/>
+<polygon points="769,495 777,503 769,511 761,503" fill="var(--you)"/>
+<text x="790" y="510" class="m you" text-anchor="start">app-45</text>
+<text x="888" y="510" class="m you" text-anchor="start">Pick the radio</text>
+<text x="1760" y="510" class="m fg2" text-anchor="start"></text>
+<text x="2380" y="510" class="m you" text-anchor="end">on you since 14:10 · unblocks 5</text>
+<circle cx="769" cy="533" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="790" y="540" class="m fg b" text-anchor="start">app-46</text>
+<text x="888" y="540" class="m fg" text-anchor="start">Drop counters</text>
+<text x="1760" y="540" class="m fg2" text-anchor="start"></text>
+<text x="2380" y="540" class="m fg2" text-anchor="end">ready · next</text>
+<path d="M714,577.5 L720,584.5 L726,577.5" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="748" y="588" class="m fg2" text-anchor="start">app-22</text>
+<text x="846" y="588" class="m fg" text-anchor="start">Rollout</text>
+<rect x="1760" y="575" width="140" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
+<text x="2380" y="588" class="m fg2" text-anchor="end">5 open, all waiting</text>
+<circle cx="769" cy="615" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-dasharray="2 2.6"/>
+<text x="790" y="622" class="m fg b" text-anchor="start">app-47</text>
+<text x="888" y="622" class="m fg" text-anchor="start">Swap script</text>
+<text x="1760" y="622" class="m fg2" text-anchor="start"></text>
+<text x="2380" y="622" class="m fg3" text-anchor="end">waits on app-45</text>
+<rect x="742" y="631" width="5" height="28" rx="0" fill="var(--warn)"/>
+<circle cx="769" cy="645" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-dasharray="2 2.6"/>
+<text x="790" y="652" class="m fg b" text-anchor="start">app-48</text>
+<text x="888" y="652" class="m fg" text-anchor="start">Fallback path</text>
+<text x="1760" y="652" class="m fg2" text-anchor="start"></text>
+<text x="2380" y="652" class="m warn" text-anchor="end">waits on app-47 · stale 16 d</text>
+<text x="790" y="682" class="m fg3" text-anchor="start">+ 3 waiting</text>
+<text x="958" y="682" class="m fg3" text-anchor="start">e</text>
+<rect x="706" y="708" width="1674" height="100" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="1"/>
+<rect x="658" y="752" width="30" height="9" fill="var(--pane)" stroke="var(--fg)" stroke-width="2.4"/>
+<line x1="690" y1="756" x2="706" y2="756" stroke="var(--line2)" stroke-width="2"/>
+<text x="727" y="742" class="m fg b" text-anchor="start">GATE</text>
+<text x="804" y="742" class="m fg3" text-anchor="start">passes when app-3 is closed; its report is the evidence</text>
+<text x="804" y="770" class="m fg" text-anchor="start">1  no frame lost in 24 h at 40 tags</text>
+<text x="804" y="796" class="m fg" text-anchor="start">2  a gateway swapped with no config change</text>
+<circle cx="2366" cy="708" r="17" fill="var(--ann)"/>
+<text x="2366" y="715.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">13</text>
+<text x="2352" y="770" class="m fg2" text-anchor="end">9 tasks to go</text>
+<text x="706" y="890" class="m fg2 b" text-anchor="start">app-4</text>
+<text x="790" y="890" class="m fg2" text-anchor="start">Phase 3: remote updates</text>
+<text x="1480" y="890" class="m fg3" text-anchor="start">to come</text>
+<rect x="1760" y="877" width="224" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
+<text x="2380" y="890" class="m fg2" text-anchor="end">7 open</text>
+<circle cx="673" cy="883" r="9" fill="var(--pane)" stroke="var(--line2)" stroke-width="3"/>
+<rect x="658" y="919" width="30" height="8" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<text x="706" y="932" class="m fg3" text-anchor="start">gate</text>
+<text x="790" y="932" class="m fg3" text-anchor="start">an update rolled back by itself · signed images only</text>
+<text x="706" y="1010" class="m fg2 b" text-anchor="start">app-5</text>
+<text x="790" y="1010" class="m fg2" text-anchor="start">Later</text>
+<text x="1480" y="1010" class="m fg3" text-anchor="start">look again Mar 1</text>
+<text x="2380" y="1010" class="m fg2" text-anchor="end">11 parked, not ready</text>
+<circle cx="673" cy="1003" r="11" fill="var(--pane)"/>
+<circle cx="673" cy="1003" r="6.5" fill="none" stroke="var(--fg2)" stroke-width="2"/>
+<path d="M673,999 L673,1003 L676.5,1003" fill="none" stroke="var(--fg2)" stroke-width="1.8" stroke-linecap="round"/>
+<circle cx="1348" cy="1003" r="17" fill="var(--ann)"/>
+<text x="1348" y="1010.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">14</text>
+<text x="790" y="1040" class="m fg3" text-anchor="start">mesh relays · battery tags · a phone app · + 8</text>
+<text x="706" y="1126" class="m fg2 b" text-anchor="start">app-6</text>
+<text x="790" y="1126" class="m fg2" text-anchor="start">Upkeep</text>
+<text x="1480" y="1126" class="m fg3" text-anchor="start">standing, no gate</text>
+<rect x="1760" y="1113" width="224" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
+<rect x="1760" y="1113" width="206.8" height="12" rx="0" fill="var(--fg2)"/>
+<rect x="1966.8" y="1113" width="8.6" height="12" rx="0" fill="var(--fg3)"/>
+<text x="2380" y="1126" class="m fg2" text-anchor="end">24 done · 2 open</text>
+<circle cx="673" cy="1119" r="11" fill="var(--pane)"/>
+<path d="M667,1115.5 L673,1122.5 L679,1115.5" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-linecap="round"/>
+<circle cx="769" cy="1153" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M769,1146.5 A6.5,6.5 0 0 1 769,1159.5 Z" fill="var(--fg)"/>
+<text x="790" y="1160" class="m fg b" text-anchor="start">app-60</text>
+<text x="888" y="1160" class="m fg" text-anchor="start">Flaky CI test</text>
+<rect x="1480" y="1147" width="14" height="12" rx="0" fill="var(--fg3)"/>
+<rect x="1500" y="1147" width="14" height="12" rx="0" fill="var(--fg)"/>
+<rect x="1521" y="1148" width="12" height="10" rx="0" fill="none" stroke="var(--line2)" stroke-width="1.5"/>
+<rect x="1541" y="1148" width="12" height="10" rx="0" fill="none" stroke="var(--line2)" stroke-width="1.5"/>
+<rect x="1561" y="1148" width="12" height="10" rx="0" fill="none" stroke="var(--line2)" stroke-width="1.5"/>
+<text x="1592" y="1160" class="m fg2" text-anchor="start">ci</text>
+<text x="1760" y="1160" class="m fg2" text-anchor="start">mac:app-ci</text>
+<text x="2346" y="1160" class="m fg2" text-anchor="end">13m</text>
+<circle cx="2370" cy="1153" r="9" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M2370,1144 A9,9 0 1 1 2362.7,1147.7" fill="none" stroke="var(--fg2)" stroke-width="3.5"/>
+<circle cx="769" cy="1183" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="790" y="1190" class="m fg b" text-anchor="start">app-61</text>
+<text x="888" y="1190" class="m fg" text-anchor="start">Bump the TLS crate</text>
+<text x="1760" y="1190" class="m fg2" text-anchor="start"></text>
+<text x="2380" y="1190" class="m fg2" text-anchor="end">ready</text>
+<line x1="664" y1="1226" x2="2380" y2="1226" stroke="var(--line)" stroke-width="1.5"/>
+<text x="664" y="1260" class="m fg2 b" text-anchor="start">UNPLACED</text>
+<text x="790" y="1260" class="m fg3" text-anchor="start">3 open tasks nobody has put in the plan</text>
+<circle cx="720" cy="1285" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="748" y="1292" class="m fg b" text-anchor="start">app-63</text>
+<text x="846" y="1292" class="m fg" text-anchor="start">Log line on boot</text>
+<text x="2380" y="1292" class="m fg3" text-anchor="end">found in app-41 · fits Frame path?</text>
+<circle cx="720" cy="1317" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="748" y="1324" class="m fg b" text-anchor="start">app-64</text>
+<text x="846" y="1324" class="m fg" text-anchor="start">Typo in the wizard</text>
+<text x="2380" y="1324" class="m fg3" text-anchor="end">by mac:human</text>
+<circle cx="720" cy="1349" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-dasharray="2 2.6"/>
+<text x="748" y="1356" class="m fg b" text-anchor="start">app-66</text>
+<text x="846" y="1356" class="m fg" text-anchor="start">Retry on a lost ack</text>
+<text x="2380" y="1356" class="m fg3" text-anchor="end">found in app-44 · fits Frame path?</text>
+</svg>
+<text x="48" y="1844" class="s fg3" text-anchor="start" style="font-size:22px">The narrow text form at 54 columns: @roadmap/app --text</text>
+<rect x="47" y="1859" width="762" height="972" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<svg x="48" y="1860" width="760" height="970" viewBox="0 0 760 970" overflow="hidden">
+<rect x="0" y="0" width="760" height="28" rx="0" fill="var(--panel)"/>
+<text x="14" y="20" class="m fg b" text-anchor="start">muster</text>
+<rect x="126" y="4" width="198" height="21" rx="5" fill="var(--you)"/>
+<text x="132" y="20" class="m wh b" text-anchor="start">◆ 1 needs you</text>
+<text x="746" y="20" class="m fg2" text-anchor="end">● live 17:42</text>
+<text x="14" y="50" class="m fg2" text-anchor="start">app · Phase 2 of 3 · 3 in flight · 3 unplaced</text>
+<circle cx="728" cy="47" r="17" fill="var(--ann)"/>
+<text x="728" y="54.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">15</text>
+<path d="M14.5,87 L18.8,91.5 L27.5,81.8" fill="none" stroke="var(--fg3)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42" y="94" class="m fg2" text-anchor="start">app-2</text>
+<text x="126" y="94" class="m fg3" text-anchor="start">Phase 1: one gateway</text>
+<text x="746" y="94" class="m fg3" text-anchor="end">passed</text>
+<path d="M15,119.5 L21,126.5 L27,119.5" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="130" class="m fg2 b" text-anchor="start">app-3</text>
+<text x="126" y="130" class="m fg b" text-anchor="start">Phase 2: every gateway</text>
+<text x="746" y="130" class="m fg2" text-anchor="end">9/18</text>
+<text x="42" y="158" class="m fg3" text-anchor="start">gate</text>
+<text x="112" y="158" class="m fg2" text-anchor="start">no frame lost in 24 h at 40 tags</text>
+<text x="112" y="186" class="m fg2" text-anchor="start">a gateway swapped, no config</text>
+<path d="M43,203.5 L49,210.5 L55,203.5" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="70" y="214" class="m fg2" text-anchor="start">app-20</text>
+<text x="168" y="214" class="m fg" text-anchor="start">Importer</text>
+<text x="746" y="214" class="m fg2" text-anchor="end">6/6 still open</text>
+<path d="M43,231.5 L49,238.5 L55,231.5" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="70" y="242" class="m fg2" text-anchor="start">app-21</text>
+<text x="168" y="242" class="m fg" text-anchor="start">Frame path</text>
+<text x="746" y="242" class="m fg2" text-anchor="end">3/7</text>
+<circle cx="77" cy="263" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M77,256.5 A6.5,6.5 0 0 1 77,269.5 Z" fill="var(--fg)"/>
+<text x="98" y="270" class="m fg2" text-anchor="start">app-41</text>
+<text x="196" y="270" class="m fg" text-anchor="start">Move frames off…</text>
+<text x="746" y="270" class="m fg2" text-anchor="end">audit 2 11m</text>
+<circle cx="77" cy="291" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M77,284.5 A6.5,6.5 0 0 1 77,297.5 Z" fill="var(--fg)"/>
+<text x="98" y="298" class="m fg2" text-anchor="start">app-44</text>
+<text x="196" y="298" class="m fg" text-anchor="start">Ring buffer sizes</text>
+<text x="746" y="298" class="m fg2" text-anchor="end">build 9m</text>
+<polygon points="77,311 85,319 77,327 69,319" fill="var(--you)"/>
+<text x="98" y="326" class="m you" text-anchor="start">app-45</text>
+<text x="196" y="326" class="m you" text-anchor="start">Pick the radio</text>
+<text x="746" y="326" class="m you" text-anchor="end">on you</text>
+<circle cx="77" cy="347" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="98" y="354" class="m fg2" text-anchor="start">app-46</text>
+<text x="196" y="354" class="m fg" text-anchor="start">Drop counters</text>
+<text x="746" y="354" class="m fg2" text-anchor="end">next</text>
+<path d="M43,371.5 L49,378.5 L55,371.5" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="70" y="382" class="m fg2" text-anchor="start">app-22</text>
+<text x="168" y="382" class="m fg" text-anchor="start">Rollout</text>
+<text x="746" y="382" class="m fg2" text-anchor="end">0/5</text>
+<circle cx="77" cy="403" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-dasharray="2 2.6"/>
+<text x="98" y="410" class="m fg2" text-anchor="start">app-48</text>
+<text x="196" y="410" class="m fg" text-anchor="start">Fallback path</text>
+<text x="746" y="410" class="m warn" text-anchor="end">stale 16 d</text>
+<text x="98" y="438" class="m fg3" text-anchor="start">+ 4 waiting</text>
+<circle cx="21" cy="467" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-dasharray="2 2.6"/>
+<text x="42" y="474" class="m fg2" text-anchor="start">app-4</text>
+<text x="126" y="474" class="m fg2" text-anchor="start">Phase 3: remote updates</text>
+<text x="746" y="474" class="m fg2" text-anchor="end">0/7 to come</text>
+<circle cx="21" cy="495" r="6.5" fill="none" stroke="var(--fg2)" stroke-width="2"/>
+<path d="M21,491 L21,495 L24.5,495" fill="none" stroke="var(--fg2)" stroke-width="1.8" stroke-linecap="round"/>
+<text x="42" y="502" class="m fg2" text-anchor="start">app-5</text>
+<text x="126" y="502" class="m fg2" text-anchor="start">Later</text>
+<text x="746" y="502" class="m fg2" text-anchor="end">11 · Mar 1</text>
+<path d="M15,519.5 L21,526.5 L27,519.5" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="530" class="m fg2" text-anchor="start">app-6</text>
+<text x="126" y="530" class="m fg2" text-anchor="start">Upkeep</text>
+<text x="746" y="530" class="m fg2" text-anchor="end">24/26</text>
+<circle cx="77" cy="551" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M77,544.5 A6.5,6.5 0 0 1 77,557.5 Z" fill="var(--fg)"/>
+<text x="98" y="558" class="m fg2" text-anchor="start">app-60</text>
+<text x="196" y="558" class="m fg" text-anchor="start">Flaky CI test</text>
+<text x="746" y="558" class="m fg2" text-anchor="end">ci 13m</text>
+<text x="14" y="602" class="m fg2 b" text-anchor="start">NEXT</text>
+<text x="42" y="630" class="m fg" text-anchor="start">app-46</text>
+<text x="140" y="630" class="m fg2" text-anchor="start">Drop counters</text>
+<text x="42" y="658" class="m fg" text-anchor="start">app-61</text>
+<text x="140" y="658" class="m fg2" text-anchor="start">Bump the TLS crate</text>
+<text x="14" y="702" class="m fg2 b" text-anchor="start">DRIFT</text>
+<text x="42" y="730" class="m fg" text-anchor="start">3</text>
+<text x="70" y="730" class="m fg2" text-anchor="start">unplaced: app-63 app-64 app-66</text>
+<text x="42" y="758" class="m fg" text-anchor="start">1</text>
+<text x="70" y="758" class="m fg2" text-anchor="start">all done but open: app-20</text>
+<text x="42" y="786" class="m fg" text-anchor="start">1</text>
+<text x="70" y="786" class="m fg2" text-anchor="start">stale: app-48</text>
+<text x="14" y="830" class="m fg2 b" text-anchor="start">FOCUS</text>
+<text x="98" y="830" class="m agent" text-anchor="start">orchestrator</text>
+<text x="280" y="830" class="m fg2" text-anchor="start">Frame path 2 · Upkeep 1</text>
+<path d="M24.5,861 L17.5,867 L24.5,873" fill="none" stroke="var(--fg)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="874" class="m fg" text-anchor="start">all 4 roadmaps</text>
+<text x="252" y="874" class="m fg3" text-anchor="start">esc, or a click</text>
+<rect x="0" y="940" width="760" height="30" rx="0" fill="var(--panel)"/>
+<rect x="14" y="944" width="70" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="28" y="961" class="m fg" text-anchor="start">esc</text>
+<text x="98" y="961" class="m fg2" text-anchor="start">all</text>
+<rect x="182" y="944" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="196" y="961" class="m fg" text-anchor="start">⏎</text>
+<text x="238" y="961" class="m fg2" text-anchor="start">open</text>
+<text x="746" y="961" class="m agent" text-anchor="end">@roadmap/app</text>
+</svg>
+<text x="48" y="2864" class="s fg3" text-anchor="start" style="font-size:20px">Rex pane · 760×1600 px · 54×57 cells of 14×28 px (cut short here)</text>
+<text x="870" y="1844" class="s fg3" text-anchor="start" style="font-size:22px">From the plan to the work, and back</text>
+<circle cx="2430" cy="1836" r="17" fill="var(--ann)"/>
+<text x="2430" y="1843.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">16</text>
+<text x="870" y="1884" class="s fg2" text-anchor="start" style="font-size:20px;font-weight:600">g: the by-step board, narrowed to the phase. @graph?by=step&amp;under=app-3</text>
+<rect x="870" y="1898" width="1578" height="214" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<text x="890" y="1932" class="m fg b" text-anchor="start">build</text>
+<line x1="890" y1="1944" x2="1170" y2="1944" stroke="var(--line)" stroke-width="1.5"/>
+<rect x="890" y="1962" width="280" height="124" rx="6" fill="var(--panel)" stroke="var(--line2)" stroke-width="1"/>
+<circle cx="910" cy="1987" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M910,1980.5 A6.5,6.5 0 0 1 910,1993.5 Z" fill="var(--fg)"/>
+<text x="928" y="1994" class="m fg b" text-anchor="start">app-44</text>
+<text x="906" y="2030" class="s fg" text-anchor="start" style="font-size:20px">Ring buffer sizes</text>
+<text x="906" y="2062" class="s fg3" text-anchor="start" style="font-size:19px">host-a:app-ring</text>
+<text x="1200" y="1932" class="m fg3" text-anchor="start">ci</text>
+<line x1="1200" y1="1944" x2="1480" y2="1944" stroke="var(--line)" stroke-width="1.5"/>
+<text x="1200" y="1994" class="m fg3" text-anchor="start">none</text>
+<text x="1510" y="1932" class="m fg b" text-anchor="start">audit</text>
+<line x1="1510" y1="1944" x2="1790" y2="1944" stroke="var(--line)" stroke-width="1.5"/>
+<rect x="1510" y="1962" width="280" height="124" rx="6" fill="var(--panel)" stroke="var(--line2)" stroke-width="1"/>
+<circle cx="1530" cy="1987" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M1530,1980.5 A6.5,6.5 0 0 1 1530,1993.5 Z" fill="var(--fg)"/>
+<text x="1548" y="1994" class="m fg b" text-anchor="start">app-41</text>
+<text x="1526" y="2030" class="s fg" text-anchor="start" style="font-size:20px">Move frames off the interrupt</text>
+<text x="1526" y="2062" class="s fg3" text-anchor="start" style="font-size:19px">round 2 · mac:app-frames</text>
+<text x="1820" y="1932" class="m fg3" text-anchor="start">decisions</text>
+<line x1="1820" y1="1944" x2="2100" y2="1944" stroke="var(--line)" stroke-width="1.5"/>
+<text x="1820" y="1994" class="m fg3" text-anchor="start">none</text>
+<text x="2130" y="1932" class="m fg3" text-anchor="start">merge</text>
+<line x1="2130" y1="1944" x2="2410" y2="1944" stroke="var(--line)" stroke-width="1.5"/>
+<text x="2130" y="1994" class="m fg3" text-anchor="start">none</text>
+<text x="870" y="2152" class="s fg2" text-anchor="start" style="font-size:20px;font-weight:600">f: the graph, with its bands in plan order. @graph?focus=app-21</text>
+<rect x="870" y="2166" width="1578" height="226" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<rect x="886" y="2182" width="1546" height="94" rx="4" fill="var(--panel)"/>
+<text x="900" y="2212" class="m fg2 b" text-anchor="start">app-21</text>
+<text x="900" y="2240" class="s fg3" text-anchor="start" style="font-size:19px">Frame path · 3/7 closed</text>
+<rect x="1200" y="2198" width="270" height="62" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="1.5"/>
+<circle cx="1220" cy="2218" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M1220,2211.5 A6.5,6.5 0 0 1 1220,2224.5 Z" fill="var(--fg)"/>
+<text x="1238" y="2225" class="m fg b" text-anchor="start">app-41</text>
+<text x="1216" y="2249" class="s fg2" text-anchor="start" style="font-size:18px">Move frames off the interrupt</text>
+<rect x="1550" y="2198" width="270" height="62" rx="6" fill="var(--you-bg)" stroke="var(--you)" stroke-width="1.5"/>
+<polygon points="1570,2210 1578,2218 1570,2226 1562,2218" fill="var(--you)"/>
+<text x="1588" y="2225" class="m you" text-anchor="start">app-45</text>
+<text x="1566" y="2249" class="s fg2" text-anchor="start" style="font-size:18px">Pick the radio</text>
+<rect x="886" y="2284" width="1546" height="94" rx="4" fill="var(--panel)"/>
+<text x="900" y="2314" class="m fg2 b" text-anchor="start">app-22</text>
+<text x="900" y="2342" class="s fg3" text-anchor="start" style="font-size:19px">Rollout · 0/5 closed</text>
+<rect x="1900" y="2300" width="270" height="62" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="1.5"/>
+<circle cx="1920" cy="2320" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-dasharray="2 2.6"/>
+<text x="1938" y="2327" class="m fg b" text-anchor="start">app-47</text>
+<text x="1916" y="2351" class="s fg2" text-anchor="start" style="font-size:18px">Swap script</text>
+<path d="M1820,2229 C1870,2229 1850,2331 1898,2331" fill="none" stroke="var(--fg)" stroke-width="4" marker-end="url(#arrd)"/>
+<text x="2200" y="2338" class="m fg3" text-anchor="start">unplaced</text>
+<text x="2200" y="2362" class="s fg3" text-anchor="start" style="font-size:18px">its own band, last</text>
+<text x="870" y="2432" class="s fg2" text-anchor="start" style="font-size:20px;font-weight:600">A change to a phase is a decision, in needs-you</text>
+<rect x="870" y="2446" width="772.0" height="246" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<polygon points="900,2464 908,2472 900,2480 892,2472" fill="var(--you)"/>
+<text x="918" y="2479" class="m you" text-anchor="start">app-3</text>
+<text x="1002" y="2479" class="m fg b" text-anchor="start">Move Rollout to Phase 3?</text>
+<text x="892" y="2513" class="m fg3" text-anchor="start">mac:orchestrator asks · 4 min</text>
+<text x="892" y="2549" class="m fg2" text-anchor="start">app-22 and its 5 tasks: Phase 2 → Phase 3</text>
+<text x="892" y="2577" class="m fg2" text-anchor="start">gate 2 moves with them</text>
+<text x="892" y="2605" class="m fg2" text-anchor="start">Phase 2 is then 4 tasks from its gate</text>
+<rect x="892" y="2645" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="906" y="2662" class="m fg" text-anchor="start">1</text>
+<text x="948" y="2662" class="m fg2" text-anchor="start">apply it</text>
+<rect x="1102" y="2645" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1116" y="2662" class="m fg" text-anchor="start">2</text>
+<text x="1158" y="2662" class="m fg2" text-anchor="start">leave it</text>
+<text x="1676.0" y="2432" class="s fg2" text-anchor="start" style="font-size:20px;font-weight:600">[ ]: the plan as it was. @roadmap/app?at=2026-12-16</text>
+<rect x="1676.0" y="2446" width="772.0" height="246" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<rect x="1677.0" y="2447" width="770.0" height="32" rx="0" fill="var(--agent-bg)"/>
+<text x="1698.0" y="2470" class="m agent" text-anchor="start">as of Dec 16, from the tasks' events</text>
+<path d="M1700.0,2500.5 L1706.0,2507.5 L1712.0,2500.5" fill="none" stroke="var(--fg2)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="1724.0" y="2511" class="m fg2" text-anchor="start">app-3</text>
+<text x="1808.0" y="2511" class="m fg" text-anchor="start">Phase 2: every gateway</text>
+<text x="2426.0" y="2511" class="m fg2" text-anchor="end">6/17</text>
+<circle cx="1734.0" cy="2534" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="1752.0" y="2541" class="m fg2" text-anchor="start">app-38</text>
+<text x="1850.0" y="2541" class="m fg" text-anchor="start">Frame path rewrite</text>
+<text x="2426.0" y="2541" class="m fg3" text-anchor="end">split since</text>
+<circle cx="1734.0" cy="2564" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-dasharray="2 2.6"/>
+<text x="1752.0" y="2571" class="m fg2" text-anchor="start">app-52</text>
+<text x="1850.0" y="2571" class="m fg" text-anchor="start">Config push</text>
+<text x="2426.0" y="2571" class="m fg3" text-anchor="end">moved since</text>
+<text x="1698.0" y="2616" class="m fg3" text-anchor="start">365 days back; an older plan is in the</text>
+<text x="1698.0" y="2644" class="m fg3" text-anchor="start">snapshots committed to git</text>
+<text x="870" y="2732" class="s fg2" text-anchor="start" style="font-size:20px;font-weight:600">In a worker's brief, and in muster show</text>
+<rect x="870" y="2746" width="1578" height="120" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<text x="892" y="2782" class="m fg3" text-anchor="start">place</text>
+<text x="976" y="2782" class="m fg" text-anchor="start">Phase 2: every gateway › Frame path (4 of 7)</text>
+<text x="892" y="2814" class="m fg2" text-anchor="start">Before it: app-40 Frame format (done). After it: app-44 Ring buffer sizes (in progress).</text>
+<text x="892" y="2844" class="m fg2" text-anchor="start">The phase passes when: 1. no frame lost in 24 h at 40 tags  2. a gateway swapped …</text>
+<text x="48" y="2930" class="s fg3" text-anchor="start" style="font-size:22px">The narrow list: @roadmap --text, and muster roadmap --all</text>
+<rect x="47" y="2945" width="762" height="434" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<svg x="48" y="2946" width="760" height="432" viewBox="0 0 760 432" overflow="hidden">
+<rect x="0" y="0" width="760" height="28" rx="0" fill="var(--panel)"/>
+<text x="14" y="20" class="m fg b" text-anchor="start">muster</text>
+<rect x="126" y="4" width="198" height="21" rx="5" fill="var(--you)"/>
+<text x="132" y="20" class="m wh b" text-anchor="start">◆ 1 needs you</text>
+<text x="746" y="20" class="m fg2" text-anchor="end">● live 17:42</text>
+<path d="M17.5,49 L24.5,55 L17.5,61" fill="none" stroke="var(--fg3)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="62" class="m fg b" text-anchor="start">app</text>
+<text x="98" y="62" class="m fg" text-anchor="start">Phase 2 of 3</text>
+<text x="746" y="62" class="m fg2" text-anchor="end">9/18</text>
+<polygon points="620,47 628,55 620,63 612,55" fill="var(--you)"/>
+<text x="634" y="62" class="m you" text-anchor="start">1</text>
+<text x="98" y="90" class="m agent" text-anchor="start">orchestrator</text>
+<text x="746" y="90" class="m fg3" text-anchor="end">3 in flight · drift 5</text>
+<path d="M17.5,131 L24.5,137 L17.5,143" fill="none" stroke="var(--fg3)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="144" class="m fg b" text-anchor="start">ops</text>
+<text x="98" y="144" class="m fg" text-anchor="start">Phase 1 of 2</text>
+<text x="746" y="144" class="m fg2" text-anchor="end">11/14</text>
+<text x="98" y="172" class="m agent" text-anchor="start">orchestrator host-a</text>
+<text x="746" y="172" class="m fg3" text-anchor="end">2 in flight · drift 0</text>
+<path d="M17.5,213 L24.5,219 L17.5,225" fill="none" stroke="var(--fg3)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="226" class="m fg b" text-anchor="start">lab</text>
+<text x="98" y="226" class="m fg" text-anchor="start">Phase 3 of 3</text>
+<text x="746" y="226" class="m fg2" text-anchor="end">4/10</text>
+<text x="98" y="254" class="m fg3" text-anchor="start">orch-lab quiet 5 d</text>
+<text x="746" y="254" class="m fg3" text-anchor="end">paused · drift 2</text>
+<path d="M17.5,295 L24.5,301 L17.5,307" fill="none" stroke="var(--fg3)" stroke-width="2.2" stroke-linecap="round"/>
+<text x="42" y="308" class="m fg b" text-anchor="start">web</text>
+<text x="98" y="308" class="m fg3" text-anchor="start">no roadmap</text>
+<text x="746" y="308" class="m fg2" text-anchor="end"></text>
+<text x="98" y="336" class="m fg3" text-anchor="start">no orchestrator</text>
+<text x="746" y="336" class="m fg3" text-anchor="end">12 open</text>
+<rect x="0" y="402" width="760" height="30" rx="0" fill="var(--panel)"/>
+<rect x="14" y="406" width="42" height="22" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="28" y="423" class="m fg" text-anchor="start">⏎</text>
+<text x="70" y="423" class="m fg2" text-anchor="start">open</text>
+<text x="746" y="423" class="m agent" text-anchor="end">@roadmap</text>
+</svg>
+<text x="870" y="2932" class="s fg2" text-anchor="start" style="font-size:20px;font-weight:600">What a project's line holds, and where each part comes from</text>
+<rect x="870" y="2946" width="1578" height="432" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<text x="892" y="2992" class="m fg b" text-anchor="start">project</text>
+<text x="1130" y="2992" class="m fg2" text-anchor="start">its key and the root epic's title</text>
+<text x="2426" y="2992" class="m fg3" text-anchor="end">project.roadmap</text>
+<line x1="892" y1="3006" x2="2426" y2="3006" stroke="var(--line)" stroke-width="1.5"/>
+<text x="892" y="3038" class="m fg b" text-anchor="start">answers for it</text>
+<text x="1130" y="3038" class="m fg2" text-anchor="start">its first responder and how long since it was seen</text>
+<text x="2426" y="3038" class="m fg3" text-anchor="end">live subscriptions, as in 4 Agents</text>
+<line x1="892" y1="3052" x2="2426" y2="3052" stroke="var(--line)" stroke-width="1.5"/>
+<text x="892" y="3084" class="m fg b" text-anchor="start">current phase</text>
+<text x="1130" y="3084" class="m fg2" text-anchor="start">which of the phases with a gate, and its title</text>
+<text x="2426" y="3084" class="m fg3" text-anchor="end">the tree, in order</text>
+<line x1="892" y1="3098" x2="2426" y2="3098" stroke="var(--line)" stroke-width="1.5"/>
+<text x="892" y="3130" class="m fg b" text-anchor="start">its progress</text>
+<text x="1130" y="3130" class="m fg2" text-anchor="start">done, dropped, held and open tasks of that phase</text>
+<text x="2426" y="3130" class="m fg3" text-anchor="end">the tree</text>
+<line x1="892" y1="3144" x2="2426" y2="3144" stroke="var(--line)" stroke-width="1.5"/>
+<text x="892" y="3176" class="m fg b" text-anchor="start">in flight</text>
+<text x="1130" y="3176" class="m fg2" text-anchor="start">tasks of the project that somebody holds</text>
+<text x="2426" y="3176" class="m fg3" text-anchor="end">claims</text>
+<line x1="892" y1="3190" x2="2426" y2="3190" stroke="var(--line)" stroke-width="1.5"/>
+<text x="892" y="3222" class="m fg b" text-anchor="start">on you</text>
+<text x="1130" y="3222" class="m fg2" text-anchor="start">tasks blocked on a person, and decisions for one</text>
+<text x="2426" y="3222" class="m fg3" text-anchor="end">as the needs-you queue</text>
+<line x1="892" y1="3236" x2="2426" y2="3236" stroke="var(--line)" stroke-width="1.5"/>
+<text x="892" y="3268" class="m fg b" text-anchor="start">drift</text>
+<text x="1130" y="3268" class="m fg2" text-anchor="start">how many, then each kind</text>
+<text x="2426" y="3268" class="m fg3" text-anchor="end">computed at each read</text>
+<line x1="892" y1="3282" x2="2426" y2="3282" stroke="var(--line)" stroke-width="1.5"/>
+<text x="892" y="3314" class="m fg b" text-anchor="start">second line</text>
+<text x="1130" y="3314" class="m fg2" text-anchor="start">the first task next in plan order, or paused</text>
+<text x="2426" y="3314" class="m fg3" text-anchor="end">muster ready --by roadmap</text>
+<text x="48" y="3450" class="s ann" style="font-size:22px;font-weight:700;letter-spacing:1.5px">NOTES</text>
+<circle cx="65" cy="3491" r="17" fill="var(--ann)"/>
+<text x="65" y="3498.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">1</text>
+<text x="98" y="3500" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Every roadmap first</text>
+<text x="98" y="3533" class="s fg2" text-anchor="start" style="font-size:25px">A line for each project: active, then paused, then</text>
+<text x="98" y="3566" class="s fg2" text-anchor="start" style="font-size:25px">with none. With one project the tab skips the list.</text>
+<circle cx="65" cy="3611" r="17" fill="var(--ann)"/>
+<text x="65" y="3618.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">2</text>
+<text x="98" y="3620" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Who answers for it</text>
+<text x="98" y="3653" class="s fg2" text-anchor="start" style="font-size:25px">The first responder, by its subscriptions (12).</text>
+<text x="98" y="3686" class="s fg2" text-anchor="start" style="font-size:25px">Gray once quiet, or "no orchestrator".</text>
+<circle cx="65" cy="3731" r="17" fill="var(--ann)"/>
+<text x="65" y="3738.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">3</text>
+<text x="98" y="3740" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">What needs you, by project</text>
+<text x="98" y="3773" class="s fg2" text-anchor="start" style="font-size:25px">Indigo, as everywhere. A click opens the roadmap</text>
+<text x="98" y="3806" class="s fg2" text-anchor="start" style="font-size:25px">at that task.</text>
+<circle cx="65" cy="3851" r="17" fill="var(--ann)"/>
+<text x="65" y="3858.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">4</text>
+<text x="98" y="3860" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">No roadmap yet</text>
+<text x="98" y="3893" class="s fg2" text-anchor="start" style="font-size:25px">The command that makes one of its epics.</text>
+<circle cx="65" cy="3938" r="17" fill="var(--ann)"/>
+<text x="65" y="3945.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">5</text>
+<text x="98" y="3947" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Back to the list</text>
+<text x="98" y="3980" class="s fg2" text-anchor="start" style="font-size:25px">esc or a click. Other projects are a click away.</text>
+<circle cx="65" cy="4025" r="17" fill="var(--ann)"/>
+<text x="65" y="4032.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">6</text>
+<text x="98" y="4034" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Focus is where the workers are</text>
+<text x="98" y="4067" class="s fg2" text-anchor="start" style="font-size:25px">Worked out from the claims, so it is never out of</text>
+<text x="98" y="4100" class="s fg2" text-anchor="start" style="font-size:25px">date. Moving a task up is how focus is declared.</text>
+<circle cx="881" cy="3491" r="17" fill="var(--ann)"/>
+<text x="881" y="3498.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">7</text>
+<text x="914" y="3500" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Next is what an agent would take</text>
+<text x="914" y="3533" class="s fg2" text-anchor="start" style="font-size:25px">The order of muster ready --by roadmap: urgent,</text>
+<text x="914" y="3566" class="s fg2" text-anchor="start" style="font-size:25px">then the plan, then unplaced work.</text>
+<circle cx="881" cy="3611" r="17" fill="var(--ann)"/>
+<text x="881" y="3618.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">8</text>
+<text x="914" y="3620" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Drift is shown, not alarmed</text>
+<text x="914" y="3653" class="s fg2" text-anchor="start" style="font-size:25px">Each kind opens its tasks. It is the</text>
+<text x="914" y="3686" class="s fg2" text-anchor="start" style="font-size:25px">orchestrator's to fix, so it never needs you.</text>
+<circle cx="881" cy="3731" r="17" fill="var(--ann)"/>
+<text x="881" y="3738.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">9</text>
+<text x="914" y="3740" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">What changed, with the reason</text>
+<text x="914" y="3773" class="s fg2" text-anchor="start" style="font-size:25px">Every change is an event. A click opens it.</text>
+<circle cx="881" cy="3818" r="17" fill="var(--ann)"/>
+<text x="881" y="3825.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">10</text>
+<text x="914" y="3827" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">The current phase is open</text>
+<text x="914" y="3860" class="s fg2" text-anchor="start" style="font-size:25px">The rest are a line each until e or a click opens</text>
+<text x="914" y="3893" class="s fg2" text-anchor="start" style="font-size:25px">them. The spine is the order; its bars, the gates.</text>
+<circle cx="881" cy="3938" r="17" fill="var(--ann)"/>
+<text x="881" y="3945.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">11</text>
+<text x="914" y="3947" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Done, but still open</text>
+<text x="914" y="3980" class="s fg2" text-anchor="start" style="font-size:25px">Every task is closed and the epic isn't.</text>
+<circle cx="1697" cy="3491" r="17" fill="var(--ann)"/>
+<text x="1697" y="3498.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">12</text>
+<text x="1730" y="3500" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">From the plan to the step</text>
+<text x="1730" y="3533" class="s fg2" text-anchor="start" style="font-size:25px">Each live run shows its step and round, by the</text>
+<text x="1730" y="3566" class="s fg2" text-anchor="start" style="font-size:25px">names of the project's own procedure.</text>
+<circle cx="1697" cy="3611" r="17" fill="var(--ann)"/>
+<text x="1697" y="3618.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">13</text>
+<text x="1730" y="3620" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">A gate is the criteria on the phase</text>
+<text x="1730" y="3653" class="s fg2" text-anchor="start" style="font-size:25px">Later work isn't refused; it shows as ahead.</text>
+<circle cx="1697" cy="3698" r="17" fill="var(--ann)"/>
+<text x="1697" y="3705.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">14</text>
+<text x="1730" y="3707" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Later has a date</text>
+<text x="1730" y="3740" class="s fg2" text-anchor="start" style="font-size:25px">Parked work isn't ready, and is looked at again.</text>
+<circle cx="1697" cy="3785" r="17" fill="var(--ann)"/>
+<text x="1697" y="3792.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">15</text>
+<text x="1730" y="3794" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">The text twin has the same order</text>
+<text x="1730" y="3827" class="s fg2" text-anchor="start" style="font-size:25px">muster roadmap prints it.</text>
+<circle cx="1697" cy="3872" r="17" fill="var(--ann)"/>
+<text x="1697" y="3879.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">16</text>
+<text x="1730" y="3881" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Three ways out, one way back</text>
+<text x="1730" y="3914" class="s fg2" text-anchor="start" style="font-size:25px">⏎ opens the task, f the graph, g the board. esc</text>
+<text x="1730" y="3947" class="s fg2" text-anchor="start" style="font-size:25px">returns to the same row.</text>
+</g>
+</svg>

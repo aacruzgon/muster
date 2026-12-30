@@ -215,6 +215,10 @@ From the user's decision of 2026-12-29:
 
 - **CI results as events** ([the design](ci-events.md), [ADR 0012](decisions/0012-ci-results-as-events.md)): `muster report github` reports each pull request's CI result to its run, so nobody polls GitHub (muster-787). Then it relays people's comments on a pull request to the agent that works on it ([phase 1b](ci-events.md#phase-1b-comments-from-people)). A webhook listener outside `musterd` is only sketched, and not built unless the reporter falls short (muster-788).
 
+From the user's request of 2026-12-30:
+
+- **A living roadmap** ([the design](living-roadmap.md), [ADR 0013](decisions/0013-living-roadmap.md), accepted that day): the plan kept in Muster as the project's epics in order, read by people and agents, with this file's live part generated from it (muster-816). Nothing is built yet; its slices are in [Building it](living-roadmap.md#building-it).
+
 From the restore review (2026-12-08), for later:
 
 - **Restore notices, if something claims tasks automatically on `ready`.** The restore's scan runs at once today ([Backup](backup-and-recovery.md#restore)). `rex-agent fanout` claims tasks on its own, but from `muster ready`, which holding back a notice wouldn't change, so it applies the rule below itself, before each claim ([Fan-out](rex-agent-integration.md#fan-out)). If anything comes to claim on the notice, hold back `ready` only for tasks whose live lease the restore's `expire-all` cut short (the current `last_claim` matches the restore's `expired` event by `admin`, and the event's `before.claim.lease_until` is still in the future). Have the deferral scan's timer announce each of those tasks if it is still ready when its original lease would have ended. Announce the other ready tasks at once.
