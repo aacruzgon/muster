@@ -875,6 +875,16 @@ impl Rig {
         self.report(ORCH, task, "ci", body, 200).await;
     }
 
+    /// The level and the detail of the doctor's `reporters` check.
+    async fn reporters(&self) -> (String, String) {
+        let report = self.call(ORCH, "doctor", "/doctor", None, 200).await;
+        let checks = report["checks"].as_array().unwrap().iter();
+        let mut of = checks.filter(|check| check["check"] == json!("reporters"));
+        let check = of.next().unwrap();
+        let text = |key: &str| check[key].as_str().unwrap().to_owned();
+        (text("level"), text("detail"))
+    }
+
     async fn raise(&self, task: &str, question: &str, to: &str) {
         let path = format!("/tasks/{task}/decisions");
         let body = json!({"question": question, "to": to});
@@ -1186,14 +1196,7 @@ async fn the_doctor_warns_of_a_run_that_waits_with_no_reporter_seen() {
     let Some(rig) = rig_with("health.reporters = [\"mac:ci-reporter\"]\n").await else {
         return;
     };
-    let found = async || {
-        let report = rig.call(ORCH, "doctor", "/doctor", None, 200).await;
-        let checks = report["checks"].as_array().unwrap().iter();
-        let mut of = checks.filter(|check| check["check"] == json!("reporters"));
-        let check = of.next().unwrap().clone();
-        let text = |key: &str| check[key].as_str().unwrap().to_owned();
-        (text("level"), text("detail"))
-    };
+    let found = async || rig.reporters().await;
     let quiet = "no run has waited over 15 min at a step that names checks";
     let quiet = ("ok".to_owned(), quiet.to_owned());
     rig.quiet(&[]).await;
@@ -1231,6 +1234,31 @@ async fn the_doctor_warns_of_a_run_that_waits_with_no_reporter_seen() {
     assert_eq!(found().await, ("warn".to_owned(), gone));
     rig.green("uwb-2", HEAD).await;
     assert_eq!(found().await, quiet, "it went on to a step without checks");
+}
+
+/// `reporters` reads the version each run pinned: a later one that names no checks doesn't quiet
+/// a run that waits for them, nor does an earlier one that names some speak for a later run.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_doctor_judges_a_waiting_run_by_the_version_it_pinned() {
+    let Some(rig) = rig_with("health.reporters = [\"mac:ci-reporter\"]\n").await else {
+        return;
+    };
+    rig.quiet(&[]).await;
+    rig.follow("On version 1").await;
+    rig.built("uwb-1", HEAD, None).await;
+    let mut second = pr();
+    second["step"][1].as_object_mut().unwrap().remove("checks");
+    let path = "/projects/uwb/procedures";
+    let defined = rig
+        .call(ORCH, "defineProcedure", path, Some(second), 200)
+        .await;
+    assert_eq!(defined["version"], json!(2));
+    rig.follow("On version 2").await;
+    rig.built("uwb-2", HEAD, None).await;
+    rig.ahead.store(16, Ordering::Relaxed);
+    let only = "mac:ci-reporter never seen, or not for 30 days; \
+                1 run has waited over 15 min for checks (up to 10 shown): uwb-1 at ci";
+    assert_eq!(rig.reporters().await, ("warn".to_owned(), only.to_owned()));
 }
 
 /// A webhook that takes only urgent notices gets a decision and a breach, and no other step.

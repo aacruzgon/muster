@@ -958,7 +958,7 @@ async fn read_reporting<S: Store>(
     // definitions are in use at once, so each is read once.
     let mut naming = BTreeMap::new();
     for run in store.list_runs(&RunFilter::default()).await? {
-        if now.duration_since(run.since) <= REPORTERS_SEEN_WITHIN {
+        if !waits_too_long(run.since, now) {
             continue;
         }
         let pinned = (run.task.project.clone(), run.name.clone(), run.version);
@@ -982,6 +982,11 @@ async fn read_reporting<S: Store>(
         found.agents = store.agents(AgentScope::NotRetired).await?;
     }
     Ok(found)
+}
+
+/// Whether a run at its step since `since` has waited over [`REPORTERS_SEEN_WITHIN`].
+fn waits_too_long(since: Timestamp, now: Timestamp) -> bool {
+    now.duration_since(since) > REPORTERS_SEEN_WITHIN
 }
 
 /// The steps of a definition that name the checks they wait for.

@@ -1374,6 +1374,23 @@ fn seen(id: &AgentId, ago: SignedDuration) -> Agent {
     }
 }
 
+/// Exactly 15 minutes isn't over 15 minutes.
+#[test]
+fn a_run_waits_too_long_only_past_15_minutes() {
+    let limit = SignedDuration::from_mins(15);
+    let instant = SignedDuration::from_nanos(1);
+    for (waited, late) in [
+        (SignedDuration::ZERO, false),
+        (limit - instant, false),
+        (limit, false),
+        (limit + instant, true),
+        // The run's step was entered by a clock that was ahead.
+        (-limit - instant, false),
+    ] {
+        assert_eq!(waits_too_long(time() - waited, time()), late, "{waited:#}");
+    }
+}
+
 /// One reporter seen in the last 15 minutes is enough, whoever the others are.
 #[tokio::test]
 async fn reporters_warns_when_runs_wait_and_none_of_them_was_seen() {
@@ -1393,7 +1410,9 @@ async fn reporters_warns_when_runs_wait_and_none_of_them_was_seen() {
         (vec![seen(pc, past)], CheckLevel::Warn),
         (vec![seen(pc, past), seen(mac, long)], CheckLevel::Warn),
         (vec![seen(pc, limit)], CheckLevel::Ok),
+        // Whichever of them it is, the first listed or the last.
         (vec![seen(pc, long), seen(mac, limit)], CheckLevel::Ok),
+        (vec![seen(pc, limit), seen(mac, long)], CheckLevel::Ok),
         // Its clock is ahead of the server's last reading.
         (vec![seen(pc, -limit)], CheckLevel::Ok),
         (
