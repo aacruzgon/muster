@@ -123,10 +123,12 @@ case "${PART:?}" in
   *) echo "mutants: PART is core or store-N, not $PART" >&2; exit 2 ;;
 esac
 
+# memory.peak counts the file cache too, which the kernel takes back at the limit: a peak near the
+# limit with no process killed isn't a shortage.
 if [[ -n "${MEMORY_MAX:-}" ]]; then
   {
     echo
-    echo "Memory: at most $(( $(cat "$cgroup/memory.peak") >> 20 )) MiB of $MEMORY_MAX;" \
+    echo "Memory, file cache included: at most $(( $(cat "$cgroup/memory.peak") >> 20 )) MiB of $MEMORY_MAX;" \
       "processes killed at the limit: $(awk '$1 == "oom_kill" { print $2 }' "$cgroup/memory.events")."
   } >> "$report"
 fi
