@@ -109,6 +109,64 @@ class PushedLeaseNoticeTest(Base):
         self.assertEqual(len(self.sent), 1)
 
 
+class GreenStepTest(Base):
+    """musterd's side of the wording is pinned by muster-core's `a_check_that_passed_tells_the_
+    holder_once` and `a_step_notice_says_each_way_a_run_moves_or_ends`: these lines are theirs."""
+
+    GREEN = "[muster #%d] " + TASK + " pr: ci \u2192 audit (head 3f2a1c9)"
+
+    def test_a_check_that_passed_stays_in_the_inbox_and_the_worker_isnt_woken(self):
+        for number, line in ((61, self.GREEN % 61),
+                             (62, "[muster #62] %s pr: ci \u2192 done (head 3f2a1c9)" % TASK),
+                             (63, "[muster #63] %s pr: ci \u2192 audit" % TASK)):
+            note = self.tell(line)
+            self.assertEqual(self.sent, [], line)
+            self.assertIn("left in its inbox", note)
+            # Not recorded as delivered, or the prompt hook would leave it out.
+            with self.ra.NoticeLog(NAME) as seen:
+                self.assertFalse(seen.seen(number), line)
+        with open(os.path.join(self.d, "events.log")) as f:
+            self.assertIn("notice #61 left in its inbox", f.read())
+        notice = {"number": 61, "kind": "step", "task": TASK, "created_at": "2026-12-30T10:00:00Z",
+                  "summary": "%s pr: ci \u2192 audit (head 3f2a1c9)" % TASK}
+        done = subprocess.CompletedProcess([], 0, json.dumps({"notices": [notice]}), "")
+        with mock.patch.object(self.ra, "muster", lambda *a, **k: done):
+            lines = self.ra.muster_inbox(self.d, "prompt")
+        self.assertEqual(lines, ["#61 step %s pr: ci \u2192 audit (head 3f2a1c9)" % TASK])
+
+    def test_every_other_step_line_wakes_it(self):
+        for what in ("ci failed \u2192 build (head 3f2a1c9): clippy fails",
+                     "audit reset \u2192 ci (head 3f2a1c9)",
+                     "audit restarted (head 3f2a1c9)",
+                     "breached at ci (head 3f2a1c9)",
+                     "detached at ci (head 3f2a1c9): by hand",
+                     "abandoned at ci (head 3f2a1c9)",
+                     "ci \u2192 audit (head 3f2a1c9): with a reason"):
+            line = "[muster #70] %s pr: %s" % (TASK, what)
+            self.sent = []
+            with mock.patch.object(self.ra.NoticeLog, "seen", lambda *a: False):
+                self.tell(line)
+            self.assertEqual(self.sent, [line])
+
+    def test_a_step_of_another_task_or_without_a_live_claim_is_delivered(self):
+        # An orchestrator subscribed to `step`, or a worker that gave its task back.
+        other = "[muster #71] p-8 pr: ci \u2192 audit (head 3f2a1c9)"
+        self.tell(other)
+        self.ra.update_claim(self.d, ended={"how": "released"})
+        self.tell(self.GREEN % 72)
+        self.assertEqual(self.sent, [other, self.GREEN % 72])
+
+    def test_the_rest_of_the_same_push_is_delivered(self):
+        added = "[muster #74] %s: another agent added a note" % TASK
+        note = self.tell("\n".join([self.GREEN % 73, added,
+                                    "[muster #75] %s: the lease ends in 4m" % TASK]))
+        self.assertEqual(self.sent, [added])
+        self.assertEqual(self.renewals, ["lease notice"])
+        self.assertIn("#73 left in its inbox", note)
+        with self.ra.NoticeLog(NAME) as seen:
+            self.assertEqual([seen.seen(n) for n in (73, 74, 75)], [False, True, True])
+
+
 class PromptInboxTest(Base):
     def inbox(self, notices):
         out = '{"notices": %s}' % json.dumps(notices)

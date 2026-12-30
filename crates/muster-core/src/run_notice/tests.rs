@@ -235,7 +235,8 @@ fn a_step_notice_says_each_way_a_run_moves_or_ends() {
 }
 
 /// The holder hears that a check passed without subscribing, in the line a subscriber gets.
-/// `rex-agent` will know a green step by this wording, so it is pinned here in full.
+/// `rex-agent` knows a green step by this wording (`GREEN_STEP_PUSH`, and `GreenStepTest` in
+/// `tools/test_rex_agent_idle_lease.py`), so it is pinned here in full.
 #[test]
 fn a_check_that_passed_tells_the_holder_once() {
     let step_to = |case: &Case, who: &str| -> Vec<String> {

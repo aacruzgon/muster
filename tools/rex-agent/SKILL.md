@@ -485,7 +485,10 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   own `muster renew --lease 2h` stands. A pushed `lease_expiring` or `expired` notice about the
   worker's own task never wakes a live worker: `tell` renews the claim itself and records the
   notice as delivered (`events.log`), and a prompt hook leaves out a lease notice its own renewal
-  answered. A dead worker's notice is delivered as before and nothing renews it. Every claim call
+  answered. A dead worker's notice is delivered as before and nothing renews it. A pushed `step`
+  notice that says that a step of the worker's own task passed (`uwb-17 pr: ci → audit`) doesn't
+  wake it either: it stays in its Muster inbox for its next prompt. A step that failed or was reset
+  is delivered, and so is `sent_back`. Every claim call
   sets both `MUSTER_TASK` and `MUSTER_TOKEN` (issue #8) and uses the `muster` spawn claimed
   with (`muster_bin` in `muster.json`).
 - **Turn finished:** renew, then the report becomes a `report` note while the worker still
@@ -581,7 +584,8 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   spawn from a plain shell, or under a name Muster wouldn't take, sets none. `--host` passes it as
   `--orchestrator-muster`, which an older rex-agent there refuses: install the same version on both.
 - **Notices (R5, #204).** A spawn from Muster runs `muster push rex` as the worker, so its holder
-  notices (`lease_expiring`, `taken_back`, `expired`, `note_added`) come as `rex-agent tell`
+  notices (`lease_expiring`, `taken_back`, `expired`, `note_added`, and `step` when a check of its
+  run passes, which stays in its inbox) come as `rex-agent tell`
   lines `[muster #N] uwb-17: ...`. For the orchestrator it reads your subscriptions
   (`muster watch --show`) and adds only the default kinds (`ready`, `blocked`, `closed`,
   `expired`) that neither your subscription to the task's project nor your every-project one has,
