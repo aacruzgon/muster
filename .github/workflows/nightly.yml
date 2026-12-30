@@ -9,8 +9,9 @@
 #
 # Everything runs on GitHub-hosted Linux runners, as ci.yml's jobs do, with ci.yml's rules: the
 # runner is written into each job, no self-hosted one is asked for, every action and download is
-# pinned, and no checkout leaves the token behind. macOS needs no job here: every push to main runs
-# macos.yml. GitHub turns a public repository's schedules off after 60 days without activity.
+# pinned, and no checkout leaves the token behind. macOS needs no job here: macos.yml runs on
+# pushes to main, and skips only a commit whose run never started because a newer push's replaced
+# it. GitHub turns a public repository's schedules off after 60 days without activity.
 #
 # A separate workflow rather than jobs in ci.yml: ci.yml stays the pull request gate, a red
 # scheduled run shows as "Nightly" in the Actions list instead of as a failed CI run, and the token

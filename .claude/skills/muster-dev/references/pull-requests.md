@@ -7,8 +7,9 @@ The rules are in [Pull requests and CI](../../../../docs/development/pull-reques
 
 CI runs on GitHub-hosted runners: [`ci.yml`](../../../../.github/workflows/ci.yml) on Linux for every
 pull request, drafts included, and [`macos.yml`](../../../../.github/workflows/macos.yml) on Apple
-Silicon once a pull request is ready. Both run on every push to `main`. A new push cancels the
-pull request's older run. A label change starts no run.
+Silicon once a pull request is ready. `ci.yml` runs on every push to `main`; `macos.yml` runs there
+one at a time, and a newer push replaces a run that is still waiting, so it can skip a commit. A new
+push cancels the pull request's older run. A label change starts no run.
 
 | Job | Runs | Required |
 | --- | --- | --- |
@@ -174,7 +175,8 @@ in the conversation, and is only read, never checked out or run
 ([outside pull requests](../../../../docs/development/pull-requests.md#outside-pull-requests)).
 
 Then `gh pr merge <n> --merge` (a merge commit; never squash), or `tools/merge-pr <task>` for a task
-that follows the `pr` procedure ([Tools](../../../../tools/README.md#merge-pr)). Watch `main`'s CI, and close the
+that follows the `pr` procedure ([Tools](../../../../tools/README.md#merge-pr)). Watch `main`'s CI (a cancelled macOS run with no job
+run was replaced, not red: read a later commit's), and close the
 task (`rex-agent close NAME --done`, or `muster close ID --force --report -` if nobody holds it).
 Before the day's first merge, read the [nightly results](../../../../docs/development/pull-requests.md#nightly-and-weekly-results).
 A red `main` is fixed before anything else merges.
