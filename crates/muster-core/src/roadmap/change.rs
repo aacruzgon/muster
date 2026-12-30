@@ -23,6 +23,11 @@ pub const ROADMAP_MAX_CHANGES: usize = 100;
 /// included. An epic whose `rev` is only bumped isn't counted.
 pub const ROADMAP_MAX_WRITES: usize = 500;
 
+/// The most links one request adds. A replace adds one for each pair of its tasks and one for
+/// each dependant of each new task, so counting tasks alone would let 250 replaced by 250 write
+/// 62,500 edges, with two events each, in one transaction.
+pub const ROADMAP_MAX_LINKS: usize = 500;
+
 /// The gate of an adopted phase that has none. A phase with no criteria is a standing one, and a
 /// plan of those has no current phase.
 pub const DEFAULT_GATE: &str = "every task under this phase is closed";
@@ -183,6 +188,9 @@ pub enum RoadmapError {
     /// The changes would write more than [`ROADMAP_MAX_WRITES`] tasks.
     #[error("the changes write more than {ROADMAP_MAX_WRITES} tasks")]
     TooManyWrites,
+    /// The changes would add more than [`ROADMAP_MAX_LINKS`] links.
+    #[error("the changes add more than {ROADMAP_MAX_LINKS} links")]
+    TooManyLinks,
     /// The request names a root twice.
     #[error("a request names the root once")]
     TwoRoots,
@@ -415,6 +423,9 @@ struct Working<'a> {
     new_root: Option<NewRoot>,
     tasks: BTreeMap<TaskId, PlanTask>,
     links: BTreeSet<(LinkKind, TaskId, TaskId)>,
+    /// What each task blocks, by the `blocks` links of `links`: a cycle check for each link a
+    /// request adds can't read them all at each step.
+    blocking: BTreeMap<TaskId, Vec<TaskId>>,
     /// The tasks that got another place or rank, or replace others, in the order they came up.
     touched: Vec<TaskId>,
     named: BTreeSet<TaskId>,
@@ -427,6 +438,11 @@ struct Working<'a> {
 impl<'a> Working<'a> {
     fn new(facts: &'a PlanFacts, now: Timestamp) -> Self {
         let link = |l: &Link| (l.kind(), l.from().clone(), l.to().clone());
+        let mut blocking: BTreeMap<TaskId, Vec<TaskId>> = BTreeMap::new();
+        for link in facts.links.iter().filter(|l| l.kind() == LinkKind::Blocks) {
+            let blocked = blocking.entry(link.from().clone()).or_default();
+            blocked.push(link.to().clone());
+        }
         Self {
             project: &facts.project,
             now,
@@ -439,6 +455,7 @@ impl<'a> Working<'a> {
                 .map(|t| (t.id.clone(), t.clone()))
                 .collect(),
             links: facts.links.iter().map(link).collect(),
+            blocking,
             touched: Vec::new(),
             named: BTreeSet::new(),
             replaces: BTreeMap::new(),
@@ -685,6 +702,10 @@ impl<'a> Working<'a> {
             return Err(RoadmapError::ReplacesNothing);
         };
         once_each(old.iter().chain(with))?;
+        // Each of them is written, so this needs none of the checks below.
+        if old.len() + with.len() > ROADMAP_MAX_WRITES {
+            return Err(RoadmapError::TooManyWrites);
+        }
         for id in old.iter().chain(with) {
             if self.is_root(id) {
                 return Err(RoadmapError::IsRoot(id.clone()));
@@ -796,12 +817,7 @@ impl<'a> Working<'a> {
                 return true;
             }
             if seen.insert(at) {
-                let leaving = self.links.iter();
-                next.extend(
-                    leaving
-                        .filter(|(kind, f, _)| *kind == LinkKind::Blocks && f == at)
-                        .map(|(.., t)| t),
-                );
+                next.extend(self.blocking.get(at).into_iter().flatten());
             }
         }
         false
@@ -810,6 +826,13 @@ impl<'a> Working<'a> {
     fn link(&mut self, kind: LinkKind, from: &TaskId, to: &TaskId) -> Result<(), RoadmapError> {
         let link = Link::new(kind, from.clone(), to.clone())
             .map_err(|_| RoadmapError::Cycle(from.clone()))?;
+        if self.added.len() == ROADMAP_MAX_LINKS {
+            return Err(RoadmapError::TooManyLinks);
+        }
+        if kind == LinkKind::Blocks {
+            let blocked = self.blocking.entry(from.clone()).or_default();
+            blocked.push(to.clone());
+        }
         self.links.insert((kind, from.clone(), to.clone()));
         self.added.push(link);
         Ok(())

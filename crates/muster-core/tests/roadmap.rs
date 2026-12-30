@@ -1008,6 +1008,9 @@ fn a_request_is_bounded_and_all_or_nothing() {
     assert_eq!(b.decide(to(502)).unwrap().placed.len(), 500);
     let end = vec![place(600, Destination::Under(id(2)))];
     assert_eq!(b.decide(end), Err(RoadmapError::TooManyWrites));
+    let all: Vec<u32> = (3..503).collect();
+    let swap = b.decide(vec![replace(&all, &[600])]);
+    assert_eq!(swap, Err(RoadmapError::TooManyWrites));
     // The second change is refused, so there is no first.
     let mut second = to(3);
     second.push(place(601, Destination::Before(id(99_999))));
@@ -1063,6 +1066,43 @@ fn a_change_to_one_plan_leaves_another_projects_alone() {
     // Under an epic here, it is in this plan.
     assert!(b.decide(vec![out(&ours)]).is_ok());
     assert!(b.decide(vec![swap(&ours, &id(3))]).is_ok());
+}
+
+#[test]
+fn a_replace_adds_at_most_500_links() {
+    let mut b = Board::new();
+    b.phase(2);
+    for n in 3..60 {
+        b.task(n, Some(2));
+    }
+    let of = |from: u32, count: u32| (from..from + count).collect::<Vec<u32>>();
+    let decision = b.decide(vec![replace(&of(3, 20), &of(23, 25))]).unwrap();
+    assert_eq!(decision.links.len(), 500);
+    let more = b.decide(vec![replace(&of(3, 20), &of(23, 26))]);
+    assert_eq!(more, Err(RoadmapError::TooManyLinks));
+    // The limit is the request's, not each change's, and the links carried over count too.
+    let two = vec![replace(&of(3, 20), &of(23, 25)), replace(&[48], &[49])];
+    assert_eq!(b.decide(two), Err(RoadmapError::TooManyLinks));
+    b.blocks(3, 59);
+    let carried = b.decide(vec![replace(&of(3, 20), &of(23, 25))]);
+    assert_eq!(carried, Err(RoadmapError::TooManyLinks));
+}
+
+#[test]
+fn a_cycle_through_a_link_of_the_same_request_is_refused() {
+    let mut b = Board::new();
+    b.phase(2);
+    for n in 3..7 {
+        b.task(n, Some(2));
+    }
+    b.blocks(3, 5);
+    b.blocks(6, 4);
+    // 4 takes over blocking 5, and 5 blocking 4: either is fine alone.
+    let (first, second) = (replace(&[3], &[4]), replace(&[6], &[5]));
+    assert!(b.decide(vec![first.clone()]).is_ok());
+    assert!(b.decide(vec![second.clone()]).is_ok());
+    let both = b.decide(vec![first, second]);
+    assert_eq!(both, Err(RoadmapError::Cycle(id(5))));
 }
 
 /// A fixed-seed xorshift64* generator.

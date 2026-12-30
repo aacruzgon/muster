@@ -71,8 +71,8 @@ pub use remote::{RemoteError, RepoRemote};
 pub use roadmap::{
     Adopt, CurrentPhase, DEFAULT_GATE, Destination, Drift, DriftKind, NEXT_SHOWN, NamedTask,
     Neighbour, NewRoot, PhaseState, Place, Placed, PlanFacts, PlanReason, PlanRun, PlanTask,
-    PlanView, Position, Progress, ROADMAP_MAX_CHANGES, ROADMAP_MAX_WRITES, Rank, RankError,
-    ReasonError, Roadmap, RoadmapChange, RoadmapDecision, RoadmapError, RoadmapNode,
+    PlanView, Position, Progress, ROADMAP_MAX_CHANGES, ROADMAP_MAX_LINKS, ROADMAP_MAX_WRITES, Rank,
+    RankError, ReasonError, Roadmap, RoadmapChange, RoadmapDecision, RoadmapError, RoadmapNode,
     RoadmapRequest, RootEpic, STALE_AFTER, Spot, decide_roadmap, place_of, plan_order, roadmap,
 };
 pub use run_notice::{
