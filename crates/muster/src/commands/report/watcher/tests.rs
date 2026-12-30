@@ -31,6 +31,18 @@ struct Flow {
     ended: Timestamp,
 }
 
+impl Flow {
+    fn going(id: u64, check: &'static str) -> Self {
+        Self {
+            id,
+            check,
+            attempt: 1,
+            conclusion: None,
+            ended: start(),
+        }
+    }
+}
+
 /// What the checks come to, as the world knows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Truth {
@@ -43,8 +55,8 @@ enum Truth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flaw {
     None,
-    /// A check that no workflow run has yet counts as green.
-    MissingIsGreen,
+    /// A workflow run that hasn't finished is left out, as if there were none.
+    UnfinishedLeftOut,
     /// The run isn't read again before the report.
     RunReadOnce,
     /// The workflow runs aren't read again before the report.
@@ -73,6 +85,8 @@ struct State {
     reads: usize,
     /// Reads fail with this, each once, the last first.
     failures: Vec<GithubError>,
+    /// The jobs can't be read while this is set.
+    jobs_refused: bool,
     /// Changes the world before each read.
     chaos: Option<fastrand::Rng>,
     flaw: Flaw,
@@ -82,6 +96,8 @@ struct State {
     began: usize,
     /// The first report that the checks didn't bear out.
     wrong: Option<String>,
+    /// What `ci`'s failure goes back to, as its definition says.
+    on_fail: &'static str,
     run_read: Option<TaskView>,
     checks_read: Option<Vec<WorkflowRun>>,
 }
@@ -155,13 +171,6 @@ impl State {
 
 impl World {
     fn new(clock: Arc<Stopped>) -> Self {
-        let flow = |id, check| Flow {
-            id,
-            check,
-            attempt: 1,
-            conclusion: None,
-            ended: start(),
-        };
         let pull = Pull {
             open: true,
             draft: false,
@@ -180,16 +189,18 @@ impl World {
                 heads: [H1.to_owned()].into(),
                 history: vec![(start(), H1.to_owned())],
                 pull: Some(pull),
-                flows: vec![flow(1, "check"), flow(2, "check-macos")],
+                flows: vec![Flow::going(1, "check"), Flow::going(2, "check-macos")],
                 reports: Vec::new(),
                 subscribed: 0,
                 reads: 0,
                 failures: Vec::new(),
+                jobs_refused: false,
                 chaos: None,
                 flaw: Flaw::None,
                 truths: Vec::new(),
                 began: 0,
                 wrong: None,
+                on_fail: "build",
                 run_read: None,
                 checks_read: None,
             }),
@@ -332,7 +343,15 @@ impl Muster for World {
 
     fn definition(&self, name: &str, version: u32) -> Result<ProcedureView, CliError> {
         assert_eq!((name, version), ("pr", 1));
-        Ok(definition(|_| {}))
+        let on_fail = self.state.borrow().on_fail;
+        Ok(definition(|d| {
+            let steps = d.pointer_mut("/definition/step").unwrap();
+            steps[1]["on_fail"] = json!(on_fail);
+            // Nothing leads there but that.
+            let audit = steps[2].clone();
+            steps.as_array_mut().unwrap().push(audit);
+            steps[3]["name"] = json!("look");
+        }))
     }
 
     fn report(&self, _: &TaskId, step: &str, body: &ReportStepBody) -> Result<(), CliError> {
@@ -415,7 +434,9 @@ impl Forge for World {
             repository: Some("someone/project".to_owned()),
             branch: Some("topic".to_owned()),
         };
-        let now: Vec<_> = state.flows.iter().map(run).collect();
+        let left_out = state.flaw == Flaw::UnfinishedLeftOut;
+        let listed = |flow: &&Flow| flow.conclusion.is_some() || !left_out;
+        let now: Vec<_> = state.flows.iter().filter(listed).map(run).collect();
         if state.flaw == Flaw::ChecksReadOnce {
             return Ok(state.checks_read.get_or_insert(now).clone());
         }
@@ -425,6 +446,12 @@ impl Forge for World {
     fn jobs(&self, run: u64, _: Attempts) -> Result<Vec<Job>, GithubError> {
         self.github()?;
         let state = self.state.borrow();
+        if state.jobs_refused {
+            return Err(GithubError::Refused {
+                what: "a workflow run's jobs",
+                status: 404,
+            });
+        }
         let flow = state.flows.iter().find(|f| f.id == run).unwrap();
         let job = |name: &str, conclusion| Job {
             name: name.to_owned(),
@@ -435,11 +462,6 @@ impl Forge for World {
         // The check's own job comes last, once those it needs have ended.
         if flow.conclusion.is_some() {
             jobs.push(job(flow.check, flow.conclusion));
-        }
-        if state.flaw == Flaw::MissingIsGreen {
-            for other in state.flows.iter().filter(|f| f.conclusion.is_none()) {
-                jobs.push(job(other.check, Some(Conclusion::Success)));
-            }
         }
         Ok(jobs)
     }
@@ -542,6 +564,84 @@ fn a_red_check_fails_the_step_with_the_head_and_a_reason() {
             world.reports(),
             [(ReportOutcome::Fail, H1.to_owned(), Some(why))]
         );
+    });
+}
+
+/// The third workflow has a job of a required check's name too, and nothing says so while it
+/// runs.
+#[test]
+fn green_checks_wait_for_a_workflow_that_hasnt_finished() {
+    watching(Mode::Report, |world, _, _, _, watcher| {
+        world.all_end(Conclusion::Success);
+        world.set(|s| s.flows.push(Flow::going(3, "check")));
+        watcher.turn().unwrap();
+        assert_eq!(world.reports(), []);
+        let shown = watcher.shown();
+        assert_eq!(shown[0].checks[0].state, "green");
+        assert_eq!(
+            shown[0].detail.as_deref(),
+            Some("a workflow run hasn't finished, and may have a check of the same name")
+        );
+        world.set(|s| s.flows[2].conclusion = Some(Conclusion::Failure));
+        event(watcher);
+        let why = format!("{H1}: check failed; check-macos passed");
+        assert_eq!(world.reports()[0].2, Some(why));
+    });
+}
+
+/// The holder passed `build` with nothing re-run: that fails again at once.
+#[test]
+fn a_failure_that_goes_back_to_work_is_repeated_at_once() {
+    watching(Mode::Report, |world, clock, _, _, watcher| {
+        world.all_end(Conclusion::Failure);
+        watcher.turn().unwrap();
+        world.set(|s| s.new_round(clock.now()));
+        event(watcher);
+        assert_eq!(world.reports().len(), 2);
+    });
+}
+
+/// With no work in between, the run may be back at the step by itself. Only other results or
+/// time fail it again.
+#[test]
+fn a_failure_that_gives_nobody_work_isnt_repeated_on_the_same_results_for_10_minutes() {
+    watching(Mode::Report, |world, clock, _, _, watcher| {
+        let back = || world.set(|s| s.new_round(clock.now()));
+        world.set(|s| s.on_fail = "look");
+        world.all_end(Conclusion::Failure);
+        watcher.turn().unwrap();
+        assert_eq!(world.reports().len(), 1);
+        for _ in 0..3 {
+            back();
+            event(watcher);
+        }
+        assert_eq!(world.reports().len(), 1);
+        assert_eq!(watcher.shown()[0].report, "nothing");
+        clock.pass(SWEEP.saturating_sub(Duration::from_nanos(1)));
+        event(watcher);
+        assert_eq!(world.reports().len(), 1);
+        clock.pass(Duration::from_nanos(1));
+        event(watcher);
+        assert_eq!(world.reports().len(), 2);
+        // Re-run, and red again: news.
+        back();
+        world.set(|s| s.flows[0].attempt += 1);
+        event(watcher);
+        assert_eq!(world.reports().len(), 3);
+        // Nor does the same workflow runs' word on another head count as said.
+        back();
+        world.set(|s| {
+            s.head = H2.to_owned();
+            s.heads.insert(H2.to_owned());
+        });
+        world.pull(|p| p.head = H2.to_owned());
+        event(watcher);
+        assert_eq!(world.reports().len(), 4);
+        // And green passes at once.
+        back();
+        world.all_end(Conclusion::Success);
+        event(watcher);
+        assert_eq!(world.reports()[4].0, ReportOutcome::Pass);
     });
 }
 
@@ -793,6 +893,65 @@ fn nothing_is_read_before_the_time_that_github_asks_for() {
     });
 }
 
+/// A garbled header, or a clock that is wrong, mustn't stop the reporter for years.
+#[test]
+fn github_is_waited_for_an_hour_at_most() {
+    let hour = Duration::from_hours(1);
+    let second = Duration::from_secs(1);
+    let years = Duration::from_secs(u32::MAX.into());
+    for (asked, waited) in [
+        (hour.saturating_sub(second), hour.saturating_sub(second)),
+        (hour, hour),
+        (hour + second, hour),
+        (years, hour),
+        // Nor is it asked again sooner than after another failure.
+        (second, AFTER_FAILURE[0]),
+    ] {
+        for at in [false, true] {
+            watching(Mode::Report, |world, clock, _, _, watcher| {
+                let until = if at {
+                    Until::At(clock.now() + asked)
+                } else {
+                    Until::After(asked)
+                };
+                world.set(|s| s.failures = vec![GithubError::Limited(until)]);
+                watcher.turn().unwrap_err();
+                assert_eq!(watcher.next_due(), clock.steady() + waited, "{until:?}");
+            });
+        }
+    }
+}
+
+/// It is put off by itself, with pauses of its own that an event doesn't shorten. If it is the
+/// only one that waits for checks, nothing shows that the token can read any, and the reporter
+/// doesn't count as working.
+#[test]
+fn a_pull_request_that_cant_be_read_is_put_off_alone() {
+    watching(Mode::Report, |world, clock, written, presence, watcher| {
+        world.all_end(Conclusion::Success);
+        world.set(|s| s.jobs_refused = true);
+        for seconds in [30, 60, 120, 240, 300, 300] {
+            watcher.turn().unwrap_err();
+            let pause = Duration::from_secs(seconds);
+            // The board is read at a notice all the same.
+            assert_eq!(watcher.hold, None);
+            assert_eq!(watcher.next_due(), clock.steady() + pause);
+            clock.pass(pause.saturating_sub(Duration::from_nanos(1)));
+            let lines = written.count("read_failed");
+            event(watcher);
+            assert_eq!(written.count("read_failed"), lines);
+            clock.pass(Duration::from_nanos(1));
+            // The sweep takes everything in, this one too.
+            watcher.sweep = clock.steady() + SWEEP;
+        }
+        assert!(!presence.working(clock));
+        world.set(|s| s.jobs_refused = false);
+        watcher.turn().unwrap();
+        assert!(presence.working(clock));
+        assert_eq!(world.reports().len(), 1);
+    });
+}
+
 /// It subscribes only after a good read, which is also what makes it count as working.
 #[test]
 fn the_pauses_grow_while_github_refuses_and_nothing_is_written_meanwhile() {
@@ -869,6 +1028,8 @@ fn property(seed: u64, flaw: Flaw, last: Conclusion) -> Result<(), String> {
     watching(Mode::Report, |world, clock, _, _, watcher| {
         let mut rng = fastrand::Rng::with_seed(seed);
         world.set(|s| {
+            // Two workflows have a job of the same name.
+            s.flows.push(Flow::going(3, "check"));
             s.chaos = Some(rng.fork());
             s.flaw = flaw;
         });
@@ -928,7 +1089,7 @@ fn any_order_of_wakes_ends_in_the_same_report_and_no_round_fails_on_an_old_resul
 #[test]
 fn the_property_finds_each_planted_mistake() {
     for flaw in [
-        Flaw::MissingIsGreen,
+        Flaw::UnfinishedLeftOut,
         Flaw::RunReadOnce,
         Flaw::ChecksReadOnce,
     ] {

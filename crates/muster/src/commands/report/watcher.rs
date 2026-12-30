@@ -47,6 +47,10 @@ const AFTER_FAILURE: [Duration; 5] = [
     Duration::from_mins(5),
 ];
 
+/// The longest wait that GitHub's word is taken for. Its limits are renewed every hour, so a
+/// longer one is a mistake, and the next answer says again how long.
+const LONGEST: Duration = Duration::from_hours(1);
+
 /// How far the wall clock may run ahead of the steady one between two turns before the machine
 /// is taken to have slept.
 const SLEPT: SignedDuration = SignedDuration::from_secs(20);
@@ -100,6 +104,8 @@ pub(super) struct Watch {
     pull: u64,
     /// The required checks, while the run is at the step that names them.
     checks: Option<Vec<String>>,
+    /// Whether a failure of the step goes back to a `work` step.
+    to_work: bool,
 }
 
 impl Watch {
@@ -140,7 +146,12 @@ impl Watch {
                 _ => None,
             }
         })?;
+        let back = current.on_fail.as_ref();
+        let to_work = steps.iter().any(|step| {
+            Some(&step.name) == back && step.kind == Growing::Known(muster_core::StepKind::Work)
+        });
         Some(Self {
+            to_work,
             procedure: run.name.clone(),
             version: run.version,
             step: run.step.clone(),
@@ -186,6 +197,10 @@ struct Entry {
     /// What was logged of it once, so it isn't at every read.
     told: Option<&'static str>,
     shown: Option<Shown>,
+    /// It isn't read before this but by the sweep: GitHub wouldn't say something of this one.
+    hold: Option<Duration>,
+    /// How many times in a row that was so.
+    failures: usize,
 }
 
 impl Entry {
@@ -201,6 +216,8 @@ impl Entry {
             ours: false,
             told: None,
             shown: None,
+            hold: None,
+            failures: 0,
         }
     }
 
@@ -269,6 +286,24 @@ impl Finding {
     }
 }
 
+/// The results that a step was failed on, when that sent the run to a step that isn't work.
+#[derive(Debug)]
+struct Failed {
+    head: String,
+    runs: Vec<WorkflowRun>,
+    /// When, by the steady clock.
+    at: Duration,
+}
+
+/// What a pass over the due runs came to.
+#[derive(Debug)]
+struct Reading {
+    /// Whether GitHub was read well.
+    good: bool,
+    /// The first error that is about one pull request only.
+    alone: Option<GithubError>,
+}
+
 /// The reporter's memory between two wakes. All of it can be lost: the next reads say it again.
 pub(super) struct Watcher<'a, M, G> {
     muster: &'a M,
@@ -282,6 +317,8 @@ pub(super) struct Watcher<'a, M, G> {
     streams: Option<Streams<'a>>,
     entries: BTreeMap<TaskId, Entry>,
     definitions: BTreeMap<(String, u32), ProcedureView>,
+    /// By task and step.
+    failed_on: BTreeMap<(TaskId, String), Failed>,
     /// When to read the board and everything on it.
     sweep: Duration,
     /// Whether the board has changed, as a notice says.
@@ -329,6 +366,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             streams: parts.streams,
             entries: BTreeMap::new(),
             definitions: BTreeMap::new(),
+            failed_on: BTreeMap::new(),
             sweep: now.1,
             board: true,
             hold: None,
@@ -410,7 +448,8 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             WITHOUT_STREAM
         };
         let regular = read + pace;
-        Some(entry.at.map_or(regular, |at| at.min(regular)))
+        let at = entry.at.map_or(regular, |at| at.min(regular));
+        Some(at.max(entry.hold.unwrap_or_default()))
     }
 
     /// When the soonest of the second reads is due that a run waits for, for `--once`.
@@ -433,7 +472,8 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
     /// Does what is due.
     ///
     /// # Errors
-    /// The first read or report that failed. It is logged, and done again later.
+    /// The first read or report that failed. It is logged, and done again later. After one that
+    /// is about a single pull request, everything else was done all the same.
     pub(super) fn turn(&mut self) -> Result<(), TurnError> {
         let (now, steady) = (self.clock.now(), self.clock.steady());
         self.notice_sleep(now, steady);
@@ -456,21 +496,18 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         if !(sweep || self.board || due) {
             return Ok(());
         }
-        let done = self.pass(sweep, steady);
-        match &done {
-            Ok(read) => {
-                self.failures = 0;
-                if *read {
-                    self.presence.read(self.clock);
-                }
-                if sweep {
-                    self.sweep = steady + SWEEP;
-                }
-                self.subscribe();
-            }
-            Err(e) => self.failed(e),
+        let reading = self
+            .pass(sweep, steady)
+            .inspect_err(|error| self.failed(error))?;
+        self.failures = 0;
+        if reading.good {
+            self.presence.read(self.clock);
         }
-        done.map(drop)
+        if sweep {
+            self.sweep = steady + SWEEP;
+        }
+        self.subscribe();
+        reading.alone.map_or(Ok(()), |error| Err(error.into()))
     }
 
     /// A wall clock that ran ahead of the steady one means that the machine slept. Events were
@@ -498,14 +535,14 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
     /// Logs what failed and puts the next reads off.
     fn failed(&mut self, error: &TurnError) {
         let (now, steady) = (self.clock.now(), self.clock.steady());
-        let pause = AFTER_FAILURE[self.failures.min(AFTER_FAILURE.len() - 1)];
+        let pause = pause_after(self.failures);
         self.failures += 1;
         let asked = match error {
             TurnError::Github(GithubError::Limited(Until::After(wait))) => *wait,
             TurnError::Github(GithubError::Limited(Until::At(at))) => until(now, *at),
             _ => Duration::ZERO,
         };
-        let wait = pause.max(asked);
+        let wait = pause.max(asked.min(LONGEST));
         self.hold = Some(steady + wait);
         // Everything that was due still is, and the board is read again with it.
         self.board = true;
@@ -517,6 +554,22 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             "event": "read_failed", "of": of, "error": said(error),
             "again_in_seconds": wait.as_secs(),
         }));
+    }
+
+    /// Logs what GitHub wouldn't say of one run's pull request, and puts off only that one.
+    fn put_off(&mut self, id: &TaskId, watch: &Watch, error: &GithubError) {
+        let steady = self.clock.steady();
+        let entry = self.entry(id);
+        let pause = pause_after(entry.failures);
+        entry.failures += 1;
+        entry.hold = Some(steady + pause);
+        entry.read_at(steady + pause);
+        self.say(
+            id,
+            watch,
+            json!({"event": "read_failed", "of": "github", "error": said(error),
+                   "again_in_seconds": pause.as_secs()}),
+        );
     }
 
     /// Subscribes to the project's `step` notices, once GitHub answers.
@@ -537,8 +590,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
     }
 
     /// One reading: the board, the runs that are due, their pull requests, and what follows.
-    /// Says whether GitHub was read.
-    fn pass(&mut self, sweep: bool, steady: Duration) -> Result<bool, TurnError> {
+    fn pass(&mut self, sweep: bool, steady: Duration) -> Result<Reading, TurnError> {
         self.read_board()?;
         let due: Vec<TaskId> = self
             .entries
@@ -569,39 +621,47 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         }
         if watched.is_empty() && !sweep {
             self.tend_streams(steady);
-            return Ok(false);
+            return Ok(Reading {
+                good: false,
+                alone: None,
+            });
         }
         let numbers: BTreeSet<u64> = watched.iter().map(|(_, w)| w.pull).collect();
         let pulls = self.github.pulls(&Vec::from_iter(numbers))?;
-        let mut failed = None;
+        let mut alone = None;
+        let mut judged = false;
         for (id, watch) in watched {
-            if let Some(entry) = self.entries.get_mut(&id) {
-                entry.read = Some(steady);
-                entry.at = None;
-                entry.brief = false;
-            }
-            if let Err(e) = self.look(&id, &watch, pulls.get(&watch.pull)) {
-                // Its turn comes again, with what GitHub or Muster asks for in between.
-                if let Some(entry) = self.entries.get_mut(&id) {
-                    entry.read = None;
+            let entry = self.entry(&id);
+            entry.read = Some(steady);
+            entry.at = None;
+            entry.brief = false;
+            match self.look(&id, &watch, pulls.get(&watch.pull)) {
+                Ok(()) => {
+                    let entry = self.entry(&id);
+                    entry.hold = None;
+                    entry.failures = 0;
+                    judged |= entry.ours && watch.checks.is_some();
                 }
                 // What GitHub won't say of one pull request doesn't keep the others waiting.
-                let alone = matches!(
-                    e,
-                    TurnError::Github(
-                        GithubError::Refused { .. }
-                            | GithubError::Unreadable { .. }
-                            | GithubError::TooMany(_)
-                    )
-                );
-                failed.get_or_insert(e);
-                if !alone {
-                    break;
+                Err(TurnError::Github(e)) if of_one(&e) => {
+                    self.put_off(&id, &watch, &e);
+                    alone.get_or_insert(e);
+                }
+                Err(e) => {
+                    // Its turn comes again, with what GitHub or Muster asks for in between.
+                    self.entry(&id).read = None;
+                    self.tend_streams(steady);
+                    return Err(e);
                 }
             }
         }
         self.tend_streams(steady);
-        failed.map_or(Ok(true), Err)
+        // If GitHub refuses every one that waits for checks, it may be the token that can't read
+        // them, and a reporter with that token isn't working.
+        Ok(Reading {
+            good: judged || alone.is_none(),
+            alone,
+        })
     }
 
     /// Brings the entries up to the board: new runs, those that moved, those that are gone.
@@ -617,6 +677,8 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                 .unwrap_or_else(|| Entry::new(place));
             self.entries.insert(id, entry);
         }
+        self.failed_on
+            .retain(|(id, _), _| self.entries.contains_key(id));
         Ok(())
     }
 
@@ -740,7 +802,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         let Some(now) = self.still_there(id, watch)? else {
             return Ok(());
         };
-        self.report(id, &now, &finding)
+        self.report(id, &now, &finding).map(drop)
     }
 
     /// Judges the checks of the run's head.
@@ -763,7 +825,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         let states = judge::states(checks, &snapshot);
         let shown = shown_checks(&states, pull.draft);
         let failure = || Finding::Fail(judge::reason(&watch.head, &states, pull.draft));
-        let verdict = judge::verdict(&states);
+        let verdict = judge::verdict(&states, &snapshot.runs);
         self.say(
             id,
             watch,
@@ -771,7 +833,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                 Verdict::Pass => "pass",
                 Verdict::Fail => "fail",
                 Verdict::Stopped(_) => "stopped",
-                Verdict::Pending => "pending",
+                Verdict::Pending | Verdict::Unfinished => "pending",
             }}),
         );
         let finding = match verdict {
@@ -789,14 +851,45 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                 }
                 failure()
             }
-            Verdict::Pending => {
-                let why = "a check is pending".to_owned();
-                self.show(id, watch, pull.mergeable, shown, ("nothing", Some(why)));
+            Verdict::Pending | Verdict::Unfinished => {
+                let why = if verdict == Verdict::Pending {
+                    "a check is pending"
+                } else {
+                    "a workflow run hasn't finished, and may have a check of the same name"
+                };
+                let report = ("nothing", Some(why.to_owned()));
+                self.show(id, watch, pull.mergeable, shown, report);
                 return Ok(());
             }
         };
+        if let Some(at) = self
+            .failed_before(id, watch, &counted)
+            .filter(|_| finding != Finding::Pass)
+        {
+            self.entry(id).read_at(at);
+            let why = "the step failed on the same results a short while ago, and that gave \
+                       nobody work";
+            let report = ("nothing", Some(why.to_owned()));
+            self.show(id, watch, pull.mergeable, shown, report);
+            return Ok(());
+        }
         self.show_finding(id, watch, pull, shown, &finding);
         self.conclude(id, watch, pull, &counted, &finding)
+    }
+
+    /// When the step may be failed again, if it was on these very results less than [`SWEEP`] ago
+    /// and that gave nobody work: another `check` step may pass again on them at once, and the
+    /// run would go round and round between the two.
+    fn failed_before(
+        &self,
+        id: &TaskId,
+        watch: &Watch,
+        judged: &[WorkflowRun],
+    ) -> Option<Duration> {
+        let had = self.failed_on.get(&(id.clone(), watch.step.clone()))?;
+        let again = had.at + SWEEP;
+        let same = had.head == watch.head && judge::unchanged(&had.runs, judged);
+        (same && self.clock.steady() < again).then_some(again)
     }
 
     /// No workflow run counts for the head: a merge conflict keeps GitHub from starting any, and
@@ -915,7 +1008,17 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         let Some(now) = self.still_there(id, watch)? else {
             return Ok(());
         };
-        self.report(id, &now, finding)
+        let accepted = self.report(id, &now, finding)?;
+        if accepted && matches!(finding, Finding::Fail(_)) && !watch.to_work {
+            let failed = Failed {
+                head: watch.head.clone(),
+                runs: judged.to_vec(),
+                at: self.clock.steady(),
+            };
+            self.failed_on
+                .insert((id.clone(), watch.step.clone()), failed);
+        }
+        Ok(())
     }
 
     /// The run, read again, if it is where it was.
@@ -939,9 +1042,10 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         }
     }
 
-    /// Reports `finding` of the run. That Muster refuses it is an ordinary outcome: somebody else
-    /// was first, or the run has moved, and the next read says which.
-    fn report(&mut self, id: &TaskId, watch: &Watch, finding: &Finding) -> Result<(), TurnError> {
+    /// Reports `finding` of the run, and says whether Muster took it. That it refuses is an
+    /// ordinary outcome: somebody else was first, or the run has moved, and the next read says
+    /// which.
+    fn report(&mut self, id: &TaskId, watch: &Watch, finding: &Finding) -> Result<bool, TurnError> {
         let (outcome, head, reason) = match finding {
             Finding::Pass => (ReportOutcome::Pass, &watch.head, None),
             Finding::Fail(reason) => (ReportOutcome::Fail, &watch.head, Some(reason.clone())),
@@ -973,7 +1077,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                 entry.read = None;
                 entry.moved = None;
                 entry.conflict = None;
-                Ok(())
+                Ok(true)
             }
             Err(e) if refused(&e) => {
                 let why = e.problem().detail().to_owned();
@@ -986,7 +1090,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                     shown.detail = Some(format!("refused: {why}"));
                     shown.report = "nothing";
                 }
-                Ok(())
+                Ok(false)
             }
             Err(e) => Err(e.into()),
         }
@@ -1051,6 +1155,20 @@ fn first_come(mut waiting: Vec<(Timestamp, u64)>) -> Vec<u64> {
         }
     }
     wanted
+}
+
+/// The pause after a read that failed, `before` others in a row having failed before it.
+fn pause_after(before: usize) -> Duration {
+    AFTER_FAILURE[before.min(AFTER_FAILURE.len() - 1)]
+}
+
+/// Whether the error may be about one pull request only, as against GitHub, the network or the
+/// token's whole use.
+const fn of_one(e: &GithubError) -> bool {
+    matches!(
+        e,
+        GithubError::Refused { .. } | GithubError::Unreadable { .. } | GithubError::TooMany(_)
+    )
 }
 
 /// Whether Muster understood the report and refused it, as against not having got it.

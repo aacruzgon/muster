@@ -23,7 +23,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 
-use super::procedures::{H1, H2, at_ci, defined};
+use super::procedures::{H1, H2, at_ci, defined, pass_build};
 use super::rig::{Rig, Run, THROUGH_HELPER};
 
 const TOKEN: &str = "stand-in-token-of-the-reporter";
@@ -53,7 +53,9 @@ case "$*" in
     if [ -x "$here/before-$n" ]; then "$here/before-$n" >&2; fi
     answer runs;;
   *"/actions/runs/"*"/jobs?filter="*)
-    all="$*"; run="${all##*/actions/runs/}"; answer "jobs-${run%%/*}";;
+    all="$*"; run="${all##*/actions/runs/}"; jobs="jobs-${run%%/*}"
+    if [ -e "$here/$jobs-page-${all##*page=}" ]; then jobs="$jobs-page-${all##*page=}"; fi
+    answer "$jobs";;
   *"--method DELETE event-subscriptions/"*) printf 'HTTP/2.0 204 No Content\n\r\n';;
   *"event-subscriptions?"*) answer subscriptions;;
   *) echo "unexpected: $*" >&2; exit 2;;
@@ -333,6 +335,83 @@ fn a_dry_run_names_a_check_that_never_reported() {
     let line = "check-macos: pending, has never reported, and every workflow run has completed";
     assert!(did.stdout.contains(line), "{did:?}");
     assert!(did.stdout.contains("would report: nothing"), "{did:?}");
+}
+
+/// The third workflow has a job of a required check's name, which it only shows once it is done.
+#[test]
+fn green_checks_dont_pass_the_step_beside_an_unfinished_workflow() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    let done = Some("success");
+    hub.flows(
+        H1,
+        &[("check", done), ("check-macos", done), ("check", None)],
+    );
+    let did = hub.report(&r, &["--once"]);
+    assert_eq!(did.code, 0, "{did:?}");
+    assert!(did.stdout.contains("reported: nothing"), "{did:?}");
+    assert_eq!(run_of(&r)["step"], "ci");
+    hub.flows(
+        H1,
+        &[
+            ("check", done),
+            ("check-macos", done),
+            ("check", Some("failure")),
+        ],
+    );
+    assert_eq!(hub.report(&r, &["--once"]).code, 0);
+    assert!(failed_for(&r).contains("check failed; check-macos passed"));
+}
+
+/// GitHub is asked for this head's runs of the `pull_request` event. What it lists besides,
+/// red and with a check's name, isn't taken for one.
+#[test]
+fn runs_of_another_head_or_event_dont_count() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    let (done, red) = (Some("success"), Some("failure"));
+    hub.flows(
+        H1,
+        &[
+            ("check", done),
+            ("check-macos", done),
+            ("check", red),
+            ("check", red),
+        ],
+    );
+    let listed = std::fs::read_to_string(hub.dir.path().join("runs")).unwrap();
+    let (_, body) = listed.split_once("\r\n\r\n").unwrap();
+    let mut body: Value = serde_json::from_str(body).unwrap();
+    body["workflow_runs"][2]["head_sha"] = json!(H2);
+    body["workflow_runs"][3]["event"] = json!("push");
+    hub.answer("runs", 200, &body);
+    let did = hub.report(&r, &["--once"]);
+    assert_eq!(did.code, 0, "{did:?}");
+    assert_eq!(run_of(&r)["step"], "audit");
+}
+
+/// The check is the last of a list that takes more than one page. A list with no end is judged
+/// by nothing.
+#[test]
+fn every_page_of_the_jobs_is_read_up_to_ten() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.green();
+    let job = |name: &str, conclusion: &str| json!({"name": name, "run_attempt": 1, "status": "completed", "conclusion": conclusion});
+    let full = json!({"jobs": vec![job("lint", "success"); 100]});
+    hub.answer("jobs-1", 200, &full);
+    let did = hub.report(&r, &["--dry-run"]);
+    assert_eq!(did.code, 9, "{did:?}");
+    assert!(did.stderr.contains("more a workflow run's jobs"), "{did:?}");
+    assert_eq!(hub.called("/actions/runs/1/jobs?"), 10);
+
+    let last = json!({"jobs": [job("check", "failure")]});
+    hub.answer("jobs-1-page-2", 200, &last);
+    assert_eq!(hub.report(&r, &["--once"]).code, 0);
+    assert!(failed_for(&r).contains("check failed; check-macos passed"));
 }
 
 /// `gh` has the token in its environment, with a private configuration and none of the caller's
@@ -790,6 +869,146 @@ fn a_stopped_check_sends_the_run_back_after_10_minutes() {
         assert!(took >= jiff::SignedDuration::from_mins(10) - jiff::SignedDuration::from_secs(1));
     });
     assert!(failed_for(&r).contains("check-macos was skipped: the pull request is a draft"));
+}
+
+/// Two `check` steps, the second of which goes back to the first.
+const TWO_CHECKS: &str = r#"
+name = "two"
+description = "Two steps that wait for checks."
+head = "head"
+on_new_head = "lint"
+
+[[step]]
+name = "build"
+kind = "work"
+evidence = { pr = "int", head = "sha", branch = "text" }
+next = "lint"
+
+[[step]]
+name = "lint"
+kind = "check"
+by = "not_author"
+evidence = { head = "sha" }
+checks = ["check"]
+next = "full"
+on_fail = "build"
+
+[[step]]
+name = "full"
+kind = "check"
+by = "not_author"
+evidence = { head = "sha" }
+checks = ["check-macos"]
+next = "merge"
+on_fail = "lint"
+
+[[step]]
+name = "merge"
+kind = "record"
+by = "not_author"
+evidence = { merge = "sha", head = "sha" }
+"#;
+
+/// `lint` is green and `full` is red, and stays so. The run goes back once, comes to `full`
+/// again, and waits there until time has passed.
+#[test]
+fn two_steps_with_checks_dont_send_a_run_round_and_round() {
+    let Some(r) = defined() else { return };
+    std::fs::write(r.work().join("two.toml"), TWO_CHECKS).unwrap();
+    r.json(&["--project", "uwb", "procedure", "define", "two.toml"]);
+    r.json(&["--project", "uwb", "create", "Two", "--procedure", "two"]);
+    pass_build(&r, &r.claim("w-1", "uwb-1"), H1);
+    let hub = Hub::new();
+    hub.flows(
+        H1,
+        &[("check", Some("success")), ("check-macos", Some("failure"))],
+    );
+    Jumping { rig: &r }.report(&hub, |reporter| {
+        until("the way round", || reporter.logged("reported") >= 3);
+        // The clock stands still, so each wake is an event's or a notice's.
+        let judged = reporter.logged("judged");
+        for more in 1..=3 {
+            hub.put("event", &github("event-check-suite.jsonl"));
+            until("another judgement", || {
+                reporter.logged("judged") >= judged + more
+            });
+        }
+        assert_eq!(reporter.logged("reported"), 3);
+        assert_eq!(run_of(&r)["step"], "full");
+        reporter.let_time_run();
+        until("the next failure", || reporter.logged("reported") >= 4);
+    });
+}
+
+/// The jobs of one pull request's workflow run can't be read. The other is watched all the same,
+/// and the reporter counts as working.
+#[test]
+fn one_pull_request_that_cant_be_read_doesnt_keep_the_others_waiting() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let project = ["--project", "uwb"];
+    let create = [
+        "create",
+        "Two",
+        "--procedure",
+        "pr",
+        "--evidence",
+        "issue=304",
+    ];
+    r.json(&[&project[..], &create].concat());
+    let token = r.claim("w-2", "uwb-2");
+    let head = format!("head={H2}");
+    let pass = [
+        "--agent", "w-2", "step", "pass", "uwb-2", "build", "--token", &token,
+    ];
+    let evidence = [
+        "--evidence",
+        "pr=18",
+        "--evidence",
+        &head,
+        "--evidence",
+        "branch=other",
+    ];
+    r.json(&[&pass[..], &evidence, &["--report", "done"]].concat());
+
+    let hub = Hub::new();
+    let pull = |number: u64, head: &str, branch: &str| {
+        json!({"number": number, "state": "OPEN", "isDraft": false, "isCrossRepository": false,
+               "mergeable": "MERGEABLE", "headRefName": branch, "headRefOid": head})
+    };
+    let pulls = json!({"id": "R", "p17": pull(17, H1, "fix-relay"), "p18": pull(18, H2, "other")});
+    hub.answer("pulls", 200, &json!({"data": {"repository": pulls}}));
+    let run = |id: u64, head: &str, branch: &str, conclusion: Option<&str>| {
+        json!({"id": id, "workflow_id": id, "event": "pull_request", "head_branch": branch,
+               "head_sha": head, "run_attempt": 1, "conclusion": conclusion,
+               "status": conclusion.map_or("queued", |_| "completed"),
+               "created_at": "2026-11-24T00:00:00Z", "updated_at": "2026-11-24T00:00:00Z",
+               "head_repository": {"full_name": "someone/project"}})
+    };
+    let bad = run(5, H2, "other", Some("success"));
+    let going = json!({"workflow_runs": [run(1, H1, "fix-relay", None), bad]});
+    hub.answer("runs", 200, &going);
+    hub.answer("jobs-5", 404, &json!({"message": "Not Found"}));
+    // Whatever a stream prints is a wake.
+    hub.put("attached", "");
+    Jumping { rig: &r }.report(&hub, |reporter| {
+        // The clock stands still and nothing wakes it, so this is the first reading, of both.
+        until("it to be seen", || seen(&r));
+        reporter.let_time_run();
+        until("many failures", || reporter.logged("read_failed") >= 8);
+        assert_eq!(run_of(&r)["step"], "ci");
+        let done = Some("success");
+        let ended = ["check", "check-macos"];
+        let ended = (1..).zip(ended).map(|(id, check)| {
+            let job = json!({"name": check, "run_attempt": 1, "status": "completed",
+                             "conclusion": done});
+            hub.answer(&format!("jobs-{id}"), 200, &json!({"jobs": [job]}));
+            run(id, H1, "fix-relay", done)
+        });
+        let ended: Vec<_> = ended.chain([bad.clone()]).collect();
+        hub.answer("runs", 200, &json!({"workflow_runs": ended}));
+        until("the pass", || run_of(&r)["step"] == "audit");
+    });
 }
 
 /// A push that nobody reported, once two reads agree. The audit is void, and the new head's

@@ -174,6 +174,8 @@ fn a_second_reporter_of_a_project_is_refused_while_the_first_runs() {
     let first = take_lock(&path).unwrap();
     let e = take_lock(&path).unwrap_err();
     assert!(matches!(e, ReportError::Running(_)), "{e:?}");
-    drop(first);
+    // Not by dropping it: another test may be starting a child, which has a copy of the
+    // descriptor until its `exec`, and so of the lock.
+    first.unlock().unwrap();
     take_lock(&path).unwrap();
 }

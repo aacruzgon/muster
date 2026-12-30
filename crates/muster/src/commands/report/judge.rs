@@ -173,6 +173,9 @@ pub(super) enum Halt {
     Skipped,
     /// It isn't among the jobs of this attempt, which neither passed nor failed.
     NoResult(u32),
+    /// Every workflow run has completed, none has the check, and one was cancelled, maybe before
+    /// it made the check's job.
+    Never,
     /// Neutral, stale, or one that this reporter doesn't know.
     Other,
 }
@@ -248,6 +251,10 @@ impl State {
             Self::Stopped(Halt::NoResult(attempt), _) => {
                 format!("{has} no result in attempt {attempt}, and nothing has run since")
             }
+            Self::Stopped(Halt::Never, _) => format!(
+                "{has} never reported, a workflow run was cancelled or timed out, and nothing has \
+                 run since"
+            ),
             Self::Stopped(Halt::Other, _) => {
                 "ended with neither a pass nor a failure, and nothing has run since".to_owned()
             }
@@ -267,8 +274,11 @@ impl State {
 /// What the required checks come to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Verdict {
-    /// Every one is green.
+    /// Every one is green, and every workflow run that counts has finished.
     Pass,
+    /// Every one is green, and a workflow run that counts hasn't finished. It may still bring a
+    /// check of the same name, and the worse of the two counts.
+    Unfinished,
     /// One or more are red.
     Fail,
     /// None is red, and one has been stopped since then.
@@ -285,8 +295,8 @@ pub(super) fn states<'c>(checks: &'c [String], snapshot: &Snapshot) -> Vec<(&'c 
         .collect()
 }
 
-/// What `states` come to. None at all is nothing to pass on.
-pub(super) fn verdict(states: &[(&str, State)]) -> Verdict {
+/// What `states` come to, which `runs` gave. None at all is nothing to pass on.
+pub(super) fn verdict(states: &[(&str, State)], runs: &[Attempted]) -> Verdict {
     let stopped = states
         .iter()
         .filter_map(|(_, state)| match state {
@@ -298,10 +308,12 @@ pub(super) fn verdict(states: &[(&str, State)]) -> Verdict {
         Verdict::Fail
     } else if let Some(at) = stopped {
         Verdict::Stopped(at)
-    } else if !states.is_empty() && states.iter().all(|(_, s)| *s == State::Green) {
+    } else if states.is_empty() || states.iter().any(|(_, s)| *s != State::Green) {
+        Verdict::Pending
+    } else if runs.iter().all(settled) {
         Verdict::Pass
     } else {
-        Verdict::Pending
+        Verdict::Unfinished
     }
 }
 
@@ -344,16 +356,23 @@ fn state(name: &str, runs: &[Attempted]) -> State {
         return state;
     }
     // None has it. One that isn't finished may still bring it.
-    if runs.is_empty() || runs.iter().any(|run| !settled(run)) {
-        State::Pending(Wait::Unseen)
-    } else if runs
+    if runs.is_empty() || !runs.iter().all(settled) {
+        return State::Pending(Wait::Unseen);
+    }
+    if runs
         .iter()
         .any(|r| r.run.conclusion.is_some_and(Conclusion::failed))
     {
-        State::Red(Red::Never)
-    } else {
-        State::Pending(Wait::NeverReported)
+        return State::Red(Red::Never);
     }
+    // One that was cancelled may have been going to: nothing brings it now but another run.
+    runs.iter()
+        .filter(|r| r.run.conclusion == Some(Conclusion::Cancelled))
+        .map(|r| r.run.updated_at)
+        .max()
+        .map_or(State::Pending(Wait::NeverReported), |at| {
+            State::Stopped(Halt::Never, at)
+        })
 }
 
 /// Whether the workflow run has completed and its jobs are those of the attempt that did. A

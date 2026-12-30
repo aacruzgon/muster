@@ -132,8 +132,7 @@ impl Token {
     /// format"): nobody but its owner may use it, and that is this user or root.
     pub(super) fn read(path: &Path) -> Result<Self, TokenError> {
         let (text, owner) = read_token_file(path)?;
-        let user = nix::unistd::geteuid().as_raw();
-        if owner != user && owner != 0 && user != 0 {
+        if !may_own(owner, nix::unistd::geteuid().as_raw()) {
             return Err(NotOurs(path.to_owned()).into());
         }
         Ok(Self(text))
@@ -143,6 +142,12 @@ impl Token {
     pub(super) fn expose(&self) -> &str {
         &self.0
     }
+}
+
+/// Whether a token file of the user `owner` may be used by `user`: its own, or root's, and root
+/// uses anybody's.
+const fn may_own(owner: u32, user: u32) -> bool {
+    owner == user || owner == 0 || user == 0
 }
 
 /// Whether GitHub says that the pull request can be merged.
@@ -371,23 +376,9 @@ impl Gh {
         }
     }
 
-    /// The body of an answer that is `what`, or why there is none.
+    /// The body of the answer that is `what`, or why there is none.
     fn body(&self, what: &'static str, args: &[&str]) -> Result<Vec<u8>, GithubError> {
-        let answer = self.ask(args)?;
-        let limited = answer
-            .retry_after
-            .map(Until::After)
-            .or(answer.spent_until.map(Until::At));
-        match answer.status {
-            200..=299 => Ok(answer.body),
-            401 => Err(GithubError::TokenRefused),
-            403 | 429 if limited.is_some() => {
-                Err(GithubError::Limited(limited.unwrap_or(SLOW_DOWN_UNTIL)))
-            }
-            429 => Err(GithubError::Limited(SLOW_DOWN_UNTIL)),
-            status @ 400..=499 => Err(GithubError::Refused { what, status }),
-            status => Err(GithubError::Failed(status)),
-        }
+        body_of(what, self.ask(args)?)
     }
 
     /// Every item of a list, whose pages `list` reads.
@@ -478,6 +469,22 @@ impl Forge for Gh {
             self.body(what, &["--method", "DELETE", &path])?;
         }
         Ok(())
+    }
+}
+
+/// The body of an answer that is `what`, or why it isn't that.
+fn body_of(what: &'static str, answer: Answer) -> Result<Vec<u8>, GithubError> {
+    let limited = answer
+        .retry_after
+        .map(Until::After)
+        .or(answer.spent_until.map(Until::At));
+    match (answer.status, limited) {
+        (200..=299, _) => Ok(answer.body),
+        (401, _) => Err(GithubError::TokenRefused),
+        (403 | 429, Some(until)) => Err(GithubError::Limited(until)),
+        (429, None) => Err(GithubError::Limited(SLOW_DOWN_UNTIL)),
+        (status @ 400..=499, _) => Err(GithubError::Refused { what, status }),
+        (status, _) => Err(GithubError::Failed(status)),
     }
 }
 

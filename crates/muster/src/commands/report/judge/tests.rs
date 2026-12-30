@@ -61,7 +61,10 @@ fn one(runs: Vec<Attempted>) -> State {
 /// The verdict, and the reason a failure would have.
 fn judged(checks: &[String], snapshot: &Snapshot) -> (Verdict, String) {
     let states = states(checks, snapshot);
-    (verdict(&states), reason(HEAD, &states, snapshot.draft))
+    (
+        verdict(&states, &snapshot.runs),
+        reason(HEAD, &states, snapshot.draft),
+    )
 }
 
 #[test]
@@ -93,7 +96,7 @@ fn a_recorded_cancelled_run_is_stopped_whatever_its_job_says() {
     let states = states(&checks, &snapshot);
     let ended = "2026-12-29T21:51:17Z".parse().unwrap();
     assert_eq!(states[1].1, State::Stopped(Halt::RunCancelled, ended));
-    assert_eq!(verdict(&states), Verdict::Stopped(ended));
+    assert_eq!(verdict(&states, &snapshot.runs), Verdict::Stopped(ended));
     assert_eq!(
         reason(HEAD, &states, false),
         format!(
@@ -109,7 +112,7 @@ fn a_recorded_queued_run_without_its_check_yet_is_pending() {
     let checks = required();
     let states = states(&checks, &snapshot);
     assert_eq!(states[1].1, State::Pending(Wait::Unseen));
-    assert_eq!(verdict(&states), Verdict::Pending);
+    assert_eq!(verdict(&states, &snapshot.runs), Verdict::Pending);
 }
 
 #[test]
@@ -155,6 +158,25 @@ fn a_rerun_without_the_check_never_says_that_the_check_failed() {
              and openapi passed"
         )
     );
+}
+
+/// What the check was in the attempt before counts then, and not what it was before that.
+#[test]
+fn a_check_that_a_passed_rerun_lacks_is_what_the_attempt_before_made_of_it() {
+    use Conclusion as C;
+    let third = |first, second| {
+        let mut read = with(Some(C::Success), &[]);
+        read.run.attempt = 3;
+        read.jobs = vec![job("lint", 3, Some(C::Success))];
+        read.all = vec![
+            job("check", 1, Some(first)),
+            job("lint", 3, Some(C::Success)),
+            job("check", 2, Some(second)),
+        ];
+        one(vec![read])
+    };
+    assert_eq!(third(C::Success, C::Failure), State::Red(Red::Failed));
+    assert_eq!(third(C::Failure, C::Success), State::Green);
 }
 
 /// Every way a workflow run and a job can end, against the table in docs/ci-events.md.
@@ -254,6 +276,56 @@ fn a_check_that_never_reports_is_red_only_if_a_run_failed_and_all_have_ended() {
     assert_eq!(one(Vec::new()), State::Pending(Wait::Unseen));
 }
 
+/// Cancelled before it made the check's job, a workflow run may have been the one to bring it.
+#[test]
+fn a_check_that_a_cancelled_run_never_made_is_stopped() {
+    use Conclusion as C;
+    let green = || with(Some(C::Success), &[("lint", Some(C::Success))]);
+    let cancelled = |minute| {
+        let mut read = with(Some(C::Cancelled), &[("scope", Some(C::Success))]);
+        read.run.updated_at = at(minute);
+        read
+    };
+    // The wait is from the last of them.
+    let runs = vec![cancelled(7), green(), cancelled(5)];
+    assert_eq!(one(runs.clone()), State::Stopped(Halt::Never, at(7)));
+    assert_eq!(
+        judged(&names(&["check"]), &snapshot(runs)).1,
+        format!(
+            "{HEAD}: check has never reported, a workflow run was cancelled or timed out, and \
+             nothing has run since"
+        )
+    );
+    let going = with(None, &[]);
+    assert_eq!(one(vec![cancelled(7), going]), State::Pending(Wait::Unseen));
+    let failed = with(Some(C::Failure), &[("lint", Some(C::Failure))]);
+    assert_eq!(one(vec![cancelled(7), failed]), State::Red(Red::Never));
+}
+
+/// A queued workflow run lists only its first jobs, so nothing says yet whether it has the check.
+#[test]
+fn green_checks_pass_only_once_every_workflow_run_has_finished() {
+    use Conclusion as C;
+    let green = || with(Some(C::Success), &[("check", Some(C::Success))]);
+    let verdict_with = |other: Attempted| {
+        let snapshot = snapshot(vec![green(), other]);
+        judged(&names(&["check"]), &snapshot).0
+    };
+    assert_eq!(verdict_with(with(None, &[])), Verdict::Unfinished);
+    let mut rerun = with(Some(C::Success), &[]);
+    rerun.jobs = vec![job("scope", 2, Some(C::Success))];
+    assert_eq!(verdict_with(rerun), Verdict::Unfinished);
+    // How one without the check ended doesn't matter.
+    for ended in C::ALL {
+        let other = with(Some(ended), &[("lint", Some(ended))]);
+        assert_eq!(verdict_with(other), Verdict::Pass, "{ended:?}");
+    }
+    // A failure doesn't wait for the rest.
+    let red = with(Some(C::Failure), &[("check", Some(C::Failure))]);
+    let snapshot = snapshot(vec![red, with(None, &[])]);
+    assert_eq!(judged(&names(&["check"]), &snapshot).0, Verdict::Fail);
+}
+
 #[test]
 fn of_two_workflows_with_the_check_the_worse_counts() {
     use Conclusion as C;
@@ -269,14 +341,14 @@ fn of_two_workflows_with_the_check_the_worse_counts() {
 /// No check is missing from the verdict: a definition with none can't pass by itself.
 #[test]
 fn no_checks_at_all_are_no_pass() {
-    assert_eq!(verdict(&[]), Verdict::Pending);
+    assert_eq!(verdict(&[], &[]), Verdict::Pending);
 }
 
 #[test]
 fn the_checks_that_stopped_first_start_the_wait() {
     let stopped = |minute| State::Stopped(Halt::Skipped, at(minute));
     let states = [("a", stopped(9)), ("b", State::Green), ("c", stopped(4))];
-    assert_eq!(verdict(&states), Verdict::Stopped(at(4)));
+    assert_eq!(verdict(&states, &[]), Verdict::Stopped(at(4)));
 }
 
 #[test]

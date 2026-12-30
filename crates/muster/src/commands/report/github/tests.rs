@@ -39,6 +39,54 @@ fn an_answer_is_a_status_its_headers_and_a_body() {
     }
 }
 
+/// GitHub answers 403 both for a limit and for a missing permission: only the headers tell.
+#[test]
+fn a_limit_is_told_from_a_refusal_by_its_headers() {
+    let answer = |status, retry_after, spent_until| {
+        let answer = Answer {
+            status,
+            retry_after,
+            spent_until,
+            body: Vec::new(),
+        };
+        body_of("the thing", answer)
+    };
+    let wait = Some(Duration::from_secs(7));
+    let renewed = Timestamp::from_second(1_798_605_227).unwrap();
+    for status in [403, 429] {
+        let e = answer(status, wait, None).unwrap_err();
+        assert!(
+            matches!(e, GithubError::Limited(Until::After(w)) if Some(w) == wait),
+            "{status}: {e:?}"
+        );
+        let e = answer(status, None, Some(renewed)).unwrap_err();
+        assert!(
+            matches!(e, GithubError::Limited(Until::At(at)) if at == renewed),
+            "{status}: {e:?}"
+        );
+    }
+    let e = answer(403, None, None).unwrap_err();
+    assert!(
+        matches!(e, GithubError::Refused { status: 403, .. }),
+        "{e:?}"
+    );
+    let e = answer(429, None, None).unwrap_err();
+    assert!(
+        matches!(e, GithubError::Limited(Until::After(SLOW_DOWN))),
+        "{e:?}"
+    );
+    // The last request that the limit allowed is answered as any other.
+    assert!(answer(200, None, Some(renewed)).is_ok());
+}
+
+#[test]
+fn a_token_file_is_its_users_or_roots() {
+    assert!(may_own(501, 501));
+    assert!(may_own(0, 501));
+    assert!(may_own(501, 0));
+    assert!(!may_own(502, 501));
+}
+
 #[test]
 fn the_recorded_pull_requests_are_read() {
     let pulls = read_pulls(fixture("pulls.json").as_bytes()).unwrap();
