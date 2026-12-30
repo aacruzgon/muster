@@ -31,6 +31,8 @@ A run of `nightly.yml` dispatched on a branch other than `main` runs the same jo
 
 cargo-mutants (a pinned release, checked against its SHA-256) changes `muster-core`'s and `muster-store`'s code one mutation at a time, such as a return value replaced or a comparison flipped, and runs that crate's tests; a mutant that no test notices survives, and points at a missing test. The store's tests that need a server get the testkit's throwaway SurrealDB 4.0.1, as in CI.
 
+A mutant that behaves the same as the program for every input the code can get can't be caught by any test: it is listed in [`.cargo/mutants.toml`](../.cargo/mutants.toml)'s `exclude_re`, with the reason, and cargo-mutants doesn't try it.
+
 The weekly run skips the store's `concurrency` test target because its fixed 60-second claim race would run for every store mutant. The store's unit tests and other integration targets run as usual.
 
 A full pass doesn't fit in one night. On the PC, a core mutant took 4 to 5 seconds, so all of `muster-core` runs every week in one job. The store has about 2,100 mutants at 40 to 232 seconds each, since each rebuilds the crate and its test binaries, so its mutants are split into 80 shards, and each Sunday tests 8 of them in jobs of their own, at most 4 at once: every store mutant is tested once in 10 weeks. Each job has a wall-clock cap of 240 minutes; what it tested by then is reported. Its summary gives the shard's size, how many were tested, and the measured seconds per mutant: if shards end at the cap, raise `STORE_SHARDS` in `nightly.yml`. Surviving mutants and timeouts don't fail the job; a failing baseline, which means the crate's tests fail on `main` unmutated, does.

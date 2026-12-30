@@ -503,6 +503,8 @@ mod tests {
         assert_eq!(sized(&[3 * MB; 16]).await, (2, vec![1, 2]));
         // Exactly the page's budget: full, and nothing after it is sized.
         assert_eq!(sized(&[(8 << 20) - ROW_OVERHEAD; 2]).await, (1, vec![1]));
+        // Exactly one event's budget, 60 MiB: a batch of its own, not too large.
+        assert_eq!(sized(&[(60 << 20) - ROW_OVERHEAD]).await, (1, vec![1]));
         let (keep, calls) = sized(&[100; 100]).await;
         assert_eq!((keep, calls.iter().sum()), (100, 100));
         assert_eq!(calls[..5], [1, 2, 4, 8, SIZE_BATCH]);

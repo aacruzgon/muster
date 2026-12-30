@@ -1,0 +1,10 @@
+# cargo-mutants' settings (docs/testing.md, "Mutation testing").
+
+# Equivalent mutants only: changes that behave the same for every input the code can get, so that
+# no test can tell them from the program. Each says why.
+exclude_re = [
+    # `released` is given the status a release or an expiry moves a claimed task to, which
+    # `muster-core` only ever answers as `open`, and `TaskState`'s default is `Open`. The arm
+    # that refuses another status guards against a change in `muster-core`.
+    'muster-store/src/claim\.rs:\d+:\d+: replace released -> Result<TaskState, Fail> with Ok\(Default::default\(\)\)',
+]
