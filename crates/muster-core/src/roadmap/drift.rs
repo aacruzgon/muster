@@ -231,9 +231,10 @@ fn order(tree: &Tree<'_>, plan: &[&PlanTask], unplaced: &[&PlanTask]) -> Vec<Dri
         let (Some(blocker), Some(task)) = (tree.get(link.from()), tree.get(link.to())) else {
             continue;
         };
+        let is_root = tree.facts.root.as_ref() == Some(&task.id);
         let Some(here) = at
             .get(&task.id)
-            .filter(|_| task.is_open() && blocker.is_open())
+            .filter(|_| task.is_open() && blocker.is_open() && !is_root)
         else {
             continue;
         };

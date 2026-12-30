@@ -1105,6 +1105,68 @@ fn a_cycle_through_a_link_of_the_same_request_is_refused() {
     assert_eq!(both, Err(RoadmapError::Cycle(id(5))));
 }
 
+#[test]
+fn a_place_beside_a_task_is_under_whatever_that_is_under() {
+    // `link` lets a task be a parent, and the order under one is kept as under an epic.
+    let mut b = Board::new();
+    b.phase(2);
+    b.task(3, Some(2));
+    b.task(4, Some(3));
+    b.task(5, Some(2));
+    let refused = b.decide(vec![place(5, Destination::Under(id(3)))]);
+    assert_eq!(refused, Err(RoadmapError::NotAnEpic(id(3))));
+    let decision = b.change(vec![place(5, Destination::Before(id(4)))]);
+    assert_eq!(decision.placed.last().unwrap().after.parent, Some(id(3)));
+}
+
+#[test]
+fn what_a_change_says_of_phases_is_of_epics_under_a_root() {
+    // With no root, an epic taken out is under nothing, as the root is.
+    let mut b = Board::new();
+    b.0.root = None;
+    b.epic(2, Some(1));
+    let decision = b.decide(vec![place(2, Destination::Out)]).unwrap();
+    assert_eq!(decision.standing, []);
+    // Naming its epic the root makes a phase of it that no change moved.
+    let decision = b.change(vec![RoadmapChange::Root {
+        epic: RootEpic::Existing(id(1)),
+        adopt: Adopt::These(vec![]),
+    }]);
+    assert_eq!(b.state_of(2), PhaseState::Standing);
+    assert_eq!(decision.standing, ids(&[2]));
+    assert!(decision.titles.contains_key(&id(2)));
+    // A task directly under the root is in no phase, and isn't one.
+    b.task(3, Some(2));
+    let decision = b.change(vec![place(3, Destination::Under(id(1)))]);
+    let moved = decision.placed.last().unwrap();
+    assert_eq!((&moved.from_phase, &moved.to_phase), (&Some(id(2)), &None));
+}
+
+#[test]
+fn an_epic_with_open_work_under_a_closed_one_isnt_replaced() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.epic(3, Some(2));
+    close(b.epic(4, Some(3)), Outcome::Done);
+    b.task(5, Some(4));
+    b.task(6, Some(2));
+    let refused = b.decide(vec![replace(&[3], &[6])]);
+    assert_eq!(refused, Err(RoadmapError::HasOpenTasks(id(3))));
+}
+
+#[test]
+fn nothing_is_ahead_in_a_closed_phase_and_nothing_is_order_of_the_root() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.task(3, Some(2));
+    close(b.phase(4), Outcome::Done);
+    hold(b.task(5, Some(4)));
+    assert_eq!(b.drift(DriftKind::Ahead), []);
+    b.task(6, None);
+    b.blocks(6, 1);
+    assert_eq!(b.drift(DriftKind::Order), []);
+}
+
 /// A fixed-seed xorshift64* generator.
 struct Rng(u64);
 

@@ -856,20 +856,26 @@ impl<'a> Working<'a> {
                 named: self.named.contains(id),
                 from_phase: phase_of(facts.root.as_ref(), id, |id| {
                     were.get(id).and_then(|t| t.parent.as_ref())
-                }),
+                })
+                .filter(|id| were.get(id).is_some_and(|t| t.is_epic())),
                 to_phase: phase_of(self.root.as_ref(), id, |id| {
                     self.tasks.get(id).and_then(|t| t.parent.as_ref())
-                }),
+                })
+                .filter(|id| self.tasks.get(id).is_some_and(PlanTask::is_epic)),
                 task: id.clone(),
                 before,
                 after,
                 replaces,
             });
         }
-        let standing = placed
-            .iter()
-            .filter(|p| p.after.parent == self.root && p.before.parent != p.after.parent)
-            .filter_map(|p| self.tasks.get(&p.task))
+        // Under a root that was named just now, every epic is a phase that wasn't one.
+        let is_new = |t: &PlanTask| {
+            self.new_root.is_some() || were.get(&t.id).is_none_or(|was| was.parent != t.parent)
+        };
+        let standing: Vec<TaskId> = self
+            .tasks
+            .values()
+            .filter(|t| t.parent.is_some() && t.parent == self.root && is_new(t))
             .filter(|t| t.is_epic() && t.is_open() && !t.is_deferred(self.now))
             .filter(|t| t.acceptance.is_empty())
             .map(|t| t.id.clone())
@@ -895,6 +901,7 @@ impl<'a> Working<'a> {
         let titles = written
             .into_iter()
             .chain(epics)
+            .chain(&standing)
             .chain(self.new_root.iter().filter_map(|root| root.before.as_ref()))
             .filter_map(|id| Some((id.clone(), self.tasks.get(id)?.title.clone())))
             .collect();
