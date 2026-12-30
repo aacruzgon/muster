@@ -25,9 +25,9 @@ ignore = [
     { id = "RUSTSEC-2026-0542", reason = "humantime, unmaintained; used by surrealdb-rpc and by object_store under surrealdb-core" },
     # Unsound advisories against heapless 0.8.0. It comes in only under surrealdb, through
     # rstar 0.12 (geo), which uses its BinaryHeap alone, in the nearest-neighbour search. The fixed
-    # heapless is 0.9.4, which rstar takes from 0.14, and geo 0.32 (under surrealdb's revision and
-    # surrealdb-expr) can't take that rstar. `allow` fails the check if anything else comes to
-    # depend on the crate.
+    # heapless is 0.9.4, which rstar takes from 0.14, and geo 0.32 (which revision and several
+    # surrealdb crates ask for) can't take that rstar. `allow` fails the check if anything else
+    # comes to depend on the crate.
     { id = "RUSTSEC-2026-0574", allow = ["rstar:^0.12"], reason = "heapless 0.8.0, FindMutView::pop; rstar doesn't use SortedLinkedList" },
     { id = "RUSTSEC-2026-0575", allow = ["rstar:^0.12"], reason = "heapless 0.8.0, Spsc::peek; rstar doesn't use Spsc" },
     { id = "RUSTSEC-2026-0576", allow = ["rstar:^0.12"], reason = "heapless 0.8.0, IndexMap::truncate; rstar doesn't use IndexMap" },
