@@ -57,6 +57,9 @@ WRAPPED = (
     "bash -euo pipefail <<'EOF'\n{}\nEOF", "bash -euo pipefail <<< '{}'", "bash --rcfile x <<< '{}'",
     "zsh --emulate sh <<< '{}'", "zsh --emulate ksh <<'EOF'\n{}\nEOF", "zsh --emulate bash -c '{}'",
     "$SHELL --emulate sh <<< '{}'", "bash -posix <<< '{}'", "bash -posix -s run.sh <<< '{}'",
+    # After a short flag, -posix is a cluster: its o takes errexit, and its s reads the input.
+    "bash -e -posix errexit <<< '{}'", "bash -O extglob -posix errexit run.sh <<< '{}'",
+    "$SHELL -posix -e -posix errexit <<< '{}'", "bash -e -posix errexit -c '{}'",
     "bash -es -- a <<< '{}'", "bash /dev/stdin <<< '{}'", "source /dev/stdin <<'EOF'\n{}\nEOF",
     ". /dev/fd/0 <<< '{}'", "command . /dev/stdin <<< '{}'",
     # With no command, these run what they are fed too.
@@ -245,6 +248,7 @@ ORDINARY = (
     "bash -noprofile -norc run.sh <<< 'pkill x'", "[[ ; cat <<a\n$([[ x =~ (pkill) ]])\na",
     "bash -noprofile run.sh <<< 'pkill x'", "bash -login run.sh <<< 'pkill x'",
     "bash -posix run.sh <<< 'pkill x'", "zsh --emulate sh run.sh <<< 'pkill x'",
+    "bash -norc -posix run.sh <<< 'pkill x'", "bash --norc -posix -posix run.sh <<< 'pkill x'",
     "batch -f j <<< 'pkill x'", "at -mf j <<< 'pkill x'", "at -c 5 <<< 'pkill x'", "bash +s f <<< 'pkill x'",
     "bash - -s <<< 'pkill x'", "zsh --help <<< 'pkill x'", "bash -- -c 'pkill x'", "bash - -c 'pkill x'", "sh -e -- -s <<< 'pkill x'",
     "orb -m pkill ls", "orb -m vm bash -c 'grep pkill f'", "orb", "orb run",

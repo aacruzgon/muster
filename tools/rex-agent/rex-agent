@@ -4018,6 +4018,7 @@ _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
 }
 _WRAPPER_ARGS = {"timeout": 1, "gtimeout": 1, "flock": 1, "chrt": 1, "taskset": 1}  # theirs first
 _SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "$SHELL", "${SHELL}"}
+_LONG_FLAGS = {"-norc", "-noprofile", "-posix", "-login"}  # bash's, which it takes with one dash too
 _KEYWORDS = {"!", "{", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc"}
 _SSH_VALUES = {"-" + x for x in "BbcDEeFIiJLlmOoPpQRSWw"}  # ssh's flags that take a value
 # The flags of sudo and doas that start a shell: -s and -i, alone or in a cluster, before any flag
@@ -4356,7 +4357,7 @@ def _shell_reads_stdin(prog, words, stdin):
             break
         if words[k] in ("--help", "--version"):
             return False
-        if words[k] != "-posix" and _short_flags(words[k], "s"):  # bash takes -posix as one flag
+        if _short_flags(words[k], "s") and not _is_posix(words, k):
             return True
         k = _after_flag(prog, words, k)
     return k >= len(words) or words[k] in stdin  # else a script file
@@ -4368,6 +4369,13 @@ def _short_flags(word, flag):
     return flag in word and bool(re.fullmatch(r"-[a-zA-Z]+", word))
 
 
+def _is_posix(words, k):
+    """Whether words[k] is bash's one flag `-posix`. After a short flag bash reads a cluster there,
+    whose s runs what it is fed: `bash -e -posix errexit <<< TEXT`."""
+    return words[k] == "-posix" and (
+        k == 1 or words[k - 1].startswith("--") or words[k - 1] in _LONG_FLAGS)
+
+
 def _after_flag(prog, words, k):
     """The index after the shell's flag words[k] and the values it takes. bash, sh and dash take a
     word for each o and O in a cluster (`-eoc pipefail TEXT`); zsh and ksh only for an o that ends
@@ -4377,7 +4385,7 @@ def _after_flag(prog, words, k):
         return k + 2  # the shell to emulate, before the other flags
     if flag in ("--rcfile", "--init-file", "-rcfile", "-init-file"):  # bash takes either
         return k + 2  # any word, `-` too
-    if flag.startswith("--") or flag in ("-norc", "-noprofile", "-posix", "-login"):
+    if flag.startswith("--") or (_is_posix(words, k) if flag == "-posix" else flag in _LONG_FLAGS):
         n = 0
     elif prog in ("zsh", "ksh"):
         n = int(flag.find("o", 1) == len(flag) - 1)
