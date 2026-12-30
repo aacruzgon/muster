@@ -4394,8 +4394,8 @@ def _after_flag(prog, words, k, short):
     flag = words[k]
     if prog == "zsh" and flag == "--emulate":
         return k + 2  # the shell to emulate, before the other flags
-    if flag in _BASH_FILE:
-        return k + 2  # any word, `-` too
+    if flag in _BASH_FILE and (k < short or flag.startswith("--")):
+        return k + 2  # any word, `-` too. As a cluster, -rcfile has a c that runs the next word
     if k < short or flag.startswith("--") or flag in _LONG_FLAGS and flag != "-posix":
         n = 0
     elif prog in ("zsh", "ksh"):

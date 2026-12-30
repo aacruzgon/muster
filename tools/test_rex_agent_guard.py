@@ -71,6 +71,8 @@ WRAPPED = (
     "bash --rcfile x -posix /dev/stdin -c y <<< '{}'", "bash -noediting -posix /dev/stdin -c y <<< '{}'",
     "bash -posix -noediting /dev/stdin f <<< '{}'", "bash -norc -noediting /dev/stdin <<< '{}'",
     "$SHELL -norc /dev/stdin <<< '{}'", "bash -noediting /dev/stdin --emulate -posix errexit <<< '{}'",
+    # After bash's short flags, and to zsh, -rcfile is a cluster whose c takes the text.
+    "bash -e -rcfile '{}'", "sh -c -rcfile '{}'", "zsh -rcfile '{}'",
     "bash -es -- a <<< '{}'", "bash /dev/stdin <<< '{}'", "source /dev/stdin <<'EOF'\n{}\nEOF",
     ". /dev/fd/0 <<< '{}'", "command . /dev/stdin <<< '{}'",
     # With no command, these run what they are fed too.
