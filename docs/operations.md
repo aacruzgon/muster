@@ -478,7 +478,7 @@ Both run [`deploy/watchdog/install-watchdog.sh`](../deploy/watchdog/install-watc
    bash deploy/install-pc.sh --reporter
    ```
 
-   It installs `muster-report-github.service` for the project `muster` (`--project KEY` names another), enables it and starts it. Run again, it changes only what is missing or old.
+   It installs `muster-report-github.service`, enables it and starts it. It is for the project `muster`, or for the installed job's on a rerun, unless `--project KEY` names another. Run again, it changes only what is missing or old.
 3. **Name it in `musterd.toml`**, as [Configuration](#configuration) shows, and restart `musterd`. From then on `muster doctor` warns when runs wait and the reporter is away.
 
 | To | Do |

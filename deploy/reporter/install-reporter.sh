@@ -15,7 +15,8 @@
 #   3. tries the token: one `muster report github --once --dry-run`, which writes nothing, one
 #      read of each kind, and an event stream for a few seconds. A new token is kept only if
 #      GitHub takes it. Without streams the reporter still works, by reading every 2 minutes;
-#   4. installs the job for the project KEY (`muster` unless given), and starts it.
+#   4. installs the job for the project KEY, and starts it. Without --project that is the installed
+#      job's project, or `muster` at the first install.
 #
 # The job is muster-report-github.service (Linux) or dev.muster.report-github (macOS, where
 # MUSTER_LABEL_PREFIX changes `dev.muster`, for a second instance in a scratch HOME). --uninstall
@@ -27,14 +28,14 @@ usage() {
   echo "       bash $0 --uninstall [--dry-run]" >&2
   exit 2
 }
-DRY_RUN=0 UNINSTALL=0 NEW_TOKEN=0 PROJECT="muster"
+DRY_RUN=0 UNINSTALL=0 NEW_TOKEN=0 PROJECT=""
 while (($#)); do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --uninstall) UNINSTALL=1 ;;
     --new-token) NEW_TOKEN=1 ;;
     --project)
-      (($# >= 2)) || usage
+      (($# >= 2)) && [[ -n "$2" ]] || usage
       PROJECT="$2"
       shift
       ;;
@@ -60,8 +61,7 @@ change() {
 }
 
 [[ "$(id -u)" != 0 ]] || die "run it as yourself, not with sudo: it needs no root"
-# Both go into the plist (sed, XML) or the unit (sed).
-[[ "$PROJECT" =~ ^[a-z][a-z0-9-]*$ ]] || die "--project takes a project's key, such as muster"
+# HOME and the project go into the plist (sed, XML) or the unit (sed).
 [[ "$HOME" == /* ]] || die "HOME must be an absolute path"
 if [[ "$HOME" =~ [\'\"\\\$\`\|\&\<\>\%] || "$HOME" == *$'\n'* ]]; then
   die "HOME ($HOME) holds a character this install can't write into its files: one of ' \" \\ \$ \` | & < > %"
@@ -142,6 +142,23 @@ if ((UNINSTALL)); then
   note "  or muster doctor goes on asking for it"
   exit 0
 fi
+
+# The project of the job in $1, which `sed -n` finds with $2. An installed job is never moved to
+# another project unless --project says so.
+installed_project() {
+  [[ -f "$1" ]] || return 0
+  PROJECT="$(sed -n "$2" "$1")"
+  [[ -n "$PROJECT" ]] || die "can't tell which project $1 is for: name it with --project"
+}
+if [[ -z "$PROJECT" ]]; then
+  if [[ "$OS" == Darwin ]]; then
+    installed_project "$PLIST" '/<string>--project</{n;s|.*<string>\(.*\)</string>.*|\1|p;}'
+  else
+    installed_project "$UNITS/$UNIT" 's/^ExecStart=.* --project \([^ ]*\) .*/\1/p'
+  fi
+  PROJECT="${PROJECT:-muster}"
+fi
+[[ "$PROJECT" =~ ^[a-z][a-z0-9-]*$ ]] || die "--project takes a project's key, such as muster"
 
 say "1. muster and gh"
 [[ -x "$MUSTER" ]] || die "no $MUSTER: install the muster CLI on this machine first"

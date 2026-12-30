@@ -129,6 +129,35 @@ class Base(unittest.TestCase):
             self.assertFalse([c for c in calls if secret in c])
         return said, calls
 
+    def stays_with_its_project(self, job, restart):
+        """An install for `demo` is still for `demo` after a rerun, which restarts nothing, and after
+        a new token, whose trial is `demo`'s too. JOB is the file, RESTART one call that starts it
+        again."""
+        self.install("--project", "demo", token=OLD)
+        installed = self.read(job)
+        for args, token, restarts in ((("--dry-run",), None, False), ((), None, False),
+                                      (("--new-token",), NEW, True)):
+            said, calls = self.install(*args, token=token)
+            self.assertEqual(self.read(job), installed, args)
+            self.assertIn("the job, for the project demo", said, args)
+            self.assertEqual(restart in calls, restarts, args)
+            tried = [c for c in calls if "--once --dry-run" in c]
+            self.assertEqual(["--project demo " in c for c in tried],
+                             [] if args == ("--dry-run",) else [True], args)
+        self.assertEqual(self.token, NEW)
+        # Only --project moves it, and never an empty one.
+        self.install("--project", "", fails=True)
+        self.assertEqual(self.read(job), installed)
+        self.install("--project", "uwb")
+        self.assertEqual(self.read(job), installed.replace("demo", "uwb"))
+        # One that somebody rewrote isn't guessed at, and can still be removed.
+        self.write(job, "rewritten\n")
+        said, calls = self.install(fails=True)
+        self.assertIn("name it with --project", said)
+        self.assertEqual((self.read(job), self.jobs(calls)), ("rewritten\n", []))
+        self.install("--uninstall")
+        self.assertEqual(self.read(job), "")
+
     def jobs(self, calls):
         """The calls that change the service manager's jobs."""
         reads = ("launchctl print", "launchctl print-disabled")
@@ -188,6 +217,10 @@ class LinuxTest(Base):
         self.assertIn("systemctl --user restart " + UNIT, calls)
         self.assertIn("--project uwb report github", self.unit())
         self.install("--project", "u|wb", fails=True)
+
+    def test_a_rerun_and_a_new_token_keep_the_installed_project(self):
+        self.stays_with_its_project(".config/systemd/user/" + UNIT,
+                                    "systemctl --user restart " + UNIT)
 
     def test_a_refused_token_is_not_kept_and_nothing_is_installed(self):
         for refusal in ("refused", "no-actions"):
@@ -339,6 +372,10 @@ class MacTest(Base):
         self.assertEqual(self.jobs(self.install("--uninstall")[1]), [unload])
         self.assertFalse(os.path.exists(self.path(self.PLIST)))
         self.assertEqual(self.token, "")
+
+    def test_a_rerun_and_a_new_token_keep_the_installed_project(self):
+        self.stays_with_its_project(
+            self.PLIST, "launchctl bootstrap gui/%d %s" % (os.getuid(), self.path(self.PLIST)))
 
 
 class ProcedureTest(unittest.TestCase):
