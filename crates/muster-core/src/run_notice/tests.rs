@@ -234,6 +234,50 @@ fn a_step_notice_says_each_way_a_run_moves_or_ends() {
     }
 }
 
+/// The holder hears that a check passed without subscribing, in the line a subscriber gets.
+/// `rex-agent` will know a green step by this wording, so it is pinned here in full.
+#[test]
+fn a_check_that_passed_tells_the_holder_once() {
+    let step_to = |case: &Case, who: &str| -> Vec<String> {
+        let told = case.told().into_iter();
+        told.filter(|(to, kind, _)| to == who && *kind == NoticeKind::Step)
+            .map(|(_, _, line)| line)
+            .collect()
+    };
+    let done = || (Json::Null, json!({"ended": "done"}));
+    for (to, more, line) in [
+        ("audit", none(), "uwb-1 pr: ci → audit (head 3f2a1c9)"),
+        ("ci", done(), "uwb-1 pr: ci → done (head 3f2a1c9)"),
+    ] {
+        let mut case = Case::of(moved(EventVerb::StepPassed, "ci", to, more));
+        assert_eq!(step_to(&case, "mac:orch"), [line]);
+        assert_eq!(case.told().len(), 1, "nobody holds it");
+        case.holder = Some("mac:worker");
+        assert_eq!(step_to(&case, "mac:worker"), [line]);
+        assert_eq!(step_to(&case, "mac:orch"), [line]);
+        // It subscribes as well.
+        case.holder = Some("mac:orch");
+        assert_eq!(step_to(&case, "mac:orch"), [line]);
+    }
+    // Any other step that passes, and any other way out of a check, is for subscribers alone.
+    let ended = |how: &str| (Json::Null, json!({ "ended": how }));
+    for (verb, from, to, more) in [
+        (EventVerb::StepPassed, "build", "ci", none()),
+        (EventVerb::StepPassed, "audit", "decisions", none()),
+        (EventVerb::StepPassed, "decisions", "polish", none()),
+        (EventVerb::StepReported, "ci", "ci", none()),
+        (EventVerb::StepFailed, "ci", "build", because("clippy")),
+        (EventVerb::StepReset, "ci", "ci", none()),
+        (EventVerb::StepBreached, "ci", "ci", ended("breached")),
+        (EventVerb::ProcedureDetached, "ci", "ci", ended("detached")),
+        (EventVerb::ProcedureEnded, "ci", "ci", ended("abandoned")),
+    ] {
+        let mut case = Case::of(moved(verb, from, to, more));
+        case.holder = Some("mac:worker");
+        assert_eq!(step_to(&case, "mac:worker"), [""; 0], "{verb:?} {from}");
+    }
+}
+
 #[test]
 fn a_run_sent_back_to_work_tells_its_holder_or_says_the_task_is_ready() {
     let failed = moved(EventVerb::StepFailed, "ci", "build", because("clippy"));

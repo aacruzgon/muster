@@ -210,7 +210,7 @@ Four notice kinds join the set ([Notices](notices.md#notice-kinds)), each sent f
 
 | Kind | To | Sent when |
 | --- | --- | --- |
-| `step` | subscribers that name it | A run passed, failed, reset, breached, was detached or ended. One line, such as `muster-118 pr: ci → audit (head 3f2a1c9)` |
+| `step` | subscribers that name it, and the holder when a `check` step passes | A run passed, failed, reset, breached, was detached or ended. One line, such as `muster-118 pr: ci → audit (head 3f2a1c9)` |
 | `decision` | the addressee, if it is an agent; for `person`, subscribers that name it | A decision was raised. For `person`, also when a run reaches its `decision` step with one open |
 | `answered` | the asker | Its decision was answered, with the answer: the notice [Notices](notices.md#notice-kinds) reserved for `muster ask` |
 | `sent_back` | the holder | The run went back to the holder's `work` step, or voided the spawned task it holds, with the reason |
@@ -223,7 +223,7 @@ The design left these open. The user decided on `ready` and on quiet hours on 20
 
 - **What the lines say is stored with the notice,** in a `detail` field of at most 200 characters (migration `0015`): the event itself holds only what changed, so an inbox that read it back would have to read the task's history for each line.
 - **An auditor whose own verdict ends its audit's round isn't sent `sent_back`,** whether it passed or failed the step, though it still holds the audit. Only what somebody else did to the round is: a new head, a retry, a breach, a detach, an abandoning close. A new head the auditor reported itself counts among them, since the round it opens needs a fresh auditor.
-- **`ready` is sent whenever a run comes to a `work` step from a step of another kind,** and nobody holds the task: sent back, or passed on to a later `work` step. A detach and a breach can leave a task ready too, and send only their `step`: a person should look first. Its holder isn't told of a later `work` step.
+- **`ready` is sent whenever a run comes to a `work` step from a step of another kind,** and nobody holds the task: sent back, or passed on to a later `work` step. A detach and a breach can leave a task ready too, and send only their `step`: a person should look first. Its holder isn't told of a later `work` step, except by the `step` line of a `check` that passed just before it.
 - **A `decision` obeys quiet hours,** though it is urgent: one raised in them is never pushed, and waits in the inbox. A webhook setting that lets decisions through is a task of its own.
 - **A retry of a `work` step** sends its holder `sent_back`, since its round starts again. With no holder the task was ready already, so nothing says `ready` again.
 - **A run sent back through a `decision` step** sends `sent_back` or `ready` when it is at a `work` step again: in the same commit if the `decision` step passes on its own, and otherwise with the answer that lets it on. The reason is the one it was sent back for.

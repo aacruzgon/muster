@@ -295,7 +295,9 @@ pub struct RunFacts<'a> {
 
 /// The notices one run event makes, created at `now`:
 ///
-/// - `step` to its subscribers, for each move and each end of the run;
+/// - `step` to its subscribers, for each move and each end of the run, and to the task's holder
+///   too when the run passed a `check` step: whoever built it hears that the checks passed, as
+///   `sent_back` says when they failed;
 /// - `sent_back` to the task's holder, once the run it was sent back in is at a `work` step
 ///   again, in the commit that sent it back or in a later one, and to the holder of the spawned
 ///   task whose round the event made void, naming that task;
@@ -326,15 +328,19 @@ pub fn run_notices(
         health: None,
         detail: Some(NoticeDetail::new(detail)),
     };
-    let to_subscribers = |kind, detail: &str| -> Vec<NewNotice> {
-        subscribers(subscriptions, Some(&task.project), kind, now)
-            .into_iter()
-            .map(|agent| to(agent, kind, task, detail))
-            .collect()
-    };
+    let heard_by = |kind| subscribers(subscriptions, Some(&task.project), kind, now);
     let mut told = Vec::new();
     if change.is_a_step() {
-        told.extend(to_subscribers(NoticeKind::Step, &change.line(facts.run)));
+        // A set, so a holder who subscribes too gets one.
+        let mut hear = heard_by(NoticeKind::Step);
+        if change.verb == EventVerb::StepPassed && kind_of(&change.from) == Some(StepKind::Check) {
+            hear.extend(facts.holder.cloned());
+        }
+        let line = change.line(facts.run);
+        told.extend(
+            hear.into_iter()
+                .map(|agent| to(agent, NoticeKind::Step, task, &line)),
+        );
     }
     let is_work = |name: &str| kind_of(name) == Some(StepKind::Work);
     if facts.last && change.entered && is_work(&change.step) {
@@ -390,7 +396,11 @@ pub fn run_notices(
             numbers.join(", "),
             change.step
         );
-        told.extend(to_subscribers(NoticeKind::Decision, &detail));
+        told.extend(
+            heard_by(NoticeKind::Decision)
+                .into_iter()
+                .map(|agent| to(agent, NoticeKind::Decision, task, &detail)),
+        );
     }
     told
 }

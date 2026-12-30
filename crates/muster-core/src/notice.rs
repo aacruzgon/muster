@@ -41,7 +41,7 @@ pub enum NoticeKind {
     /// To the holder: another agent added a note to the task.
     NoteAdded,
     /// To subscribers that name it: a run passed, failed, was reset, breached, detached or
-    /// abandoned.
+    /// abandoned. To the holder too when it passed a `check` step.
     Step,
     /// To the agent a decision is addressed to; for one to a person, to subscribers that name
     /// it: it was raised, or a run reached its `decision` step with it open.

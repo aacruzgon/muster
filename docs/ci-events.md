@@ -180,11 +180,11 @@ One process that reads GitHub every few minutes replaces every agent that polled
 
 | What happened | The orchestrator, subscribed to `step` and `ready` | The holder |
 | --- | --- | --- |
-| All green | `step`: `muster-118 pr: ci → audit (head 3f2a1c9)`, and `ready` for the new audit task | `step`, the same line (**new**) |
+| All green | `step`: `muster-118 pr: ci → audit (head 3f2a1c9)`, and `ready` for the new audit task | `step`, the same line |
 | Failed, stopped, or held up by a conflict | `step`, with the reason. Also `ready`, if nobody holds the task | `sent_back`, with the reason |
 | A new head after `ci` | `step` | Nothing for the task's holder. The auditor whose round is void gets `sent_back` |
 
-- **No new notice kind.** The one new rule is for the green case: when a run passes a `check` step, its holder is sent the `step` notice without subscribing. Today the holder hears only of failures. The change is in `muster_core::run_notice`.
+- **No new notice kind.** The one new rule is for the green case, and is built: when a run passes a `check` step, its holder is sent the `step` notice without subscribing. Before, the holder heard only of failures. It is in `muster_core::run_notice`.
 - **An idle worker needn't be woken by good news.** It has nothing to do, and a turn it ends sends the orchestrator a needless report. So `rex-agent` leaves a green `step` in the worker's inbox, where the next prompt's hook, or a Codex worker's watcher, finds it. `sent_back` is pushed as today.
   - **How it knows one.** A pushed `rex` line carries no kind, only `[muster #1843] muster-118 pr: ci → audit (head 3f2a1c9)`. `rex-agent` already knows lease notices by their wording, and does the same here: the line names the task of the worker's own live claim and has the form `<procedure>: <step> → <step>`, without `failed` or `reset`. A test on each side pins the wording. A line it doesn't recognise is delivered, which costs a turn and loses nothing.
   - **It isn't recorded as delivered.** The inbox leaves out numbers in `rex-agent`'s log of delivered notices, so a green `step` is kept out of that log, and only noted in the worker's run log.

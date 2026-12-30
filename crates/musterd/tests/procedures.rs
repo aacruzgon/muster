@@ -944,6 +944,7 @@ async fn a_run_tells_its_subscribers_its_holder_and_who_decides_once_each() {
     );
     assert_eq!(
         rig.inbox(PERSON).await,
+            "step: uwb-1 pr: ci → audit (head 2222222)",
         [
             "decision: uwb-1: decision 1: Ship it?",
             "decision: uwb-1: decision 3: Rename?",
@@ -1036,8 +1037,10 @@ async fn a_run_sent_back_is_ready_again_and_a_voided_audit_tells_its_holder() {
     // uwb-1 once when it was made and once when it was sent back, held by nobody; uwb-5, which
     // was held, only when it was made.
     let ready = [
+            "step: uwb-5 pr: ci → audit (head 1111111)",
         "uwb-1", "uwb-2", "uwb-1", "uwb-3", "uwb-4", "uwb-5", "uwb-6", "uwb-7",
     ];
+            "step: uwb-5 pr: ci → audit (head 1111111)",
     let ready = ready.map(|task| format!("ready: {task}: ready"));
     assert_eq!(rig.inbox(ORCH).await, ready);
 }
@@ -1072,7 +1075,8 @@ async fn a_failure_through_a_decision_step_sends_the_holder_back_to_work() {
 
 /// A run sent back that waits at a `decision` step: the answer that lets it on to its `work`
 /// step tells the holder why it is back there, or says the task is ready if nobody holds it. A
-/// later `work` step the run comes to is ready too, and isn't news to who holds the task.
+/// later `work` step the run comes to is ready too; who holds the task hears only that the check
+/// before it passed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_waited_on_an_answer_tells_who_is_to_work_again() {
     let Some(rig) = rig().await else {
@@ -1127,6 +1131,7 @@ async fn a_run_that_waited_on_an_answer_tells_who_is_to_work_again() {
 
 /// A notifier that comes to a run whose history is more than one reply may hold still says all
 /// of it, and to whom it concerned then: the worker that was sent back, not the one that holds
+            "step: uwb-1 asks: ci → polish",
 /// the task by now. Each pass's event holds two reports of 1 MiB, and a reply 8 MiB.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_history_past_the_reply_limit_is_told_to_who_held_the_task_then() {
