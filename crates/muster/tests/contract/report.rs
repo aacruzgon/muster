@@ -619,6 +619,15 @@ struct Time {
     ends: AtomicBool,
 }
 
+impl Time {
+    /// So much time passes at once, by both clocks.
+    fn jump(&self, by: Duration) {
+        let mut both = self.both.lock().unwrap();
+        both.0 += by;
+        both.1 += by;
+    }
+}
+
 impl Clock for Time {
     fn now(&self) -> Timestamp {
         self.both.lock().unwrap().0
@@ -636,9 +645,7 @@ impl Clock for Time {
             return Some(wake);
         }
         if self.runs.load(Ordering::SeqCst) {
-            let mut both = self.both.lock().unwrap();
-            both.0 += at_most;
-            both.1 += at_most;
+            self.jump(at_most);
         }
         None
     }
@@ -910,7 +917,7 @@ evidence = { merge = "sha", head = "sha" }
 "#;
 
 /// `lint` is green and `full` is red, and stays so. The run goes back once, comes to `full`
-/// again, and waits there until time has passed.
+/// again, and stays there for hours, so that it shows as waiting. A re-run that passes ends that.
 #[test]
 fn two_steps_with_checks_dont_send_a_run_round_and_round() {
     let Some(r) = defined() else { return };
@@ -935,8 +942,19 @@ fn two_steps_with_checks_dont_send_a_run_round_and_round() {
         }
         assert_eq!(reporter.logged("reported"), 3);
         assert_eq!(run_of(&r)["step"], "full");
+        let since = run_of(&r)["since"].clone();
+        for _ in 0..5 {
+            let judged = reporter.logged("judged");
+            reporter.time.jump(Duration::from_hours(1));
+            until("the sweep's judgement", || {
+                reporter.logged("judged") > judged
+            });
+        }
+        assert_eq!(reporter.logged("reported"), 3);
+        assert_eq!(run_of(&r)["since"], since);
+        hub.green();
         reporter.let_time_run();
-        until("the next failure", || reporter.logged("reported") >= 4);
+        until("the pass", || run_of(&r)["step"] == "merge");
     });
 }
 

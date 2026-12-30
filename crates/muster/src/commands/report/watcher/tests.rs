@@ -601,10 +601,10 @@ fn a_failure_that_goes_back_to_work_is_repeated_at_once() {
     });
 }
 
-/// With no work in between, the run may be back at the step by itself. Only other results or
-/// time fail it again.
+/// With no work in between, the run may be back at the step by itself. It stays there, however
+/// long, until there are other results or another head.
 #[test]
-fn a_failure_that_gives_nobody_work_isnt_repeated_on_the_same_results_for_10_minutes() {
+fn a_failure_that_gives_nobody_work_is_never_repeated_on_the_same_results() {
     watching(Mode::Report, |world, clock, _, _, watcher| {
         let back = || world.set(|s| s.new_round(clock.now()));
         world.set(|s| s.on_fail = "look");
@@ -617,17 +617,16 @@ fn a_failure_that_gives_nobody_work_isnt_repeated_on_the_same_results_for_10_min
         }
         assert_eq!(world.reports().len(), 1);
         assert_eq!(watcher.shown()[0].report, "nothing");
-        clock.pass(SWEEP.saturating_sub(Duration::from_nanos(1)));
-        event(watcher);
+        for _ in 0..48 {
+            clock.pass(SWEEP);
+            event(watcher);
+        }
         assert_eq!(world.reports().len(), 1);
-        clock.pass(Duration::from_nanos(1));
-        event(watcher);
-        assert_eq!(world.reports().len(), 2);
+        assert_eq!(world.state.borrow().step, "ci");
         // Re-run, and red again: news.
-        back();
         world.set(|s| s.flows[0].attempt += 1);
         event(watcher);
-        assert_eq!(world.reports().len(), 3);
+        assert_eq!(world.reports().len(), 2);
         // Nor does the same workflow runs' word on another head count as said.
         back();
         world.set(|s| {
@@ -636,12 +635,12 @@ fn a_failure_that_gives_nobody_work_isnt_repeated_on_the_same_results_for_10_min
         });
         world.pull(|p| p.head = H2.to_owned());
         event(watcher);
-        assert_eq!(world.reports().len(), 4);
+        assert_eq!(world.reports().len(), 3);
         // And green passes at once.
         back();
         world.all_end(Conclusion::Success);
         event(watcher);
-        assert_eq!(world.reports()[4].0, ReportOutcome::Pass);
+        assert_eq!(world.reports()[3].0, ReportOutcome::Pass);
     });
 }
 

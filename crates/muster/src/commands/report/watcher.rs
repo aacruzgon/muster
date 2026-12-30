@@ -291,8 +291,6 @@ impl Finding {
 struct Failed {
     head: String,
     runs: Vec<WorkflowRun>,
-    /// When, by the steady clock.
-    at: Duration,
 }
 
 /// What a pass over the due runs came to.
@@ -862,13 +860,8 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                 return Ok(());
             }
         };
-        if let Some(at) = self
-            .failed_before(id, watch, &counted)
-            .filter(|_| finding != Finding::Pass)
-        {
-            self.entry(id).read_at(at);
-            let why = "the step failed on the same results a short while ago, and that gave \
-                       nobody work";
+        if finding != Finding::Pass && self.failed_before(id, watch, &counted) {
+            let why = "the step has failed on the same results already, and that gave nobody work";
             let report = ("nothing", Some(why.to_owned()));
             self.show(id, watch, pull.mergeable, shown, report);
             return Ok(());
@@ -877,19 +870,14 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         self.conclude(id, watch, pull, &counted, &finding)
     }
 
-    /// When the step may be failed again, if it was on these very results less than [`SWEEP`] ago
-    /// and that gave nobody work: another `check` step may pass again on them at once, and the
-    /// run would go round and round between the two.
-    fn failed_before(
-        &self,
-        id: &TaskId,
-        watch: &Watch,
-        judged: &[WorkflowRun],
-    ) -> Option<Duration> {
-        let had = self.failed_on.get(&(id.clone(), watch.step.clone()))?;
-        let again = had.at + SWEEP;
-        let same = had.head == watch.head && judge::unchanged(&had.runs, judged);
-        (same && self.clock.steady() < again).then_some(again)
+    /// Whether the step was failed on these very results, and that gave nobody work. Failing it
+    /// again would say nothing new: another `check` step may pass again on them at once, and the
+    /// run would go round and round between the two. So it stays at the step, where it shows as
+    /// waiting, until there are other results or another head.
+    fn failed_before(&self, id: &TaskId, watch: &Watch, judged: &[WorkflowRun]) -> bool {
+        self.failed_on
+            .get(&(id.clone(), watch.step.clone()))
+            .is_some_and(|had| had.head == watch.head && judge::unchanged(&had.runs, judged))
     }
 
     /// No workflow run counts for the head: a merge conflict keeps GitHub from starting any, and
@@ -1013,7 +1001,6 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             let failed = Failed {
                 head: watch.head.clone(),
                 runs: judged.to_vec(),
-                at: self.clock.steady(),
             };
             self.failed_on
                 .insert((id.clone(), watch.step.clone()), failed);
