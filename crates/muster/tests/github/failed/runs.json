@@ -1,0 +1,41 @@
+{
+ "total_count": 2,
+ "workflow_runs": [
+  {
+   "id": 52593889168,
+   "name": "CI",
+   "path": ".github/workflows/ci.yml",
+   "workflow_id": 428599976,
+   "event": "pull_request",
+   "head_branch": "dependabot/cargo/cargo-e55947ccfc",
+   "head_sha": "b1f76e915125bba5059f9934103397d4bf4d5e2d",
+   "run_attempt": 1,
+   "status": "completed",
+   "conclusion": "failure",
+   "created_at": "2026-12-29T19:13:03Z",
+   "run_started_at": "2026-12-29T19:13:03Z",
+   "updated_at": "2026-12-29T19:34:50Z",
+   "head_repository": {
+    "full_name": "someone/project"
+   }
+  },
+  {
+   "id": 52593889391,
+   "name": "macOS",
+   "path": ".github/workflows/macos.yml",
+   "workflow_id": 473364275,
+   "event": "pull_request",
+   "head_branch": "dependabot/cargo/cargo-e55947ccfc",
+   "head_sha": "b1f76e915125bba5059f9934103397d4bf4d5e2d",
+   "run_attempt": 1,
+   "status": "completed",
+   "conclusion": "failure",
+   "created_at": "2026-12-29T19:13:03Z",
+   "run_started_at": "2026-12-29T19:13:03Z",
+   "updated_at": "2026-12-29T20:41:32Z",
+   "head_repository": {
+    "full_name": "someone/project"
+   }
+  }
+ ]
+}

@@ -38,6 +38,7 @@ pub mod ready;
 pub mod release;
 pub mod renew;
 pub mod reopen;
+pub mod report;
 pub mod run;
 pub mod schema;
 pub mod search;
@@ -207,6 +208,7 @@ pub fn run(cli: &Cli, environment: &Environment) -> Result<(), CliError> {
         Command::Procedure(a) => procedure::run(&ctx()?, a),
         Command::Step(a) => step::run(&ctx()?, a),
         Command::Decision(a) => decision::run(&ctx()?, a),
+        Command::Report(a) => report::run(ctx()?, a),
         Command::Project(a) => project::run(&ctx()?, a),
         Command::Import(a) => import::run(&ctx()?, a),
         Command::Export(a) => export::run(&ctx()?, a),

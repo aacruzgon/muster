@@ -1,0 +1,116 @@
+{
+ "_handmade": "Not recorded: made from rerun/3-completed. Attempt 2 passes and doesn't list check-macos, which passed in attempt 1.",
+ "total_count": 11,
+ "jobs": [
+  {
+   "id": 162833767932,
+   "run_id": 52620579921,
+   "run_attempt": 1,
+   "name": "scope",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T21:46:01Z",
+   "completed_at": "2026-12-29T21:46:15Z"
+  },
+  {
+   "id": 162833768542,
+   "run_id": 52620579921,
+   "run_attempt": 1,
+   "name": "tools",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:05:22Z",
+   "completed_at": "2026-12-29T22:08:12Z"
+  },
+  {
+   "id": 162833939112,
+   "run_id": 52620579921,
+   "run_attempt": 1,
+   "name": "test (1)",
+   "status": "completed",
+   "conclusion": "failure",
+   "started_at": "2026-12-29T22:08:16Z",
+   "completed_at": "2026-12-29T23:00:17Z"
+  },
+  {
+   "id": 162833939157,
+   "run_id": 52620579921,
+   "run_attempt": 1,
+   "name": "lint",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T23:21:31Z",
+   "completed_at": "2026-12-29T23:22:53Z"
+  },
+  {
+   "id": 162833939277,
+   "run_id": 52620579921,
+   "run_attempt": 1,
+   "name": "test (2)",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:56:45Z",
+   "completed_at": "2026-12-29T23:34:40Z"
+  },
+  {
+   "id": 162892125821,
+   "run_id": 52620579921,
+   "run_attempt": 1,
+   "name": "check-macos",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T23:34:43Z",
+   "completed_at": "2026-12-29T23:34:47Z"
+  },
+  {
+   "id": 162895037509,
+   "run_id": 52620579921,
+   "run_attempt": 2,
+   "name": "test (1)",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T23:44:37Z",
+   "completed_at": "2026-12-29T23:51:28Z"
+  },
+  {
+   "id": 162895039593,
+   "run_id": 52620579921,
+   "run_attempt": 2,
+   "name": "tools",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:05:22Z",
+   "completed_at": "2026-12-29T22:08:12Z"
+  },
+  {
+   "id": 162895040521,
+   "run_id": 52620579921,
+   "run_attempt": 2,
+   "name": "test (2)",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:56:45Z",
+   "completed_at": "2026-12-29T23:34:40Z"
+  },
+  {
+   "id": 162895096804,
+   "run_id": 52620579921,
+   "run_attempt": 2,
+   "name": "scope",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T21:46:01Z",
+   "completed_at": "2026-12-29T21:46:15Z"
+  },
+  {
+   "id": 162895126613,
+   "run_id": 52620579921,
+   "run_attempt": 2,
+   "name": "lint",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T23:21:31Z",
+   "completed_at": "2026-12-29T23:22:53Z"
+  }
+ ]
+}

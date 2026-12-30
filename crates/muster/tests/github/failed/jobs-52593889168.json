@@ -1,0 +1,115 @@
+{
+ "total_count": 11,
+ "jobs": [
+  {
+   "id": 162742127363,
+   "run_id": 52593889168,
+   "run_attempt": 1,
+   "name": "openapi",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T19:13:06Z",
+   "completed_at": "2026-12-29T19:13:29Z"
+  },
+  {
+   "id": 162742127449,
+   "run_id": 52593889168,
+   "run_attempt": 1,
+   "name": "deny",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T19:13:06Z",
+   "completed_at": "2026-12-29T19:13:27Z"
+  },
+  {
+   "id": 162742127457,
+   "run_id": 52593889168,
+   "run_attempt": 1,
+   "name": "links",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T19:13:07Z",
+   "completed_at": "2026-12-29T19:13:22Z"
+  },
+  {
+   "id": 162742127505,
+   "run_id": 52593889168,
+   "run_attempt": 1,
+   "name": "scope",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T19:13:06Z",
+   "completed_at": "2026-12-29T19:13:11Z"
+  },
+  {
+   "id": 162742127829,
+   "run_id": 52593889168,
+   "run_attempt": 1,
+   "name": "scripts",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T19:13:07Z",
+   "completed_at": "2026-12-29T19:15:20Z"
+  },
+  {
+   "id": 162742208285,
+   "run_id": 52593889168,
+   "run_attempt": 1,
+   "name": "lint",
+   "status": "completed",
+   "conclusion": "failure",
+   "started_at": "2026-12-29T19:13:14Z",
+   "completed_at": "2026-12-29T19:18:37Z"
+  },
+  {
+   "id": 162742208336,
+   "run_id": 52593889168,
+   "run_attempt": 1,
+   "name": "test (3)",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T19:13:15Z",
+   "completed_at": "2026-12-29T19:34:41Z"
+  },
+  {
+   "id": 162742208412,
+   "run_id": 52593889168,
+   "run_attempt": 1,
+   "name": "backup",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T19:13:15Z",
+   "completed_at": "2026-12-29T19:21:28Z"
+  },
+  {
+   "id": 162742208483,
+   "run_id": 52593889168,
+   "run_attempt": 1,
+   "name": "test (1)",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T19:13:15Z",
+   "completed_at": "2026-12-29T19:32:52Z"
+  },
+  {
+   "id": 162742208504,
+   "run_id": 52593889168,
+   "run_attempt": 1,
+   "name": "test (2)",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T19:13:14Z",
+   "completed_at": "2026-12-29T19:33:02Z"
+  },
+  {
+   "id": 162755368316,
+   "run_id": 52593889168,
+   "run_attempt": 1,
+   "name": "check",
+   "status": "completed",
+   "conclusion": "failure",
+   "started_at": "2026-12-29T19:34:44Z",
+   "completed_at": "2026-12-29T19:34:50Z"
+  }
+ ]
+}

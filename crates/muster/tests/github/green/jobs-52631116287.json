@@ -1,0 +1,55 @@
+{
+ "total_count": 5,
+ "jobs": [
+  {
+   "id": 162869452820,
+   "run_id": 52631116287,
+   "run_attempt": 1,
+   "name": "tools",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:53:13Z",
+   "completed_at": "2026-12-29T22:56:42Z"
+  },
+  {
+   "id": 162869453364,
+   "run_id": 52631116287,
+   "run_attempt": 1,
+   "name": "scope",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:50:57Z",
+   "completed_at": "2026-12-29T22:51:04Z"
+  },
+  {
+   "id": 162869553595,
+   "run_id": 52631116287,
+   "run_attempt": 1,
+   "name": "test",
+   "status": "completed",
+   "conclusion": "skipped",
+   "started_at": "2026-12-29T22:51:05Z",
+   "completed_at": "2026-12-29T22:51:04Z"
+  },
+  {
+   "id": 162869554650,
+   "run_id": 52631116287,
+   "run_attempt": 1,
+   "name": "lint",
+   "status": "completed",
+   "conclusion": "skipped",
+   "started_at": "2026-12-29T22:51:05Z",
+   "completed_at": "2026-12-29T22:51:04Z"
+  },
+  {
+   "id": 162872500453,
+   "run_id": 52631116287,
+   "run_attempt": 1,
+   "name": "check-macos",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T22:56:45Z",
+   "completed_at": "2026-12-29T22:56:51Z"
+  }
+ ]
+}

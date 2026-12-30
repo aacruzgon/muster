@@ -17,6 +17,7 @@ use muster_core::{
     PROJECT_GRAPH_MAX_HOPS, ProjectKey, PushTarget, SearchText, TaskId,
 };
 
+use crate::commands::report::github::Repository;
 use crate::config::EnvClaim;
 
 /// The agent name an `--agent` or `MUSTER_AGENT` gives, checked against the naming
@@ -169,6 +170,9 @@ pub enum Command {
     /// Raise a question on a task, or answer one.
     #[command(subcommand)]
     Decision(DecisionCommand),
+    /// Report what happens elsewhere to the runs that wait for it.
+    #[command(subcommand)]
+    Report(ReportCommand),
     /// Manage projects and the repo-to-project mapping.
     #[command(subcommand)]
     Project(ProjectCommand),
@@ -872,6 +876,33 @@ pub struct InboxArgs {
     /// Show the notices and leave the read position where it was.
     #[arg(long)]
     pub peek: bool,
+}
+
+/// `muster report`.
+#[derive(Debug, Subcommand)]
+pub enum ReportCommand {
+    /// Wait for GitHub's results on the pull requests of the project's runs, and report them to
+    /// the steps that name the checks. Runs until it is stopped.
+    Github(ReportGithubArgs),
+}
+
+/// `muster report github`.
+#[derive(Debug, Args)]
+pub struct ReportGithubArgs {
+    /// The repository on GitHub; otherwise the one that the project maps.
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub repo: Option<Repository>,
+    /// A file with the GitHub token to read with, for your eyes only (mode 600); otherwise `gh`
+    /// uses its own sign-in.
+    #[arg(long, value_name = "FILE")]
+    pub token_file: Option<PathBuf>,
+    /// Read once, report, print what was found, and exit. A new head or a merge conflict takes
+    /// a second read, 30 seconds later.
+    #[arg(long)]
+    pub once: bool,
+    /// Read once, print what would be reported, report nothing, and exit.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// `muster agents`.

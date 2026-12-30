@@ -1,0 +1,41 @@
+{
+ "total_count": 2,
+ "workflow_runs": [
+  {
+   "id": 52635390129,
+   "name": "macOS",
+   "path": ".github/workflows/macos.yml",
+   "workflow_id": 473364275,
+   "event": "pull_request",
+   "head_branch": "agent/m-reporter",
+   "head_sha": "b1af6d5c6186c30382d2bd3f445ec58eb183f7bc",
+   "run_attempt": 1,
+   "status": "queued",
+   "conclusion": null,
+   "created_at": "2026-12-29T23:18:22Z",
+   "run_started_at": "2026-12-29T23:18:22Z",
+   "updated_at": "2026-12-29T23:18:22Z",
+   "head_repository": {
+    "full_name": "someone/project"
+   }
+  },
+  {
+   "id": 52635390154,
+   "name": "CI",
+   "path": ".github/workflows/ci.yml",
+   "workflow_id": 428599976,
+   "event": "pull_request",
+   "head_branch": "agent/m-reporter",
+   "head_sha": "b1af6d5c6186c30382d2bd3f445ec58eb183f7bc",
+   "run_attempt": 1,
+   "status": "completed",
+   "conclusion": "success",
+   "created_at": "2026-12-29T23:18:22Z",
+   "run_started_at": "2026-12-29T23:18:22Z",
+   "updated_at": "2026-12-29T23:34:44Z",
+   "head_repository": {
+    "full_name": "someone/project"
+   }
+  }
+ ]
+}

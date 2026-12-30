@@ -1,0 +1,55 @@
+{
+ "total_count": 5,
+ "jobs": [
+  {
+   "id": 162883760201,
+   "run_id": 52635390129,
+   "run_attempt": 1,
+   "name": "tools",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T23:31:42Z",
+   "completed_at": "2026-12-29T23:34:32Z"
+  },
+  {
+   "id": 162883760700,
+   "run_id": 52635390129,
+   "run_attempt": 1,
+   "name": "scope",
+   "status": "completed",
+   "conclusion": "success",
+   "started_at": "2026-12-29T23:18:25Z",
+   "completed_at": "2026-12-29T23:18:35Z"
+  },
+  {
+   "id": 162883871942,
+   "run_id": 52635390129,
+   "run_attempt": 1,
+   "name": "lint",
+   "status": "queued",
+   "conclusion": null,
+   "started_at": "2026-12-29T23:18:35Z",
+   "completed_at": null
+  },
+  {
+   "id": 162883872008,
+   "run_id": 52635390129,
+   "run_attempt": 1,
+   "name": "test (1)",
+   "status": "queued",
+   "conclusion": null,
+   "started_at": "2026-12-29T23:18:35Z",
+   "completed_at": null
+  },
+  {
+   "id": 162883872072,
+   "run_id": 52635390129,
+   "run_attempt": 1,
+   "name": "test (2)",
+   "status": "queued",
+   "conclusion": null,
+   "started_at": "2026-12-29T23:18:35Z",
+   "completed_at": null
+  }
+ ]
+}
