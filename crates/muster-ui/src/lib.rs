@@ -217,7 +217,11 @@ fn read_once(focus: Option<&Focus>, graph: bool) -> anyhow::Result<Snapshot> {
     snapshot.you = Some(ForYou::fetch(&you, now));
     snapshot.history = Some(History::answer(&client, &snapshot, None));
     if graph {
-        snapshot.graph = Some(frontier::read(&client, &snapshot, frontier::HOPS, None));
+        // A snapshot file holds them, so the by-step view of it draws them.
+        let procedures_of = runs::without_runs(&snapshot);
+        let hops = frontier::HOPS;
+        let read = frontier::read(&client, &snapshot, hops, None, &procedures_of);
+        snapshot.graph = Some(read);
     }
     if let Some(focus) = focus {
         let wanted = focus::wanted(&snapshot, focus, now);

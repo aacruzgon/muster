@@ -1,0 +1,57 @@
+ muster 2 Graph   ◆ 2 need you
+
+ no task follows a live run of a procedure
+ by step: each live run, under the step it is at
+ start one:  muster create TITLE --procedure pr
+         or  muster procedure start ID pr
+
+ mus · pr v3  no runs
+  build  none
+  ci  none
+  audit  none
+  decisions  none
+  merge  none
+  issue  none
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  g  graph  1   3   4   5   6   t   r   q   at @graph

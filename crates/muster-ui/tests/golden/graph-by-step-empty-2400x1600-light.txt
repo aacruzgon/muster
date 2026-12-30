@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+  ◆ 2 need you    7 working   ready 8   claimed 7   blocked 2 (2 on you)   deferred 4   closed today 36   health ok · 1 warn    1st responder mac:orch-ad · 1m
+ no task follows a live run of a procedure
+
+ by step: each live run, under the step it is at
+ start one:  muster create TITLE --procedure pr
+         or  muster procedure start ID pr
+
+ mus · pr v3  no runs ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ build  none                 ci  none                    audit  none                 decisions  none             merge  none                 issue  none
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  g  graph    j  down    k  up    t  text form    r  read now    q  quit                                                                                         at @graph

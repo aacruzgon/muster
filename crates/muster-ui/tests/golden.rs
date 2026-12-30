@@ -12,7 +12,7 @@ use muster_ui::focus::Focus;
 use muster_ui::graphic::CellSize;
 use muster_ui::model::Model;
 use muster_ui::screens::{Screen, graph, inbox};
-use muster_ui::snapshot::Snapshot;
+use muster_ui::snapshot::{Answer, Snapshot};
 use muster_ui::theme::{Mode, Style, Theme};
 use muster_ui::{Render, render_png, render_png_with};
 
@@ -845,6 +845,40 @@ fn graph_by_step() {
             "graph-by-step-narrow-760x1600-light",
             (760, 1600),
             Mode::Light,
+        ),
+    ] {
+        let r = render(Screen::Graph, size, mode);
+        check_drawn(name, &s, &r, |model, canvas| {
+            graph::draw_with(model, canvas, Screen::Graph, &options);
+        });
+    }
+}
+
+/// The runs by step with no run: what it says of itself, over the steps of the procedure
+/// defined, a column each and as a list.
+#[test]
+fn graph_by_step_with_no_run() {
+    let mut s = fixture("graph");
+    let Some(Answer::Answered(read)) = &mut s.graph else {
+        panic!("the fixture has its graph");
+    };
+    let defined = fixture("procedures").procedures;
+    let pr = defined.into_iter().find(|p| p.project.as_str() == "mus");
+    read.defined = Some(vec![pr.expect("mus's procedure")]);
+    let options = graph::Options {
+        laid_out: graph::LaidOut::Steps,
+        ..graph::Options::default()
+    };
+    for (name, size, mode) in [
+        (
+            "graph-by-step-empty-2400x1600-light",
+            (2400, 1600),
+            Mode::Light,
+        ),
+        (
+            "graph-by-step-empty-narrow-760x1600-dark",
+            (760, 1600),
+            Mode::Dark,
         ),
     ] {
         let r = render(Screen::Graph, size, mode);

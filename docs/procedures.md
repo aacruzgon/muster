@@ -366,6 +366,7 @@ The design left these open. Each is the simplest choice that meets it, and the [
 - **The tolerance is 4 hours,** as long as a holder may wait after its report. A run whose holder is on its work, a task not begun and a run that waits on the user aren't in the horizon.
 - **What is *enforced*:** a `task` step's verdict and a `decision` step's pass, which `musterd` checks itself. The evidence of a `work`, `check` or `record` step is *reported by* its agent, since Muster checks its form and not its truth.
 - **The by-step mode takes the runs from the tasks,** which the UI reads whole on every poll and which hold what `listRuns` gives, instead of asking for them again.
+- **With no live run the by-step mode says what it is for,** how a run starts, and draws the steps of each project's procedures, empty, from `listProcedures`: one request a project at each poll, only while that view is open.
 - **A task whose run waits at a gate is on the graph's frontier,** since it is work in hand that `ready` doesn't list.
 
 ## The PR lifecycle

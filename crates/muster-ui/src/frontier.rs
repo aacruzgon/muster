@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
 use muster::client::{Client, ClientError};
-use muster_api::{GRAPH_MAX_TASKS, Graph, LinkView, ProjectGraph, TaskView};
+use muster_api::{
+    GRAPH_MAX_TASKS, Graph, LinkView, ProcedureList, ProcedureView, ProjectGraph, TaskView,
+};
 use muster_core::{DisplayStatus, LinkKind, ProjectKey, Revision, Status, TaskId, TaskKind};
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +76,11 @@ pub struct GraphRead {
     /// [`GraphRead::at`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The latest version of each procedure of each project, `GET
+    /// /v1/projects/{key}/procedures`: the steps that the by-step view draws while no task
+    /// follows a live run. None until they are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defined: Option<Vec<ProcedureView>>,
 }
 
 /// One project's graph, and the revisions of the project's tasks when it was read.
@@ -233,6 +240,7 @@ pub fn read_with(
         roots: out,
         not_read,
         failure,
+        defined: None,
     })
 }
 
@@ -324,6 +332,7 @@ pub fn read_projects_with(
         roots: Vec::new(),
         not_read,
         failure,
+        defined: None,
     })
 }
 
@@ -406,12 +415,13 @@ pub fn read(
     snapshot: &Snapshot,
     hops: u8,
     previous: Option<&GraphRead>,
+    procedures_of: &[ProjectKey],
 ) -> Answer<GraphRead> {
     let open: Vec<DisplayStatus> = DisplayStatus::ALL
         .into_iter()
         .filter(|status| *status != DisplayStatus::Closed)
         .collect();
-    Answer::of(read_either_with(
+    let read = read_either_with(
         |project, hops| client.project_graph(project, &open, Some(hops)),
         |id, depth| {
             client.read(
@@ -422,7 +432,35 @@ pub fn read(
         snapshot,
         hops,
         previous,
-    ))
+    );
+    Answer::of(read.map(|read| {
+        let kept = previous.and_then(|p| p.defined.clone());
+        GraphRead {
+            defined: defined(client, procedures_of, kept),
+            ..read
+        }
+    }))
+}
+
+/// The procedures of `projects`, one request a project. With none to ask of, or when one
+/// can't be read, `kept`: a list with a project's missing would say that it has none.
+fn defined(
+    client: &Client,
+    projects: &[ProjectKey],
+    kept: Option<Vec<ProcedureView>>,
+) -> Option<Vec<ProcedureView>> {
+    if projects.is_empty() {
+        return kept;
+    }
+    let mut out = Vec::new();
+    for project in projects {
+        let path = format!("/projects/{project}/procedures");
+        match client.read::<ProcedureList>(&path, &[]) {
+            Ok(list) => out.extend(list.procedures),
+            Err(_) => return kept,
+        }
+    }
+    Some(out)
 }
 
 /// [`read_projects_with`] `project`, or from a server that has no such route [`read_with`]

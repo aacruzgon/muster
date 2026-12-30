@@ -1,7 +1,8 @@
 //! The graph's by-step mode (`g`; docs/procedures.md, "The UI"): the live runs of each
 //! project's procedure in one column a step, so it answers "where does each piece of work
 //! stand?". The same content as lines below [`NARROW_BELOW`] columns, without pixels or after
-//! `t`, and where a procedure has more steps than the pane holds columns.
+//! `t`, and where a procedure has more steps than the pane holds columns. With no live run it
+//! says what it is for and how a run starts, over the steps of the procedures defined, empty.
 
 #![expect(
     clippy::many_single_char_names,
@@ -12,7 +13,7 @@ use muster_api::TaskView;
 use ratatui_core::layout::Rect;
 
 use super::graph::SERVES;
-use super::{NARROW_BELOW, Screen, chip, more_marker, own_row, tab_row, team, view_keys};
+use super::{NARROW_BELOW, Screen, chip, more_marker, own_row, tab_row, team, view_keys, wrap};
 use crate::canvas::{Canvas, Pen, Pixels, Target, width};
 use crate::keys::{Does, On, may, must, tab};
 use crate::model::{Display, Model};
@@ -35,7 +36,11 @@ const CARD: usize = 4;
 /// Draws the runs by step in `screen`'s form from row `from` of them; returns how far they
 /// scroll.
 pub(super) fn draw(m: &Model<'_>, c: &mut Canvas, screen: Screen, from: u16) -> u16 {
-    let boards = runs::boards(m.snapshot);
+    let mut boards = runs::boards(m.snapshot);
+    let idle = boards.is_empty();
+    if idle {
+        boards = runs::empty_boards(m.snapshot);
+    }
     let cols = c.width();
     let most_steps = boards.iter().map(|b| b.columns.len()).max().unwrap_or(0);
     let holds = usize::from((cols.saturating_sub(2) + GAP) / COLUMN);
@@ -52,9 +57,9 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas, screen: Screen, from: u16) -> 
     }
     let most = if narrow || most_steps > holds {
         let top = if narrow { 2 } else { 3 };
-        lines(m, c, &boards, top, from)
+        lines(m, c, &boards, idle, top, from)
     } else {
-        columns(m, c, &boards, from)
+        columns(m, c, &boards, idle, from)
     };
     if narrow {
         view_keys(c, screen, &[graph], screen.address());
@@ -66,21 +71,59 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas, screen: Screen, from: u16) -> 
 }
 
 /// `7 runs by step, the longest there first`, or that there are none.
-fn summary(boards: &[Board<'_>]) -> String {
-    let runs: usize = boards.iter().map(Board::runs).sum();
-    if runs == 0 {
-        "no task follows a live run of a procedure".to_owned()
-    } else {
-        format!(
-            "{} by step · the longest there first",
-            counted(runs, "live run")
-        )
+fn summary(boards: &[Board<'_>], idle: bool) -> String {
+    if idle {
+        return "no task follows a live run of a procedure".to_owned();
     }
+    let runs: usize = boards.iter().map(Board::runs).sum();
+    format!(
+        "{} by step · the longest there first",
+        counted(runs, "live run")
+    )
+}
+
+/// What the view says of itself with no live run: what it lists, how a run starts, and that
+/// there is no procedure to start one of, in lines of at most `room` cells.
+fn explained(m: &Model<'_>, boards: &[Board<'_>], room: u16) -> Vec<(String, Pen)> {
+    // The one that is defined here; a name to fill in when none is known.
+    let named = boards.iter().find(|b| b.name == "pr").or(boards.first());
+    let name = named.map_or("NAME", |b| b.name);
+    let mut said = vec![
+        (
+            "by step: each live run, under the step it is at".to_owned(),
+            Ink::Fg2,
+        ),
+        (
+            format!("start one:  muster create TITLE --procedure {name}"),
+            Ink::Fg,
+        ),
+        (
+            format!("        or  muster procedure start ID {name}"),
+            Ink::Fg,
+        ),
+    ];
+    if runs::defined(m.snapshot).is_some_and(<[_]>::is_empty) {
+        said.push((
+            "no procedure is defined yet; to define one:".to_owned(),
+            Ink::Warn,
+        ));
+        said.push(("    muster procedure define FILE".to_owned(), Ink::Fg));
+    }
+    let lines = |(text, ink): (String, Ink)| {
+        // Kept as it is where it fits: wrapping would take its indent.
+        let fits = width(&text) <= usize::from(room);
+        let lines = if fits { vec![text] } else { wrap(&text, room) };
+        lines.into_iter().map(move |line| (line, Pen::new(ink)))
+    };
+    said.into_iter().flat_map(lines).collect()
 }
 
 /// What a board's title says after it: how many runs, and that its steps weren't read.
 fn about(board: &Board<'_>) -> String {
-    let runs = counted(board.runs(), "run");
+    let runs = match board.runs() {
+        0 => "no runs".to_owned(),
+        n => counted(n, "run"),
+    };
     if board.known {
         runs
     } else {
@@ -113,7 +156,8 @@ fn age(m: &Model<'_>, task: &TaskView) -> String {
 /// The rows a board takes: its title, its steps' names, and its longest column's cards.
 fn rows_of(board: &Board<'_>) -> usize {
     let most = board.columns.iter().map(|c| c.tasks.len()).max();
-    2 + CARD * most.unwrap_or(0).max(1)
+    // A board with no run at all has only its title and its steps' names.
+    2 + CARD * most.unwrap_or(0)
 }
 
 fn to_u16(n: usize) -> u16 {
@@ -138,11 +182,18 @@ impl Window {
 }
 
 /// The wide form: a board under another, a column a step.
-fn columns(m: &Model<'_>, c: &mut Canvas, boards: &[Board<'_>], from: u16) -> u16 {
+fn columns(m: &Model<'_>, c: &mut Canvas, boards: &[Board<'_>], idle: bool, from: u16) -> u16 {
     let cols = c.width();
     let room = cols.saturating_sub(2);
-    c.text_in(1, 2, &summary(boards), room, Pen::new(Ink::Fg2));
-    let total: usize = boards.iter().map(|b| rows_of(b) + 1).sum();
+    c.text_in(1, 2, &summary(boards, idle), room, Pen::new(Ink::Fg2));
+    let said = if idle {
+        explained(m, boards, room)
+    } else {
+        Vec::new()
+    };
+    // What the view says of itself scrolls with the boards, and a blank sets it off.
+    let above = if said.is_empty() { 0 } else { said.len() + 1 };
+    let total: usize = above + boards.iter().map(|b| rows_of(b) + 1).sum::<usize>();
     let rows = c.height().saturating_sub(TOP + 2);
     let most = to_u16(total.saturating_sub(usize::from(rows)));
     let window = Window {
@@ -150,7 +201,12 @@ fn columns(m: &Model<'_>, c: &mut Canvas, boards: &[Board<'_>], from: u16) -> u1
         from: usize::from(from.min(most)),
         rows,
     };
-    let mut row = 0;
+    for (row, (text, pen)) in said.iter().enumerate() {
+        if let Some(y) = window.at(row) {
+            c.text_in(1, y, text, room, *pen);
+        }
+    }
+    let mut row = above;
     for board in boards {
         if let Some(y) = window.at(row) {
             let at = c.text_in(1, y, &board.title(), room, Pen::bold(Ink::Fg));
@@ -263,8 +319,19 @@ fn card(
 type Line<'a> = (Vec<(String, Pen)>, Option<&'a TaskView>);
 
 /// The text form: each board's steps in order, each with its runs, two lines a run.
-fn lines(m: &Model<'_>, c: &mut Canvas, boards: &[Board<'_>], top: u16, from: u16) -> u16 {
-    let mut out: Vec<Line<'_>> = vec![(vec![(summary(boards), Pen::new(Ink::Fg2))], None)];
+fn lines(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    boards: &[Board<'_>],
+    idle: bool,
+    top: u16,
+    from: u16,
+) -> u16 {
+    let mut out: Vec<Line<'_>> = vec![(vec![(summary(boards, idle), Pen::new(Ink::Fg2))], None)];
+    if idle {
+        let said = explained(m, boards, c.width().saturating_sub(2));
+        out.extend(said.into_iter().map(|line| (vec![line], None)));
+    }
     for board in boards {
         out.push((Vec::new(), None));
         let title = vec![

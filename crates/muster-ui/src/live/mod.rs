@@ -38,7 +38,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
 use muster_api::TaskView;
-use muster_core::{AgentId, NoticeNumber, TaskId};
+use muster_core::{AgentId, NoticeNumber, ProjectKey, TaskId};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 
@@ -1596,6 +1596,8 @@ impl View {
             };
             // The rows are others now: from the top.
             options.from = 0;
+            // The procedures, which only this view asks for, may not have been read.
+            self.ask_graph();
             return Step::Redraw;
         }
         // The rest change the graph, which the runs by step stand in for.
@@ -1625,8 +1627,13 @@ impl View {
         };
         if self.screen.view() == Screen::Graph && self.snapshot.answered_at.is_some() {
             let tasks = self.snapshot.tasks.clone();
+            let procedures_of = match self.graph.options.laid_out {
+                screens::graph::LaidOut::Steps => crate::runs::without_runs(&self.snapshot),
+                screens::graph::LaidOut::Links => Vec::new(),
+            };
+            let hops = self.graph.options.hops;
             // The reader is gone only when the loop is ending.
-            let _ = tx.send((tasks, self.snapshot.unblocked(), self.graph.options.hops));
+            let _ = tx.send((tasks, self.snapshot.unblocked(), hops, procedures_of));
         }
     }
 
@@ -2392,8 +2399,9 @@ fn spawn_focus(client: Client) -> (mpsc::Sender<FocusAsk>, Receiver<Dossiers>) {
 }
 
 /// What the graph reader is asked: the tasks and those that wait on no other
-/// ([`Snapshot::unblocked`]), as last listed, and how many hops are drawn.
-type GraphAsk = (Vec<TaskView>, Vec<TaskId>, u8);
+/// ([`Snapshot::unblocked`]), as last listed, how many hops are drawn, and the projects whose
+/// procedures the by-step view draws ([`crate::runs::without_runs`]): none while it isn't shown.
+type GraphAsk = (Vec<TaskView>, Vec<TaskId>, u8, Vec<ProjectKey>);
 
 /// Starts the graph reader on its own thread: it reads, as the viewer, the graph of each
 /// project with open work ([`crate::frontier::read`]), keeping those whose tasks haven't
@@ -2407,10 +2415,11 @@ fn spawn_graph(client: Client) -> (mpsc::Sender<GraphAsk>, Receiver<Answer<Graph
             while let Ok(newer) = ask_rx.try_recv() {
                 ask = newer;
             }
-            let (tasks, ready, hops) = ask;
+            let (tasks, ready, hops, procedures_of) = ask;
             let mut snapshot = Snapshot::empty(Timestamp::now());
             (snapshot.tasks, snapshot.ready) = (tasks, ready);
-            let read = crate::frontier::read(&client, &snapshot, hops, kept.as_ref());
+            let read =
+                crate::frontier::read(&client, &snapshot, hops, kept.as_ref(), &procedures_of);
             if let Answer::Answered(read) = &read {
                 kept = Some(read.clone());
             }
@@ -3040,7 +3049,9 @@ mod tests {
         view.snapshot.answered_at = Some(view.snapshot.taken_at);
         view.key('2');
         let asked = |rx: &std::sync::mpsc::Receiver<super::GraphAsk>| {
-            rx.try_iter().map(|(_, _, hops)| hops).collect::<Vec<_>>()
+            rx.try_iter()
+                .map(|(_, _, hops, _)| hops)
+                .collect::<Vec<_>>()
         };
         let hops = view.graph.options.hops;
         assert_eq!(asked(&rx), [hops]);
@@ -3069,8 +3080,36 @@ mod tests {
         let (ask, asked) = std::sync::mpsc::channel();
         view.graph.ask = Some(ask);
         view.key('2');
-        let (_, roots, _) = asked.try_recv().expect("the graph is asked for");
+        let (_, roots, _, _) = asked.try_recv().expect("the graph is asked for");
         assert!(roots.contains(&at_ci), "{roots:?}");
+    }
+
+    /// The procedures are asked for only by the by-step view, and only with no live run: of
+    /// every project then, so a poll costs at most a request a project, and none otherwise.
+    #[test]
+    fn the_graph_reader_is_asked_for_procedures_only_by_an_empty_by_step_view() {
+        let world = include_str!("../../tests/fixtures/graph.json");
+        let runs = include_str!("../../tests/fixtures/procedures.json");
+        for (world, expected) in [(world, true), (runs, false)] {
+            let mut view = still(None, None);
+            view.snapshot = serde_json::from_str(world).expect("a snapshot");
+            let (ask, asked) = std::sync::mpsc::channel();
+            view.graph.ask = Some(ask);
+            let procedures = || asked.try_recv().expect("the graph is asked for").3;
+            view.key('2');
+            assert_eq!(procedures(), []);
+            view.key('g');
+            let every: Vec<_> = view
+                .snapshot
+                .projects
+                .iter()
+                .map(|p| p.key.clone())
+                .collect();
+            assert!(!every.is_empty());
+            assert_eq!(procedures(), if expected { every } else { Vec::new() });
+            view.key('g');
+            assert_eq!(procedures(), []);
+        }
     }
 
     #[test]

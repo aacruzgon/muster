@@ -30,15 +30,15 @@
  ✓ closed (faded)              │                                             ◑ mus-91                   ───────────────────────
  ━ critical path   ─ blocks    │                                             K12: neutral… audit 2
  ┆ serves a run's step         │                                            ┆ serves mus-91
-                               │                                             ◑ mus-141
- FOLDED ────────────────────── │                                             Audit PR #72: K12: n…
- gfs closed 141 ✓              │
- mus closed 67 ✓               │                                            ▌◑ mus-92 quiet 34m
- uwb closed 161 ✓              │                                            ▌D6: peer-che… build 1
- open, further off 97          │
-                               │  mus                                        ○ mus-76                                                                        +38 open
- WHOLE GRAPH ───────────────── │  no epic                                    ready work 0                                                                    2 deferred
-                               │
+ g  runs by procedure step     │                                             ◑ mus-141
+                               │                                             Audit PR #72: K12: n…
+ FOLDED ────────────────────── │
+ gfs closed 141 ✓              │                                            ▌◑ mus-92 quiet 34m
+ mus closed 67 ✓               │                                            ▌D6: peer-che… build 1
+ uwb closed 161 ✓              │
+ open, further off 97          │  mus                                        ○ mus-76                                                                        +38 open
+                               │  no epic                                    ready work 0                                                                    2 deferred
+ WHOLE GRAPH ───────────────── │
                                │                                             ○ mus-77
                                │                                             ready work 1
                                │

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster_api::{
-    DecisionView, DefinitionView, EvidenceView, Growing, RunView, StepView, TaskView,
+    DecisionView, DefinitionView, EvidenceView, Growing, ProcedureView, RunView, StepView, TaskView,
 };
 use muster_core::{
     AgentId, BlockedOn, DecisionAddressee, EvidenceValue, ProjectKey, RunEnd, Status, StepKind,
@@ -23,7 +23,7 @@ use crate::graphic::Rung;
 use crate::markdown;
 use crate::model::{Display, Model, short};
 use crate::provenance::Source;
-use crate::snapshot::Snapshot;
+use crate::snapshot::{Answer, Snapshot};
 use crate::theme::Ink;
 use crate::words::counted;
 
@@ -667,6 +667,42 @@ pub fn boards(s: &Snapshot) -> Vec<Board<'_>> {
                 known,
                 columns,
             }
+        })
+        .collect()
+}
+
+/// The projects whose procedures the by-step view draws with no run in them: every project
+/// while no task follows a live run, else none.
+pub fn without_runs(s: &Snapshot) -> Vec<ProjectKey> {
+    if s.tasks.iter().any(|t| live(t).is_some()) {
+        return Vec::new();
+    }
+    s.projects.iter().map(|p| p.key.clone()).collect()
+}
+
+/// The procedures of each project as last defined; none until they are read.
+pub fn defined(s: &Snapshot) -> Option<&[ProcedureView]> {
+    match &s.graph {
+        Some(Answer::Answered(read)) => read.defined.as_deref(),
+        _ => None,
+    }
+}
+
+/// A board for each of [`defined`], its steps' columns with no run in them.
+pub fn empty_boards(s: &Snapshot) -> Vec<Board<'_>> {
+    let column = |step: &StepView| Column {
+        step: step.name.clone(),
+        tasks: Vec::new(),
+    };
+    defined(s)
+        .unwrap_or_default()
+        .iter()
+        .map(|p| Board {
+            project: &p.project,
+            name: &p.name,
+            versions: BTreeSet::from([p.version]),
+            known: true,
+            columns: path(&p.definition).into_iter().map(column).collect(),
         })
         .collect()
 }

@@ -6,7 +6,7 @@
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster::client::ClientError;
-use muster_api::Problem;
+use muster_api::{Problem, ProcedureView};
 use muster_core::{ExitCode, TaskId};
 use muster_ui::Render;
 use muster_ui::attention::{Attention as Inbox, Tier};
@@ -20,7 +20,7 @@ use muster_ui::provenance::{Provenance, Source};
 use muster_ui::runs;
 use muster_ui::screens::graph::{LaidOut, Options, draw_with};
 use muster_ui::screens::{self, Screen};
-use muster_ui::snapshot::Snapshot;
+use muster_ui::snapshot::{Answer, Snapshot};
 use muster_ui::theme::{Mode, Style, Theme};
 use serde_json::{Value, json};
 
@@ -918,13 +918,93 @@ fn the_runs_by_step_have_a_text_form() {
 }
 
 #[test]
-fn the_runs_by_step_say_when_there_is_none_and_when_steps_are_not_read() {
-    let none = text_of(&graph(&fixture("graph"), 171, 57, &by_step()));
-    assert!(none.contains("no task follows a live run"), "{none}");
+fn the_runs_by_step_say_when_steps_are_not_read() {
     let unread = world(|v| v["procedures"] = json!([]));
     let text = text_of(&graph(&unread, 171, 57, &by_step()));
     assert!(text.contains("its steps aren't read"), "{text}");
     assert!(text.contains("mus-93"), "{text}");
+}
+
+/// The graph's world, which has no run, with `defined` as the procedures read of it.
+fn idle(defined: Option<Vec<ProcedureView>>) -> Snapshot {
+    let mut s = fixture("graph");
+    let Some(Answer::Answered(read)) = &mut s.graph else {
+        panic!("the fixture has its graph");
+    };
+    read.defined = defined;
+    s
+}
+
+/// The `pr` procedure of the runs' world, which `mus` defined.
+fn pr() -> ProcedureView {
+    let all = fixture("procedures").procedures;
+    let pr = all.into_iter().find(|p| p.project.as_str() == "mus");
+    pr.expect("mus's procedure")
+}
+
+/// With no live run the view says what it lists and how a run starts, over the steps of the
+/// procedures defined, a column each, in both forms.
+#[test]
+fn the_runs_by_step_with_no_run_say_what_they_are_and_draw_the_defined_steps() {
+    let s = idle(Some(vec![pr()]));
+    for (cols, rows) in [(171, 57), (54, 57)] {
+        let text = text_of(&graph(&s, cols, rows, &by_step()));
+        for said in [
+            "no task follows a live run of a procedure",
+            "by step: each live run, under the step it is at",
+            "muster create TITLE --procedure pr",
+            "muster procedure start ID pr",
+            "mus · pr v3",
+            "no runs",
+        ] {
+            assert!(text.contains(said), "{cols}, {said}: {text}");
+        }
+        assert!(!text.contains("define"), "{cols}: {text}");
+    }
+    let wide = text_of(&graph(&s, 171, 57, &by_step()));
+    let head = wide.lines().find(|l| l.contains("build  none")).unwrap();
+    let at = ["build", "ci", "audit", "decisions", "merge"]
+        .map(|step| head.find(&format!("{step}  none")).unwrap());
+    assert!(at.is_sorted(), "{head}");
+}
+
+/// What it says of the procedures is what was read of them: none defined, or nothing until
+/// they are read.
+#[test]
+fn the_runs_by_step_name_no_procedure_they_have_not_read() {
+    for (cols, rows) in [(171, 57), (54, 57)] {
+        let none = text_of(&graph(&idle(Some(Vec::new())), cols, rows, &by_step()));
+        assert!(none.contains("no procedure is defined yet"), "{none}");
+        assert!(none.contains("muster procedure define FILE"), "{none}");
+        assert!(none.contains("--procedure NAME"), "{none}");
+        let unread = text_of(&graph(&idle(None), cols, rows, &by_step()));
+        assert!(unread.contains("--procedure NAME"), "{unread}");
+        assert!(!unread.contains("define"), "{unread}");
+    }
+}
+
+/// The explanation scrolls with the boards, and the view draws at any size.
+#[test]
+fn the_runs_by_step_with_no_run_scroll_and_draw_at_any_size() {
+    let mut defined: Vec<ProcedureView> = (0..6).map(|_| pr()).collect();
+    for (procedure, n) in defined.iter_mut().zip(0..) {
+        procedure.version = n + 1;
+    }
+    let s = idle(Some(defined));
+    for cols in [12_u16, 13, 40, 99, 100, 132, 171, 240] {
+        for rows in [3_u16, 8, 14, 57] {
+            let mut c = canvas(cols, rows, Pixels::Drawn);
+            let most = draw_with(&model(&s), &mut c, Screen::Graph, &by_step());
+            let options = Options {
+                from: most,
+                ..by_step()
+            };
+            let text = text_of(&graph(&s, cols, rows, &options));
+            if cols >= 100 && rows >= 14 {
+                assert!(text.contains("mus · pr v6"), "{cols}×{rows}: {text}");
+            }
+        }
+    }
 }
 
 /// Both forms scroll to their last run and draw at any size.
@@ -949,15 +1029,28 @@ fn the_runs_by_step_scroll_and_draw_at_any_size() {
     }
 }
 
-/// The graph names the key only where there is a run to lay out, and the runs name it to go
-/// back.
+/// The graph names the key with runs and without, in both forms and in its legend, and the
+/// runs name it to go back.
 #[test]
-fn the_key_row_names_the_runs_by_step_where_there_are_runs() {
+fn the_graph_always_names_the_runs_by_step() {
     let last = |frame: &Frame| text_of(frame).lines().last().unwrap().to_owned();
-    let with = last(&graph(&fixture("procedures"), 171, 57, &Options::default()));
-    assert!(with.contains("g  by step"), "{with}");
-    let without = last(&graph(&fixture("graph"), 171, 57, &Options::default()));
-    assert!(!without.contains("by step"), "{without}");
+    for s in [fixture("procedures"), fixture("graph")] {
+        for cols in [54, 99, 100, 171] {
+            let text = text_of(&graph(&s, cols, 57, &Options::default()));
+            let row = text.lines().last().unwrap();
+            assert!(row.contains(" g "), "{cols}: {row}");
+            // The words of the narrow key row give way, so its text says what `g` is.
+            if cols < 100 {
+                assert!(text.contains("g  runs by procedure step"), "{cols}: {text}");
+            }
+        }
+        let wide = text_of(&graph(&s, 171, 57, &Options::default()));
+        assert!(
+            wide.lines().last().unwrap().contains("g  by step"),
+            "{wide}"
+        );
+        assert!(wide.contains("g  runs by procedure step"), "{wide}");
+    }
     let back = last(&graph(&fixture("procedures"), 171, 57, &by_step()));
     assert!(back.contains("g  graph"), "{back}");
 }
