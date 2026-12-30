@@ -2436,6 +2436,20 @@ impl Store for SurrealStore {
         .await
     }
 
+    async fn extend_subscription(
+        &self,
+        ctx: &WriteContext,
+        project: Option<&ProjectKey>,
+        notices: std::collections::BTreeSet<muster_core::NoticeKind>,
+        respond: Respond<'_, Subscription>,
+    ) -> StoreResult<Written<Subscription>> {
+        crate::telemetry::observe(
+            "extend_subscription",
+            meta::extend_subscription(self, ctx, project, notices, respond),
+        )
+        .await
+    }
+
     async fn unsubscribe(
         &self,
         ctx: &WriteContext,

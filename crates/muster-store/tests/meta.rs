@@ -20,9 +20,10 @@ use muster_core::{
     Agent, AgentId, AgentKind, ExitCode, InvariantViolation, NoticeKind, Priority, Project,
     ProjectKey, ProjectName, RepoMatch, Subscription, TaskKind, TaskNumber, Title,
 };
+use muster_store::telemetry::{StoreEvent, with_observer};
 use muster_store::{
     AgentReport, AgentScope, ConnectOptions, Missing, NewTask, RequestHash, Store, StoreError,
-    SurrealStore, Written,
+    SurrealStore, WriteContext, Written,
 };
 use muster_testkit::surreal::{ScratchServer, Storage};
 use runtime::run;
@@ -915,6 +916,152 @@ fn a_subscription_is_one_per_agent_and_project_and_lapses_at_its_expiry() {
                 .unwrap(),
         );
         assert_eq!(store.subscriptions(now).await.unwrap(), [renewed, lasting]);
+    });
+}
+
+/// Adding to a subscription keeps its kinds and its end, makes one where there is none or
+/// only a lapsed one, and replays like any write.
+#[test]
+fn a_subscription_is_extended_while_it_is_live_and_made_when_it_isnt() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let uwb = key("uwb");
+        let now: Timestamp = "2026-11-24T12:00:00.000000005Z".parse().unwrap();
+        let later = now + SignedDuration::from_nanos(1);
+        // `ctx_at`'s agent.
+        let me = "mac:w-build-3";
+        let e = store
+            .extend_subscription(
+                &ctx_at(now),
+                Some(&uwb),
+                [NoticeKind::Ready].into(),
+                &response,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, StoreError::NotFound(Missing::Project(k)) if *k == uwb),
+            "{e:?}"
+        );
+        create_project(&store, "uwb", "uwb").await;
+        for project in [None, Some("uwb")] {
+            let of = project.map(key);
+            let add = |at: Timestamp, kind: NoticeKind| {
+                let (store, of) = (&store, of.as_ref());
+                async move {
+                    fresh(
+                        store
+                            .extend_subscription(&ctx_at(at), of, [kind].into(), &response)
+                            .await
+                            .unwrap(),
+                    )
+                }
+            };
+            let made = add(now, NoticeKind::Ready).await;
+            assert_eq!(made, subscription(me, project, &[NoticeKind::Ready], None));
+            subscribe(
+                &store,
+                &subscription(me, project, &[NoticeKind::Health], Some(later)),
+            )
+            .await;
+            let whole = add(now, NoticeKind::Step).await;
+            let both = [NoticeKind::Health, NoticeKind::Step];
+            assert_eq!(whole, subscription(me, project, &both, Some(later)));
+            assert!(store.subscriptions(now).await.unwrap().contains(&whole));
+            // At its end it is none: its kinds and its end are gone.
+            let afresh = add(later, NoticeKind::Closed).await;
+            assert_eq!(
+                afresh,
+                subscription(me, project, &[NoticeKind::Closed], None)
+            );
+            assert!(store.subscriptions(later).await.unwrap().contains(&afresh));
+        }
+        let c = ctx_at(now);
+        let first = store
+            .extend_subscription(&c, Some(&uwb), [NoticeKind::Ready].into(), &response)
+            .await
+            .unwrap();
+        assert!(matches!(first, Written::Fresh(_)), "{first:?}");
+        let again = store
+            .extend_subscription(&c, Some(&uwb), [NoticeKind::Ready].into(), &response)
+            .await
+            .unwrap();
+        assert_eq!(again, Written::Replayed(response(&())));
+    });
+}
+
+/// Two adds and a replacement of one agent's subscription at the same moment: every add that
+/// went after the replacement is kept, both adds are when nothing replaced them, and nothing
+/// of the subscription replaced is. Some rounds conflict, which shows the writes overlapped.
+#[test]
+fn adds_racing_each_other_and_a_replacement_leave_one_order_of_them() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let conflicts = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&conflicts);
+        let observer = Arc::new(move |event| {
+            if let StoreEvent::Conflict(_) = event {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        Box::pin(with_observer(observer, async {
+            for round in 0..20 {
+                let who = format!("mac:race-{round}");
+                let watching = |kinds: &[NoticeKind]| subscription(&who, None, kinds, None);
+                let by = || WriteContext {
+                    agent: agent(&who),
+                    ..ctx()
+                };
+                subscribe(&store, &watching(&[NoticeKind::Health])).await;
+                // The adds alone: both are kept, beside what was there.
+                let (first, second) = (by(), by());
+                let (a, b) = tokio::join!(
+                    store.extend_subscription(&first, None, [NoticeKind::Ready].into(), &response),
+                    store.extend_subscription(&second, None, [NoticeKind::Step].into(), &response),
+                );
+                let (a, b) = (fresh(a.unwrap()), fresh(b.unwrap()));
+                let all = watching(&[NoticeKind::Health, NoticeKind::Ready, NoticeKind::Step]);
+                let of = |all: Vec<Subscription>| all.into_iter().find(|s| s.agent == agent(&who));
+                assert_eq!(
+                    of(store.subscriptions(Timestamp::now()).await.unwrap()),
+                    Some(all.clone()),
+                    "round {round}: answered {a:?} and {b:?}"
+                );
+                assert!(a == all || b == all, "round {round}: {a:?} and {b:?}");
+                // An add beside a replacement: before it, or after it.
+                let (first, second) = (by(), by());
+                let replacement = watching(&[NoticeKind::Closed]);
+                let (added, replaced) = tokio::join!(
+                    store.extend_subscription(
+                        &first,
+                        None,
+                        [NoticeKind::Claimed].into(),
+                        &response
+                    ),
+                    store.subscribe(&second, replacement.clone(), &response),
+                );
+                let added = fresh(added.unwrap());
+                assert_eq!(fresh(replaced.unwrap()), replacement);
+                let left = of(store.subscriptions(Timestamp::now()).await.unwrap()).unwrap();
+                let after = watching(&[NoticeKind::Closed, NoticeKind::Claimed]);
+                if added == after {
+                    assert_eq!(left, after, "round {round}");
+                } else {
+                    let mut whole = all.clone();
+                    whole.notices.insert(NoticeKind::Claimed);
+                    assert_eq!((added, left), (whole, replacement), "round {round}");
+                }
+            }
+        }))
+        .await;
+        assert!(
+            conflicts.load(Ordering::SeqCst) > 0,
+            "no two writes ever conflicted, so they never overlapped"
+        );
     });
 }
 

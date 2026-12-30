@@ -4842,9 +4842,19 @@ components:
       type: object
       description: |-
         `POST /v1/subscriptions`: adds or replaces the calling agent's subscription to a
-        project, or to every project. The agent is the caller (`Muster-Agent`), never one the
-        body names.
+        project, or to every project, or, with `add`, adds notices to it. The agent is the
+        caller (`Muster-Agent`), never one the body names.
       properties:
+        add:
+          type: boolean
+          description: |-
+            Add `notices` to the subscription the agent has, in one transaction, instead of
+            replacing it: the kinds it had and when it lapses are kept, even those another
+            request sets at the same moment (`muster watch --add`). One the agent doesn't have,
+            or that has lapsed, is made, with no end. The answer is the whole subscription
+            afterwards. Refused with `expires_at` (exit 1), which it would leave unused. Absent is
+            `false`, and the CLI sends it only when `true`, so a server older than it reads every
+            other request.
         expires_at:
           type:
           - string

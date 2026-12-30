@@ -850,6 +850,10 @@ pub struct WatchArgs {
     /// When the subscription lapses (RFC 3339 or a date); never when absent.
     #[arg(long)]
     pub until: Option<String>,
+    /// Add the notices to the subscription there is, if any, instead of replacing it: its
+    /// kinds and when it lapses are kept, even those set at the same moment.
+    #[arg(long, conflicts_with_all = ["until", "off", "show"])]
+    pub add: bool,
     /// Remove the subscription instead.
     #[arg(long, conflicts_with_all = ["notice", "until"])]
     pub off: bool,
@@ -1361,6 +1365,14 @@ mod tests {
             "2027-01-01"
         ]));
         assert!(parses(&["watch", "--off"]));
+        assert!(parses(&["watch", "--add"]));
+        assert!(parses(&["watch", "--add", "--notice", "step"]));
+        // Adding keeps the subscription's end, so it can't be given one.
+        for with in [&["--off"][..], &["--show"], &["--until", "2027-01-01"]] {
+            let mut args = vec!["watch", "--add"];
+            args.extend_from_slice(with);
+            assert!(!parses(&args), "{with:?}");
+        }
         // No address: the subscription is the caller's.
         assert!(!parses(&["watch", "--notify", "mac:orch-ad"]));
         // A claim's holder is told these with no subscription.

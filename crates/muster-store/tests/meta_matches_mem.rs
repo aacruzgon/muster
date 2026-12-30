@@ -86,6 +86,13 @@ enum Step {
         notices: u8,
         expires: Option<i64>,
     },
+    /// In a request at `now`, so that a subscription that has lapsed by then is met too.
+    ExtendSubscription {
+        address: usize,
+        project: Option<usize>,
+        notices: u8,
+        now: i64,
+    },
     Unsubscribe {
         address: usize,
         project: Option<usize>,
@@ -120,6 +127,10 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
             .prop_map(|(address, project, notices, expires)| Step::Subscribe {
                 address, project, notices, expires,
             }),
+        3 => (0..ADDRESSES.len(), project.clone(), 0u8..16, -3i64..4)
+            .prop_map(|(address, project, notices, now)| Step::ExtendSubscription {
+                address, project, notices, now,
+            }),
         2 => (0..ADDRESSES.len(), project)
             .prop_map(|(address, project)| Step::Unsubscribe { address, project }),
         2 => (-4i64..5).prop_map(|at| Step::Subscriptions { at }),
@@ -136,6 +147,16 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
 fn at(halves: i64) -> Timestamp {
     let start: Timestamp = "2026-11-24T12:00:00Z".parse().unwrap();
     start + SignedDuration::from_secs(30 * halves)
+}
+
+/// The default kinds whose bits `notices` has.
+fn kinds(notices: u8) -> BTreeSet<NoticeKind> {
+    NoticeKind::DEFAULT
+        .into_iter()
+        .enumerate()
+        .filter(|(bit, _)| notices & (1 << bit) != 0)
+        .map(|(_, kind)| kind)
+        .collect()
 }
 
 /// A write's answer or its refusal, as text, so the two stores' can be compared.
@@ -216,15 +237,28 @@ async fn apply<S: Store>(store: &S, c: &WriteContext, step: &Step) -> String {
             let subscription = Subscription {
                 agent: agent(ADDRESSES[*address]),
                 project: project.map(key),
-                notices: NoticeKind::DEFAULT
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(bit, _)| notices & (1 << bit) != 0)
-                    .map(|(_, kind)| kind)
-                    .collect(),
+                notices: kinds(*notices),
                 expires_at: expires.map(at),
             };
             answer(store.subscribe(c, subscription, &response).await)
+        }
+        Step::ExtendSubscription {
+            address,
+            project,
+            notices,
+            now,
+        } => {
+            let project = project.map(key);
+            let c = WriteContext {
+                agent: agent(ADDRESSES[*address]),
+                now: at(*now),
+                ..c.clone()
+            };
+            answer(
+                store
+                    .extend_subscription(&c, project.as_ref(), kinds(*notices), &response)
+                    .await,
+            )
         }
         Step::Unsubscribe { address, project } => {
             let project = project.map(key);

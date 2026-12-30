@@ -61,11 +61,11 @@ use muster_core::{
     ClaimToken, Closure, Credential, EventId, EventTask, EventVerb, ExpiryDecision, HistoryEntry,
     HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, Lease,
     LeaseLost, LeasePolicy, Link, LinkKind, Machine, MachineReading, MachineSample, NewNotice,
-    Note, NoteKind, Notice, NoticeNumber, Outcome, Project, ProjectKey, ProjectName, PushTarget,
-    Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision, SearchField,
-    SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskKind, TaskParts, TaskRecord,
-    TaskState, Versionstamp, assess, decide_claim, decide_edit, decide_expire_all, decide_expiry,
-    decide_holder_action, decide_renewal, granted_lease, transition,
+    Note, NoteKind, Notice, NoticeKind, NoticeNumber, Outcome, Project, ProjectKey, ProjectName,
+    PushTarget, Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision,
+    SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskKind, TaskParts,
+    TaskRecord, TaskState, Versionstamp, assess, decide_claim, decide_edit, decide_expire_all,
+    decide_expiry, decide_holder_action, decide_renewal, granted_lease, transition,
 };
 use muster_store::{
     AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
@@ -2505,6 +2505,33 @@ impl Store for MemStore {
                 subscription.clone(),
             );
             Ok(subscription)
+        })
+    }
+
+    async fn extend_subscription(
+        &self,
+        ctx: &WriteContext,
+        project: Option<&ProjectKey>,
+        notices: BTreeSet<NoticeKind>,
+        respond: Respond<'_, Subscription>,
+    ) -> StoreResult<Written<Subscription>> {
+        self.write(ctx, respond, |tx| {
+            if let Some(project) = project
+                && !tx.st.projects.contains_key(project)
+            {
+                return Err(StoreError::NotFound(Missing::Project(project.clone())));
+            }
+            let key = (ctx.agent.clone(), project.cloned());
+            let current = tx.st.subscriptions.get(&key).cloned();
+            let whole = Subscription {
+                agent: ctx.agent.clone(),
+                project: project.cloned(),
+                notices,
+                expires_at: None,
+            }
+            .added_to(current, ctx.now);
+            tx.st.subscriptions.insert(key, whole.clone());
+            Ok(whole)
         })
     }
 

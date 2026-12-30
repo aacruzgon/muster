@@ -357,6 +357,15 @@ impl Store for StatusOnly {
     ) -> StoreResult<Written<Subscription>> {
         self.other()
     }
+    async fn extend_subscription(
+        &self,
+        _: &WriteContext,
+        _: Option<&ProjectKey>,
+        _: std::collections::BTreeSet<muster_core::NoticeKind>,
+        _: Respond<'_, Subscription>,
+    ) -> StoreResult<Written<Subscription>> {
+        self.other()
+    }
     async fn unsubscribe(
         &self,
         _: &WriteContext,

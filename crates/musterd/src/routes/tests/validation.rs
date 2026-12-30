@@ -213,6 +213,14 @@ async fn other_bodies_are_checked_too() {
         ("/subscriptions", json!({"notices": ["gossip"]})),
         ("/subscriptions", json!({"notices": ["taken_back"]})),
         ("/subscriptions", json!({"address": "mac:x"})),
+        (
+            "/subscriptions",
+            json!({"add": true, "notices": ["note_added"]}),
+        ),
+        (
+            "/subscriptions",
+            json!({"add": true, "expires_at": "2027-01-01T00:00:00Z"}),
+        ),
         ("/inbox/read", json!({"through": -1})),
         ("/inbox/read", json!({})),
         ("/push", json!({"target": "slack"})),

@@ -2455,11 +2455,34 @@ async fn exercise_subscriptions(srv: &LiveServer, rec: &mut CoverageRecorder) {
         Some(rec),
     )
     .await;
+    // Added to: the kinds and the end it had are kept.
+    let add = json!({"project": "uwb", "notices": ["step"], "add": true});
+    CONTRACT
+        .validate_request_body("subscribe", "application/json", &add)
+        .unwrap();
+    let added = srv
+        .check(
+            "subscribe",
+            Req::post("/v1/subscriptions")
+                .key(srv.fresh_key())
+                .agent("mac:watcher")
+                .json(&add),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    assert_eq!(
+        added["notices"],
+        json!(["ready", "closed", "claimed", "health", "step"])
+    );
+    assert_eq!(added["expires_at"], "2027-06-01T00:00:00Z");
     exercise_list_subscriptions(srv, rec).await;
     // A body can't name another agent, nor a kind only a claim's holder is sent.
     for refused in [
         json!({"address": "mac:other"}),
         json!({"notices": ["lease_expiring"]}),
+        json!({"add": true, "expires_at": "2027-06-01T00:00:00Z"}),
     ] {
         srv.check(
             "subscribe",

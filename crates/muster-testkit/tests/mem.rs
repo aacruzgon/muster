@@ -2983,6 +2983,48 @@ async fn subscriptions_are_one_per_agent_and_project_and_lapse() {
     assert_eq!(fx.store.subscriptions(t0()).await.unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn a_subscription_is_extended_while_it_is_live_and_made_when_it_isnt() {
+    let fx = Fx::new().await;
+    let sub = |notices: &[NoticeKind], expires_at| Subscription {
+        agent: agent("mac:watcher"),
+        project: Some(key("pj")),
+        notices: notices.iter().copied().collect(),
+        expires_at,
+    };
+    let add = |project: Option<&'static str>, kind: NoticeKind| {
+        let ctx = fx.ctx("mac:watcher");
+        let store = &fx.store;
+        async move {
+            let project = project.map(key);
+            store
+                .extend_subscription(&ctx, project.as_ref(), [kind].into(), &rsp)
+                .await
+        }
+    };
+    let made = fresh(add(Some("pj"), NoticeKind::Ready).await.unwrap());
+    assert_eq!(made, sub(&[NoticeKind::Ready], None));
+    let end = Some(t0() + secs(100));
+    let _ = fx
+        .store
+        .subscribe(
+            &fx.ctx("mac:watcher"),
+            sub(&[NoticeKind::Health], end),
+            &rsp,
+        )
+        .await
+        .unwrap();
+    let whole = fresh(add(Some("pj"), NoticeKind::Step).await.unwrap());
+    assert_eq!(whole, sub(&[NoticeKind::Health, NoticeKind::Step], end));
+    assert_eq!(fx.store.subscriptions(t0()).await.unwrap(), [whole]);
+    // Every project's is another subscription, and a missing project's is none.
+    let every = fresh(add(None, NoticeKind::Closed).await.unwrap());
+    assert_eq!(every.project, None);
+    let err = add(Some("nope"), NoticeKind::Closed).await.unwrap_err();
+    assert!(matches!(err, StoreError::NotFound(Missing::Project(_))));
+    assert_eq!(fx.store.subscriptions(t0()).await.unwrap().len(), 2);
+}
+
 /// A notice to `who` about task `task` from `source`.
 fn notice(who: &str, kind: NoticeKind, task: &str, source: &str) -> NewNotice {
     NewNotice {

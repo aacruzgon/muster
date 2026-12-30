@@ -202,6 +202,12 @@ cases! {
         r.run(&["--json", "--agent", "orch", "--project", "uwb", "watch", "--notice", "claimed",
                 "--until", "2027-01-01"])
     }
+    watch_add: "watch-add", "watch", 0, |r| {
+        r.add_project("uwb");
+        r.run(&["--json", "--agent", "orch", "--project", "uwb", "watch", "--notice", "health",
+                "--until", "2027-01-01"]);
+        r.run(&["--json", "--agent", "orch", "--project", "uwb", "watch", "--add"])
+    }
     inbox: "inbox", "inbox", 0, |r| {
         r.notices_for("mac:w-1");
         r.run(&["--json", "--agent", "w-1", "inbox"])
