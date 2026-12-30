@@ -396,6 +396,9 @@ class GuardShellTest(launch.Base):
                 "cat <<'a'\ntext\na\n$(bash <<a\npkill x\na)",
                 "cat <<a\n$(bash <<b)\na\n$(bash <<b\npkill x\nb)",
                 "cat <<a\n$(bash <<b\npkill x\nb)\na",
+                # A shift with no closing line, then a heredoc whose quote would hide the rest.
+                "((1<<a)); $(cat <<a\nit's\na); pkill x; echo 'c'",
+                "((1<<b)); cat <<a\nit's\na\npkill x; echo 'c'",
         ):
             self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
 
