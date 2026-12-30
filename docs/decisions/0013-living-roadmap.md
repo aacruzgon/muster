@@ -1,6 +1,6 @@
 # 0013. The roadmap is the project's epic tree, in an order Muster keeps
 
-- **Status:** proposed on 2026-12-30. Nothing is built. The user's nine decisions are in [the design](../living-roadmap.md#decisions-for-the-user)
+- **Status:** accepted on 2026-12-30, not built. The user took all nine of the design's recommendations that day ([Decisions taken](../living-roadmap.md#decisions-taken)), and this record follows them
 - **Date:** 2026-12-30
 
 ## Context
@@ -11,7 +11,7 @@ The user asked on 2026-12-30 for a roadmap that is a first-class part of Muster,
 
 ## Decision
 
-[The living roadmap](../living-roadmap.md) is the full design. In short:
+[The living roadmap](../living-roadmap.md) is the full design. In short, the roadmap is data, the epics and tasks a project already has, and the UI's Roadmap tab and `muster roadmap` are views that draw it:
 
 1. **A project names one epic as its roadmap's root** (`project.roadmap`). The epics under it are its phases, and everything below is the plan. There are no roadmap, phase or milestone records.
 2. **Order is a rank on the task** (`task.rank`), among its siblings. A plan nobody has ordered reads as `ready` does.
@@ -22,18 +22,20 @@ The user asked on 2026-12-30 for a roadmap that is a first-class part of Muster,
 7. **The orchestrator changes the plan inside a phase.** A change to a phase or a gate is first a [decision](../procedures.md#decisions) for the user.
 8. **Muster is the source,** and the live part of `docs/roadmap.md` is generated from it.
 9. **The plan as it was on a date** is rebuilt from each task's own events. It doesn't need `GET /v1/events`, which isn't built and becomes a slice of its own.
+10. **Each project has its own roadmap,** or none. With several projects, the views start with a line for each, which names the orchestrator that answers for it ([Every project's roadmap](../living-roadmap.md#every-projects-roadmap)).
 
 ## Consequences
 
 - The work and the plan are the same records, so finishing a task moves the plan. Only placing new work is left to do, and work nobody placed is counted in every view.
 - The contract grows by two operations and a few optional fields, and there is one migration that rewrites no row ([Contract and schema](../living-roadmap.md#contract-and-schema)).
+- This project's phase epics, `muster-10` and `muster-11`, become phases under a new root, with the tasks they have.
 - An epic gains a second use. An epic under the root is a phase; one elsewhere is what it was. Epics are still never ready and are still closed by hand.
 - `blocks` can't be used for a preference any more than today: it holds work. Order now has its own place.
 - The orchestrator has one more duty, to place each task when it creates it. The skills say so.
 - The labels `epic`, `phase:N`, `roadmap:<row>` and `source:roadmap` become history, and the two tools that loaded the document into Muster go.
 - `docs/roadmap.md` keeps Phases 0 to 3 as the record, and its links. Its Phase 4 becomes a generated block, which is as old as the date it gives.
 - The dated view goes back 365 days, as far as events do, and an imported project has no history from before its import.
-- Placing this project's open tasks changes the live server, so it waits for the user's approval of this design and of the dry run.
+- Placing this project's open tasks changes the live server, so it waits for slices 1 to 3 and for the user's approval of the dry run.
 
 ## Alternatives considered
 

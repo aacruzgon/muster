@@ -1,10 +1,16 @@
 # The living roadmap
 
-**Status: designed, not built.** The user asked for it on 2026-12-30. The recommendation is in [ADR 0013](decisions/0013-living-roadmap.md) (proposed), the screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is), and what the user has to decide is in [Decisions for the user](#decisions-for-the-user). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
+**Status: accepted, not built** ([ADR 0013](decisions/0013-living-roadmap.md)). The user asked for it on 2026-12-30 and answered its nine questions the same day ([Decisions taken](#decisions-taken)). The screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
 
 The graph shows what waits on what, and the by-step board shows where each run is. Nothing shows the plan: where the project is, what comes next, and where a task fits. This design adds that, for people and for agents, and it lets the plan change without anyone rewriting a document.
 
 **The roadmap is the project's epic tree, in an order that Muster keeps.** It needs two new fields and one new write. It adds no tables, no dates and no second copy of the work.
+
+**The roadmap is data, and the views draw it.** An epic doesn't turn into a view:
+
+- **The data** is the project's root epic and the tree of epics and tasks under it, in rank order. It is in Muster's database, in the records that agents already claim and close.
+- **The views** are the UI's seventh tab ([wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is)) and the command `muster roadmap`. Both read the same data and store nothing, so they can't disagree with it or with each other.
+- **The epics there are keep their place in it.** This project's phase epics, `muster-10` (Phase 3) and `muster-11` (Phase 4), become phases under a new root epic, with everything already under them.
 
 - [Why the plan went stale](#why-the-plan-went-stale)
 - [The model](#the-model)
@@ -17,7 +23,7 @@ The graph shows what waits on what, and the by-step board shows where each run i
 - [Contract and schema](#contract-and-schema)
 - [What other tools do](#what-other-tools-do)
 - [Building it](#building-it)
-- [Decisions for the user](#decisions-for-the-user)
+- [Decisions taken](#decisions-taken)
 
 ## Why the plan went stale
 
@@ -184,7 +190,7 @@ drift     3 unplaced · 1 all done but open: app-20 · 1 stale: app-48
 ```
 
 - **Each node with a live run shows its step and round** (`audit 2`), from the same run as the [by-step board](ui/DESIGN.md#13-roadmap-where-the-project-is). So you can read from the plan to the work: phase, task, holder, step. The step's name comes from the project's own procedure.
-- `muster roadmap ID` shows one phase or epic in full. `--closed` adds closed tasks, `--drift` lists the drift with what to do about each, and `--json` gives it all with a stable shape.
+- `muster roadmap ID` shows one phase or epic in full, and `muster roadmap --all` [every project](#every-projects-roadmap). `--closed` adds closed tasks, `--drift` lists the drift with what to do about each, and `--json` gives it all with a stable shape.
 - `muster show ID` gains one line: `place     Phase 2: every gateway › Frame path (4 of 7)`.
 
 ### In the worker's brief
@@ -261,8 +267,29 @@ Drift is where the plan and the work disagree. The server computes it, and each 
 - **A project with its own procedure needs nothing more.** Say project `app` has its own `pr`, with no audit step. Its nodes show `build`, `ci` and `merge`, because the step comes from the run and the run from `app`'s definition. Nothing in the roadmap knows any step by name.
 - **Starting one.** For a project with epics: `muster roadmap init "App" --adopt`. For a new one: `muster import plan.md --from markdown --project app` already makes [an epic of each heading](cli-and-api.md#markdown-plans), in the plan's order, and then the same command.
 - **Each orchestrator runs its own projects' plans.** Its projects are those it [watches](ui/DESIGN.md#12-agents-orchestrators-and-each-projects-agents), so `plan` notices reach the right one. When two watch the same project, their changes are safe, because changes under the same epic conflict and the second one is applied to the new order. `--before` and `--after` name a task, not a position, so the second still means what it said.
-- **All projects.** The UI's roadmap shows one project at a time, and starts with a line for each: its current phase, what is in flight, what is on you, and its drift. `muster roadmap` outside a mapped repository prints the same lines. There is no order between projects, since nothing records one, and picking work in plan order takes one project.
+- **There is no order between projects**, since nothing records one, so picking work in plan order takes one project.
 - **A task of another project** may be under an epic here, since `parent_of` crosses projects. It shows with its own id. It counts as placed in that project too, so it isn't drift in either.
+
+### Every project's roadmap
+
+With several projects, the tab opens on a list with one entry for each, and so does `muster roadmap --all`, or `muster roadmap` outside a mapped repository. Opening an entry gives that project's roadmap, and `esc` goes back. With a single project there is no list: both open straight into its roadmap.
+
+An entry has two lines, with these fields:
+
+| Field | Says | Where there is none | From |
+| --- | --- | --- | --- |
+| project | its key, and the root epic's title | the project's name | `project.roadmap` |
+| answers for it | its first responder, and how long since it was seen; `quiet 5 d` in gray | `no orchestrator` | the live subscriptions, by [the Agents tab's rule](ui/DESIGN.md#12-agents-orchestrators-and-each-projects-agents) |
+| current phase | which it is of the phases with a gate (`Phase 2 of 3`), and its title | `no roadmap`, with the number of open tasks; or `every gate passed` | the tree |
+| progress | the current phase's done, dropped, held and open tasks | nothing | the tree |
+| in flight | how many of the project's tasks somebody holds | nothing | the claims |
+| on you | how many wait on a person: tasks blocked on one, and open decisions for one | nothing | as the needs-you queue |
+| drift | how many, then how many of each kind | `0` | [computed](#staying-honest-drift) |
+| next | the first task in plan order, after `paused` if the project is; or the command that makes a roadmap | nothing ready | `--by roadmap` |
+
+Projects with active work come first, then [paused](ui/DESIGN.md#12-agents-orchestrators-and-each-projects-agents) ones, then those with no roadmap, each by key, so an entry doesn't jump about as work goes on. Projects with nothing open and no roadmap fold into one line.
+
+The first responder is worked out from what `GET /v1/agents` answers, as it is now. The rule moves from `muster-ui` to `muster-core`, so that the command names the same one.
 
 ## The file docs/roadmap.md
 
@@ -293,7 +320,7 @@ All of it is additive to `/v1` ([Versioning](versioning.md#cli-and-server-compat
 
 | Operation | Request |
 | --- | --- |
-| `getRoadmap` | `GET /v1/projects/{key}/roadmap?under=ID&closed=true&at=T&since=T` |
+| `getRoadmap` | `GET /v1/projects/{key}/roadmap?under=ID&closed=true&at=T&since=T`, or `?summary=true` for [the list's fields](#every-projects-roadmap) alone, without the nodes |
 | `changeRoadmap` | `POST /v1/projects/{key}/roadmap`: `{"reason", "dry_run", "changes": [...]}`, each a `root`, a `place` or a `replace`, at most 100 changes that write at most 500 tasks, with an idempotency key as every write has |
 | `readyTasks`, `claimNext` (today's) | gain an optional `by`: `roadmap`. An older server refuses it (exit 1), as it does any field it doesn't know |
 | `showTask`, `listProjects` (today's) | gain an optional `place`, and an optional `roadmap` |
@@ -354,28 +381,30 @@ Each slice is one pull request, with its docs and tests. Slices 4 to 9 need 3, a
 | --- | --- | --- |
 | 1. Contract | `muster-core`: the tree, its order, a phase's state, drift, `decide_roadmap` for `place` and `replace`, and rank arithmetic, with a fixed-seed property test: no sequence of changes loses a task, gives one two parents or changes the order of tasks it didn't name. The `Store` methods and `MemStore`, the `muster-api` types, `openapi.yaml`, and the migration checked on 4.0.1 with rows | `contract` |
 | 2. Store and server | The two operations and `showTask`'s `place`; the raced rows above; the refusal of a launched agent's change; export, import and `verify`; the read measured at N4's scale | store, server |
-| 3. CLI | `muster roadmap` with `init`, `place`, `replace` and `apply`; the run step on each node; the place in `show`; the brief's section; `edit --acceptance`; goldens and `muster schema` | cli |
-| 4. Our own plan | The skills' and AGENTS.md's lines; the generated block; the two tools removed. Then, by the orchestrator and with the user's approval of the dry run: the root, Phase 4's gate, Upkeep and Later, and the 36 open tasks placed. No task on the server changes before this | docs |
+| 3. CLI | `muster roadmap` with `init`, `place`, `replace` and `apply`, and `--all` with the first responder's rule in `muster-core`; the run step on each node; the place in `show`; the brief's section; `edit --acceptance`; goldens and `muster schema` | cli |
+| 4. Our own plan | The skills' and AGENTS.md's lines; the generated block; the two tools removed. Then, by the orchestrator and with the user's approval of the dry run: the root, `muster-10` and `muster-11` as its phases, Phase 4's gate, Upkeep and Later, and the 36 open tasks placed. No task on the server changes before this | docs |
 | 5. Picking work | `--by roadmap` in `ready`, `claim`, `muster run`, `rex-agent spawn --next` and `fanout` | server, cli, rex-agent |
 | 6. Notices | The `plan` kind, one for each change, and `muster watch --notice plan` | server |
-| 7. UI | The Roadmap tab and its narrow form ([wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is)); the graph's bands in plan order, and its `f`; the by-step board narrowed to a phase; decisions on an epic in the needs-you queue | ui |
+| 7. UI | The Roadmap tab, its list of projects and both narrow forms ([wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is)); the graph's bands in plan order, and its `f`; the by-step board narrowed to a phase; decisions on an epic in the needs-you queue | ui |
 | 8. History | `--at` and `--since`, from the tasks' own events | store, cli |
 | 9. `GET /v1/events` | The missing endpoint, with `since` and `project`: a contract change, then the server's part, bounded as `muster-250` says. It gives the log of plan changes, and the scrubber can be built on it | contract, server |
 
 After slice 4 the plan is in Muster and agents can read it. If anything has to wait, it is 8 and 9.
 
-## Decisions for the user
+## Decisions taken
 
-The recommendation is the first option of each.
+The user took all nine recommendations on 2026-12-30:
 
-| # | Question | Recommendation | Otherwise |
+| # | Question | Decided | Not taken |
 | --- | --- | --- | --- |
 | 1 | What is a roadmap made of? | The epic tree, `project.roadmap` and `task.rank` | New roadmap and milestone tables, which would point at tasks and have to be kept in step with them |
 | 2 | Which is the source, Muster or the file? | Muster. The file's live part is generated | The file, imported by a tool: what we have |
-| 3 | Does a gate stop later work? | No. Work ahead of its phase is shown. `blocks` is there for a hard stop | Yes. `ready` then checks every ancestor, and passing a gate writes every task behind it |
+| 3 | Does a gate stop later work? | No. Work ahead of its phase is shown. `blocks` is there for a hard stop | Yes. `ready` would check every ancestor, and passing a gate would write every task behind it |
 | 4 | Do `ready` and `--next` follow the plan by default? | No: `--by roadmap`, which the orchestrator's skill uses | Yes, where a project has a roadmap. Scripts and `fanout` would then change order by themselves |
-| 5 | Who changes the plan? | The orchestrator inside a phase; phases and gates after your answer to a decision | The orchestrator alone, with a notice to you; or every change through you |
-| 6 | Where do ideas go? | A Later phase, deferred to a date | They stay in a document until somebody makes a task |
-| 7 | Is upkeep part of the plan? | Yes, as a standing phase | No. It is left out of the count by a label |
+| 5 | Who changes the plan? | The orchestrator inside a phase. Phases and gates after the user's answer to a decision | The orchestrator alone, with a notice; or every change through the user |
+| 6 | Where do ideas go? | A Later phase, deferred to a date | In a document until somebody makes a task |
+| 7 | Is upkeep part of the plan? | Yes, as a standing phase | No, left out of the count by a label |
 | 8 | When is a node stale? | After 14 days without a change, in a phase under way | Another number, or a setting for each project |
-| 9 | When is the generated block committed? | When a phase ends, or when you ask | Weekly, by a pull request; or never, with the file ending at Phase 3 |
+| 9 | When is the generated block committed? | When a phase ends, or when the user asks | Weekly, by a pull request; or never, with the file ending at Phase 3 |
+
+The same day the user asked for [the list of every project's roadmap](#every-projects-roadmap) as the tab's first view, each with the orchestrator that answers for it.
