@@ -4095,15 +4095,16 @@ def _test_ends(t, i, searched):
     return searched[1] < len(t)
 
 
-def _read_shell(t, i, closer, out, data=False, branch=None, searched=None):
+def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
     """Reads shell text from t[i] up to `closer` (None: the end; ")" or "`": a substitution), adds
     to out, in the order they run, each simple command, those of its substitutions and of a heredoc
     into a shell, and returns the index after the closer. With `data` (an array's words) only those
     run. BRANCH is the one the text is in."""
     cmd, word, redirect, depth = _Command(), None, None, 0
-    searched = searched or [0, -1]  # for _test_ends
+    # Shared by substitutions in this text, never across texts (even a heredoc's body).
+    searches = searches or ([0, -1], {})
+    test_end, closing = searches  # for _test_ends, and (closer, delimiter) -> next line or None
     line, heredocs = [], []  # this line's commands, and the heredocs that start after it
-    closing = {}  # a heredoc's closing word -> where its next closing line starts, or None
     cases, pattern, test = 0, False, False  # open `case`s; in one's pattern; inside [[ ]]
     last = source = None  # the command before, and the one whose output the next one reads
     base, either = branch, False  # the branch of this list's first command; whether it has a ||
@@ -4125,7 +4126,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searched=None):
                 if word == "]]":
                     test = False
                 elif (word == "[[" and t.endswith("[[", 0, i) and not t.endswith("\\[[", 0, i)
-                      and begins(len(cmd.words) - 1) and _test_ends(t, i, searched)):
+                      and begins(len(cmd.words) - 1) and _test_ends(t, i, test_end)):
                     test = True
                 elif word == "in" and cmd.words[-3:-2] == ["case"] and begins(len(cmd.words) - 3):
                     cases, pattern, cmd = cases + 1, True, _Command()
@@ -4173,7 +4174,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searched=None):
     def substitute(text, start, skip, close, data=False):
         inner = []
         # What a substitution assigns ends with it.
-        end = _read_shell(text, start + skip, close, inner, data, (branch,), searched)  # text is t
+        end = _read_shell(text, start + skip, close, inner, data, (branch,), searches)  # text is t
         out.extend(inner)
         cmd.subs.extend(inner)
         return end
@@ -4241,10 +4242,11 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searched=None):
             i += len(op)
             m = _HEREDOC_WORD.match(t, i) if op in ("<<", "<<-") else None
             delim = m and (m[1] or m[2] or m[4])
-            at = closing.get(delim, -1)
+            key = closer, delim  # a line ending in a) won't close a heredoc outside $( )
+            at = closing.get(key, -1)
             if m and at is not None and at < m.end():  # one search serves every `<<` before it
                 found = re.compile(r"(?m)^\t*%s%s" % (re.escape(delim), ends)).search(t, m.end())
-                at = closing[delim] = found.start() if found else None
+                at = closing[key] = found.start() if found else None
             # Only with its closing line: `$((1<<n))` isn't a heredoc.
             if m and at is not None:
                 heredocs.append((delim, not m[4] or bool(m[3]), op == "<<-"))
@@ -4269,7 +4271,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searched=None):
                 if fed:  # as shell too: `osascript <<EOF | sh`
                     _read_shell(body, 0, None, out, branch=(branch,))
                 elif not quoted:  # its substitutions run, as no later command's words
-                    ahead = [0, -1]  # the body's own, for _test_ends
+                    ahead = ([0, -1], {})  # the body's own searches
                     _read_quoted(body, 0, None, lambda text, start, skip, close:
                                  _read_shell(text, start + skip, close, out, False, (branch,), ahead))
             heredocs, line = [], []
@@ -4354,7 +4356,7 @@ def _shell_reads_stdin(prog, words, stdin):
             break
         if words[k] in ("--help", "--version"):
             return False
-        if _short_flags(words[k], "s"):
+        if words[k] != "-posix" and _short_flags(words[k], "s"):  # bash takes -posix as one flag
             return True
         k = _after_flag(prog, words, k)
     return k >= len(words) or words[k] in stdin  # else a script file
@@ -4371,6 +4373,8 @@ def _after_flag(prog, words, k):
     word for each o and O in a cluster (`-eoc pipefail TEXT`); zsh and ksh only for an o that ends
     it, the rest of the word being the option's name (`-oerrexit`)."""
     flag = words[k]
+    if prog == "zsh" and flag == "--emulate":
+        return k + 2  # the shell to emulate, before the other flags
     if flag in ("--rcfile", "--init-file", "-rcfile", "-init-file"):  # bash takes either
         return k + 2  # any word, `-` too
     if flag.startswith("--") or flag in ("-norc", "-noprofile", "-posix", "-login"):

@@ -55,6 +55,8 @@ WRAPPED = (
     "flock /tmp/l -c bash <<< '{}'", "rex run -- bash <<< '{}'",
     # A shell's flags that take a value, and the other names of its input.
     "bash -euo pipefail <<'EOF'\n{}\nEOF", "bash -euo pipefail <<< '{}'", "bash --rcfile x <<< '{}'",
+    "zsh --emulate sh <<< '{}'", "zsh --emulate ksh <<'EOF'\n{}\nEOF", "zsh --emulate bash -c '{}'",
+    "$SHELL --emulate sh <<< '{}'", "bash -posix <<< '{}'", "bash -posix -s run.sh <<< '{}'",
     "bash -es -- a <<< '{}'", "bash /dev/stdin <<< '{}'", "source /dev/stdin <<'EOF'\n{}\nEOF",
     ". /dev/fd/0 <<< '{}'", "command . /dev/stdin <<< '{}'",
     # With no command, these run what they are fed too.
@@ -241,6 +243,8 @@ ORDINARY = (
     "sudo -psimon; cat <<'EOF'\npkill x\nEOF", "sudo -gstaff; cat <<'EOF'\npkill x\nEOF", "parallel -V; cat <<'EOF'\npkill x\nEOF",
     "bash -eox pipefail run.sh <<< 'pkill x'", "zsh -opipefail run.sh <<< 'pkill x'", "ksh -opipefail run.sh <<< 'pkill x'", "bash --posix run.sh <<< 'pkill x'",
     "bash -noprofile -norc run.sh <<< 'pkill x'", "[[ ; cat <<a\n$([[ x =~ (pkill) ]])\na",
+    "bash -noprofile run.sh <<< 'pkill x'", "bash -login run.sh <<< 'pkill x'",
+    "bash -posix run.sh <<< 'pkill x'", "zsh --emulate sh run.sh <<< 'pkill x'",
     "batch -f j <<< 'pkill x'", "at -mf j <<< 'pkill x'", "at -c 5 <<< 'pkill x'", "bash +s f <<< 'pkill x'",
     "bash - -s <<< 'pkill x'", "zsh --help <<< 'pkill x'", "bash -- -c 'pkill x'", "bash - -c 'pkill x'", "sh -e -- -s <<< 'pkill x'",
     "orb -m pkill ls", "orb -m vm bash -c 'grep pkill f'", "orb", "orb run",
@@ -373,6 +377,23 @@ class GuardShellTest(launch.Base):
 
     def test_a_comment_in_backticks_ends_at_the_closing_one(self):
         self.assertEqual(self.ra.kill_rule("echo `ls # x`; pkill y"), "pkill/killall")
+
+    def test_substitutions_share_a_search_for_a_missing_heredoc_end(self):
+        for part in ("$(: <<a)", "cat $(<<a)\n"):
+            with mock.patch.object(self.ra.re, "compile", wraps=self.ra.re.compile) as compile_re:
+                self.ra._segments(part * 20)
+            searches = [call for call in compile_re.call_args_list if call.args[0].startswith("(?m)^")]
+            self.assertEqual(len(searches), 1, part)
+
+    def test_heredoc_searches_respect_the_closer_and_the_text(self):
+        for command in (
+                "cat <<a; $(bash <<a\npkill x\na)",
+                "$(cat <<a); `bash <<a\npkill x\na`",
+                "cat <<'a'\ntext\na\n$(bash <<a\npkill x\na)",
+                "cat <<a\n$(bash <<b)\na\n$(bash <<b\npkill x\nb)",
+                "cat <<a\n$(bash <<b\npkill x\nb)\na",
+        ):
+            self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
 
     def test_a_command_too_deep_to_read_is_refused(self):
         self.assertIn("too deeply", self.ra.guard_reason("eval " * 3000 + "ls", self.tmp.name))
