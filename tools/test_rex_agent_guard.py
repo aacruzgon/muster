@@ -102,6 +102,8 @@ WRAPPED = (
     "zsh --emulate sh -f -b -c '{}'", "zsh '-c ' '{}'", "zsh '-1c ' '{}'", "zsh '-s ' f <<< '{}'",
     "zsh -cb '-x; eval \"$0\"' '{}'", "zsh -sb -c '-x; true' <<< '{}'", "zsh -sb '-c ' true <<< '{}'",
     "zsh -s +b -c '-x; true' <<< '{}'", "zsh -o shinstdin -b -c true <<< '{}'", "zsh '-c  ' '{}'",
+    "zsh -cb '-x; eval \"$0\" \\' '{}'", "zsh -s '-c ' 'eval \"$(cat)\"' <<< '{}'",
+    "zsh -s '+1c\t' 'eval \"$(cat)\"' <<< '{}'",
     # only zsh's flags end at a `+`, and only zsh splits glued `-o<name>` in _short_flags.
     "bash + -c '{}'", "dash + -c '{}'", "bash + -s f <<< '{}'", "ksh -eoc '{}'",
     # dash (Debian's sh too) has the option as `stdin`, exactly, and runs its input after a -c text.

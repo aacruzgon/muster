@@ -4495,7 +4495,9 @@ def _shell_script(prog, words):
             k += 1
             break
         if prog == "zsh" and asked and re.search(r"\s\S", word):
-            return "\n".join(words[k:])  # no flag has a space inside: the TEXT, after `-cb`, and its $0
+            # No flag has a space inside: the TEXT, after `-cb`, and its $0. Two newlines, since a
+            # TEXT that ends in a backslash takes one.
+            return "\n\n".join(words[k:])
         # `sh +c TEXT` runs too, and bash's long -norc has a c.
         asked = asked or k >= short and _short_flags(prog, word.replace("+", "-", 1), "c")
         k = _after_flag(prog, words, k, short)
@@ -4606,9 +4608,10 @@ def _unwrap(cmd, wrappers=()):
         scripts = dict.fromkeys(_shell_script(kind, seg) for kind in kinds)
         scripted = [c for script in scripts if script is not None for c in _commands(script, seen)]
         # One without a TEXT may read its input. dash does after its TEXT (`dash -s -c TEXT`), and zsh
-        # where a -b ended its flags before the -c (`zsh -sb -c TEXT`).
+        # where a -b ended its flags before the -c (`zsh -sb -c TEXT`), or a TEXT after a `'-c '` may.
         both = [kind for kind in kinds if kind == "dash" or kind == "zsh" and any(
-            _short_flags("zsh", x.replace("+", "-", 1), "b") for x in seg[1:])]
+            _short_flags("zsh", x.replace("+", "-", 1), "b") or re.fullmatch(r"[-+]\S+\s+", x)
+            for x in seg[1:])]
         if None not in scripts and not any(
                 _shell_reads_stdin(kind, seg, ("/dev/stdin", "/dev/fd/0")) for kind in both):
             return scripted
