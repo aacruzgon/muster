@@ -12,13 +12,13 @@ use muster_core::TaskId;
 use ratatui_core::layout::Rect;
 
 use super::{
-    NARROW_BELOW, Screen, chip, more_marker, own_row, section, steps, tab_row, team, too_narrow,
-    view_keys, wrap,
+    NARROW_BELOW, Screen, chip, every_view_keys, more_marker, own_row, section, steps, tab_row,
+    team, too_narrow, wrap,
 };
 use crate::canvas::{Canvas, Pen, Pixels, Target, fit, width};
 use crate::frontier::{Band, Frontier, HOPS, Node, RECENTLY_CLOSED, frontier};
 use crate::graphic::{Dot, Edge, Graphic, Tone};
-use crate::keys::{Does, On, Want, may, must, tab};
+use crate::keys::{Does, On, may, must, tab};
 use crate::model::{Attention, DeferralForm, Display, Model, Strip};
 use crate::runs;
 use crate::snapshot::Answer;
@@ -68,6 +68,10 @@ impl Default for Options {
     }
 }
 
+/// What the panel's legend and the text form say of `g`, since a narrow key row has no room
+/// for a key's words.
+const BY_STEP: &str = "g  runs by procedure step";
+
 /// From this many columns the panel is on the left of the graph; below, `p` puts it there.
 const PANEL_AT: u16 = 150;
 const PANEL_W: u16 = 30;
@@ -111,17 +115,15 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Option
         draw_wide(m, c, picture, options)
     };
     let [more, fewer, expand] = [Does::MoreHops, Does::FewerHops, Does::Expand].map(must);
-    // Named where there is a run to lay out.
-    let runs = m.snapshot.tasks.iter().any(|t| runs::live(t).is_some());
-    let by_step = runs.then_some(must(Does::ByStep));
+    // Named with and without a run: the view says itself what it is for.
+    let by_step = must(Does::ByStep);
     if text {
         // The text form draws neither the path nor the panel, and what `j` and `k` do is
         // beside how many more rows there are.
-        let own: Vec<Want> = [more, fewer, expand].into_iter().chain(by_step).collect();
-        view_keys(c, screen, &own, screen.address());
+        let own = [more, fewer, expand, by_step];
+        every_view_keys(c, screen, &own, screen.address());
     } else {
-        let mut own: Vec<Want> = by_step.into_iter().collect();
-        own.extend([more, fewer, may(Does::Critical)]);
+        let mut own = vec![by_step, more, fewer, may(Does::Critical)];
         // Only where the panel isn't always there.
         if panel_toggles(c.width(), c.pixels()) {
             own.push(may(Does::Panel));
@@ -1181,6 +1183,7 @@ fn draw_panel(
         if f.nodes.values().any(|n| n.serves.is_some()) {
             col.line(&format!("{SERVES} serves a run's step"), Pen::new(Ink::Fg2));
         }
+        col.line(BY_STEP, Pen::new(Ink::Fg2));
     }
     col.y += 1;
 
@@ -1341,6 +1344,7 @@ fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> 
         Pen::new(Ink::Fg),
     )];
     out.push(Line::of(definition(m, f, options), Pen::new(Ink::Fg3)));
+    out.push(Line::of(BY_STEP, Pen::new(Ink::Fg2)));
     if let Some((words, ink)) = links_words(m, f) {
         out.extend(
             wrap(&words, room)
