@@ -268,6 +268,7 @@ fn import_file(project: &str, from: &TaskId, to: &TaskId) -> ImportFile {
             name: ProjectName::new(project).unwrap(),
             repos: Vec::new(),
             next_number: TaskNumber::new(3.try_into().unwrap()),
+            roadmap: None,
             created_at: now,
         },
     ));
