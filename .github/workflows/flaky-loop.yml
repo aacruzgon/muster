@@ -1,0 +1,28 @@
+# TEMPORARY, not for the merge (muster-833): loops the flaky terminal tests on Linux.
+name: flaky-loop
+on:
+  push:
+    branches: [agent/m-flaky833]
+
+permissions:
+  contents: read
+
+jobs:
+  loop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {mode: old, runs: 300}
+          - {mode: late, runs: 300}
+          - {mode: real, runs: 200}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Loop
+        run: |
+          bash --version | head -1
+          python3 -I -B .github/flaky/stress.py "$PWD/tools" ${{ matrix.mode }} ${{ matrix.runs }}
