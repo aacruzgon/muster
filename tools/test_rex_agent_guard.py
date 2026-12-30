@@ -60,8 +60,11 @@ WRAPPED = (
     # After a short flag, -posix is a cluster: its o takes errexit, and its s reads the input.
     "bash -e -posix errexit <<< '{}'", "bash -O extglob -posix errexit run.sh <<< '{}'",
     "$SHELL -posix -e -posix errexit <<< '{}'", "bash -e -posix errexit -c '{}'",
-    # bash reads its input for +s too.
-    "bash +s f <<< '{}'", "bash -posix +s f <<< '{}'", "$SHELL +s f <<< '{}'",
+    # Debian's sh is dash, which always reads a cluster there; bash reads its input for +s too.
+    "sh -posix errexit <<< '{}'", "dash -posix errexit <<'EOF'\n{}\nEOF", "sh -posix errexit -c '{}'",
+    "bash +s f <<< '{}'", "bash -posix +s f <<< '{}'", "sh +es f <<< '{}'", "$SHELL +s f <<< '{}'",
+    # What bash reads as a script file, dash takes for the option's name before a -c.
+    "sh -posix /dev/stdin -c x <<< '{}'",
     "bash -es -- a <<< '{}'", "bash /dev/stdin <<< '{}'", "source /dev/stdin <<'EOF'\n{}\nEOF",
     ". /dev/fd/0 <<< '{}'", "command . /dev/stdin <<< '{}'",
     # With no command, these run what they are fed too.

@@ -4344,8 +4344,9 @@ def _reads_stdin_as_script(cmd):
 
 
 def _shell_kinds(prog):
-    """The shells to read PROG's flags as. $SHELL may be either kind, so what either would run counts."""
-    return ("bash", "zsh") if prog[0] == "$" else (prog,)
+    """The shells to read PROG's flags as. $SHELL may be bash or zsh, and sh is bash on macOS and dash
+    on Debian, so what either would run counts."""
+    return ("bash", "zsh") if prog[0] == "$" else ("bash", "dash") if prog == "sh" else (prog,)
 
 
 def _shell_reads_stdin(prog, words, stdin):
@@ -4359,7 +4360,7 @@ def _shell_reads_stdin(prog, words, stdin):
             return False
         # bash reads what it is fed for `+s` too.
         flag = words[k].replace("+", "-", 1) if prog == "bash" else words[k]
-        if _short_flags(flag, "s") and not _is_posix(words, k):
+        if _short_flags(flag, "s") and not _is_posix(prog, words, k):
             return True
         k = _after_flag(prog, words, k)
     return k >= len(words) or words[k] in stdin  # else a script file
@@ -4371,10 +4372,10 @@ def _short_flags(word, flag):
     return flag in word and bool(re.fullmatch(r"-[a-zA-Z]+", word))
 
 
-def _is_posix(words, k):
+def _is_posix(prog, words, k):
     """Whether words[k] is bash's one flag `-posix`. After a short flag bash reads a cluster there,
-    whose s runs what it is fed: `bash -e -posix errexit <<< TEXT`."""
-    return words[k] == "-posix" and (
+    whose s runs what it is fed: `bash -e -posix errexit <<< TEXT`. dash always does."""
+    return prog == "bash" and words[k] == "-posix" and (
         k == 1 or words[k - 1].startswith("--") or words[k - 1] in _LONG_FLAGS)
 
 
@@ -4387,7 +4388,7 @@ def _after_flag(prog, words, k):
         return k + 2  # the shell to emulate, before the other flags
     if flag in ("--rcfile", "--init-file", "-rcfile", "-init-file"):  # bash takes either
         return k + 2  # any word, `-` too
-    if flag.startswith("--") or (_is_posix(words, k) if flag == "-posix" else flag in _LONG_FLAGS):
+    if flag.startswith("--") or (_is_posix(prog, words, k) if flag == "-posix" else flag in _LONG_FLAGS):
         n = 0
     elif prog in ("zsh", "ksh"):
         n = int(flag.find("o", 1) == len(flag) - 1)
@@ -4508,12 +4509,12 @@ def _unwrap(cmd, wrappers=()):
                 or wrapped == "systemd-run" and {"-S", "--shell"} & set(cmd.words)):
             out += _unwrap(_Command(["sh"], cmd.subs), seen)
         return out
-    prog = _program(seg[0])
+    prog, scripted = _program(seg[0]), []
     if prog in _SHELL_PROGRAMS:
         scripts = dict.fromkeys(_shell_script(kind, seg) for kind in _shell_kinds(prog))
-        scripts.pop(None, None)
-        if scripts:
-            return [c for script in scripts for c in _commands(script, seen)]
+        scripted = [c for script in scripts if script is not None for c in _commands(script, seen)]
+        if None not in scripts:  # else one of them may read its input
+            return scripted
     elif prog == "su":
         for k, word in enumerate(seg):
             if re.fullmatch(r"-[a-zA-Z]*c|--(?:session-)?command", word):
@@ -4534,7 +4535,7 @@ def _unwrap(cmd, wrappers=()):
             k += 2 if seg[k] in ("-n", "--interval", "-q", "--equexit") else 1
         return _commands(" ".join(seg[k:]), seen)
     me = _Command(seg, cmd.subs, seen)
-    out = [me]
+    out = scripted + [me]
     if prog == "ssh":
         out += _commands(" ".join(_ssh_command(seg)), seen)
     elif prog == "find":
