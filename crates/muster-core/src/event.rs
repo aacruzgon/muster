@@ -376,4 +376,45 @@ mod tests {
             assert_eq!(bad.parse::<HistoryPosition>(), Err(BadCursor), "{bad:?}");
         }
     }
+
+    /// The event archive keeps each task's newest event of each of these kinds, so a verb in the
+    /// wrong one would let what a task is, or where its run stands, be archived away.
+    #[test]
+    fn a_verb_records_the_status_the_run_the_decisions_or_nothing() {
+        let of = |records: fn(EventVerb) -> bool| -> Vec<&str> {
+            let verbs = EventVerb::ALL.into_iter().filter(|v| records(*v));
+            verbs.map(EventVerb::as_str).collect()
+        };
+        assert_eq!(
+            of(EventVerb::records_status),
+            [
+                "created",
+                "claimed",
+                "revived",
+                "released",
+                "expired",
+                "closed",
+                "blocked",
+                "unblocked",
+                "reopened"
+            ]
+        );
+        assert_eq!(
+            of(EventVerb::records_run),
+            [
+                "procedure_started",
+                "step_reported",
+                "step_passed",
+                "step_failed",
+                "step_reset",
+                "step_breached",
+                "procedure_detached",
+                "procedure_ended"
+            ]
+        );
+        assert_eq!(
+            of(EventVerb::records_decisions),
+            ["decision_raised", "decision_answered"]
+        );
+    }
 }

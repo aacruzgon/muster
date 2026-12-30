@@ -288,11 +288,41 @@ mod tests {
         let mut f = facts(Status::Open, None, &[]);
         f.defer_until = Some(now());
         assert_eq!(assess(&f), Readiness::Ready(ClaimMode::Fresh));
+        let until = now() + SignedDuration::from_hours(1);
+        f.defer_until = Some(until);
+        assert_eq!(
+            assess(&f),
+            Readiness::NotReady(NotReady::Deferred { until })
+        );
         f.defer_until = None;
-        f.parent_defer_until = Some(now() + SignedDuration::from_hours(1));
+        f.parent_defer_until = Some(now());
+        assert_eq!(assess(&f), Readiness::Ready(ClaimMode::Fresh));
+        f.parent_defer_until = Some(until);
         assert!(matches!(
             assess(&f),
             Readiness::NotReady(NotReady::ParentDeferred { .. })
         ));
+    }
+
+    #[test]
+    fn a_task_that_isnt_ready_says_why() {
+        let until = now();
+        for (why, text) in [
+            (
+                NotReady::Claimed { lease_until: until },
+                "claimed until 2026-11-24T12:00:00Z",
+            ),
+            (NotReady::Blocked, "blocked"),
+            (
+                NotReady::WaitingOnBlockers { open: 2 },
+                "waiting on 2 open blockers",
+            ),
+            (
+                NotReady::ParentDeferred { until },
+                "its parent is deferred until 2026-11-24T12:00:00Z",
+            ),
+        ] {
+            assert_eq!(why.to_string(), text);
+        }
     }
 }

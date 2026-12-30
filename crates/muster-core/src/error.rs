@@ -103,6 +103,7 @@ mod tests {
         for (i, c) in ExitCode::ALL.into_iter().enumerate() {
             assert_eq!(usize::from(c.code()), i);
             assert_eq!(ExitCode::from_code(c.code()), Some(c));
+            assert_eq!(usize::from(u8::from(c)), i);
         }
         assert_eq!(ExitCode::try_from(10), Err(UnknownExitCode(10)));
     }

@@ -135,4 +135,18 @@ mod tests {
             serde_json::from_str(r#"{"kind":"parent_of","from":"uwb-1","to":"uwb-2"}"#).unwrap();
         assert_eq!(ok.kind(), LinkKind::ParentOf);
     }
+
+    #[test]
+    fn a_kind_shows_its_wire_name_and_only_blocks_and_parent_of_are_acyclic() {
+        for (kind, name, acyclic) in [
+            (LinkKind::Blocks, "blocks", true),
+            (LinkKind::ParentOf, "parent_of", true),
+            (LinkKind::RelatesTo, "relates_to", false),
+            (LinkKind::Duplicates, "duplicates", false),
+        ] {
+            assert_eq!(kind.to_string(), name);
+            assert_eq!(serde_json::to_value(kind).unwrap(), name);
+            assert_eq!(kind.is_acyclic(), acyclic, "{name}");
+        }
+    }
 }

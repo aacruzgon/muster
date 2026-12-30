@@ -655,6 +655,7 @@ mod tests {
         // As stored and read back.
         let long = NoticeDetail::new(&"a b\n".repeat(200));
         assert_eq!(NoticeDetail::new(long.as_str()), long);
+        assert_eq!(String::from(long.clone()), long.as_str());
     }
 
     #[test]
@@ -731,5 +732,6 @@ mod tests {
         assert_eq!(NoticeNumber::NONE.next(), Some(NoticeNumber::FIRST));
         assert_eq!(NoticeNumber::new(u64::MAX).next(), None);
         assert_eq!(serde_json::to_value(NoticeNumber::new(1843)).unwrap(), 1843);
+        assert_eq!(NoticeNumber::new(1843).to_string(), "1843");
     }
 }

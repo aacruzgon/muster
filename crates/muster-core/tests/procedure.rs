@@ -1078,6 +1078,10 @@ fn a_definitions_gates_heads_and_templates_are_checked() {
             "{field} = {value}"
         );
     }
+    // Work and task steps may name the reporter they have anyway.
+    for (step, by) in [(0, "holder"), (2, "task_holder")] {
+        assert_eq!(validated(|d| d["step"][step]["by"] = json!(by)), Ok(()));
+    }
     // A head field needs a reset step, a `sha` in some step, and no check of it before the
     // reset.
     let heads: [fn(&mut Value); 5] = [
@@ -1303,6 +1307,108 @@ fn a_65th_head_is_refused() {
     assert_eq!(refused, Err(GateError::HeadLimit));
     let back = forced(&world, StepAction::Head(&seen)).unwrap();
     assert_eq!((back.run.heads.len(), back.run.head), (64, Some(seen)));
+}
+
+/// Each kind of evidence takes its own values and no other's.
+#[test]
+fn evidence_is_taken_by_its_kind() {
+    let text = "\u{e9}".repeat(200);
+    let cases: [(&str, Vec<Value>, Vec<Value>); 4] = [
+        ("int", vec![json!(-7)], vec![json!("7")]),
+        (
+            "sha",
+            vec![json!(sha(1)), json!("f".repeat(64))],
+            vec![
+                json!(7),
+                json!("g".repeat(40)),
+                json!("A".repeat(40)),
+                json!("abc"),
+            ],
+        ),
+        (
+            "text",
+            vec![json!(""), json!(text)],
+            vec![json!(7), json!(format!("{text}a")), json!("a\u{7}")],
+        ),
+        (
+            "task",
+            vec![json!("pr-1")],
+            vec![json!(7), json!("pr"), json!("PR-1")],
+        ),
+    ];
+    let parent = held("pr-1", WORKER, token(0));
+    for (kind, taken, refused) in cases {
+        let mut definition = definition_json();
+        definition["start"] = json!({"evidence": {"field": kind}});
+        let definition: ProcedureDef = serde_json::from_value(definition).unwrap();
+        let start = |value: &Value| {
+            let evidence = serde_json::from_value(json!({"field": value})).unwrap();
+            let (by, now) = (agent(REPORTER), parent.created_at);
+            Run::start(&parent, &definition, 1, evidence, &[], &by, now).map(drop)
+        };
+        for value in &taken {
+            assert_eq!(start(value), Ok(()), "{kind}: {value}");
+        }
+        for value in &refused {
+            let wrong = Err(GateError::Evidence("field".into()));
+            assert_eq!(start(value), wrong, "{kind}: {value}");
+        }
+    }
+}
+
+/// A spawned task's body is at most 64 KiB, as a template and once its fields are filled in.
+#[test]
+fn a_spawned_tasks_body_names_its_task_and_is_at_most_64_kib() {
+    let head = sha(1);
+    let most = 64 * 1024;
+    let spawned = |body: &str| {
+        let mut definition = definition_json();
+        definition["step"][2]["task"]["body"] = json!(body);
+        let mut world = World::new();
+        world.definition = serde_json::from_value(definition).unwrap();
+        world.definition.validate().unwrap();
+        world.pass("build", &head, "");
+        let fields = evidence("ci", &head);
+        world
+            .decide(REPORTER, &Credential::NoToken, None, passing("ci", &fields))
+            .map(|change| change.spawn.unwrap().body)
+    };
+    assert_eq!(
+        spawned("{id}: {title} at {head}"),
+        Ok(format!("pr-1: Review at {head}"))
+    );
+    let whole = "b".repeat(most);
+    assert_eq!(spawned(&whole).as_ref(), Ok(&whole));
+    let filled = "b".repeat(most - head.len());
+    assert_eq!(
+        spawned(&format!("{filled}{{head}}")),
+        Ok(format!("{filled}{head}"))
+    );
+    assert_eq!(
+        spawned(&format!("{filled}b{{head}}")),
+        Err(GateError::SpawnText)
+    );
+}
+
+/// A spawned task is the one its run awaits only while the run is live, at its step, in its
+/// round, and awaits that very task.
+#[test]
+fn a_spawned_task_is_live_only_in_its_own_round() {
+    let world = World::at("audit", &sha(1));
+    let (task, serves) = &world.audits[0];
+    assert!(serves.is_live(&task.id, &world.run));
+    let others: [fn(&mut Run); 5] = [
+        |run| run.ended = Some(RunEnd::Detached),
+        |run| run.step = "merge".into(),
+        |run| run.round += 1,
+        |run| run.awaits = None,
+        |run| run.awaits = Some("pr-9".parse().unwrap()),
+    ];
+    for (n, change) in others.into_iter().enumerate() {
+        let mut run = world.run.clone();
+        change(&mut run);
+        assert!(!serves.is_live(&task.id, &run), "{n}");
+    }
 }
 
 /// `exclude` is a set that grows, and a definition takes only the values this build enforces:
@@ -1791,6 +1897,21 @@ fn a_run_past_its_decision_step_takes_no_question() {
     }
 }
 
+/// An addressee reads back from the text it is stored as.
+#[test]
+fn a_decisions_addressee_is_a_person_or_an_agent_by_name() {
+    for (to, text) in [
+        (DecisionAddressee::Person, "person"),
+        (DecisionAddressee::Agent(agent(WORKER)), WORKER),
+    ] {
+        assert_eq!(serde_json::to_value(&to).unwrap(), text);
+        assert_eq!(
+            serde_json::from_value::<DecisionAddressee>(json!(text)).unwrap(),
+            to
+        );
+    }
+}
+
 #[test]
 fn a_decision_is_answered_once_by_its_addressee() {
     let held = raised(&[], None, "Which?", &[]).unwrap();
@@ -1798,6 +1919,10 @@ fn a_decision_is_answered_once_by_its_addressee() {
     assert_eq!(answered(&held, 1, "\n"), Err(DecisionError::NoAnswer));
     let long = "a".repeat(DECISION_BYTES + 1);
     assert_eq!(answered(&held, 1, &long), Err(DecisionError::AnswerSize));
+    assert_eq!(DECISION_BYTES, 8_192);
+    let longest = &long[1..];
+    let taken = answered(&held, 1, longest).unwrap();
+    assert_eq!(taken[0].answer.as_deref(), Some(longest));
     let now = held[0].at;
     assert_eq!(
         answer_decision(&held, 1, "that", &agent(WORKER), None, now),

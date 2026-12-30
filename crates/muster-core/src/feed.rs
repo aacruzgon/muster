@@ -133,6 +133,7 @@ mod tests {
         let v = Versionstamp::from_raw(0x01a2_0c64_0613_0000);
         assert_eq!(v.unix_millis(), 1_795_504_211_475);
         assert_eq!(v.get(), 117_670_164_003_225_600);
+        assert_eq!(v.to_string(), "117670164003225600");
         assert_eq!(Versionstamp::at(ts(1_795_504_211_475)), Some(v));
     }
 

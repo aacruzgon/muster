@@ -461,6 +461,7 @@ mod tests {
 
     #[test]
     fn epochs_and_numbers_stop_at_their_limit() {
+        assert_eq!(ClaimEpoch::NEVER.get(), 0);
         assert_eq!(ClaimEpoch::NEVER.next().map(ClaimEpoch::get), Some(1));
         assert_eq!(ClaimEpoch(u32::MAX).next(), None);
         assert_eq!(TaskNumber::FIRST.next().map(TaskNumber::get), Some(2));

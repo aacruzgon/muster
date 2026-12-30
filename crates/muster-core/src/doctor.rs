@@ -63,4 +63,10 @@ mod tests {
     fn machines_heard_within_is_one_hour() {
         assert_eq!(MACHINES_HEARD_WITHIN, SignedDuration::from_hours(1));
     }
+
+    #[test]
+    fn the_drill_fails_after_8_days_and_compaction_warns_after_45() {
+        assert_eq!(DRILL_FAIL_AGE, SignedDuration::from_hours(192));
+        assert_eq!(COMPACTION_WARN_AGE, SignedDuration::from_hours(1_080));
+    }
 }

@@ -2002,6 +2002,7 @@ mod tests {
         assert_eq!(l.get(), SignedDuration::from_mins(15));
         assert_eq!(serde_json::to_string(&l).unwrap(), r#""15m""#);
         assert_eq!(serde_json::from_str::<Lease>(r#""15m""#).unwrap(), l);
+        assert_eq!(l.to_string(), "15m");
         assert_eq!("1s".parse::<Lease>().map(Lease::get), Ok(Lease::MIN));
         assert_eq!("0s".parse::<Lease>(), Err(LeaseError::TooShort));
         assert_eq!("-5m".parse::<Lease>(), Err(LeaseError::TooShort));
@@ -2036,5 +2037,26 @@ mod tests {
             ..default
         };
         assert_eq!(explicit.warn_before(), SignedDuration::from_mins(4));
+    }
+
+    #[test]
+    fn a_lost_lease_says_why() {
+        let why = |lost: LeaseLost| lost.to_string();
+        assert_eq!(
+            why(LeaseLost::HeldByAnother),
+            "another agent holds the task"
+        );
+        assert_eq!(why(LeaseLost::ClaimedSince), "the task was claimed since");
+        assert_eq!(
+            why(LeaseLost::UnknownToken),
+            "the token matches no claim of the task"
+        );
+        assert_eq!(why(LeaseLost::Released), "the claim was released");
+        assert_eq!(
+            why(LeaseLost::NoLongerClaimable {
+                why: NotReady::Blocked
+            }),
+            "the task can't be claimed any more: blocked"
+        );
     }
 }

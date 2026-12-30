@@ -97,4 +97,9 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn an_agent_is_retired_after_30_days() {
+        assert_eq!(Agent::RETIRE_AFTER, SignedDuration::from_hours(720));
+    }
 }

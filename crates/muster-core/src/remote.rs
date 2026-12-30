@@ -272,6 +272,7 @@ fn is_host(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
     use proptest::prelude::*;
     use proptest::test_runner::{Config as ProptestConfig, RngAlgorithm, RngSeed, TestCaseError};
@@ -502,6 +503,16 @@ mod tests {
         assert!(set.insert(remote("https://git.example.com/Org/Repo")));
         assert!(set.insert(remote("https://git.example.com/org/repo")));
         assert_eq!(set.len(), 3);
+        // A set only compares what has one hash, so it can't tell a hash that is always the same.
+        let hash = |url: &str| BuildHasherDefault::<DefaultHasher>::default().hash_one(remote(url));
+        assert_eq!(
+            hash("git@GitHub.com:Org/Repo.git"),
+            hash("https://github.com/org/repo")
+        );
+        assert_ne!(
+            hash("https://github.com/org/repo"),
+            hash("https://github.com/org/other")
+        );
     }
 
     #[test]
