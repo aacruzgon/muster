@@ -642,6 +642,8 @@ to take up its workers. The whole design is in Muster's `docs/rex-agent-integrat
 
 - **Only start it when the user asked for unattended work on that queue:** any agent can create a
   ready task. Look at `muster ready` first, and start small (`--max 2`).
+- **It starts no procedure runs:** its tasks follow a procedure only if they were created with
+  `--procedure NAME` or got `muster procedure start ID NAME` beforehand.
 - **You free the slots.** A worker that leaves its task open for your merge keeps its slot until you
   `rex-agent close NAME --done` (no `--done` where a procedure's run closes the task). A worker
   that closed its own task has its tab closed for it (`--keep-tabs` leaves it); its worktree and
