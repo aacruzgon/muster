@@ -25,13 +25,16 @@ on:
 permissions:
   contents: read
 
-# One group per pull request, as in ci.yml. Pushes to main, unlike ci.yml's, share one group, so a
-# newer merge cancels the older commit's run: an account gets only 5 macOS jobs at once and a run
-# takes 4 (docs/development/pull-requests.md, "macOS"). A manual run is grouped by its commit, so no
-# push cancels it.
+# One group per pull request, as in ci.yml. Pushes to main, unlike ci.yml's, share one group, since
+# an account gets only 5 macOS jobs at once and a run takes 4 (docs/development/pull-requests.md,
+# "macOS"). Their runs are never cancelled once in progress, and only one waits: "By default, any
+# existing `pending` job or workflow in the same concurrency group will be canceled and the new
+# queued job or workflow will take its place."
+# https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
+# A manual run is grouped by its commit, so no push replaces it.
 concurrency:
   group: macos-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
