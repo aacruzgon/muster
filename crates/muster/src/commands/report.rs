@@ -1,17 +1,17 @@
 //! `muster report github`: waits for GitHub's results on the pull requests of a project's runs,
 //! and reports them as evidence to the steps that name the checks (docs/ci-events.md).
 //!
-//! - [`watcher`] decides what to read and what follows from it. It never sleeps.
-//! - [`judge`] says what a pull request's checks come to, as a pure function.
-//! - [`github`] reads GitHub through `gh`, and holds the token.
-//! - [`streams`] keeps `gh event listen` running for a few pull requests.
+//! - `watcher` decides what to read and what follows from it. It never sleeps.
+//! - `judge` says what a pull request's checks come to, as a pure function.
+//! - `github` reads GitHub through `gh`, and holds the token.
+//! - `streams` keeps `gh event listen` running for a few pull requests.
 //!
 //! This file puts them together: the loop, the thread that waits at the reporter's inbox, the
 //! requests to `musterd`, the lock and the log. One channel brings every [`Wake`] to the loop.
 //!
 //! **Its requests are direct,** never through the connection helper, which would count against
 //! this process's unit and end with it. While GitHub hasn't been read for 15 minutes they are
-//! passive reads, so that the agent's `last_seen` means that the reporter works ([`Presence`]).
+//! passive reads, so that the agent's `last_seen` means that the reporter works (`Presence`).
 
 use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, TryLockError};
