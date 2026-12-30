@@ -260,11 +260,16 @@ printf '\\nafter: %s\\n' "$(stty -g)"
 echo "code: $code"
 """
 
-    # Sourced by the installer's bash (BASH_ENV): it stays at the prompt for a moment, so that what
-    # is typed there at once always comes before its next command.
+    # Sourced by the installer's bash (BASH_ENV): it stays at the prompt for a second, so that what
+    # is typed there at once always comes before its next command. It waits in a builtin, on a pipe
+    # that never says anything, and must not start a program: bash drops a Ctrl-C that reaches it
+    # while it waits for a child that doesn't die of it, as one caught between fork and exec can,
+    # and then reads for good. The pipe is on fd 9, not on stdin: a Ctrl-C in a builtin runs the
+    # installer's EXIT trap with that command's redirections, and its `stty` needs the terminal.
+    # (Bash 3.2 takes only whole seconds.)
     SLOW_PROMPT = """printf() {
   builtin printf "$@"
-  case "$1" in *"Paste it here"*) sleep 0.3 ;; esac
+  case "$1" in *"Paste it here"*) read -r -t 1 -u 9 9<>"$HOME/never" || : ;; esac
 }
 """
 
@@ -272,6 +277,8 @@ echo "code: $code"
         """Types TYPED when the installer asks for the token, PAUSE seconds later; what the terminal
         showed, and the installer's exit code."""
         self.write("slow-prompt", self.SLOW_PROMPT)
+        if not os.path.exists(self.path("never")):
+            os.mkfifo(self.path("never"))
         env = {**self.environment(), "BASH_ENV": self.path("slow-prompt")}
         pid, ours = pty.fork()
         if pid == 0:
@@ -309,10 +316,12 @@ echo "code: $code"
         self.assertNotIn(NEW.encode(), shown)
 
     def test_the_terminal_shows_what_is_typed_again_when_no_token_is_taken(self):
-        # Ctrl-C at the prompt and in the read after it, and Ctrl-D.
-        for typed, pause in ((b"ghp_classic0123456789\n", 0), (b"\x03", 0), (b"\x03", 0.6),
+        # Ctrl-C at the prompt and in the read after it, which starts after SLOW_PROMPT's second,
+        # and Ctrl-D.
+        for typed, pause in ((b"ghp_classic0123456789\n", 0), (b"\x03", 0), (b"\x03", 1.5),
                              (b"\x04", 0)):
             shown, code = self.at_a_terminal(typed, pause)
+            self.assertIn(b"Paste it here", shown)
             self.assertNotEqual(code, 0, shown)
             self.assertNotIn(b"ghp_classic", shown)
             self.assertEqual((self.token, self.read("tried"), self.unit()), ("", "", ""), typed)
