@@ -42,7 +42,7 @@ type Spawn<'a> = Box<dyn Fn(u64) -> io::Result<(Child, PipeReader)> + 'a>;
 pub(super) struct Streams<'a> {
     spawn: Spawn<'a>,
     wakes: Sender<Wake>,
-    streams: BTreeMap<u64, Stream>,
+    pulls: BTreeMap<u64, Stream>,
     /// Counts the children, so that the end of one that was replaced isn't taken for its
     /// successor's.
     started: u64,
@@ -51,7 +51,7 @@ pub(super) struct Streams<'a> {
 impl core::fmt::Debug for Streams<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Streams")
-            .field("pulls", &self.streams.keys())
+            .field("pulls", &self.pulls.keys())
             .finish_non_exhaustive()
     }
 }
@@ -101,14 +101,14 @@ impl<'a> Streams<'a> {
         Self {
             spawn,
             wakes,
-            streams: BTreeMap::new(),
+            pulls: BTreeMap::new(),
             started: 0,
         }
     }
 
     /// Whether the pull request has a child that has said something, so that events come.
     pub(super) fn live(&self, pull: u64) -> bool {
-        self.streams
+        self.pulls
             .get(&pull)
             .and_then(|s| s.running.as_ref())
             .is_some_and(|r| r.heard.ever.load(Ordering::Relaxed))
@@ -118,18 +118,18 @@ impl<'a> Streams<'a> {
     /// returns those pull requests.
     pub(super) fn want(&mut self, wanted: &[u64], now: Duration) -> Vec<u64> {
         let dropped: Vec<u64> = self
-            .streams
+            .pulls
             .keys()
             .copied()
             .filter(|pull| !wanted.contains(pull))
             .collect();
         for pull in &dropped {
-            if let Some(stream) = self.streams.remove(pull) {
+            if let Some(stream) = self.pulls.remove(pull) {
                 stream.end();
             }
         }
         for pull in wanted {
-            self.streams.entry(*pull).or_insert_with(|| Stream {
+            self.pulls.entry(*pull).or_insert_with(|| Stream {
                 again: now,
                 ..Stream::default()
             });
@@ -140,7 +140,7 @@ impl<'a> Streams<'a> {
     /// Starts the children whose time has come. Returns those that couldn't be started.
     pub(super) fn tend(&mut self, now: Duration) -> Vec<(u64, io::Error)> {
         let mut failed = Vec::new();
-        for (pull, stream) in &mut self.streams {
+        for (pull, stream) in &mut self.pulls {
             if stream.running.is_some() || stream.again > now {
                 continue;
             }
@@ -173,7 +173,7 @@ impl<'a> Streams<'a> {
 
     /// When the next child is due, if one is.
     pub(super) fn next(&self) -> Option<Duration> {
-        self.streams
+        self.pulls
             .values()
             .filter(|s| s.running.is_none())
             .map(|s| s.again)
@@ -182,7 +182,7 @@ impl<'a> Streams<'a> {
 
     /// The [`Wake::Event`] of the pull request was taken: the next output sends another.
     pub(super) fn taken(&self, pull: u64) {
-        if let Some(running) = self.streams.get(&pull).and_then(|s| s.running.as_ref()) {
+        if let Some(running) = self.pulls.get(&pull).and_then(|s| s.running.as_ref()) {
             running.heard.told.store(false, Ordering::SeqCst);
         }
     }
@@ -190,7 +190,7 @@ impl<'a> Streams<'a> {
     /// The child `number` of the pull request has closed its output. What to log of it: the
     /// first early end of a pull request's stream, and every end of one that had lasted.
     pub(super) fn ended(&mut self, pull: u64, number: u64, now: Duration) -> Option<Ended> {
-        let stream = self.streams.get_mut(&pull)?;
+        let stream = self.pulls.get_mut(&pull)?;
         let mut running = stream.running.take_if(|r| r.number == number)?;
         let status = exited(&mut running.child);
         let lasted = now.saturating_sub(running.since) >= LASTED;
@@ -217,7 +217,7 @@ impl<'a> Streams<'a> {
     /// Ends every child and starts all of them again at the next [`Self::tend`]: after the
     /// machine slept, a connection may be dead without anybody having noticed.
     pub(super) fn restart(&mut self, now: Duration) {
-        for stream in self.streams.values_mut() {
+        for stream in self.pulls.values_mut() {
             std::mem::take(stream).end();
             stream.again = now;
         }
@@ -226,7 +226,7 @@ impl<'a> Streams<'a> {
 
 impl Drop for Streams<'_> {
     fn drop(&mut self) {
-        for (_, stream) in std::mem::take(&mut self.streams) {
+        for (_, stream) in std::mem::take(&mut self.pulls) {
             stream.end();
         }
     }

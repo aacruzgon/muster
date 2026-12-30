@@ -385,8 +385,8 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             Duration::ZERO
         } else {
             self.entries
-                .iter()
-                .filter_map(|(_, entry)| self.due_at(entry))
+                .values()
+                .filter_map(|entry| self.due_at(entry))
                 .fold(self.sweep, Duration::min)
         };
         // A stream is started whatever GitHub's answers were: it may be all that works.
@@ -559,13 +559,12 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                 entry.conflict = None;
             }
             entry.watch.clone_from(&watch);
-            match watch {
-                Some(watch) => watched.push((id, watch)),
-                None => {
-                    entry.read = Some(steady);
-                    entry.at = None;
-                    entry.shown = None;
-                }
+            if let Some(watch) = watch {
+                watched.push((id, watch));
+            } else {
+                entry.read = Some(steady);
+                entry.at = None;
+                entry.shown = None;
             }
         }
         if watched.is_empty() && !sweep {
@@ -694,20 +693,12 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         }
         entry.told = None;
         entry.moved = None;
-        match &watch.checks {
-            Some(checks) => self.judge(id, watch, pull, checks),
-            None => {
-                let why = "the run is past its checks".to_owned();
-                self.show(
-                    id,
-                    watch,
-                    pull.mergeable,
-                    Vec::new(),
-                    ("nothing", Some(why)),
-                );
-                Ok(())
-            }
+        if let Some(checks) = &watch.checks {
+            return self.judge(id, watch, pull, checks);
         }
+        let shown = ("nothing", Some("the run is past its checks".to_owned()));
+        self.show(id, watch, pull.mergeable, Vec::new(), shown);
+        Ok(())
     }
 
     /// The pull request's head isn't the run's: reports it once two reads agree, since GitHub may

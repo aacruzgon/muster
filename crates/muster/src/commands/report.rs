@@ -101,7 +101,11 @@ enum ReportError {
 impl ReportError {
     const fn exit_code(&self) -> ExitCode {
         match self {
-            Self::State { .. } | Self::Signals(_) => ExitCode::Internal,
+            Self::State { .. }
+            | Self::Signals(_)
+            | Self::Github(
+                GithubError::Unreadable { .. } | GithubError::Query | GithubError::TooMany(_),
+            ) => ExitCode::Internal,
             Self::Token(TokenError::File(e)) => e.exit_code(),
             Self::Token(TokenError::Owner(_))
             | Self::Github(GithubError::TokenRefused | GithubError::Refused { .. }) => {
@@ -114,9 +118,6 @@ impl ReportError {
                 | GithubError::Failed(_)
                 | GithubError::Stopping,
             ) => ExitCode::Unreachable,
-            Self::Github(
-                GithubError::Unreadable { .. } | GithubError::Query | GithubError::TooMany(_),
-            ) => ExitCode::Internal,
             _ => ExitCode::BadInput,
         }
     }

@@ -361,7 +361,8 @@ impl Muster for World {
                 ReportOutcome::Pass => seen == Some(Truth::Green),
                 _ => seen == Some(Truth::Red),
             };
-            if (state.chaos.is_some() && !bears) || state.began >= state.reads && state.began > 0 {
+            if (state.chaos.is_some() && !bears) || (state.began >= state.reads && state.began > 0)
+            {
                 let wrong = format!("{:?} on {seen:?} in round {}", body.outcome, state.round);
                 state.wrong.get_or_insert(wrong);
             }
@@ -558,7 +559,8 @@ fn a_draft_whose_checks_were_skipped_goes_back_after_10_minutes() {
         watcher.turn().unwrap();
         clock.pass(7 * MINUTE);
         event(watcher);
-        let left = |watcher: &Watcher<'_, World, World>| watcher.next_due() - clock.steady();
+        let left =
+            |watcher: &Watcher<'_, World, World>| watcher.next_due().saturating_sub(clock.steady());
         assert_eq!(left(watcher), MINUTE);
         clock.pass(MINUTE.saturating_sub(Duration::from_nanos(1)));
         event(watcher);
@@ -664,7 +666,7 @@ fn a_conflict_that_keeps_the_checks_from_starting_goes_back_after_10_minutes() {
         world.set(|s| s.flows.clear());
         world.pull(|p| p.mergeable = Mergeable::Conflicting);
         watcher.turn().unwrap();
-        clock.pass(10 * MINUTE - Duration::from_nanos(1));
+        clock.pass((10 * MINUTE).saturating_sub(Duration::from_nanos(1)));
         event(watcher);
         assert!(world.reports().is_empty());
         clock.pass(Duration::from_nanos(1));
@@ -713,7 +715,7 @@ fn a_conflicts_10_minutes_count_from_the_heads_arrival() {
             p.mergeable = Mergeable::Conflicting;
         });
         watcher.turn().unwrap();
-        clock.pass(9 * MINUTE - Duration::from_nanos(1));
+        clock.pass((9 * MINUTE).saturating_sub(Duration::from_nanos(1)));
         event(watcher);
         assert!(world.reports().is_empty());
         clock.pass(Duration::from_nanos(1));
@@ -911,11 +913,12 @@ fn property(seed: u64, flaw: Flaw, last: Conclusion) -> Result<(), String> {
     })
 }
 
-const SEEDS: std::ops::Range<u64> = 0..400;
+/// The property is tried with as many seeds.
+const SEEDS: u64 = 400;
 
 #[test]
 fn any_order_of_wakes_ends_in_the_same_report_and_no_round_fails_on_an_old_result() {
-    for seed in SEEDS {
+    for seed in 0..SEEDS {
         for last in [Conclusion::Success, Conclusion::Failure] {
             property(seed, Flaw::None, last).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         }
@@ -929,9 +932,7 @@ fn the_property_finds_each_planted_mistake() {
         Flaw::RunReadOnce,
         Flaw::ChecksReadOnce,
     ] {
-        let found = SEEDS
-            .into_iter()
-            .any(|seed| property(seed, flaw, Conclusion::Success).is_err());
+        let found = (0..SEEDS).any(|seed| property(seed, flaw, Conclusion::Success).is_err());
         assert!(found, "{flaw:?} went unnoticed");
     }
 }

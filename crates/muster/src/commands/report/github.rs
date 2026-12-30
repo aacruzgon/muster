@@ -401,9 +401,9 @@ impl Gh {
         for page in 1..=PAGES {
             let path = format!("{path}&per_page={PAGE}&page={page}");
             let items = list(read(what, &self.body(what, &[&path])?)?);
-            let last = items.len() < PAGE;
+            let full = items.len() >= PAGE;
             all.extend(items);
-            if last {
+            if !full {
                 return Ok(all);
             }
         }
