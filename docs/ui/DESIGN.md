@@ -2,7 +2,7 @@
 
 A design for Muster's Phase 4 UI ([roadmap](../roadmap.md#phase-4-scale-and-convenience), [risks Q13](../risks.md#open-questions)). The UI is for one human who supervises a team of AI coding agents through an orchestrator agent, and it is also for those agents. It is read-only first; the first write, of the human's own read position, came on 2026-12-24 ([section 5](#5-interactions)). Its first target is a native Rust app drawing in a Rex pane with the kitty graphics protocol ([spike](../spikes/ui-kitty-pane.md)).
 
-The wireframes are in `svg/` (one per screen, linked from the table) and `png/` (each in the light and the dark theme, reduced to 64 colours). The page that showed them with their notes and the Python that drew them stayed in the design's working folder and are not in the repository; wireframe 12 (2026-12-14) was drawn the same way, in the same palette and cell grid, and its PNGs rendered with headless Chrome and reduced to 64 colours. The research brief behind the principles is [`literature.md`](literature.md).
+The wireframes are in `svg/` (one per screen, linked from the table) and `png/` (each in the light and the dark theme, reduced to 64 colours). The page that showed them with their notes and the Python that drew them stayed in the design's working folder and are not in the repository; wireframes 12 (2026-12-14) and 13 (2026-12-30) were drawn the same way, in the same palette and cell grid, and their PNGs rendered with headless Chrome and reduced to 64 colours. The research brief behind the principles is [`literature.md`](literature.md).
 
 **Built so far** (decided by the user on 2026-12-10, ahead of Phase 4; [roadmap U1](../roadmap.md#the-ui-early)): `crates/muster-ui` draws 01, 02 (with its cannot-vouch state), 08 and 11, read-only, in a pane and as PNGs; U2 (decided 2026-12-14) adds 03 and 07, each with a narrow text form, without the scrubber, shelving or snooze ([README](README.md#the-debrief-since-you-left)); U3 adds 05 and 06, with their narrow text forms, from what tasks record today: CI, merge, the audited head, cost, the peek and turns stay "not available yet" ([README](README.md#task-detail-what-backs-this-close)). Your push target and unread notices are read as `<machine>:human` on every poll, as passive reads that don't make you look present and mark nothing read. **The first write** (decided by the user on 2026-12-24, [GitHub #920](https://github.com/aacruzgon/muster/issues/920)): the human marks notices of their own inbox read from the UI, and nothing else is written yet ([README](README.md#acting-on-your-inbox)); the same decision makes everything a key does reachable by the mouse. The idle workers and the first responder come from `GET /v1/agents`. U7 adds 12's Agents tab, with its narrow text form ([README](README.md#the-agents)). U4 adds 04, with its narrow text form, from one `GET /v1/projects/{key}/graph` per project with open work, without the hover layer, focus, pan, zoom or time ([README](README.md#the-dependency-graph)). Step 7 of [procedures](../procedures.md#building-it) adds their runs (2026-12-25): the ladder from the run in 05 and in 01's strips, the graph's badges and its by-step mode (`g`), open decisions in 01's needs-you queue and the orchestrator's band, and everything that needs you in full (`e`, `@needs-you`) ([README](README.md#procedures)). What the API can't give yet (metric history, who handled what, task lengths) is shown as "not available yet". The rest stays in Phase 4.
 
@@ -20,6 +20,7 @@ The wireframes are in `svg/` (one per screen, linked from the table) and `png/` 
 | [10](svg/10-decision-card-later.svg) ([light](png/10-decision-card-later.png), [dark](png/10-decision-card-later-dark.png)) | Later: decision card and delegation contract | How do I answer what only I can decide, and who decided that? *(novel, beyond read-only)* |
 | [11](svg/11-narrow-pane.svg) ([light](png/11-narrow-pane.png), [dark](png/11-narrow-pane-dark.png)) | Narrow pane | What does the overview become at 54 columns, or with no graphics? |
 | [12](svg/12-agents.svg) ([light](png/12-agents.png), [dark](png/12-agents-dark.png)) | Agents: every orchestrator and each project's agents | Who answers for each project, and who works on it? *(design, 2026-12-14; not built)* |
+| [13](svg/13-roadmap.svg) ([light](png/13-roadmap.png), [dark](png/13-roadmap-dark.png)) | Roadmap: where the project is | Where is the project, what comes next, and is the plan still true? *(design, 2026-12-30; not built)* |
 
 ## 1. The situation it is designed for
 
@@ -93,7 +94,7 @@ The spike's rules: dirty 256-px tiles are cheap, full Retina redraws are not; ho
 
 **When a deferral ends.** A deferral set as a date (`muster defer --until 2027-06-30`) is stored as midnight UTC, so one ending then reads as that date, year included (`2027-06-30`), in every time zone; in one west of UTC it ends the evening before. Any other end reads in the reader's zone, with its year when that isn't this one. Where the date is longer than the room, a title or an id is cut, never the date. The horizon, which looks three hours ahead, is about when: it says the clock time an end comes at in the reader's zone (`19:00`), one set as a date too.
 
-**Views and navigation.** Six top-level views on number keys (Overview, Graph, Agents, Inbox, Health, Debrief), plus detail views for a task and an agent, reached from any mention. Shneiderman's levels map to HP-HMI's display hierarchy: Overview is level 1 (the whole span of control), Graph, Agents (every orchestrator and each project's agents: [12](#12-agents-orchestrators-and-each-projects-agents)), Inbox and Health are level 2, task and agent details are level 3, and the raw `/metrics`, doctor output and event log are level 4.
+**Views and navigation.** Six top-level views on number keys (Overview, Graph, Agents, Inbox, Health, Debrief; a seventh, Roadmap, is [designed](#13-roadmap-where-the-project-is)), plus detail views for a task and an agent, reached from any mention. Shneiderman's levels map to HP-HMI's display hierarchy: Overview is level 1 (the whole span of control), Graph, Agents (every orchestrator and each project's agents: [12](#12-agents-orchestrators-and-each-projects-agents)), Inbox and Health are level 2, task and agent details are level 3, and the raw `/metrics`, doctor output and event log are level 4.
 
 **Persistent chrome.** Three rows never move (visual momentum [59]): the tab row with the stream's liveness and the clock; the **attention line** (how many things need you, the board's counts, the first responder: with several orchestrators, the one that answers for what needs you and how many others there are, [12](#12-agents-orchestrators-and-each-projects-agents)); and the key row, which ends with the current view's address.
 
@@ -105,6 +106,7 @@ The spike's rules: dirty 256-px tiles are cheap, full Retina redraws are not; ho
 @agent/mac:r4-notifier  @agent/mac:r4-notifier.heartbeat  .plan  .peek
 @agents  @agents/app  @agents.orchestrators  @agents.people  @agents.others  @agents?group=machine
 @inbox/mac:human  @inbox/mac:human#2011
+@roadmap  @roadmap/app  @roadmap/app.drift  @roadmap/app.next
 any address + ?at=2026-12-08T15:30        the same view in the past
 ```
 
@@ -244,6 +246,38 @@ A link from each worker to the orchestrator that spawned it (`Muster-Agent-Paren
 6. **Past workers on the tab:** the 7-day fold covers *finished* workers, those with no claim last seen between 10 minutes and 7 days ago, folded per project; retired agents (unseen 30 days) never appear on the tab, and `muster agents --retired` still lists them. Not a fold of agents retired in the last 7 days.
 
 **Decided on the tab's pull request (2026-12-22),** [PR #704](https://github.com/aacruzgon/muster/pull/704): the attention line keeps naming the current orchestrator with one or none, and keeps its age (`quiet 12m`).
+
+### 13 Roadmap: where the project is
+*Design, 2026-12-30 (muster-816), not built. The model behind it is [the living roadmap](../living-roadmap.md) ([ADR 0013](../decisions/0013-living-roadmap.md), proposed): a project's phases are the epics under one root, in an order Muster keeps, and a phase's gate is its acceptance criteria.*
+
+The Roadmap tab (`7`, `@roadmap`) answers "where is the project, what comes next, and is the plan still true?". The graph (04) shows what waits on what, and its by-step mode where each run stands. This view shows the plan that both are part of. Its position on the screen is order, never time: Muster has no estimates, so there is no timeline.
+
+**The plan** fills the right of the pane, one project at a time. A vertical spine carries the phases from top to bottom, and each gate is a bar across it: filled when passed, hollow when not. The **current phase** is open and the others are a line each (`e` opens one). A phase's line has its state, its counts and a gray bar of done, dropped, held and open work, with no percentage. Under the current phase are its epics and their open tasks, in plan order, each with its [display status](#3-information-architecture), the **step and round of its run**, by the names of the project's own procedure, its holder and its lease. A task on you is indigo, and a stale one has the ochre edge. The gate shows its criteria in words, and how many tasks are left before it; Muster doesn't know whether a criterion holds, so it draws no check beside one. **Later** says when it is looked at again. A **standing** phase, such as Upkeep, has no gate and a dotted spine. **Unplaced** work comes last, with where it was found and the epic it may belong to.
+
+**The left column** has, from the top:
+
+- **Projects:** a line for each, with its current phase, what is in flight and what is on you, or `no roadmap`. `p` or a click changes project.
+- **Focus:** the epics where each current orchestrator's workers hold claims (each agent's `orchestrator`, [12](#12-agents-orchestrators-and-each-projects-agents)). It is worked out, so it is never out of date (P6). An orchestrator declares its focus by moving work up.
+- **Next:** what `muster ready --by roadmap` lists, so the human sees what an agent would take.
+- **Drift:** each kind with its tasks, in gray. It is the orchestrator's to fix, so it is never in *needs you* and never an interrupt (P1, P4). `d` shows the drift alone.
+- **Changed:** what was added, moved, split and dropped since the human's last look, each with its reason (P9).
+
+**From the plan to the work, and back.** `⏎` opens a task (05). `f` opens the graph on the selected phase or epic, with its critical path drawn to that phase's gate, which is the "chosen milestone" of 04. `g` opens the by-step board with only that phase's runs. `esc` comes back to the same row. In the graph, the epic bands take the plan's order, and the band called `no epic` today becomes `unplaced`.
+
+**A change to a phase or a gate is a decision** for the human ([who may change it](../living-roadmap.md#who-may-change-it)), so it is in *needs you* on the overview, like every other, with what would change as its text. The tab itself writes nothing.
+
+**The plan in the past.** `[` and `]` step by day and show the plan as it was, under 03's teal frame. This comes from the tasks' own events and needs no new endpoint. Stepping by event does ([what works from what](../living-roadmap.md#what-the-plan-looked-like-on-a-date)).
+
+**The narrow text form** (below 100 columns, `t`, and `muster view @roadmap --text`) has the same order in one column: the first line's state, the phases, the current phase's gate, epics and open tasks with their step, then next, drift, focus and the other projects. `muster roadmap` prints the same lines.
+
+| State | What it shows |
+| --- | --- |
+| No project has a roadmap | what one is, and `muster roadmap init TITLE --adopt` |
+| Every phase with a gate has passed | the last gate and its date, then the standing phases and what is unplaced |
+| The answer was cut short | which counts aren't whole, as the graph says it |
+| A server without the route | that this server has no roadmap yet |
+
+*Data:* one `GET /v1/projects/{key}/roadmap` for the project shown, read again when one of its tasks changes, and one for each other project's line; the claims and agents the UI already reads.
 
 ## 5. Interactions
 
@@ -406,6 +440,22 @@ Verified links; see [`literature.md`](literature.md) for the notes on each.
 59. Woods, D. D. (1984). Visual momentum. *IJMMS* 21(3). https://doi.org/10.1016/S0020-7373(84)80043-7
 60. Vicente, K. J., & Rasmussen, J. (1992). Ecological interface design. *IEEE SMC* 22(4). https://doi.org/10.1109/21.156574
 61. Simons, D. J., & Rensink, R. A. (2005). Change blindness: past, present, and future. *TiCS* 9(1). https://doi.org/10.1016/j.tics.2004.11.006
+
+For [wireframe 13](#13-roadmap-where-the-project-is), read on 2026-12-30; what Muster takes and rejects from each is in [the living roadmap](../living-roadmap.md#what-other-tools-do):
+
+62. Linear Docs. Initiatives. https://linear.app/docs/initiatives
+63. Linear Docs. Project milestones. https://linear.app/docs/project-milestones
+64. Linear Docs. Initiative and project updates. https://linear.app/docs/initiative-and-project-updates
+65. GitHub Docs. Customizing the roadmap layout. https://docs.github.com/en/issues/planning-and-tracking-with-projects/customizing-views-in-your-project/customizing-the-roadmap-layout
+66. GitHub Docs. About milestones. https://docs.github.com/en/issues/using-labels-and-milestones-to-track-work/about-milestones
+67. GitLab Docs. Roadmap. https://docs.gitlab.com/user/group/roadmap/
+68. Atlassian Support. What are plans in Jira Premium? https://support.atlassian.com/jira-software-cloud/docs/what-is-advanced-roadmaps/
+69. Singer, R. (2019). *Shape Up*, ch. 7, Bets, not backlogs. Basecamp. https://basecamp.com/shapeup/2.1-chapter-07
+70. Singer, R. (2019). *Shape Up*, ch. 8, The betting table. https://basecamp.com/shapeup/2.2-chapter-08
+71. Singer, R. (2019). *Shape Up*, ch. 13, Show progress. https://basecamp.com/shapeup/3.4-chapter-13
+72. Beads. README, CLI reference, dependencies. https://github.com/gastownhall/beads
+73. Beads. ROADMAP.md. https://github.com/gastownhall/beads/blob/main/ROADMAP.md
+74. Backlog.md. README. https://github.com/MrLesk/Backlog.md
 
 Muster's own documents: [overview](../overview.md), [data model](../data-model.md), [notices](../notices.md), [CLI and API](../cli-and-api.md), [operations](../operations.md), [roadmap](../roadmap.md), [the UI spike](../spikes/ui-kitty-pane.md).
 
