@@ -8,6 +8,8 @@
 
 #[path = "support/answered.rs"]
 mod answered;
+#[path = "support/pause.rs"]
+mod pause;
 #[path = "support/runtime.rs"]
 mod runtime;
 #[path = "support/s6.rs"]
@@ -29,6 +31,7 @@ use muster_store::{
     SurrealStore, WriteContext, Written,
 };
 use muster_testkit::surreal::{ScratchServer, Storage};
+use pause::Pause;
 use runtime::run;
 use s6::{ctx, ctx_at, fresh, response, setup, setup_on};
 use serde_json::{Value, json};
@@ -543,16 +546,6 @@ fn racing_mappings_and_creates_each_have_one_winner() {
     });
 }
 
-/// Holds a write in its transaction: its first `respond` call, made after its reads and writes
-/// and before its commit, waits until both writes of a run have made theirs.
-fn held(gate: &std::sync::Barrier, held: &core::sync::atomic::AtomicBool) {
-    if !held.swap(true, Ordering::SeqCst) {
-        tokio::task::block_in_place(|| {
-            gate.wait();
-        });
-    }
-}
-
 /// `counter:repos` under a forced race, run after run (`MUSTER_REPO_RACE_RUNS`, 50 by default;
 /// the audit ran 500): two spellings of one remote mapped to two projects, each write held
 /// after it has read every project's mappings and added its own until the other has too, so
@@ -584,31 +577,39 @@ fn a_forced_race_of_two_mappings_of_one_remote_leaves_one_every_run() {
         let mut wins = [0_usize; 2];
         let (mut busy, mut no_winner) = (0, 0);
         for n in 0..runs {
-            let gate = Arc::new(std::sync::Barrier::new(2));
+            let pauses = [Pause::new(), Pause::new()];
             let spellings = [
                 format!("git@github.com:org/race{n}.git"),
                 format!("https://github.com/Org/Race{n}"),
             ];
             let mut racing = tokio::task::JoinSet::new();
             for (w, (store, url)) in racers.iter().cloned().zip(spellings).enumerate() {
-                let gate = Arc::clone(&gate);
+                let writer = pauses[w].writer();
                 racing.spawn(async move {
-                    let once = core::sync::atomic::AtomicBool::new(false);
                     let respond = |p: &Project| {
-                        held(&gate, &once);
+                        writer.hold();
                         response(p)
                     };
                     let project = key(["aaa", "bbb"][w]);
                     let answer = store
                         .map_repo(&ctx(), &project, remote(&url), &respond)
                         .await;
-                    (w, once.load(Ordering::SeqCst), answer)
+                    (w, answer)
                 });
+            }
+            // Both transactions must be held before either can commit. If one never reaches
+            // respond, the bounded wait fails and dropping the pauses frees the other.
+            tokio::join!(pauses[0].reached(), pauses[1].reached());
+            for pause in &pauses {
+                pause.release();
             }
             let mut winner = None;
             let mut refused = None;
-            for (w, reached, answer) in racing.join_all().await {
-                assert!(reached, "run {n}: writer {w} never reached its commit");
+            for (w, answer) in racing.join_all().await {
+                assert!(
+                    pauses[w].calls() > 0,
+                    "run {n}: writer {w} never reached its commit"
+                );
                 match answer {
                     Ok(written) => {
                         assert!(winner.is_none(), "run {n}: two winners");

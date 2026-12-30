@@ -4053,10 +4053,15 @@ _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
 _WRAPPER_ARGS = {"timeout": 1, "gtimeout": 1, "flock": 1, "chrt": 1, "taskset": 1}  # theirs first
 _SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "$SHELL", "${SHELL}"}
 # bash's long options, which it takes with one dash too, before its short flags.
-_LONG_FLAGS = {"-norc", "-noprofile", "-posix", "-login"}
-_BASH_LONG = _LONG_FLAGS | {
-    "-debug", "-debugger", "-dump-po-strings", "-dump-strings", "-help", "-noediting",
-    "-pretty-print", "-protected", "-restricted", "-verbose", "-version", "-wordexp"}
+_BASH_LONG = {
+    "-debug", "-debugger", "-dump-po-strings", "-dump-strings", "-help", "-login", "-noediting",
+    "-noprofile", "-norc", "-posix", "-pretty-print", "-protected", "-restricted", "-verbose",
+    "-version", "-wordexp"}
+# What bash and dash take after an o. They exit on any other word, and then run nothing.
+_OPTION_NAMES = set("""allexport braceexpand debug emacs errexit errtrace functrace hashall
+    histexpand history ignoreeof interactive interactive-comments keyword monitor noclobber noexec
+    noglob nolog notify nounset onecmd physical pipefail posix privileged stdin verbose vi
+    xtrace""".split())
 _BASH_FILE = {"--rcfile", "--init-file", "-rcfile", "-init-file"}  # those with a value, any word
 _KEYWORDS = {"!", "{", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc"}
 _SSH_VALUES = {"-" + x for x in "BbcDEeFIiJLlmOoPpQRSWw"}  # ssh's flags that take a value
@@ -4392,23 +4397,58 @@ def _shell_reads_stdin(prog, words, stdin):
     """Whether a shell started with WORDS runs what it is fed, with its flags read as PROG reads them."""
     k, short = 1, _short_from(prog, words)
     while k < len(words) and words[k][:1] in ("-", "+"):
-        if words[k] in ("-", "--"):  # the end of its flags
+        word = words[k]
+        if word in ("-", "--") or prog == "zsh" and word in ("+", "+-"):  # the end of its flags
             k += 1
             break
-        if words[k] in ("--help", "--version"):
+        if word in ("--help", "--version"):
             return False
         # bash reads what it is fed for `+s` too.
-        flag = words[k].replace("+", "-", 1) if prog == "bash" else words[k]
-        if _short_flags(flag, "s") and k >= short:
+        flag = word.replace("+", "-", 1) if prog == "bash" else word
+        if (_short_flags(prog, flag, "s") and k >= short
+                or prog == "zsh" and _zsh_reads_stdin_flag(words, k)):
             return True
-        k = _after_flag(prog, words, k, short)
+        end = _after_flag(prog, words, k, short)
+        if prog == "dash" and word[0] == "-" and "stdin" in words[k + 1:end]:
+            return True  # `-o stdin` is its -s
+        k = end
+        if prog == "zsh" and _zsh_ends_flags(word):
+            break
     return k >= len(words) or words[k] in stdin  # else a script file
 
 
-def _short_flags(word, flag):
-    """Whether WORD is a cluster of a shell's one-letter flags with FLAG among them. A regex with
-    a run of letters on each side of FLAG takes the square of the word's length."""
-    return flag in word and bool(re.fullmatch(r"-[a-zA-Z]+", word))
+def _zsh_reads_stdin_flag(words, k):
+    """Whether zsh's flag words[k] turns SHIN_STDIN (or its alias STDIN) on: `--shin-stdin`,
+    `-o shinstdin`, `-eoshinstdin`, `+o noshinstdin`, `+-no-shin-stdin`, ignoring case and
+    underscores (and dashes in `--...` and `+-...`)."""
+    flag = words[k]
+    if flag[1:2] == "-":
+        name = flag[2:].replace("-", "")
+    else:
+        o = flag.find("o", 1)
+        if o < 0 or (o > 1 and not flag[1:o].isalnum()):
+            return False
+        name = flag[o + 1:] or (words[k + 1] if k + 1 < len(words) else "")
+    name = name.replace("_", "").lower()
+    return name in (("shinstdin", "stdin") if flag[0] == "-" else ("noshinstdin", "nostdin"))
+
+
+def _zsh_ends_flags(word):
+    """Whether zsh's short-flag cluster WORD ends option processing with a trailing `-` (`-x-`)."""
+    return "o" not in word and bool(re.fullmatch(r"[-+][a-zA-Z0-9]+-", word))
+
+
+def _short_flags(prog, word, flag):
+    """Whether WORD is a cluster of PROG's one-letter flags with FLAG among them. In zsh, digit
+    flags (`-1c`, `-1s`) are valid, a trailing `-` ends options (`-c-`), and an `o` starts the
+    option's name, so letters after it aren't flags (`-ocorrect` has no `-c`). A regex with a run
+    of letters on each side of FLAG takes the square of the word's length."""
+    if prog == "zsh":
+        word, has_o, _ = word.partition("o")
+        pat = r"-[a-zA-Z0-9]+" if has_o else r"-[a-zA-Z0-9]+-?"
+    else:
+        pat = r"-[a-zA-Z]+"
+    return flag in word and bool(re.fullmatch(pat, word))
 
 
 def _short_from(prog, words):
@@ -4426,11 +4466,11 @@ def _after_flag(prog, words, k, short):
     word for each o and O in a cluster (`-eoc pipefail TEXT`); zsh and ksh only for an o that ends
     it, the rest of the word being the option's name (`-oerrexit`). SHORT is from _short_from."""
     flag = words[k]
-    if prog == "zsh" and flag == "--emulate":
+    if prog == "zsh" and flag in ("--emulate", "+-emulate"):
         return k + 2  # the shell to emulate, before the other flags
     if flag in _BASH_FILE and (k < short or flag.startswith("--")):
         return k + 2  # any word, `-` too. As a cluster, -rcfile has a c that runs the next word
-    if k < short or flag.startswith("--") or flag in _LONG_FLAGS and flag != "-posix":
+    if k < short or flag.startswith("--") or prog == "zsh" and flag.startswith("+-"):
         n = 0
     elif prog in ("zsh", "ksh"):
         n = int(flag.find("o", 1) == len(flag) - 1)
@@ -4439,6 +4479,8 @@ def _after_flag(prog, words, k, short):
     end = k + 1
     # A flag is never such a value: `ksh -o -c TEXT` and `zsh -O -c TEXT` run TEXT.
     while end <= k + n and end < len(words) and words[end][:1] not in ("-", "+"):
+        if flag in ("-norc", "-noprofile", "-login") and words[end] not in _OPTION_NAMES:
+            break  # bash would exit here; read on as if these took no value, to refuse the rest
         end += 1
     return end
 
@@ -4447,12 +4489,15 @@ def _shell_script(prog, words):
     """The TEXT of `sh -c TEXT`, or None, with its flags read as PROG reads them."""
     k, asked, short = 1, False, _short_from(prog, words)
     while k < len(words) and words[k][:1] in ("-", "+"):
-        if words[k] in ("-", "--"):  # the end of its flags
+        word = words[k]
+        if word in ("-", "--") or prog == "zsh" and word in ("+", "+-"):  # the end of its flags
             k += 1
             break
         # `sh +c TEXT` runs too, and bash's long -norc has a c.
-        asked = asked or k >= short and _short_flags(words[k].replace("+", "-", 1), "c")
+        asked = asked or k >= short and _short_flags(prog, word.replace("+", "-", 1), "c")
         k = _after_flag(prog, words, k, short)
+        if prog == "zsh" and _zsh_ends_flags(word):
+            break
     return words[k] if asked and k < len(words) else None  # else a script file, or stdin
 
 
