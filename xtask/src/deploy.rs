@@ -9,7 +9,8 @@
 //!    `~/.local/bin`, runs `musterd admin migrate`, starts `musterd` and waits for
 //!    `/readyz`. A failed migration leaves `musterd` stopped; a `musterd` that exits 78 (a
 //!    drifted schema or a refused sign-in) is reported from the unit, with its journal,
-//!    instead of waiting out `/readyz`.
+//!    instead of waiting out `/readyz`. Then it restarts the CI reporter, if it runs there, which
+//!    would otherwise stay on the old binary.
 //! 4. Puts the Mac's new `muster` and `musterd` in `~/.local/bin`, so client and server
 //!    never drift.
 //!
@@ -32,10 +33,10 @@ use jiff::SignedDuration;
 ///
 /// - `unpack`: replaces `BUILD_DIR/src` with the tar on standard input.
 /// - `build`: builds `muster` and `musterd` there, into `BUILD_DIR/target`.
-/// - `switch UNIT BIN_DIR CONFIG RUNTIME_DIR TIMEOUT_SECS SURREAL_BIN`: stops `UNIT`,
+/// - `switch UNIT BIN_DIR CONFIG RUNTIME_DIR TIMEOUT_SECS SURREAL_BIN REPORTER_UNIT`: stops `UNIT`,
 ///   installs the new binaries in `BIN_DIR`, migrates (with `MUSTER_SURREAL_BIN` set to
 ///   `SURREAL_BIN` when it isn't empty), starts `UNIT` and waits for the `/readyz` of the
-///   `bind` in `CONFIG`. Exits 3 when the migration fails, 78 when `musterd` exits 78, and 1
+///   `bind` in `CONFIG`; then restarts `REPORTER_UNIT` if it is running. Exits 3 when the migration fails, 78 when `musterd` exits 78, and 1
 ///   when it isn't ready in time.
 const REMOTE: &str = r#"set -eu
 cd "$HOME"
@@ -54,7 +55,7 @@ case "$step" in
       cargo build --release --locked -p muster -p musterd
     ;;
   switch)
-    unit=$1 bin=$2 config=$3 runtime=$4 timeout=$5 surreal=$6
+    unit=$1 bin=$2 config=$3 runtime=$4 timeout=$5 surreal=$6 reporter=$7
     # systemctl --user finds the user manager's bus in XDG_RUNTIME_DIR, which an SSH
     # session normally has from pam_systemd.
     : "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
@@ -98,6 +99,12 @@ case "$step" in
       code=$(curl -s -o /dev/null -w '%{http_code}' -m 2 "http://$bind/readyz" || true)
       if [ "$code" = 200 ]; then
         say "$unit is ready: http://$bind/readyz answered 200"
+        # One that waits for its next try, or that isn't installed, needs nothing. The deploy
+        # is done whatever the reporter does.
+        if systemctl --user is-active --quiet "$reporter"; then
+          say "restarting $reporter"
+          systemctl --user restart "$reporter" || say "$reporter didn't restart: see its journal"
+        fi
         exit 0
       fi
       if [ "$(date +%s)" -ge "$deadline" ]; then
@@ -129,6 +136,9 @@ pub(crate) struct Args {
     /// The server's user unit that runs `musterd`.
     #[arg(long, default_value = "musterd")]
     unit: String,
+    /// The server's user unit that runs the CI reporter, restarted if it is running.
+    #[arg(long, default_value = "muster-report-github")]
+    reporter_unit: String,
     /// Where the server's binaries go, under its home directory.
     #[arg(long, default_value = ".local/bin")]
     server_bin_dir: String,
@@ -246,6 +256,7 @@ fn switch_server(args: &Args, host: &str, mode: Mode, timeout_secs: u64) -> anyh
             runtime,
             &timeout,
             surreal,
+            &args.reporter_unit,
         ],
     );
     let what = format!(

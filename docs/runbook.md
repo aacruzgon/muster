@@ -576,7 +576,7 @@ A restored [procedure run](procedures.md#the-run) is as old as the export, while
    | The run was detached since, or its task closed as `wontfix`, `duplicate` or `superseded` | Do the same again: `muster procedure detach ID --reason "…; restored from the export of <time>"`, or `muster close ID --force --outcome …` with that in the report |
    | The pull request merged while the restored run is before `merge` | Don't report the merge: it would be recorded as a breach, though the gates had passed. `muster procedure detach ID --reason "merged as <sha>; restored from the export of <time>"`, then `muster close ID --force --outcome done --report -` |
    | There is a newer head | `muster step head ID --head SHA`, then the next row |
-   | CI passed, or the merge or the issue's closing is still to be recorded, and the run is at that step | Report each again, in order: `muster step pass ID ci --evidence head=SHA`, and so on |
+   | CI passed, or the merge or the issue's closing is still to be recorded, and the run is at that step | Report each again, in order: `muster step pass ID ci --evidence head=SHA`, and so on. [The CI reporter](operations.md#the-ci-reporter), where it runs, reports CI by itself |
    | The audit had given its verdict | It can't be reported for the auditor: its claim token is gone. The audit task is ready again, and its auditor or a new one claims it and gives the verdict |
 
 4. **Check:** `muster procedure list --runs` shows each run where GitHub has it. Then start the reporters again.

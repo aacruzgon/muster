@@ -668,7 +668,10 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                 }
                 Err(e) => {
                     // Its turn comes again, with what GitHub or Muster asks for in between.
-                    self.entry(&id).read = None;
+                    let entry = self.entry(&id);
+                    entry.read = None;
+                    // What was about to be reported may not have been.
+                    entry.shown = None;
                     self.tend_streams(steady);
                     return Err(e);
                 }

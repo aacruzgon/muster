@@ -6,6 +6,7 @@
 #
 #   bash deploy/install-local-mac.sh [--dry-run] [--bin-dir DIR] [--machine NAME]
 #   bash deploy/install-local-mac.sh --uninstall [--purge] [--dry-run]
+#   bash deploy/install-local-mac.sh --reporter [--dry-run] [--project KEY] [--new-token] [--uninstall]
 #
 # Run it as yourself from a checkout of the repository. --dry-run prints every change and
 # makes none. Each step is skipped when it is already done, so run it again after a
@@ -38,6 +39,10 @@
 # refuse unless this script wrote ~/.config/muster (the marker file .install-local-mac), so
 # they never remove another install's configuration.
 #
+# --reporter does none of this: once Muster is installed, it installs the CI reporter
+# (deploy/reporter/install-reporter.sh; docs/quickstart-macos.md, "CI results from GitHub"). A
+# later run of this script restarts it with the new binary, and --uninstall removes its agent too.
+#
 # For a second instance or a test in a scratch home (for example beside an existing
 # ~/.config/muster client), set HOME to the scratch directory and set MUSTER_LABEL_PREFIX,
 # MUSTER_PORT and MUSTER_SURREAL_PORT to labels and ports nothing else uses. The script
@@ -63,8 +68,13 @@ BINARIES="muster musterd muster-ui"
 usage() {
   echo "usage: bash $0 [--dry-run] [--bin-dir DIR] [--machine NAME]" >&2
   echo "       bash $0 --uninstall [--purge] [--dry-run]" >&2
+  echo "       bash $0 --reporter [--dry-run] [--project KEY] [--new-token] [--uninstall]" >&2
   exit 2
 }
+if [[ "${1:-}" == --reporter ]]; then
+  shift
+  exec bash "$(dirname "${BASH_SOURCE[0]}")/reporter/install-reporter.sh" "$@"
+fi
 DRY_RUN=0 UNINSTALL=0 PURGE=0 BIN_DIR="" MACHINE="mac"
 while (($#)); do
   case "$1" in
@@ -104,6 +114,7 @@ DOMAIN="gui/$(id -u)"
 LABEL_SURREAL="$PREFIX.surreal"
 LABEL_MUSTERD="$PREFIX.musterd"
 LABEL_BACKUP="$PREFIX.backup"
+LABEL_REPORTER="$PREFIX.report-github" # if deploy/reporter/install-reporter.sh installed it
 
 say() { printf '\n== %s\n' "$*"; }
 note() { printf '   %s\n' "$*"; }
@@ -230,7 +241,7 @@ if ((UNINSTALL)); then
   [[ -e "$MARKER" ]] ||
     die "$MARKER is missing: $CONF wasn't written by this script, so --uninstall leaves it alone"
   say "Unloading the agents"
-  for label in "$LABEL_BACKUP" "$LABEL_MUSTERD" "$LABEL_SURREAL"; do
+  for label in "$LABEL_REPORTER" "$LABEL_BACKUP" "$LABEL_MUSTERD" "$LABEL_SURREAL"; do
     unload "$label"
     if [[ -e "$AGENTS/$label.plist" ]]; then change rm -f "$AGENTS/$label.plist"; fi
   done
@@ -244,7 +255,8 @@ if ((UNINSTALL)); then
   fi
   if ((PURGE)); then
     say "Purging the data, the configuration and SurrealDB"
-    for path in "$DATA" "$STATE" "$RUN/musterd" "$LOGS" "$(dirname "$SURREAL_BIN")" "$CONF"; do
+    for path in "$DATA" "$STATE" "$RUN/musterd" "$LOGS" "$(dirname "$SURREAL_BIN")" "$CONF" \
+      "$HOME/.local/state/muster/report-github" "$HOME/Library/Logs/muster-report-github.log"; do
       if [[ -e "$path" ]]; then change rm -rf "$path"; fi
     done
     say "Done: Muster is removed, its data and configuration included."
@@ -408,6 +420,8 @@ change admin migrate
 load "$LABEL_MUSTERD"
 wait_for "http://127.0.0.1:$PORT/readyz" 60 ||
   die "musterd isn't ready on 127.0.0.1:$PORT within 60 s: see $LOGS/musterd.log"
+# It would run the old binary until its next start.
+if loaded "$LABEL_REPORTER"; then change launchctl kickstart -k "$DOMAIN/$LABEL_REPORTER"; fi
 
 say "6. the machine token and the CLI's config.toml"
 if [[ -s "$CONF/token" ]]; then

@@ -222,11 +222,20 @@ jobs:
       # Ubuntu 24.04 lets only programs with an AppArmor profile make a user namespace.
       - name: Allow user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The CI reporter's unit is tried under this user's own systemd (tools/test_install_reporter.py).
+      - name: Start a systemd for this user
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for _ in $(seq 30); do systemctl --user show-environment >/dev/null 2>&1 && break; sleep 1; done
+          systemctl --user show-environment >/dev/null
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
       # The tests of tools/ read docs/roadmap.md, so a roadmap edit backlog-to-muster can't parse
       # fails here, not when someone next builds the backlog.
       - name: Tools tests
         env:
           MUSTER_REQUIRE_USERNS: "1"
+          MUSTER_REQUIRE_SYSTEMD_USER: "1"
         run: python3 -I -B -m unittest discover -s tools -p 'test_*.py' -v
       # The audit rules of the notifier's load test (tests/latency/notifier.py), run on a faked
       # stream and inboxes: the standard library and the job's own loopback, about 1.5 s. The
