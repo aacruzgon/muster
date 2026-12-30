@@ -231,6 +231,8 @@ fn a_phases_state_is_the_first_that_holds() {
     b.epic(6, Some(1));
     b.phase(7);
     b.phase(8);
+    // Later usually has no criteria: deferred comes before standing.
+    b.epic(9, Some(1)).defer_until = Some(now() + SignedDuration::from_secs(1));
     for (phase, want) in [
         (2, PhaseState::Passed),
         (3, PhaseState::Passed),
@@ -239,6 +241,7 @@ fn a_phases_state_is_the_first_that_holds() {
         (6, PhaseState::Standing),
         (7, PhaseState::ToCome),
         (8, PhaseState::ToCome),
+        (9, PhaseState::Later),
     ] {
         assert_eq!(b.state_of(phase), want, "app-{phase}");
     }
@@ -406,6 +409,10 @@ fn ready_work_comes_in_plan_order() {
     assert_eq!(numbers(&plan_order(&b.0, now())), [12, 11, 4, 6, 13, 10]);
     let _ = b.change(vec![place(5, Destination::Before(id(3)))]);
     assert_eq!(numbers(&plan_order(&b.0, now()))[2..4], [6, 4]);
+    // The audit comes before what it is of, so that work is finished before more is started.
+    b.get(5).display = DisplayStatus::Ready;
+    assert_eq!(numbers(&plan_order(&b.0, now()))[2..5], [6, 5, 4]);
+    b.get(5).display = DisplayStatus::Waiting;
     // Another project's task under an epic here is in the plan, and isn't this one's to take.
     let mut other = b.get(4).clone();
     other.id = "uwb-3".parse().unwrap();
@@ -1210,8 +1217,38 @@ fn check(facts: &PlanFacts) {
     }
 }
 
+/// The last thing a request asked for is so: the task is where it was to go, with nothing but
+/// closed work between it and the place.
+fn check_place(facts: &PlanFacts, task: &TaskId, to: &Destination) {
+    let find = |id: &TaskId| facts.tasks.iter().find(|t| t.id == *id).unwrap();
+    let parent = find(task).parent.as_ref();
+    let Some(parent) = parent else {
+        assert_eq!(*to, Destination::Out, "{task}");
+        return;
+    };
+    let beside = siblings(facts, parent);
+    let at = |id: &TaskId| beside.iter().position(|b| b == id).unwrap();
+    let here = at(task);
+    let between = match to {
+        Destination::Under(epic) => {
+            assert_eq!(parent, epic);
+            &beside[here + 1..]
+        }
+        Destination::Before(other) => &beside[here + 1..at(other)],
+        Destination::After(other) => &beside[at(other) + 1..here],
+        Destination::Out => panic!("{task} is still under {parent}"),
+    };
+    for id in between {
+        assert!(
+            find(id).outcome.is_some(),
+            "{id} is in the way of {task} {to:?}"
+        );
+    }
+}
+
 /// No sequence of changes loses a task, gives one two parents, or changes the order of open
-/// tasks it didn't name; and what waited for a replaced task waits for each that replaces it.
+/// tasks it didn't name. A task goes where it was asked to. What waited for a replaced task, or
+/// held it up, does the same with each that replaces it.
 #[test]
 fn no_sequence_of_changes_loses_a_task_or_reorders_what_it_didnt_name() {
     let mut rng = Rng(0x6d75_7374_6572_3833);
@@ -1271,15 +1308,24 @@ fn no_sequence_of_changes_loses_a_task_or_reorders_what_it_didnt_name() {
                     task.outcome.is_none()
                 };
                 for link in was.links.iter().filter(|l| l.kind() == LinkKind::Blocks) {
-                    let waits = old.contains(link.from()) && !with.contains(link.to());
-                    if !waits || !is_open(link.to()) {
+                    let (from, to) = (link.from(), link.to());
+                    if [from, to].into_iter().any(|id| with.contains(id)) {
                         continue;
                     }
                     for new in with.iter().filter(|id| is_open(id)) {
-                        let kept = Link::new(LinkKind::Blocks, new.clone(), link.to().clone());
+                        let kept = if old.contains(from) && is_open(to) {
+                            Link::new(LinkKind::Blocks, new.clone(), to.clone())
+                        } else if old.contains(to) && is_open(from) {
+                            Link::new(LinkKind::Blocks, from.clone(), new.clone())
+                        } else {
+                            continue;
+                        };
                         assert!(facts.links.contains(&kept.unwrap()), "{link:?} by {new}");
                     }
                 }
+            }
+            if let Some(RoadmapChange::Place { task, to }) = request.changes.last() {
+                check_place(&facts, task, to);
             }
         }
     }
