@@ -85,8 +85,14 @@ struct State {
     reads: usize,
     /// Reads fail with this, each once, the last first.
     failures: Vec<GithubError>,
-    /// The jobs can't be read while this is set.
-    jobs_refused: bool,
+    /// Reading a workflow run's jobs fails with this while it is set.
+    jobs_fail: Option<fn() -> GithubError>,
+    /// Muster refuses every report while this is set.
+    refuses: bool,
+    /// The board is empty while this is set: the run has ended.
+    gone: bool,
+    /// Another run, `uwb-2`: its step, and whether its pull request is open.
+    beside: Option<(&'static str, bool)>,
     /// Changes the world before each read.
     chaos: Option<fastrand::Rng>,
     flaw: Flaw,
@@ -194,7 +200,10 @@ impl World {
                 subscribed: 0,
                 reads: 0,
                 failures: Vec::new(),
-                jobs_refused: false,
+                jobs_fail: None,
+                refuses: false,
+                gone: false,
+                beside: None,
                 chaos: None,
                 flaw: Flaw::None,
                 truths: Vec::new(),
@@ -254,26 +263,32 @@ impl World {
     }
 
     fn view(&self) -> TaskView {
-        task(&self.state.borrow())
+        task(&self.state.borrow(), 1)
     }
 }
 
-/// `uwb-1` as `musterd` would show it.
-fn task(state: &State) -> TaskView {
+/// `uwb-1` as `musterd` would show it, or `uwb-2`, which is like it but for its place and its
+/// pull request, the next one.
+fn task(state: &State, number: u64) -> TaskView {
+    let step = match state.beside {
+        Some((step, _)) if number == 2 => step,
+        _ => state.step,
+    };
     let mut run = json!({
         "authors": ["mac:w-1"], "breaches": 0, "evidence": {}, "head": state.head,
         "heads": state.heads, "name": "pr", "round": state.round, "rounds": {},
-        "since": state.since, "start": {}, "step": state.step, "version": 1,
+        "since": state.since, "start": {}, "step": step, "version": 1,
     });
-    if state.step != "build" {
+    if step != "build" {
         run["evidence"]["build"] = json!({
             "at": state.since, "by": "mac:w-1", "round": state.round,
-            "fields": {"branch": "topic", "head": state.head, "pr": PULL},
+            "fields": {"branch": "topic", "head": state.head, "pr": PULL + number - 1},
         });
     }
     serde_json::from_value(json!({
         "acceptance": [], "body": "", "claim_epoch": 1, "created_at": start(),
-        "created_by": "mac:human", "decisions": [], "files": [], "id": "uwb-1", "kind": "task",
+        "created_by": "mac:human", "decisions": [], "files": [], "id": format!("uwb-{number}"),
+        "kind": "task",
         "labels": [], "priority": 2, "procedure": run, "rev": 4, "schema": "muster.task/1",
         "status": "open", "title": "Fix the relay", "updated_at": start(),
     }))
@@ -309,19 +324,22 @@ impl Muster for World {
         self.read();
         let mut state = self.state.borrow_mut();
         state.run_read = None;
-        Ok(vec![RunSummary {
-            task: "uwb-1".parse().unwrap(),
+        let run = |(id, step): (&str, &str)| RunSummary {
+            task: id.parse().unwrap(),
             name: "pr".to_owned(),
-            step: state.step.to_owned(),
+            step: step.to_owned(),
             round: state.round,
             since: state.since,
-        }])
+        };
+        let first = (!state.gone).then_some(("uwb-1", state.step));
+        let second = state.beside.map(|(step, _)| ("uwb-2", step));
+        Ok(first.into_iter().chain(second).map(run).collect())
     }
 
-    fn task(&self, _: &TaskId) -> Result<TaskView, CliError> {
+    fn task(&self, id: &TaskId) -> Result<TaskView, CliError> {
         self.read();
         let mut state = self.state.borrow_mut();
-        let now = task(&state);
+        let now = task(&state, if id.to_string() == "uwb-2" { 2 } else { 1 });
         if state.flaw == Flaw::RunReadOnce {
             return Ok(state.run_read.get_or_insert(now).clone());
         }
@@ -347,10 +365,13 @@ impl Muster for World {
         Ok(definition(|d| {
             let steps = d.pointer_mut("/definition/step").unwrap();
             steps[1]["on_fail"] = json!(on_fail);
-            // Nothing leads there but that.
-            let audit = steps[2].clone();
-            steps.as_array_mut().unwrap().push(audit);
-            steps[3]["name"] = json!("look");
+            // One more step for the same checks, whose failure gives nobody work either.
+            let mut look = steps[1].clone();
+            look["name"] = json!("look");
+            look["on_fail"] = json!("audit");
+            look["next"] = json!(null);
+            steps[2]["next"] = json!("look");
+            steps.as_array_mut().unwrap().push(look);
         }))
     }
 
@@ -360,6 +381,9 @@ impl Muster for World {
         let Some(EvidenceValue::Text(head)) = body.evidence.get("head").cloned() else {
             return Err(refusal("no head"));
         };
+        if state.refuses {
+            return Err(refusal("not now"));
+        }
         if body.outcome == ReportOutcome::Head {
             if !state.heads.insert(head.clone()) {
                 return Err(refusal("the run has seen this head"));
@@ -408,14 +432,11 @@ impl Forge for World {
         self.github()?;
         let mut state = self.state.borrow_mut();
         state.checks_read = None;
-        let asked = numbers.contains(&PULL);
-        Ok(state
-            .pull
-            .clone()
-            .filter(|_| asked)
-            .map(|p| (PULL, p))
-            .into_iter()
-            .collect())
+        let first = state.pull.clone().map(|p| (PULL, p));
+        let second = state.beside.zip(state.pull.clone());
+        let second = second.map(|((_, open), p)| (PULL + 1, Pull { open, ..p }));
+        let all = first.into_iter().chain(second);
+        Ok(all.filter(|(n, _)| numbers.contains(n)).collect())
     }
 
     fn runs(&self, head: &str) -> Result<Vec<WorkflowRun>, GithubError> {
@@ -446,11 +467,8 @@ impl Forge for World {
     fn jobs(&self, run: u64, _: Attempts) -> Result<Vec<Job>, GithubError> {
         self.github()?;
         let state = self.state.borrow();
-        if state.jobs_refused {
-            return Err(GithubError::Refused {
-                what: "a workflow run's jobs",
-                status: 404,
-            });
+        if let Some(error) = state.jobs_fail {
+            return Err(error());
         }
         let flow = state.flows.iter().find(|f| f.id == run).unwrap();
         let job = |name: &str, conclusion| Job {
@@ -641,6 +659,77 @@ fn a_failure_that_gives_nobody_work_is_never_repeated_on_the_same_results() {
         world.all_end(Conclusion::Success);
         event(watcher);
         assert_eq!(world.reports()[3].0, ReportOutcome::Pass);
+    });
+}
+
+/// Somebody else brings the run back each time. A conflict that kept the checks from starting is
+/// said once, and what the checks come to later is news.
+#[test]
+fn a_conflict_that_gives_nobody_work_is_never_repeated_either() {
+    watching(Mode::Report, |world, clock, _, _, watcher| {
+        world.set(|s| {
+            s.on_fail = "look";
+            s.flows.clear();
+        });
+        world.pull(|p| p.mergeable = Mergeable::Conflicting);
+        for _ in 0..60 {
+            if world.state.borrow().step != "ci" {
+                world.set(|s| s.new_round(clock.now()));
+            }
+            event(watcher);
+            clock.pass(2 * MINUTE);
+        }
+        assert_eq!(world.reports().len(), 1);
+        assert_eq!(watcher.shown()[0].report, "nothing");
+        world.set(|s| s.flows.push(Flow::going(1, "check")));
+        world.all_end(Conclusion::Failure);
+        event(watcher);
+        assert_eq!(world.reports().len(), 2);
+    });
+}
+
+/// Another step that waits for the same checks hasn't said anything of them yet.
+#[test]
+fn each_step_fails_once_on_the_same_results() {
+    watching(Mode::Report, |world, clock, _, _, watcher| {
+        world.set(|s| s.on_fail = "look");
+        world.all_end(Conclusion::Failure);
+        for step in ["ci", "look", "ci", "look"] {
+            world.set(|s| {
+                s.new_round(clock.now());
+                s.step = step;
+            });
+            event(watcher);
+        }
+        assert_eq!(world.reports().len(), 2);
+    });
+}
+
+/// A failure counts as said once Muster has taken it, and for as long as the run lives.
+#[test]
+fn a_failure_that_was_refused_or_was_another_runs_isnt_taken_as_said() {
+    watching(Mode::Report, |world, clock, written, _, watcher| {
+        world.set(|s| {
+            s.on_fail = "look";
+            s.refuses = true;
+        });
+        world.all_end(Conclusion::Failure);
+        watcher.turn().unwrap();
+        assert_eq!(written.count("refused"), 1);
+        world.set(|s| s.refuses = false);
+        event(watcher);
+        assert_eq!(world.reports().len(), 1);
+
+        world.set(|s| s.gone = true);
+        watcher.take(&Wake::Notice);
+        watcher.turn().unwrap();
+        world.set(|s| {
+            s.gone = false;
+            s.new_round(clock.now());
+        });
+        watcher.take(&Wake::Notice);
+        watcher.turn().unwrap();
+        assert_eq!(world.reports().len(), 2);
     });
 }
 
@@ -928,7 +1017,7 @@ fn github_is_waited_for_an_hour_at_most() {
 fn a_pull_request_that_cant_be_read_is_put_off_alone() {
     watching(Mode::Report, |world, clock, written, presence, watcher| {
         world.all_end(Conclusion::Success);
-        world.set(|s| s.jobs_refused = true);
+        world.set(|s| s.jobs_fail = Some(refused_jobs));
         for seconds in [30, 60, 120, 240, 300, 300] {
             watcher.turn().unwrap_err();
             let pause = Duration::from_secs(seconds);
@@ -944,11 +1033,88 @@ fn a_pull_request_that_cant_be_read_is_put_off_alone() {
             watcher.sweep = clock.steady() + SWEEP;
         }
         assert!(!presence.working(clock));
-        world.set(|s| s.jobs_refused = false);
+        // A good read, if only of checks that aren't done, and the pauses start over.
+        world.set(|s| {
+            s.jobs_fail = None;
+            s.flows[1].conclusion = None;
+        });
         watcher.turn().unwrap();
         assert!(presence.working(clock));
+        world.all_end(Conclusion::Success);
+        world.set(|s| s.jobs_fail = Some(refused_jobs));
+        watcher.take(&EVENT);
+        watcher.turn().unwrap_err();
+        assert_eq!(watcher.next_due(), clock.steady() + AFTER_FAILURE[0]);
+        world.set(|s| s.jobs_fail = None);
+        clock.pass(AFTER_FAILURE[0]);
+        watcher.turn().unwrap();
         assert_eq!(world.reports().len(), 1);
     });
+}
+
+const fn refused_jobs() -> GithubError {
+    GithubError::Refused {
+        what: "a workflow run's jobs",
+        status: 404,
+    }
+}
+
+/// Whether one pull request is put off or everything is depends on what went wrong, not on which
+/// read it was.
+#[test]
+fn what_fails_while_jobs_are_read_holds_everything_unless_it_is_about_the_pull_request() {
+    let hour = Duration::from_hours(1);
+    let errors: [(fn() -> GithubError, Option<Duration>); 7] = [
+        (
+            || GithubError::Limited(Until::After(Duration::from_hours(1))),
+            Some(hour),
+        ),
+        (|| GithubError::TokenRefused, Some(AFTER_FAILURE[0])),
+        (|| GithubError::Failed(502), Some(AFTER_FAILURE[0])),
+        (|| GithubError::TimedOut, Some(AFTER_FAILURE[0])),
+        (refused_jobs, None),
+        (
+            || GithubError::Unreadable {
+                what: "a workflow run's jobs",
+                source: serde_json::from_str::<u8>("x").unwrap_err(),
+            },
+            None,
+        ),
+        (|| GithubError::TooMany("a workflow run's jobs"), None),
+    ];
+    for (error, held) in errors {
+        watching(Mode::Report, |world, clock, _, _, watcher| {
+            world.all_end(Conclusion::Success);
+            world.set(|s| s.jobs_fail = Some(error));
+            watcher.turn().unwrap_err();
+            let until = held.map(|wait| clock.steady() + wait);
+            assert_eq!(watcher.hold, until, "{:?}", error());
+            // While everything is held, not even the board is read.
+            let reads = world.state.borrow().reads;
+            watcher.take(&Wake::Notice);
+            watcher.turn().unwrap();
+            let read = world.state.borrow().reads > reads;
+            assert_eq!(read, held.is_none(), "{:?}", error());
+        });
+    }
+}
+
+/// Only checks that were read show that the token can read them: not a pull request that is past
+/// its checks, nor one that is closed.
+#[test]
+fn a_pull_request_without_checks_to_read_doesnt_make_up_for_one_that_cant_be_read() {
+    for beside in [("audit", true), ("ci", false)] {
+        watching(Mode::Report, |world, clock, _, presence, watcher| {
+            world.set(|s| {
+                s.beside = Some(beside);
+                s.jobs_fail = Some(refused_jobs);
+            });
+            world.all_end(Conclusion::Success);
+            watcher.turn().unwrap_err();
+            assert_eq!(watcher.shown().len(), 1, "{beside:?}");
+            assert!(!presence.working(clock), "{beside:?}");
+        });
+    }
 }
 
 /// It subscribes only after a good read, which is also what makes it count as working.

@@ -103,7 +103,7 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
 
   Set `p7_expected = true` in the same `[health]` table on the PC after upgrading `musterd` and receiving the first P7 receipt. This setting makes `p7_copy` and `drill` fail if `~/.local/state/musterd/p7-receipt.json` is missing. By default, a missing receipt leaves both checks unlisted. The hourly backup checks use `backups_expected` independently.
 
-  **A deployment with a CI reporter names it,** in the same table, by its agent id. Then `muster doctor` lists the `reporters` check ([below](#health-and-observability)), which warns when runs wait for a reporter that has gone quiet. An agent that isn't written `<machine>:<name>` stops `musterd` from starting, as any wrong value does; one that is misspelt is reported as never seen, once a run waits. The reporter itself isn't built yet ([CI results as events](ci-events.md)), so nobody needs the setting before it is:
+  **A deployment with a CI reporter names it,** in the same table, by its agent id. Then `muster doctor` lists the `reporters` check ([below](#health-and-observability)), which warns when runs wait for a reporter that has gone quiet. An agent that isn't written `<machine>:<name>` stops `musterd` from starting, as any wrong value does; one that is misspelt is reported as never seen, once a run waits. The reporter is [`muster report github`](cli-and-api.md#muster-report-github). This deployment doesn't run it yet ([CI results as events](ci-events.md)), so it doesn't need the setting before it does:
 
   ```toml
   [health]

@@ -873,7 +873,8 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
     /// Whether the step was failed on these very results, and that gave nobody work. Failing it
     /// again would say nothing new: another `check` step may pass again on them at once, and the
     /// run would go round and round between the two. So it stays at the step, where it shows as
-    /// waiting, until there are other results or another head.
+    /// waiting, until there are other results or another head. A merge conflict that kept the
+    /// checks from starting is a result too: no workflow runs at all.
     fn failed_before(&self, id: &TaskId, watch: &Watch, judged: &[WorkflowRun]) -> bool {
         self.failed_on
             .get(&(id.clone(), watch.step.clone()))
@@ -915,6 +916,12 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             let why =
                 format!("a merge conflict keeps the checks from starting: it fails at {ends}");
             self.show(id, watch, pull.mergeable, shown, ("nothing", Some(why)));
+            return Ok(());
+        }
+        if self.failed_before(id, watch, &[]) {
+            let why = "the step has failed on the same conflict already, and that gave nobody work";
+            let report = ("nothing", Some(why.to_owned()));
+            self.show(id, watch, pull.mergeable, shown, report);
             return Ok(());
         }
         if self.mode == Mode::Say || steady < first + SECOND_READ {
