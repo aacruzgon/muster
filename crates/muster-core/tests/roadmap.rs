@@ -1,0 +1,1288 @@
+//! A project's roadmap: what is worked out of a plan, and what a change to it writes
+//! (docs/living-roadmap.md).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use jiff::{SignedDuration, Timestamp};
+use muster_core::{
+    Adopt, DEFAULT_GATE, Destination, DisplayStatus, Drift, DriftKind, Link, LinkKind, Outcome,
+    PhaseState, PlanFacts, PlanReason, PlanRun, PlanTask, PlanView, Position, Priority, Rank,
+    Roadmap, RoadmapChange, RoadmapDecision, RoadmapError, RoadmapRequest, RootEpic, Spot, Status,
+    TaskId, TaskKind, Title, decide_roadmap, place_of, plan_order, roadmap,
+};
+
+fn now() -> Timestamp {
+    "2026-12-30T12:00:00Z".parse().unwrap()
+}
+
+fn days_ago(days: i64) -> Timestamp {
+    now() - SignedDuration::from_hours(24 * days)
+}
+
+/// `app-7`.
+fn id(n: u32) -> TaskId {
+    format!("app-{n}").parse().unwrap()
+}
+
+fn ids(ns: &[u32]) -> Vec<TaskId> {
+    ns.iter().copied().map(id).collect()
+}
+
+fn numbers<'a>(ids: impl IntoIterator<Item = &'a TaskId>) -> Vec<u32> {
+    ids.into_iter().map(|id| id.number.get()).collect()
+}
+
+/// A plan under construction: task `n` is older than `n + 1`, so siblings with no rank come in
+/// the order of their numbers.
+struct Board(PlanFacts);
+
+impl Board {
+    /// A project whose roadmap's root is `app-1`.
+    fn new() -> Self {
+        let mut board = Self(PlanFacts {
+            project: "app".parse().unwrap(),
+            root: Some(id(1)),
+            other_roots: BTreeSet::new(),
+            tasks: Vec::new(),
+            links: Vec::new(),
+            cut: BTreeSet::new(),
+            truncated: false,
+        });
+        board.epic(1, None);
+        board
+    }
+
+    fn task(&mut self, n: u32, parent: Option<u32>) -> &mut PlanTask {
+        self.0.tasks.push(PlanTask {
+            id: id(n),
+            title: Title::new(format!("Task {n}")).unwrap(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            created_at: days_ago(300) + SignedDuration::from_secs(i64::from(n)),
+            updated_at: now(),
+            parent: parent.map(id),
+            rank: None,
+            serves: None,
+            display: DisplayStatus::Ready,
+            outcome: None,
+            defer_until: None,
+            acceptance: Vec::new(),
+            holder: None,
+            blocked_on: None,
+            run: None,
+            asks_person: 0,
+        });
+        self.0.tasks.last_mut().unwrap()
+    }
+
+    fn epic(&mut self, n: u32, parent: Option<u32>) -> &mut PlanTask {
+        let epic = self.task(n, parent);
+        epic.kind = TaskKind::Epic;
+        epic.display = DisplayStatus::Waiting;
+        epic
+    }
+
+    /// A phase with a gate.
+    fn phase(&mut self, n: u32) -> &mut PlanTask {
+        let phase = self.epic(n, Some(1));
+        phase.acceptance.push(format!("phase {n} holds"));
+        phase
+    }
+
+    fn get(&mut self, n: u32) -> &mut PlanTask {
+        let found = self.0.tasks.iter_mut().find(|t| t.id == id(n));
+        found.unwrap()
+    }
+
+    fn blocks(&mut self, from: u32, to: u32) {
+        self.link(LinkKind::Blocks, from, to);
+    }
+
+    fn link(&mut self, kind: LinkKind, from: u32, to: u32) {
+        let link = Link::new(kind, id(from), id(to)).unwrap();
+        self.0.links.push(link);
+    }
+
+    fn read(&self) -> Roadmap {
+        let whole = PlanView::Plan {
+            under: None,
+            closed: true,
+        };
+        roadmap(&self.0, &whole, now()).unwrap()
+    }
+
+    fn state_of(&self, n: u32) -> PhaseState {
+        let nodes = self.read().nodes;
+        nodes.iter().find(|t| t.id == id(n)).unwrap().phase.unwrap()
+    }
+
+    fn drift(&self, kind: DriftKind) -> Vec<(u32, Option<u32>)> {
+        let about = |d: &Drift| d.about.as_ref().map(|t| t.number.get());
+        let drift = self.read().drift;
+        let of_kind = drift.iter().filter(|d| d.kind == kind);
+        of_kind.map(|d| (d.task.number.get(), about(d))).collect()
+    }
+
+    fn decide(&self, changes: Vec<RoadmapChange>) -> Result<RoadmapDecision, RoadmapError> {
+        decide_roadmap(&self.0, &id(900), &request(changes), None, now())
+    }
+
+    /// Decides the changes and writes them.
+    fn change(&mut self, changes: Vec<RoadmapChange>) -> RoadmapDecision {
+        let decision = self.decide(changes).unwrap();
+        apply(&mut self.0, &decision);
+        decision
+    }
+
+    fn under(&self, parent: u32) -> Vec<u32> {
+        numbers(&siblings(&self.0, &id(parent)))
+    }
+}
+
+fn close(task: &mut PlanTask, outcome: Outcome) {
+    task.outcome = Some(outcome);
+    task.display = DisplayStatus::Closed;
+}
+
+fn hold(task: &mut PlanTask) {
+    task.holder = Some("mac:w1".parse().unwrap());
+    task.display = DisplayStatus::Claimed;
+}
+
+fn request(changes: Vec<RoadmapChange>) -> RoadmapRequest {
+    RoadmapRequest {
+        reason: PlanReason::new("the radio isn't chosen yet").unwrap(),
+        changes,
+    }
+}
+
+fn place(task: u32, to: Destination) -> RoadmapChange {
+    RoadmapChange::Place { task: id(task), to }
+}
+
+fn replace(old: &[u32], with: &[u32]) -> RoadmapChange {
+    RoadmapChange::Replace {
+        old: ids(old),
+        with: ids(with),
+    }
+}
+
+/// The order the design gives siblings, written out again: by rank, then `ready`'s.
+fn siblings(facts: &PlanFacts, parent: &TaskId) -> Vec<TaskId> {
+    let mut found: Vec<&PlanTask> = facts
+        .tasks
+        .iter()
+        .filter(|t| t.parent.as_ref() == Some(parent))
+        .collect();
+    found.sort_by_key(|t| {
+        let rank = t.rank.clone();
+        (rank.is_none(), rank, t.priority, t.created_at, t.id.clone())
+    });
+    found.into_iter().map(|t| t.id.clone()).collect()
+}
+
+/// Writes a decision as a store does: each record it names, and nothing else.
+fn apply(facts: &mut PlanFacts, decision: &RoadmapDecision) {
+    if let Some(root) = &decision.root {
+        assert_eq!(root.before, facts.root);
+        if root.created {
+            let mut made = Board::new().0.tasks.remove(0);
+            made.id = root.epic.id.clone();
+            made.title = root.epic.title.clone();
+            made.created_at = now();
+            facts.tasks.push(made);
+        }
+        facts.root = Some(root.epic.id.clone());
+    }
+    fn at<'a>(facts: &'a mut PlanFacts, id: &TaskId) -> &'a mut PlanTask {
+        facts.tasks.iter_mut().find(|t| t.id == *id).unwrap()
+    }
+    for placed in &decision.placed {
+        let task = at(facts, &placed.task);
+        let was = Spot {
+            parent: task.parent.clone(),
+            rank: task.rank.clone(),
+        };
+        assert_eq!(placed.before, was, "{}", placed.task);
+        task.parent = placed.after.parent.clone();
+        task.rank = placed.after.rank.clone();
+    }
+    for id in &decision.gated {
+        at(facts, id).acceptance = vec![DEFAULT_GATE.to_owned()];
+    }
+    for link in &decision.links {
+        assert!(!facts.links.contains(link), "{link:?} is there already");
+        facts.links.push(link.clone());
+    }
+    for id in &decision.closed {
+        close(at(facts, id), Outcome::Superseded);
+    }
+}
+
+#[test]
+fn a_phases_state_is_the_first_that_holds() {
+    let mut b = Board::new();
+    close(b.phase(2), Outcome::Done);
+    // Closed as `done` with no criteria, it has passed all the same.
+    close(b.epic(3, Some(1)), Outcome::Done);
+    close(b.phase(4), Outcome::Wontfix);
+    b.phase(5).defer_until = Some(now() + SignedDuration::from_secs(1));
+    b.epic(6, Some(1));
+    b.phase(7);
+    b.phase(8);
+    for (phase, want) in [
+        (2, PhaseState::Passed),
+        (3, PhaseState::Passed),
+        (4, PhaseState::Dropped),
+        (5, PhaseState::Later),
+        (6, PhaseState::Standing),
+        (7, PhaseState::ToCome),
+        (8, PhaseState::ToCome),
+    ] {
+        assert_eq!(b.state_of(phase), want, "app-{phase}");
+    }
+    // Work puts a phase under way: a task closed as done, however deep, or one that is claimed.
+    b.epic(20, Some(7));
+    close(b.task(21, Some(20)), Outcome::Wontfix);
+    assert_eq!(b.state_of(7), PhaseState::ToCome);
+    close(b.get(21), Outcome::Done);
+    assert_eq!(b.state_of(7), PhaseState::UnderWay);
+    b.task(22, Some(8));
+    let audit = b.task(23, None);
+    audit.serves = Some(id(22));
+    hold(audit);
+    assert_eq!(b.state_of(8), PhaseState::UnderWay);
+    // Later whose date has come reads by the rules below it: with no criteria it is standing.
+    b.get(5).defer_until = Some(now());
+    b.get(5).acceptance.clear();
+    assert_eq!(b.state_of(5), PhaseState::Standing);
+}
+
+#[test]
+fn the_current_phase_is_the_first_with_a_gate_still_to_pass() {
+    let mut b = Board::new();
+    b.epic(2, Some(1));
+    close(b.phase(3), Outcome::Done);
+    close(b.phase(4), Outcome::Superseded);
+    b.phase(5);
+    b.phase(6);
+    let read = b.read();
+    let current = read.current.unwrap();
+    assert_eq!((current.phase.id, current.number), (id(5), 2));
+    assert_eq!((current.state, read.gates), (PhaseState::ToCome, 3));
+    // Every gate passed, and then no phase with one.
+    close(b.get(5), Outcome::Done);
+    close(b.get(6), Outcome::Done);
+    let read = b.read();
+    assert_eq!((read.current, read.gates), (None, 3));
+    let mut b = Board::new();
+    b.epic(2, Some(1));
+    let read = b.read();
+    assert_eq!((read.current, read.gates), (None, 0));
+}
+
+#[test]
+fn progress_counts_tasks_and_neither_epics_nor_what_runs_made() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.epic(3, Some(2));
+    close(b.task(4, Some(3)), Outcome::Done);
+    close(b.task(5, Some(3)), Outcome::Superseded);
+    hold(b.task(6, Some(3)));
+    b.task(7, Some(2)).display = DisplayStatus::Waiting;
+    b.task(8, Some(2));
+    for (n, held) in [(9, false), (10, true)] {
+        let audit = b.task(n, None);
+        audit.serves = Some(id(7));
+        if held {
+            hold(audit);
+        } else {
+            close(audit, Outcome::Done);
+        }
+    }
+    b.0.cut.insert(id(3));
+    let read = b.read();
+    let of = |n| {
+        let node = read.nodes.iter().find(|t| t.id == id(n)).unwrap();
+        let p = node.progress.unwrap();
+        (p.done, p.dropped, p.open, p.held, p.cut)
+    };
+    // app-7 is held through its audit.
+    assert_eq!(of(2), (1, 1, 3, 2, true));
+    assert_eq!(of(3), (1, 1, 1, 1, true));
+    assert_eq!((read.open, read.in_flight), (4, 2));
+    assert!(read.truncated);
+    // What runs made has no line of its own, and isn't work nobody placed.
+    assert_eq!(
+        numbers(read.nodes.iter().map(|t| &t.id)),
+        [2, 3, 4, 5, 6, 7, 8]
+    );
+    assert_eq!(read.unplaced, []);
+}
+
+#[test]
+fn siblings_come_by_rank_then_as_ready_lists_them() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.task(3, Some(2));
+    b.task(4, Some(2)).priority = Priority::URGENT;
+    b.task(5, Some(2)).rank = Some(Rank::new("k").unwrap());
+    b.task(6, Some(2)).rank = Some(Rank::new("b").unwrap());
+    let read = b.read();
+    assert_eq!(numbers(read.nodes.iter().map(|t| &t.id)), [2, 6, 5, 4, 3]);
+    let last = read.nodes.last().unwrap();
+    assert_eq!(last.position, Some(Position { at: 4, of: 4 }));
+    assert_eq!(last.depth, 2);
+}
+
+#[test]
+fn a_view_leaves_closed_work_out_unless_asked_and_can_be_of_one_epic() {
+    let mut b = Board::new();
+    close(b.phase(2), Outcome::Done);
+    close(b.task(3, Some(2)), Outcome::Done);
+    b.phase(4);
+    close(b.epic(5, Some(4)), Outcome::Wontfix);
+    b.task(6, Some(5));
+    close(b.epic(7, Some(4)), Outcome::Done);
+    b.task(8, None);
+    let show = |under: Option<u32>, closed| {
+        let under = under.map(id);
+        let read = roadmap(&b.0, &PlanView::Plan { under, closed }, now());
+        read.map(|r| numbers(r.nodes.iter().map(|t| &t.id)))
+    };
+    // Phases always, and a closed epic with open work under it.
+    assert_eq!(show(None, false), Ok(vec![2, 4, 5, 6]));
+    assert_eq!(show(None, true), Ok(vec![2, 3, 4, 5, 6, 7]));
+    assert_eq!(show(Some(5), false), Ok(vec![5, 6]));
+    assert_eq!(show(Some(7), false), Ok(vec![7]));
+    assert_eq!(show(Some(1), true), show(None, true));
+    assert_eq!(show(Some(8), false), Err(RoadmapError::NotInRoadmap(id(8))));
+    assert_eq!(show(Some(9), false), Err(RoadmapError::NoTask(id(9))));
+    // The summary has the counts and none of the lists.
+    let whole = b.read();
+    let summary = roadmap(&b.0, &PlanView::Summary, now()).unwrap();
+    assert_eq!(whole.unplaced.len(), 1);
+    assert_eq!(summary.drift_counts, whole.drift_counts);
+    assert_eq!(summary.current, whole.current);
+    assert!(summary.nodes.is_empty() && summary.unplaced.is_empty() && summary.drift.is_empty());
+}
+
+#[test]
+fn a_project_with_no_roadmap_has_its_counts_and_what_is_next() {
+    let mut b = Board::new();
+    b.0.root = None;
+    b.task(2, Some(1));
+    b.task(3, None).display = DisplayStatus::OnPerson;
+    b.get(3).asks_person = 2;
+    let read = b.read();
+    assert_eq!((read.root, read.current), (None, None));
+    assert_eq!((read.open, read.on_person), (2, 3));
+    assert_eq!(numbers(read.next.iter().map(|t| &t.id)), [2]);
+    assert_eq!(
+        (read.nodes, read.unplaced, read.drift),
+        (vec![], vec![], vec![])
+    );
+}
+
+#[test]
+fn ready_work_comes_in_plan_order() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.epic(3, Some(2));
+    b.task(4, Some(3));
+    b.task(5, Some(2)).display = DisplayStatus::Waiting;
+    b.task(6, None).serves = Some(id(5));
+    b.phase(7).defer_until = Some(now() + SignedDuration::from_secs(1));
+    b.epic(8, Some(7));
+    // Under Later, though not directly: `ready` lists it and this order leaves it out.
+    b.task(9, Some(8));
+    b.task(10, None);
+    b.task(11, None).priority = Priority::URGENT;
+    b.task(12, Some(8)).priority = Priority::URGENT;
+    b.task(13, None).priority = Priority::try_from(1).unwrap();
+    // Urgent first, wherever it is; then the plan, an audit in the place of what it is of; then
+    // the rest.
+    assert_eq!(numbers(&plan_order(&b.0, now())), [12, 11, 4, 6, 13, 10]);
+    let _ = b.change(vec![place(5, Destination::Before(id(3)))]);
+    assert_eq!(numbers(&plan_order(&b.0, now()))[2..4], [6, 4]);
+    // Another project's task under an epic here is in the plan, and isn't this one's to take.
+    let mut other = b.get(4).clone();
+    other.id = "uwb-3".parse().unwrap();
+    b.0.tasks.push(other);
+    assert_eq!(plan_order(&b.0, now()).len(), 6);
+    assert_eq!(b.read().nodes.len(), 9);
+}
+
+#[test]
+fn a_task_knows_its_place() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.epic(3, Some(2));
+    close(b.task(4, Some(3)), Outcome::Done);
+    b.task(5, Some(3));
+    b.task(6, Some(3));
+    b.task(7, None);
+    b.task(8, None).serves = Some(id(5));
+    let place = place_of(&b.0, &id(5)).unwrap();
+    assert_eq!(numbers(place.path.iter().map(|t| &t.id)), [2, 3]);
+    assert_eq!(place.position, Position { at: 2, of: 3 });
+    let before = place.before.unwrap();
+    assert_eq!(
+        (before.task.id, before.outcome),
+        (id(4), Some(Outcome::Done))
+    );
+    assert_eq!(before.status, Status::Closed);
+    assert_eq!(place.after.unwrap().task.id, id(6));
+    assert_eq!(place.gate, ["phase 2 holds"]);
+    let phase = place_of(&b.0, &id(2)).unwrap();
+    assert_eq!((phase.path, phase.gate.len()), (vec![], 1));
+    assert_eq!((phase.before, phase.after), (None, None));
+    // The root, what is unplaced, what a run made, and what doesn't exist have none.
+    for n in [1, 7, 8, 99] {
+        assert_eq!(place_of(&b.0, &id(n)), None, "app-{n}");
+    }
+}
+
+#[test]
+fn unplaced_work_is_named_with_the_epic_it_may_belong_to() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.epic(3, Some(2));
+    b.task(4, Some(3));
+    b.task(5, None);
+    b.task(6, None);
+    b.link(LinkKind::RelatesTo, 5, 4);
+    b.blocks(6, 2);
+    b.task(7, Some(8));
+    b.epic(8, None);
+    close(b.task(9, None), Outcome::Done);
+    // Another project's roadmap has these.
+    b.0.other_roots.insert("uwb-1".parse().unwrap());
+    let mut other = b.get(1).clone();
+    other.id = "uwb-1".parse().unwrap();
+    b.0.tasks.push(other);
+    b.task(10, None).parent = Some("uwb-1".parse().unwrap());
+    let read = b.read();
+    assert_eq!(numbers(read.unplaced.iter().map(|t| &t.id)), [5, 6, 7, 8]);
+    let suggested: Vec<_> = read
+        .drift
+        .iter()
+        .filter(|d| d.kind == DriftKind::Unplaced)
+        .map(|d| (d.about.clone(), d.epic.clone()))
+        .collect();
+    assert_eq!(
+        suggested,
+        [
+            (Some(id(4)), Some(id(3))),
+            (Some(id(2)), Some(id(2))),
+            (None, None),
+            (None, None)
+        ]
+    );
+    assert_eq!(read.drift_counts[&DriftKind::Unplaced], 4);
+}
+
+#[test]
+fn an_epic_that_is_done_or_empty_or_closed_over_open_work_is_drift() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.epic(3, Some(2));
+    close(b.task(4, Some(3)), Outcome::Done);
+    b.epic(5, Some(2));
+    close(b.epic(6, Some(2)), Outcome::Done);
+    b.task(7, Some(6));
+    // A standing phase is never done.
+    b.epic(8, Some(1));
+    close(b.task(9, Some(8)), Outcome::Done);
+    assert_eq!(b.drift(DriftKind::DoneButOpen), [(3, None)]);
+    assert_eq!(b.drift(DriftKind::Empty), [(5, None)]);
+    assert_eq!(b.drift(DriftKind::OpenUnderClosed), [(7, Some(6))]);
+    // Of an epic that wasn't read whole, neither is known.
+    b.0.cut.extend(ids(&[3, 5]));
+    assert_eq!(b.drift(DriftKind::DoneButOpen), []);
+    assert_eq!(b.drift(DriftKind::Empty), []);
+    b.0.cut.clear();
+    // Once what is under it is closed, the phase is done but open too.
+    for n in [3, 5, 7] {
+        close(b.get(n), Outcome::Done);
+    }
+    assert_eq!(b.drift(DriftKind::DoneButOpen), [(2, None)]);
+}
+
+#[test]
+fn work_that_doesnt_move_for_14_days_is_stale() {
+    let mut b = Board::new();
+    b.phase(2);
+    hold(b.task(3, Some(2)));
+    b.epic(4, Some(2));
+    b.task(5, Some(4));
+    close(b.task(6, Some(4)), Outcome::Done);
+    b.task(7, Some(2));
+    let old = |b: &mut Board, ns: &[u32]| {
+        for n in ns {
+            b.get(*n).updated_at = days_ago(14);
+        }
+    };
+    old(&mut b, &[2, 3, 4, 5, 6, 7]);
+    // The held one isn't, and neither is the phase it is in. The epic is named, not its task.
+    assert_eq!(b.drift(DriftKind::Stale), [(4, None), (7, None)]);
+    // A nanosecond short of 14 days isn't stale; and an epic is as new as the newest under it, a
+    // closed task included.
+    b.get(7).updated_at = days_ago(14) + SignedDuration::from_nanos(1);
+    b.get(6).updated_at = days_ago(1);
+    assert_eq!(b.drift(DriftKind::Stale), [(5, None)]);
+    // So is one with an audit that moved. One that is held holds what it serves.
+    old(&mut b, &[6, 7]);
+    b.task(8, None).serves = Some(id(5));
+    assert_eq!(b.drift(DriftKind::Stale), [(7, None)]);
+    old(&mut b, &[8]);
+    hold(b.get(8));
+    assert_eq!(b.drift(DriftKind::Stale), [(7, None)]);
+    // What is deferred waits on purpose.
+    b.get(7).defer_until = Some(now() + SignedDuration::from_secs(1));
+    assert_eq!(b.drift(DriftKind::Stale), []);
+}
+
+#[test]
+fn only_where_work_has_started_is_anything_stale() {
+    let mut b = Board::new();
+    b.phase(2).updated_at = days_ago(30);
+    b.task(3, Some(2)).updated_at = days_ago(30);
+    b.epic(4, Some(1)).updated_at = days_ago(30);
+    b.task(5, Some(4)).updated_at = days_ago(30);
+    assert_eq!(b.drift(DriftKind::Stale), []);
+    let done = b.task(6, Some(4));
+    close(done, Outcome::Done);
+    done.updated_at = days_ago(20);
+    assert_eq!(b.state_of(4), PhaseState::Standing);
+    assert_eq!(b.drift(DriftKind::Stale), [(4, None)]);
+}
+
+#[test]
+fn work_ahead_of_its_phase_or_out_of_order_is_said_and_not_refused() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.task(3, Some(2));
+    b.phase(4);
+    b.task(5, Some(4)).display = DisplayStatus::Waiting;
+    b.epic(6, Some(1));
+    hold(b.task(7, Some(6)));
+    let audit = b.task(8, None);
+    audit.serves = Some(id(5));
+    hold(audit);
+    // A standing phase has no gate to be ahead of.
+    assert_eq!(b.drift(DriftKind::Ahead), [(5, Some(4))]);
+    b.get(3).display = DisplayStatus::Waiting;
+    assert_eq!(b.drift(DriftKind::Ahead), []);
+
+    b.task(9, None);
+    b.blocks(5, 3);
+    b.blocks(3, 5);
+    b.blocks(9, 5);
+    // An epic waits for what is under it, which is no matter of order.
+    b.blocks(5, 4);
+    assert_eq!(b.drift(DriftKind::Order), [(3, Some(5)), (5, Some(9))]);
+    close(b.get(9), Outcome::Done);
+    assert_eq!(b.drift(DriftKind::Order), [(3, Some(5))]);
+}
+
+#[test]
+fn a_place_writes_ranks_only_as_far_as_it_must() {
+    let mut b = Board::new();
+    b.phase(2);
+    for n in 3..=6 {
+        b.task(n, Some(2));
+    }
+    // To the front: nothing before it, so nothing else is written.
+    let decision = b.change(vec![place(5, Destination::Before(id(3)))]);
+    assert_eq!(b.under(2), [5, 3, 4, 6]);
+    assert_eq!(numbers(decision.placed.iter().map(|p| &p.task)), [5]);
+    assert_eq!(decision.placed[0].from_phase, Some(id(2)));
+    // After 4: 3 and 4 get their ranks first.
+    let decision = b.change(vec![place(5, Destination::After(id(4)))]);
+    assert_eq!(b.under(2), [3, 4, 5, 6]);
+    let placed: Vec<_> = decision
+        .placed
+        .iter()
+        .map(|p| (p.task.number.get(), p.named))
+        .collect();
+    assert_eq!(placed, [(3, false), (4, false), (5, true)]);
+    // It is there: there is nothing to write.
+    for to in [Destination::After(id(4)), Destination::Before(id(6))] {
+        assert!(b.decide(vec![place(5, to)]).unwrap().is_empty());
+    }
+    // To the end, and once more.
+    let _ = b.change(vec![place(3, Destination::Under(id(2)))]);
+    assert_eq!(b.under(2), [4, 5, 6, 3]);
+    let again = b.decide(vec![place(3, Destination::Under(id(2)))]);
+    assert!(again.unwrap().is_empty());
+    // Out, which leaves no rank behind, and once more.
+    let _ = b.change(vec![place(3, Destination::Out)]);
+    assert_eq!(
+        (b.get(3).parent.clone(), b.get(3).rank.clone()),
+        (None, None)
+    );
+    assert!(
+        b.decide(vec![place(3, Destination::Out)])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_task_moved_twice_has_one_event_from_where_it_was_to_where_it_is() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.phase(3);
+    b.task(4, Some(2));
+    let decision = b.change(vec![
+        place(4, Destination::Under(id(3))),
+        place(4, Destination::Out),
+    ]);
+    assert_eq!(decision.placed.len(), 1);
+    let (before, after) = decision.placed[0].event(&PlanReason::new("why").unwrap());
+    assert_eq!(before, serde_json::json!({"parent": "app-2", "rank": null}));
+    assert_eq!(
+        after,
+        serde_json::json!({"parent": null, "rank": null, "reason": "why"})
+    );
+    let there_and_back = vec![
+        place(3, Destination::Out),
+        place(3, Destination::Under(id(1))),
+    ];
+    // A phase with a rank now where it had none: that is a change.
+    assert_eq!(b.change(there_and_back).placed.len(), 2);
+    assert_eq!(b.under(1), [2, 3]);
+}
+
+#[test]
+fn closed_work_keeps_out_of_the_way_unless_it_is_named() {
+    let mut b = Board::new();
+    b.phase(2);
+    close(b.task(3, Some(2)), Outcome::Done);
+    b.task(4, Some(2));
+    close(b.task(5, Some(2)), Outcome::Done);
+    b.task(6, None);
+    b.task(7, None);
+    let decision = b.change(vec![place(6, Destination::Under(id(2)))]);
+    assert_eq!(numbers(decision.placed.iter().map(|p| &p.task)), [4, 6]);
+    assert_eq!(b.under(2), [4, 6, 3, 5]);
+    let _ = b.change(vec![place(7, Destination::After(id(5)))]);
+    assert_eq!(b.under(2), [4, 6, 5, 7, 3]);
+}
+
+#[test]
+fn a_place_that_cant_be_is_refused() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.epic(3, Some(2));
+    b.task(4, Some(3));
+    b.task(5, None);
+    let mut theirs = b.get(3).clone();
+    theirs.id = "uwb-1".parse().unwrap();
+    theirs.parent = None;
+    let mut elsewhere = b.get(5).clone();
+    elsewhere.id = "uwb-2".parse().unwrap();
+    let mut root = theirs.clone();
+    root.id = "uwb-3".parse().unwrap();
+    b.0.other_roots.insert(root.id.clone());
+    let (their_epic, their_task, their_root) =
+        (theirs.id.clone(), elsewhere.id.clone(), root.id.clone());
+    b.0.tasks.extend([theirs, elsewhere, root]);
+    let move_to = |task: &TaskId, to| {
+        let task = task.clone();
+        b.decide(vec![RoadmapChange::Place { task, to }])
+    };
+    use Destination::{After, Before, Out, Under};
+    for (task, to, want) in [
+        (id(99), Out, RoadmapError::NoTask(id(99))),
+        (id(4), Under(id(99)), RoadmapError::NoTask(id(99))),
+        (id(4), Under(id(5)), RoadmapError::NotAnEpic(id(5))),
+        (id(4), Before(id(5)), RoadmapError::NoPlace(id(5))),
+        (id(4), After(id(1)), RoadmapError::NoPlace(id(1))),
+        (id(4), After(id(4)), RoadmapError::BesideItself(id(4))),
+        (id(2), Under(id(3)), RoadmapError::Cycle(id(2))),
+        (id(3), Under(id(3)), RoadmapError::Cycle(id(3))),
+        (id(1), Under(id(2)), RoadmapError::IsRoot(id(1))),
+        (id(1), Out, RoadmapError::IsRoot(id(1))),
+        (
+            their_root.clone(),
+            Under(id(2)),
+            RoadmapError::IsRoot(their_root),
+        ),
+        (
+            their_task.clone(),
+            Under(their_epic.clone()),
+            RoadmapError::Elsewhere {
+                task: their_task.clone(),
+                parent: their_epic.clone(),
+            },
+        ),
+    ] {
+        assert_eq!(move_to(&task, to), Err(want));
+    }
+    // One project's task may go under another's epic, either way.
+    assert!(move_to(&their_task, Under(id(2))).is_ok());
+    assert!(move_to(&id(5), Under(their_epic)).is_ok());
+}
+
+#[test]
+fn a_change_the_orchestrator_was_granted_is_never_refused() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.phase(3);
+    hold(b.task(4, Some(2)));
+    b.task(5, Some(2)).run = Some(PlanRun {
+        step: "ci".into(),
+        round: 2,
+        past_first: true,
+    });
+    close(b.phase(6), Outcome::Done);
+    // Held work, work with a run, work into a phase that passed: all of it moves.
+    let decision = b.change(vec![
+        place(4, Destination::Under(id(3))),
+        place(5, Destination::Under(id(6))),
+        place(3, Destination::Before(id(2))),
+    ]);
+    assert_eq!(b.under(3), [4]);
+    assert_eq!(b.under(1)[..2], [3, 2]);
+    assert_eq!(decision.placed[0].to_phase, Some(id(3)));
+    // A worker's request is the one thing it can see.
+    let asked = request(vec![place(4, Destination::Out)]);
+    let refused = decide_roadmap(&b.0, &id(900), &asked, Some("rex-agent"), now());
+    assert_eq!(
+        refused,
+        Err(RoadmapError::Launched {
+            launcher: "rex-agent".into()
+        })
+    );
+}
+
+#[test]
+fn starting_a_roadmap_adopts_epics_in_order_and_gates_the_open_ones() {
+    let mut b = Board::new();
+    b.0.root = None;
+    b.0.tasks.clear();
+    close(b.epic(2, None), Outcome::Done);
+    b.epic(3, None).priority = Priority::URGENT;
+    b.epic(4, None).acceptance.push("it holds".into());
+    b.epic(5, None).defer_until = Some(now() + SignedDuration::from_secs(1));
+    b.epic(6, Some(3));
+    b.task(7, None);
+    let init = |adopt| RoadmapChange::Root {
+        epic: RootEpic::New(Title::new("App").unwrap()),
+        adopt,
+    };
+    let mut all = Board(b.0.clone());
+    let decision = all.change(vec![init(Adopt::All)]);
+    let root = decision.root.unwrap();
+    assert_eq!((root.epic.id, root.created), (id(900), true));
+    assert_eq!(all.under(900), [3, 2, 4, 5]);
+    // The closed one, the deferred one and the one with criteria are left as they are.
+    assert_eq!(decision.gated, ids(&[3]));
+    assert_eq!(decision.standing, []);
+    assert_eq!(all.read().current.unwrap().phase.id, id(3));
+
+    let decision = b.change(vec![init(Adopt::These(ids(&[4, 6])))]);
+    assert_eq!(b.under(900), [4, 6]);
+    assert_eq!(decision.gated, ids(&[6]));
+    let gate = &b.read().nodes[1].gate;
+    assert_eq!(gate, &["every task under this phase is closed"]);
+    // An epic put under the root with no criteria is a standing phase, and the answer says so.
+    let decision = b.change(vec![place(3, Destination::Under(id(900)))]);
+    assert_eq!(decision.standing, ids(&[3]));
+    assert_eq!(b.state_of(3), PhaseState::Standing);
+}
+
+#[test]
+fn a_root_can_be_changed_for_another_and_adopts_more_later() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.epic(3, None);
+    b.epic(4, None);
+    let name = |epic, adopt| RoadmapChange::Root {
+        epic: RootEpic::Existing(id(epic)),
+        adopt,
+    };
+    // The same root, with one more phase: no root to write.
+    let decision = b.change(vec![name(1, Adopt::These(ids(&[3])))]);
+    assert_eq!(decision.root, None);
+    assert_eq!(b.under(1), [2, 3]);
+    // Another: the old one isn't adopted, so its phases stay its own.
+    let decision = b.change(vec![name(4, Adopt::All)]);
+    let root = decision.root.as_ref().unwrap();
+    assert_eq!((&root.epic.id, &root.before), (&id(4), &Some(id(1))));
+    let (before, after) = root.event(&PlanReason::new("why").unwrap());
+    assert_eq!(before, serde_json::json!({"root": "app-1"}));
+    assert_eq!(after, serde_json::json!({"root": "app-4", "reason": "why"}));
+    assert_eq!(decision.placed, []);
+    assert_eq!(b.under(1), [2, 3]);
+    // Named, it is adopted.
+    let _ = b.change(vec![name(4, Adopt::These(ids(&[1])))]);
+    assert_eq!(b.under(4), [1]);
+
+    b.task(5, None);
+    let mut theirs = b.get(3).clone();
+    theirs.id = "uwb-1".parse().unwrap();
+    let their_id = theirs.id.clone();
+    theirs.parent = None;
+    b.0.tasks.push(theirs);
+    for (epic, adopt, want) in [
+        (id(5), vec![], RoadmapError::NotAnEpic(id(5))),
+        (
+            their_id.clone(),
+            vec![],
+            RoadmapError::RootElsewhere(their_id),
+        ),
+        (id(4), vec![5], RoadmapError::NotAnEpic(id(5))),
+        (id(4), vec![1, 1], RoadmapError::NamedTwice(id(1))),
+        (id(4), vec![4], RoadmapError::IsRoot(id(4))),
+        (
+            id(2),
+            vec![],
+            RoadmapError::RootHasParent {
+                task: id(2),
+                parent: id(1),
+            },
+        ),
+    ] {
+        let change = RoadmapChange::Root {
+            epic: RootEpic::Existing(epic),
+            adopt: Adopt::These(ids(&adopt)),
+        };
+        assert_eq!(b.decide(vec![change]), Err(want));
+    }
+    let twice = vec![name(4, Adopt::All), name(4, Adopt::All)];
+    assert_eq!(b.decide(twice), Err(RoadmapError::TwoRoots));
+}
+
+#[test]
+fn a_split_and_a_merge_carry_the_links_over_and_take_the_place() {
+    let mut b = Board::new();
+    b.phase(2);
+    for n in 3..=5 {
+        b.task(n, Some(2));
+    }
+    b.epic(6, Some(1));
+    b.task(7, None);
+    b.task(8, Some(6));
+    close(b.task(9, None), Outcome::Done);
+    b.task(10, None);
+    b.blocks(3, 4);
+    b.blocks(9, 4);
+    b.blocks(4, 5);
+    b.blocks(4, 7);
+    b.link(LinkKind::RelatesTo, 8, 4);
+    let decision = b.change(vec![replace(&[4], &[7, 8])]);
+    // 7 takes 4's place and 8 keeps its own. 4 waited for 3 and 5 waited for 4: so it is with
+    // both. 9 is closed, so nothing waits for it, and 7's own wait for 4 goes.
+    assert_eq!(b.under(2), [3, 7, 4, 5]);
+    assert_eq!(b.under(6), [8]);
+    let links: Vec<_> = decision
+        .links
+        .iter()
+        .map(|l| (l.kind(), l.from().number.get(), l.to().number.get()))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (LinkKind::Blocks, 3, 7),
+            (LinkKind::Blocks, 7, 5),
+            (LinkKind::Blocks, 3, 8),
+            (LinkKind::Blocks, 8, 5),
+            (LinkKind::RelatesTo, 4, 7),
+        ]
+    );
+    assert_eq!(decision.closed, ids(&[4]));
+    // Each new task says what it replaces, the one that didn't move too.
+    let events: Vec<_> = decision
+        .placed
+        .iter()
+        .filter(|p| p.named)
+        .map(|p| (p.task.number.get(), numbers(&p.replaces)))
+        .collect();
+    assert_eq!(events, [(7, vec![4]), (8, vec![4])]);
+    let (_, after) = decision
+        .placed
+        .last()
+        .unwrap()
+        .event(&request(vec![]).reason);
+    assert_eq!(after["replaces"], serde_json::json!(["app-4"]));
+
+    // Several into one, the links between them aside.
+    b.blocks(7, 8);
+    let decision = b.change(vec![replace(&[7, 8], &[10])]);
+    assert_eq!(b.under(2), [3, 10, 7, 4, 5]);
+    assert_eq!(decision.closed, ids(&[7, 8]));
+    let blocks = decision
+        .links
+        .iter()
+        .filter(|l| l.kind() == LinkKind::Blocks);
+    let blocks: Vec<_> = blocks.map(|l| numbers([l.from(), l.to()])).collect();
+    assert_eq!(blocks, [[3, 10], [10, 5]]);
+}
+
+#[test]
+fn a_replace_that_would_lose_work_is_refused() {
+    let mut b = Board::new();
+    b.phase(2);
+    for n in 3..=5 {
+        b.task(n, Some(2));
+    }
+    hold(b.task(6, Some(2)));
+    let run = |past_first| {
+        Some(PlanRun {
+            step: if past_first { "ci" } else { "build" }.into(),
+            round: 1,
+            past_first,
+        })
+    };
+    b.task(7, Some(2)).run = run(true);
+    b.epic(8, Some(2));
+    b.epic(9, Some(8));
+    b.task(10, Some(9));
+    close(b.task(11, Some(2)), Outcome::Done);
+    b.blocks(4, 3);
+    b.blocks(3, 5);
+    for (old, with, want) in [
+        (&[][..], &[3][..], RoadmapError::ReplacesNothing),
+        (&[3], &[], RoadmapError::ReplacesNothing),
+        (&[3], &[3], RoadmapError::NamedTwice(id(3))),
+        (&[1], &[3], RoadmapError::IsRoot(id(1))),
+        (&[3], &[1], RoadmapError::IsRoot(id(1))),
+        (&[11], &[3], RoadmapError::Closed(id(11))),
+        (&[3], &[11], RoadmapError::Closed(id(11))),
+        (&[8], &[3], RoadmapError::HasOpenTasks(id(8))),
+        (
+            &[6],
+            &[3],
+            RoadmapError::Held {
+                task: id(6),
+                holder: "mac:w1".parse().unwrap(),
+            },
+        ),
+        (
+            &[7],
+            &[3],
+            RoadmapError::RunUnderWay {
+                task: id(7),
+                step: "ci".into(),
+            },
+        ),
+    ] {
+        assert_eq!(b.decide(vec![replace(old, with)]), Err(want));
+    }
+    // 4 blocks 3, which blocks 5, which blocks 7: 7 can't take 4's links over.
+    b.blocks(5, 7);
+    b.get(7).run = run(false);
+    let refused = b.decide(vec![replace(&[4], &[7])]);
+    assert_eq!(refused, Err(RoadmapError::Cycle(id(7))));
+    // A run still at its first step, and a task somebody holds in place of another, are fine.
+    assert!(b.decide(vec![replace(&[7], &[6])]).is_ok());
+}
+
+#[test]
+fn a_request_is_bounded_and_all_or_nothing() {
+    let mut b = Board::new();
+    b.phase(2);
+    for n in 3..503 {
+        b.task(n, Some(2));
+    }
+    b.task(600, None);
+    b.task(601, None);
+    assert_eq!(b.decide(vec![]), Err(RoadmapError::NoChange));
+    let many = vec![place(3, Destination::Before(id(4))); 101];
+    assert_eq!(b.decide(many.clone()), Err(RoadmapError::TooManyChanges));
+    assert!(b.decide(many[1..].to_vec()).is_ok());
+    // 499 siblings before it get a rank, and it makes 500; one more is too many.
+    let to = |n| vec![place(600, Destination::Before(id(n)))];
+    assert_eq!(b.decide(to(502)).unwrap().placed.len(), 500);
+    let end = vec![place(600, Destination::Under(id(2)))];
+    assert_eq!(b.decide(end), Err(RoadmapError::TooManyWrites));
+    // The second change is refused, so there is no first.
+    let mut second = to(3);
+    second.push(place(601, Destination::Before(id(99_999))));
+    assert_eq!(b.decide(second), Err(RoadmapError::NoTask(id(99_999))));
+    // A gap with no room left says which neighbour to move.
+    b.get(3).rank = Some(Rank::new("a").unwrap());
+    b.get(4).rank = Some(Rank::new(format!("a{}1", "0".repeat(126))).unwrap());
+    let refused = b.decide(to(4)).unwrap_err();
+    assert!(
+        matches!(&refused, RoadmapError::NoRoom { beside, .. } if *beside == id(3)),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_reason_is_1_to_1000_characters() {
+    assert!(PlanReason::new(" ").is_err());
+    assert!(PlanReason::new("é".repeat(1_000)).is_ok());
+    assert!(PlanReason::new("é".repeat(1_001)).is_err());
+    assert!(serde_json::from_str::<PlanReason>(r#""""#).is_err());
+}
+
+/// A fixed-seed xorshift64* generator.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        let drawn = self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32;
+        usize::try_from(drawn).unwrap() % n
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    fn pick(&mut self, facts: &PlanFacts) -> TaskId {
+        facts.tasks[self.below(facts.tasks.len())].id.clone()
+    }
+
+    fn some(&mut self, facts: &PlanFacts, most: usize) -> Vec<TaskId> {
+        let count = 1 + self.below(most);
+        (0..count).map(|_| self.pick(facts)).collect()
+    }
+
+    fn change(&mut self, facts: &PlanFacts) -> RoadmapChange {
+        match self.below(20) {
+            0 | 1 => RoadmapChange::Root {
+                epic: if self.chance(30) {
+                    RootEpic::New(Title::new("New root").unwrap())
+                } else {
+                    RootEpic::Existing(self.pick(facts))
+                },
+                adopt: if self.chance(30) {
+                    Adopt::All
+                } else {
+                    Adopt::These(self.some(facts, 2))
+                },
+            },
+            2..=5 => RoadmapChange::Replace {
+                old: self.some(facts, 2),
+                with: self.some(facts, 2),
+            },
+            _ => {
+                let other = self.pick(facts);
+                RoadmapChange::Place {
+                    task: self.pick(facts),
+                    to: match self.below(7) {
+                        0..3 => Destination::Under(other),
+                        3 | 4 => Destination::Before(other),
+                        5 => Destination::After(other),
+                        _ => Destination::Out,
+                    },
+                }
+            }
+        }
+    }
+
+    /// A project of 24 tasks, a third of them epics, some closed, held or with a run.
+    fn board(&mut self) -> PlanFacts {
+        let mut b = Board::new();
+        for n in 2..=24_u32 {
+            // Only under an earlier epic, so there is no cycle to begin with.
+            let under: Vec<u32> =
+                b.0.tasks
+                    .iter()
+                    .filter(|t| t.kind == TaskKind::Epic)
+                    .map(|t| t.id.number.get())
+                    .collect();
+            let parent = self.chance(75).then(|| under[self.below(under.len())]);
+            let priority = Priority::try_from(u8::try_from(self.below(3)).unwrap()).unwrap();
+            let task = if self.chance(33) {
+                b.epic(n, parent)
+            } else {
+                b.task(n, parent)
+            };
+            task.priority = priority;
+            match self.below(8) {
+                0 => close(task, Outcome::Done),
+                1 if task.kind != TaskKind::Epic => hold(task),
+                2 => {
+                    task.run = Some(PlanRun {
+                        step: "ci".into(),
+                        round: 1,
+                        past_first: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+        for _ in 0..12 {
+            // Only from an earlier task to a later one, for the same reason.
+            let (a, z) = (self.below(23), self.below(23));
+            let link = Link::new(
+                LinkKind::Blocks,
+                b.0.tasks[a.min(z)].id.clone(),
+                b.0.tasks[a.max(z) + 1].id.clone(),
+            );
+            let link = link.unwrap();
+            if !b.0.links.contains(&link) {
+                b.0.links.push(link);
+            }
+        }
+        b.0
+    }
+}
+
+/// The tasks a request names.
+fn named(request: &RoadmapRequest, was: &PlanFacts) -> BTreeSet<TaskId> {
+    let mut found = BTreeSet::new();
+    for change in &request.changes {
+        match change {
+            RoadmapChange::Root { epic, adopt } => {
+                if let RootEpic::Existing(id) = epic {
+                    found.insert(id.clone());
+                }
+                match adopt {
+                    Adopt::These(ids) => found.extend(ids.iter().cloned()),
+                    Adopt::All => found.extend(
+                        was.tasks
+                            .iter()
+                            .filter(|t| t.kind == TaskKind::Epic)
+                            .map(|t| t.id.clone()),
+                    ),
+                }
+            }
+            RoadmapChange::Place { task, to } => {
+                found.insert(task.clone());
+                if let Destination::Before(other) | Destination::After(other) = to {
+                    found.insert(other.clone());
+                }
+            }
+            RoadmapChange::Replace { old, with } => {
+                found.extend(old.iter().chain(with).cloned());
+            }
+        }
+    }
+    found
+}
+
+fn has_cycle(edges: &BTreeSet<(&TaskId, &TaskId)>) -> bool {
+    // Take away what nothing leads to until nothing changes; a cycle is what stays.
+    let mut left = edges.clone();
+    loop {
+        let to: BTreeSet<&TaskId> = left.iter().map(|(_, to)| *to).collect();
+        let next: BTreeSet<_> = left
+            .iter()
+            .filter(|(f, _)| to.contains(f))
+            .copied()
+            .collect();
+        if next.len() == left.len() {
+            return !left.is_empty();
+        }
+        left = next;
+    }
+}
+
+/// What must hold of a plan after any change.
+fn check(facts: &PlanFacts) {
+    let all: BTreeSet<&TaskId> = facts.tasks.iter().map(|t| &t.id).collect();
+    assert_eq!(all.len(), facts.tasks.len(), "a task is there twice");
+    let mut ranks = BTreeSet::new();
+    let mut parents = BTreeSet::new();
+    for task in &facts.tasks {
+        match (&task.parent, &task.rank) {
+            (Some(parent), rank) => {
+                assert!(all.contains(parent), "{} is under nothing", task.id);
+                parents.insert((parent, &task.id));
+                if let Some(rank) = rank {
+                    assert!(ranks.insert((parent, rank)), "{} shares its rank", task.id);
+                }
+            }
+            (None, rank) => assert_eq!(*rank, None, "{} has a rank and no parent", task.id),
+        }
+    }
+    assert!(!has_cycle(&parents), "a task is under itself");
+    let blocks = facts.links.iter().filter(|l| l.kind() == LinkKind::Blocks);
+    assert!(
+        !has_cycle(&blocks.map(|l| (l.from(), l.to())).collect()),
+        "a task blocks itself"
+    );
+    if let Some(root) = &facts.root {
+        let root = facts.tasks.iter().find(|t| t.id == *root).unwrap();
+        assert_eq!((root.kind, &root.parent), (TaskKind::Epic, &None));
+    }
+}
+
+/// No sequence of changes loses a task, gives one two parents, or changes the order of open
+/// tasks it didn't name; and what waited for a replaced task waits for each that replaces it.
+#[test]
+fn no_sequence_of_changes_loses_a_task_or_reorders_what_it_didnt_name() {
+    let mut rng = Rng(0x6d75_7374_6572_3833);
+    let mut taken = BTreeMap::new();
+    for _ in 0..60 {
+        let mut facts = rng.board();
+        check(&facts);
+        let mut next = 25;
+        for _ in 0..30 {
+            let count = 1 + rng.below(3);
+            let changes: Vec<_> = (0..count).map(|_| rng.change(&facts)).collect();
+            let request = request(changes);
+            let was = facts.clone();
+            let Ok(decision) = decide_roadmap(&was, &id(next), &request, None, now()) else {
+                continue;
+            };
+            apply(&mut facts, &decision);
+            check(&facts);
+            for change in &request.changes {
+                let kind = match change {
+                    RoadmapChange::Root { .. } => "root",
+                    RoadmapChange::Place { .. } => "place",
+                    RoadmapChange::Replace { .. } => "replace",
+                };
+                *taken.entry(kind).or_insert(0) += 1;
+            }
+            // Every task is still there, and nothing but a root is new.
+            let made = facts.tasks.len() - was.tasks.len();
+            let created = decision.root.as_ref().is_some_and(|root| root.created);
+            assert_eq!(made, usize::from(created));
+            next += u32::from(created);
+
+            let named = named(&request, &was);
+            for task in was.tasks.iter().filter(|t| !named.contains(&t.id)) {
+                let is = facts.tasks.iter().find(|t| t.id == task.id).unwrap();
+                assert_eq!(is.parent, task.parent, "{} moved unnamed", task.id);
+                assert_eq!(is.outcome, task.outcome);
+            }
+            let order = |facts: &PlanFacts, parent: &TaskId| -> Vec<TaskId> {
+                let is_open = |id: &TaskId| {
+                    let task = was.tasks.iter().find(|t| t.id == *id);
+                    task.is_some_and(|t| t.outcome.is_none())
+                };
+                let mut order = siblings(facts, parent);
+                order.retain(|id| !named.contains(id) && is_open(id));
+                order
+            };
+            for parent in was.tasks.iter().map(|t| &t.id) {
+                assert_eq!(order(&facts, parent), order(&was, parent), "under {parent}");
+            }
+            for change in &request.changes {
+                let RoadmapChange::Replace { old, with } = change else {
+                    continue;
+                };
+                let is_open = |id: &TaskId| {
+                    let task = facts.tasks.iter().find(|t| t.id == *id).unwrap();
+                    task.outcome.is_none()
+                };
+                for link in was.links.iter().filter(|l| l.kind() == LinkKind::Blocks) {
+                    let waits = old.contains(link.from()) && !with.contains(link.to());
+                    if !waits || !is_open(link.to()) {
+                        continue;
+                    }
+                    for new in with.iter().filter(|id| is_open(id)) {
+                        let kept = Link::new(LinkKind::Blocks, new.clone(), link.to().clone());
+                        assert!(facts.links.contains(&kept.unwrap()), "{link:?} by {new}");
+                    }
+                }
+            }
+        }
+    }
+    // Enough of each was taken for the above to mean something.
+    for (kind, least) in [("root", 20), ("place", 300), ("replace", 30)] {
+        assert!(taken.get(kind).is_some_and(|n| *n >= least), "{taken:?}");
+    }
+}

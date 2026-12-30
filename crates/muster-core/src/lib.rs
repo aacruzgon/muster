@@ -19,6 +19,7 @@ mod procedure;
 mod project;
 mod readiness;
 mod remote;
+mod roadmap;
 mod run_notice;
 mod search;
 mod subscription;
@@ -67,6 +68,13 @@ pub use procedure::*;
 pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, SpawnRound, assess};
 pub use remote::{RemoteError, RepoRemote};
+pub use roadmap::{
+    Adopt, CurrentPhase, DEFAULT_GATE, Destination, Drift, DriftKind, NEXT_SHOWN, NamedTask,
+    Neighbour, NewRoot, PhaseState, Place, Placed, PlanFacts, PlanReason, PlanRun, PlanTask,
+    PlanView, Position, Progress, ROADMAP_MAX_CHANGES, ROADMAP_MAX_WRITES, Rank, RankError,
+    ReasonError, Roadmap, RoadmapChange, RoadmapDecision, RoadmapError, RoadmapNode,
+    RoadmapRequest, RootEpic, STALE_AFTER, Spot, decide_roadmap, place_of, plan_order, roadmap,
+};
 pub use run_notice::{
     Back, Past, RunFacts, RunLabel, RunMove, decision_notices, is_imported, run_notices,
 };

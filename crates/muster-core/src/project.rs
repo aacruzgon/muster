@@ -5,7 +5,7 @@ use core::fmt;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{Machine, ProjectKey, TaskNumber};
+use crate::ids::{Machine, ProjectKey, TaskId, TaskNumber};
 use crate::remote::RepoRemote;
 
 /// How a repository is recognised as belonging to a project. The mapping is held
@@ -41,6 +41,10 @@ pub struct Project {
     pub repos: Vec<RepoMatch>,
     /// The number the next task will get (`next_number` in the schema too).
     pub next_number: TaskNumber,
+    /// The root epic of its roadmap, if it has one (docs/living-roadmap.md): one of its own,
+    /// with no parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap: Option<TaskId>,
     /// When it was created.
     pub created_at: Timestamp,
 }
