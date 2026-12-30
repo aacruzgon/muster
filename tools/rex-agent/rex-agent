@@ -4495,7 +4495,7 @@ def _shell_script(prog, words):
             k += 1
             break
         if prog == "zsh" and asked and re.search(r"\s\S", word):
-            break  # no flag has a space inside: the TEXT, after `-cb`
+            return "\n".join(words[k:])  # no flag has a space inside: the TEXT, after `-cb`, and its $0
         # `sh +c TEXT` runs too, and bash's long -norc has a c.
         asked = asked or k >= short and _short_flags(prog, word.replace("+", "-", 1), "c")
         k = _after_flag(prog, words, k, short)
@@ -4605,9 +4605,12 @@ def _unwrap(cmd, wrappers=()):
         kinds = _shell_kinds(prog)
         scripts = dict.fromkeys(_shell_script(kind, seg) for kind in kinds)
         scripted = [c for script in scripts if script is not None for c in _commands(script, seen)]
-        # One without a TEXT may read its input, and dash does after its TEXT: `dash -s -c TEXT`.
-        if None not in scripts and not (
-                "dash" in kinds and _shell_reads_stdin("dash", seg, ("/dev/stdin", "/dev/fd/0"))):
+        # One without a TEXT may read its input. dash does after its TEXT (`dash -s -c TEXT`), and zsh
+        # where a -b ended its flags before the -c (`zsh -sb -c TEXT`).
+        both = [kind for kind in kinds if kind == "dash" or kind == "zsh" and any(
+            _short_flags("zsh", x.replace("+", "-", 1), "b") for x in seg[1:])]
+        if None not in scripts and not any(
+                _shell_reads_stdin(kind, seg, ("/dev/stdin", "/dev/fd/0")) for kind in both):
             return scripted
     elif prog == "su":
         for k, word in enumerate(seg):
