@@ -3,6 +3,8 @@
 //! the push target; and the cleanup of notices past their 30 days. The cases are `MemStore`'s
 //! (`muster-testkit/tests/mem.rs`), which K11 wrote the contract against.
 
+#[path = "support/answered.rs"]
+mod answered;
 #[path = "support/runtime.rs"]
 mod runtime;
 #[path = "support/s6.rs"]
@@ -13,6 +15,7 @@ use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
+use answered::answered;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, AgentKind, HealthChange, HealthLevel, IdempotencyKey, Lease, NewNotice, NoteKind,
@@ -526,7 +529,8 @@ fn a_push_target_set_if_unset_keeps_one_already_set() {
 /// A conditional set and a plain set of one agent's target at the same moment: the plain
 /// set is never overwritten, and the conditional one answers what was in force when it
 /// committed: its own target if it went first, the other's if it went second. Some rounds
-/// conflict, which shows the two overlapped.
+/// conflict, which shows the two overlapped. A write may be busy, and is then sent again
+/// ([`answered()`]).
 #[test]
 fn a_push_target_set_if_unset_never_overwrites_a_concurrent_set() {
     run(|| async {
@@ -543,18 +547,20 @@ fn a_push_target_set_if_unset_never_overwrites_a_concurrent_set() {
             }
         });
         let mut answers = BTreeSet::new();
+        let mut busy = 0;
         Box::pin(with_observer(observer, async {
             for round in 0..40 {
                 let who = format!("mac:race-{round}");
                 let who = who.as_str();
                 seen(&store, who).await;
                 let (first, second) = (ctx(who), ctx(who));
-                let (guarded, plain) = tokio::join!(
-                    store.set_push_if_unset(&first, rex.clone(), &response),
-                    store.set_push(&second, Some(hook.clone()), &response),
+                let ((guarded, guarded_busy), (plain, plain_busy)) = tokio::join!(
+                    answered(|| store.set_push_if_unset(&first, rex.clone(), &response)),
+                    answered(|| store.set_push(&second, Some(hook.clone()), &response)),
                 );
-                let guarded = fresh(guarded.unwrap());
-                assert_eq!(fresh(plain.unwrap()), Some(hook.clone()));
+                busy += u32::from(guarded_busy || plain_busy);
+                let guarded = fresh(guarded);
+                assert_eq!(fresh(plain), Some(hook.clone()));
                 assert!(
                     guarded == Some(rex.clone()) || guarded == Some(hook.clone()),
                     "{guarded:?}"
@@ -571,6 +577,7 @@ fn a_push_target_set_if_unset_never_overwrites_a_concurrent_set() {
         .await;
         let conflicts = *conflicts.lock().unwrap();
         assert!(conflicts > 0, "the writes never overlapped: {answers:?}");
+        eprintln!("two sets of one push target: one was busy in {busy} of 40 races");
     });
 }
 
