@@ -183,7 +183,7 @@ The rules every agent follows, in a line each, are in [`AGENTS.md`](../../AGENTS
 3. Posts its report, with [no personal or setup details](privacy.md) in it, as a comment on the pull request: `gh pr comment <n> --body-file <report>`.
 4. If no must-fix finding remains, sets the `audit` status on the head it audited ([below](#the-audit-status)) and swaps `audit: needed` for `audit: passed`. If any remains, it sets `failure` and `audit: changes`, and the orchestrator sends the branch back to its author. An audit that serves a procedure's run also gives its verdict to Muster, and an auditor that pushed a fix gives none ([Verdicts](audit.md#verdicts)).
 
-**Orchestrator**, the session that spawned them:
+**Orchestrator**, the session that spawned them. By default a task that will end in a pull request follows [the `pr` procedure](../procedures.md#the-pr-lifecycle): the orchestrator creates it with `--procedure pr`, or runs `muster procedure start <id> pr`, before the spawn, and the run then closes it.
 
 - Sequences the lanes, merges one pull request at a time by [the merge rule](#the-merge-rule), watches `main`'s CI after each merge, and then closes the Muster task.
 - For a task that follows the `pr` procedure, reports what GitHub says as evidence: CI's result for the run's head (`muster step pass <id> ci --evidence head=<sha>` once points 1 and 2 of [the merge rule](#the-merge-rule) hold, or `muster step fail <id> ci --reason "<what failed>"`), a push nobody reported (`muster step head <id> --head <sha>`), and the merge ([below](#the-merge-rule)). `muster procedure list --runs` shows where each run is.
