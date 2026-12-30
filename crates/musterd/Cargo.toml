@@ -77,7 +77,7 @@ tempfile.workspace = true
 # Contract tests (roadmap T3): reads openapi.yaml (same YAML crate xtask and utoipa use)
 # and validates responses against its JSON Schema 2020-12 definitions.
 yaml_serde = "0.10.4"
-jsonschema = { version = "=0.63.2", default-features = false }
+jsonschema = { version = "=0.65.0", default-features = false }
 # R4's push tests: a TLS stub with a self-signed certificate, which the client must refuse.
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
