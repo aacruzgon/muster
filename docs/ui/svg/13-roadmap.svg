@@ -38,14 +38,14 @@
 <text x="14" y="20" class="m fg b" text-anchor="start">muster</text>
 <text x="126" y="20" class="m fg2" text-anchor="start">all projects</text>
 <text x="336" y="20" class="m fg2" text-anchor="start">1 Overview</text>
-<text x="518" y="20" class="m fg2" text-anchor="start">2 Graph</text>
-<text x="658" y="20" class="m fg2" text-anchor="start">3 Agents</text>
-<text x="812" y="20" class="m fg2" text-anchor="start">4 Inbox</text>
-<text x="952" y="20" class="m fg2" text-anchor="start">5 Health</text>
-<text x="1106" y="20" class="m fg2" text-anchor="start">6 Debrief</text>
-<rect x="1246" y="0" width="154" height="28" rx="0" fill="var(--pane)"/>
-<line x1="1246" y1="26" x2="1400" y2="26" stroke="var(--fg)" stroke-width="3"/>
-<text x="1260" y="20" class="m fg b" text-anchor="start">7 Roadmap</text>
+<text x="686" y="20" class="m fg2" text-anchor="start">3 Graph</text>
+<text x="826" y="20" class="m fg2" text-anchor="start">4 Agents</text>
+<text x="980" y="20" class="m fg2" text-anchor="start">5 Inbox</text>
+<text x="1120" y="20" class="m fg2" text-anchor="start">6 Health</text>
+<text x="1274" y="20" class="m fg2" text-anchor="start">7 Debrief</text>
+<rect x="504" y="0" width="154" height="28" rx="0" fill="var(--pane)"/>
+<line x1="504" y1="26" x2="658" y2="26" stroke="var(--fg)" stroke-width="3"/>
+<text x="518" y="20" class="m fg b" text-anchor="start">2 Roadmap</text>
 <circle cx="2079" cy="14" r="4.1" fill="var(--fg2)"/>
 <text x="2100" y="20" class="m fg2" text-anchor="start">live · 2 s  17:42:08</text>
 <rect x="14" y="45" width="196" height="22" rx="5" fill="var(--you)"/>
@@ -175,14 +175,14 @@
 <text x="14" y="20" class="m fg b" text-anchor="start">muster</text>
 <text x="126" y="20" class="m fg2" text-anchor="start">all projects</text>
 <text x="336" y="20" class="m fg2" text-anchor="start">1 Overview</text>
-<text x="518" y="20" class="m fg2" text-anchor="start">2 Graph</text>
-<text x="658" y="20" class="m fg2" text-anchor="start">3 Agents</text>
-<text x="812" y="20" class="m fg2" text-anchor="start">4 Inbox</text>
-<text x="952" y="20" class="m fg2" text-anchor="start">5 Health</text>
-<text x="1106" y="20" class="m fg2" text-anchor="start">6 Debrief</text>
-<rect x="1246" y="0" width="154" height="28" rx="0" fill="var(--pane)"/>
-<line x1="1246" y1="26" x2="1400" y2="26" stroke="var(--fg)" stroke-width="3"/>
-<text x="1260" y="20" class="m fg b" text-anchor="start">7 Roadmap</text>
+<text x="686" y="20" class="m fg2" text-anchor="start">3 Graph</text>
+<text x="826" y="20" class="m fg2" text-anchor="start">4 Agents</text>
+<text x="980" y="20" class="m fg2" text-anchor="start">5 Inbox</text>
+<text x="1120" y="20" class="m fg2" text-anchor="start">6 Health</text>
+<text x="1274" y="20" class="m fg2" text-anchor="start">7 Debrief</text>
+<rect x="504" y="0" width="154" height="28" rx="0" fill="var(--pane)"/>
+<line x1="504" y1="26" x2="658" y2="26" stroke="var(--fg)" stroke-width="3"/>
+<text x="518" y="20" class="m fg b" text-anchor="start">2 Roadmap</text>
 <circle cx="2079" cy="14" r="4.1" fill="var(--fg2)"/>
 <text x="2100" y="20" class="m fg2" text-anchor="start">live · 2 s  17:42:08</text>
 <rect x="14" y="45" width="196" height="22" rx="5" fill="var(--you)"/>
@@ -432,18 +432,18 @@
 <text x="748" y="588" class="m fg2" text-anchor="start">app-22</text>
 <text x="846" y="588" class="m fg" text-anchor="start">Rollout</text>
 <rect x="1760" y="575" width="140" height="12" rx="2" fill="none" stroke="var(--line2)" stroke-width="1"/>
-<text x="2380" y="588" class="m fg2" text-anchor="end">5 open · waits on app-21</text>
+<text x="2380" y="588" class="m fg2" text-anchor="end">5 open, all waiting</text>
 <circle cx="769" cy="615" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-dasharray="2 2.6"/>
 <text x="790" y="622" class="m fg b" text-anchor="start">app-47</text>
 <text x="888" y="622" class="m fg" text-anchor="start">Swap script</text>
 <text x="1760" y="622" class="m fg2" text-anchor="start"></text>
-<text x="2380" y="622" class="m fg3" text-anchor="end">waits on app-21</text>
+<text x="2380" y="622" class="m fg3" text-anchor="end">waits on app-45</text>
 <rect x="742" y="631" width="5" height="28" rx="0" fill="var(--warn)"/>
 <circle cx="769" cy="645" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-dasharray="2 2.6"/>
 <text x="790" y="652" class="m fg b" text-anchor="start">app-48</text>
 <text x="888" y="652" class="m fg" text-anchor="start">Fallback path</text>
 <text x="1760" y="652" class="m fg2" text-anchor="start"></text>
-<text x="2380" y="652" class="m warn" text-anchor="end">stale 16 d</text>
+<text x="2380" y="652" class="m warn" text-anchor="end">waits on app-47 · stale 16 d</text>
 <text x="790" y="682" class="m fg3" text-anchor="start">+ 3 waiting</text>
 <text x="958" y="682" class="m fg3" text-anchor="start">e</text>
 <rect x="706" y="708" width="1674" height="100" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="1"/>
@@ -763,7 +763,7 @@
 <line x1="892" y1="3006" x2="2426" y2="3006" stroke="var(--line)" stroke-width="1.5"/>
 <text x="892" y="3038" class="m fg b" text-anchor="start">answers for it</text>
 <text x="1130" y="3038" class="m fg2" text-anchor="start">its first responder and how long since it was seen</text>
-<text x="2426" y="3038" class="m fg3" text-anchor="end">live subscriptions, as in 3 Agents</text>
+<text x="2426" y="3038" class="m fg3" text-anchor="end">live subscriptions, as in 4 Agents</text>
 <line x1="892" y1="3052" x2="2426" y2="3052" stroke="var(--line)" stroke-width="1.5"/>
 <text x="892" y="3084" class="m fg b" text-anchor="start">current phase</text>
 <text x="1130" y="3084" class="m fg2" text-anchor="start">which of the phases with a gate, and its title</text>

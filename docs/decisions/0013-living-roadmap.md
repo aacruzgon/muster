@@ -15,11 +15,11 @@ The user asked on 2026-12-30 for a roadmap that is a first-class part of Muster,
 
 1. **A project names one epic as its roadmap's root** (`project.roadmap`). The epics under it are its phases, and everything below is the plan. There are no roadmap, phase or milestone records.
 2. **Order is a rank on the task** (`task.rank`), among its siblings. A plan nobody has ordered reads as `ready` does.
-3. **A phase's gate is its acceptance criteria,** and closing the phase passes it. A gate is advisory: work ahead of it is shown, not refused.
-4. **One operation changes the plan,** with a reason, all or nothing, with a dry run: `place` moves a task, and `replace` splits or merges tasks and carries their `blocks` links over. Each change is an event (`placed`) and one opt-in notice (`plan`).
+3. **A phase's gate is its acceptance criteria,** and closing the phase as `done` passes it. Starting a roadmap gives each open phase without criteria one, that every task under it is closed. An open phase with none is a standing one, such as Upkeep. A gate is advisory: work ahead of it is shown, not refused.
+4. **One operation is made for changing the plan,** with a reason, all or nothing, with a dry run: `place` moves a task, and `replace` splits or merges tasks and carries their `blocks` links over. Each change is an event (`placed`) and one opt-in notice (`plan`). `create --parent`, `link` and `unlink` move a task as they do today, and write the same event.
 5. **Phases, progress, what is next and drift are computed at each read,** never stored. Drift names work outside the plan, epics that are done but open, and nodes that don't move.
 6. **Agents read the same plan:** `muster roadmap`, a task's place in `muster show` and in the worker's brief, and `--by roadmap` for `ready`, `claim` and `spawn --next`. The default order doesn't change.
-7. **The orchestrator changes the plan inside a phase.** A change to a phase or a gate is first a [decision](../procedures.md#decisions) for the user.
+7. **The orchestrator changes the plan inside a phase.** It moves work between phases only when no gate's promise changes. A change to a phase or a gate is first a [decision](../procedures.md#decisions) for the user.
 8. **Muster is the source,** and the live part of `docs/roadmap.md` is generated from it.
 9. **The plan as it was on a date** is rebuilt from each task's own events. It doesn't need `GET /v1/events`, which isn't built and becomes a slice of its own.
 10. **Each project has its own roadmap,** or none. With several projects, the views start with a line for each, which names the orchestrator that answers for it ([Every project's roadmap](../living-roadmap.md#every-projects-roadmap)).
@@ -35,7 +35,8 @@ The user asked on 2026-12-30 for a roadmap that is a first-class part of Muster,
 - The labels `epic`, `phase:N`, `roadmap:<row>` and `source:roadmap` become history, and the two tools that loaded the document into Muster go.
 - `docs/roadmap.md` keeps Phases 0 to 3 as the record, and its links. Its Phase 4 becomes a generated block, which is as old as the date it gives.
 - The dated view goes back 365 days, as far as events do, and an imported project has no history from before its import.
-- Placing this project's open tasks changes the live server, so it waits for slices 1 to 3 and for the user's approval of the dry run.
+- Placing this project's open tasks changes the live server, so it waits for slices 1 to 5 and for the user's approval of the dry run.
+- The Roadmap tab is the UI's second, after the overview, by the user's decision of the same day. Graph, Agents, Inbox, Health and Debrief move up one key each, and no address changes ([The tab keys move](../living-roadmap.md#the-tab-keys-move)).
 
 ## Alternatives considered
 

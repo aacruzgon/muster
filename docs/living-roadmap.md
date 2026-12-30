@@ -9,7 +9,7 @@ The graph shows what waits on what, and the by-step board shows where each run i
 **The roadmap is data, and the views draw it.** An epic doesn't turn into a view:
 
 - **The data** is the project's root epic and the tree of epics and tasks under it, in rank order. It is in Muster's database, in the records that agents already claim and close.
-- **The views** are the UI's seventh tab ([wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is)) and the command `muster roadmap`. Both read the same data and store nothing, so they can't disagree with it or with each other.
+- **The views** are the UI's Roadmap tab, the second, right after the overview ([wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is)), and the command `muster roadmap`. Both read the same data and store nothing, so they can't disagree with it or with each other.
 - **The epics there are keep their place in it.** This project's phase epics, `muster-10` (Phase 3) and `muster-11` (Phase 4), become phases under a new root epic, with everything already under them.
 
 - [Why the plan went stale](#why-the-plan-went-stale)
@@ -45,17 +45,17 @@ The phases, gates and rows are in [roadmap.md](roadmap.md). Phases 3 and 4 were 
 | --- | --- | --- |
 | **Roadmap** | The tree under one epic, the **root**. The project names it | `project.roadmap` |
 | **Phase** | An epic directly under the root. A project may call it a milestone or a release: the title says which | no |
-| **Gate** | The phase's acceptance criteria. Closing the phase as `done` passes the gate, and the closing report is its evidence | no |
+| **Gate** | The phase's acceptance criteria. Closing the phase as `done` passes the gate, and the closing report is its evidence. A phase that [starts without criteria](#starting-a-roadmap) is given one | no |
 | **Node** | Any task or epic below a phase. It keeps its id wherever it moves, so `app-41` in a note or a commit never goes out of date | no |
 | **Order** | A node's place among its siblings | `task.rank` |
 | **Later** | A phase that is deferred. The date says when to look at it again | no |
-| **Standing phase** | A phase with no acceptance criteria, such as Upkeep. It has no gate, so it never passes and is never the current phase | no |
-| **Unplaced** | An open task with no path up to the root | computed |
+| **Standing phase** | An open phase with no acceptance criteria, such as Upkeep. It has no gate to pass, so it is never the current phase | no |
+| **Unplaced** | An open task with no path up to the root, which serves no task that has one | computed |
 
 Everything else exists already and keeps its meaning:
 
 - **Where a task is** follows from `parent_of`. A task has at most one parent, and `parent_of` has no cycles ([Data model](data-model.md)), so it is in the plan once or not at all. Placing an epic brings everything under it.
-- **What a task waits on** stays `blocks`. Order says what should come first. `blocks` says what must.
+- **What a task waits on** stays `blocks`. Order says what should come first. `blocks` says what must. A blocker on an epic doesn't hold the tasks under it, because readiness reads a task's own blockers. So a task that has to wait has a link of its own.
 - **What happens inside a task** stays its [procedure's run](procedures.md). A task that a run made, such as an audit, `serves` another task. It counts where that task is, so nobody places audits.
 - **Dropping a node** is closing it as `wontfix`, with the reason as its report.
 
@@ -63,8 +63,8 @@ Everything else exists already and keeps its meaning:
 
 A stored state can go stale, so these are computed at each read, by one rule in `muster-core` that the server, the CLI and the UI share:
 
-- **A phase's state:** `passed` (closed as `done`), `dropped` (closed otherwise), `later` (deferred), `under way` (a task under it is claimed, or one was closed as `done`), otherwise `to come`.
-- **The current phase:** the first one in order that has a gate and is neither closed nor later.
+- **A phase's state** is the first of these that holds: `passed` (closed as `done`), `dropped` (closed otherwise), `later` (deferred), `standing` (no criteria), `under way` (a task under it is claimed, or one was closed as `done`), otherwise `to come`. Being closed comes first, so a phase that was closed as `done` has passed, with criteria or without. `muster-10` is one of those.
+- **The current phase:** the first one in order that is `under way` or `to come`. `Phase 2 of 3` counts those and the ones that passed. If there is none, the views say `every gate passed`, or `no phase has a gate` with the command that gives one.
 - **Progress:** how many tasks are done, dropped and open, epics aside, and how many were added since a date. There is no percentage, because dropping work would raise it and planning work would lower it.
 - **What is next:** the first ready tasks in [plan order](#picking-work-in-plan-order).
 - **Drift** ([below](#staying-honest-drift)).
@@ -87,7 +87,7 @@ Work in a later phase can be claimed while an earlier gate is still open. The ro
 
 ## Changing the plan
 
-One operation changes the plan: a list of changes with one reason, applied in one transaction, all or nothing. `--dry-run` shows the result and writes nothing.
+One operation is made for changing the plan: a list of changes with one reason, applied in one transaction, all or nothing. `--dry-run` shows the result and writes nothing. [Three older commands](#create-link-and-unlink) move a task too.
 
 | Change | Does |
 | --- | --- |
@@ -96,7 +96,29 @@ One operation changes the plan: a list of changes with one reason, applied in on
 | `place ID --out` | Takes it out of the roadmap |
 | `replace OLD... --with NEW...` | Puts tasks that exist in place of others: one into several is a **split**, several into one a **merge** |
 
-`muster roadmap init TITLE` creates the root epic and names it as the project's roadmap. `--adopt` also puts the project's top-level epics under it, in the order shown.
+`muster roadmap apply FILE` sends several changes at once. The file is the operation's request, as JSON:
+
+```json
+{"reason": "the radio isn't chosen yet",
+ "changes": [
+   {"change": "place", "task": "app-52", "under": "app-5"},
+   {"change": "place", "task": "app-46", "after": "app-45"},
+   {"change": "replace", "old": ["app-38"], "with": ["app-41", "app-44"]}]}
+```
+
+A `place` has one of `under`, `before`, `after` or `"out": true`. A field that isn't known is refused, as in every request.
+
+### Starting a roadmap
+
+`muster roadmap init TITLE` creates the root epic and names it as the project's roadmap. With `--adopt` it also puts epics under it, as phases:
+
+- **Which epics:** `--adopt app-2 app-3` takes those, in that order. `--adopt` alone takes every epic of the project that has no parent, in the order shown, closed ones too.
+- **Their gates:** an open epic it adopts that has no criteria is given one, `every task under this phase is closed`, in the same write. An epic from [a Markdown plan](cli-and-api.md#markdown-plans) has none, so without this every phase would be a standing one, and there would be no current phase. An epic that is deferred or closed is left as it is.
+- **What comes after:** better criteria, with `muster edit PHASE --acceptance`. A standing phase is made on purpose, by creating an epic under the root with no criteria. `place` and `create` say so when they make one.
+
+A phase is a promise, so [the user sees the dry run first](#who-may-change-it).
+
+### What happens to a plan
 
 | What happens to a plan | How |
 | --- | --- |
@@ -113,16 +135,27 @@ One operation changes the plan: a list of changes with one reason, applied in on
 
 It takes tasks that exist, not titles to create. A part needs a brief, acceptance criteria and often a procedure, and a title alone would start a worker on none of them.
 
-**Every change is an event.** `placed` is a new event verb. It is written on each task whose place or rank changed, with the parent and rank before and after, and the reason. A replaced task has its usual `closed` and `linked` events, with the reason too.
+**Every change is an event.** `placed` is a new event verb. It is written on each task whose place or rank changed, with the parent and rank before and after, and the reason. A `replace` writes it on each new task, even one that stays where it was, with the ids it replaces. A replaced task has its usual `closed` and `linked` events, with the reason too. Naming another root writes it on the new root, with the root before. A root can be changed for another and never cleared.
+
+### Create, link and unlink
+
+`muster create --parent EPIC`, `muster link EPIC parent_of ID` and `muster unlink EPIC parent_of ID` change the plan as well, and go on working as they do:
+
+- **The event:** each also writes `placed` on the child, in the same write. Its reason is the command's own: `created under app-21`, `linked under app-21`, `unlinked from app-21`. To give another reason, use `place`.
+- **The rank:** a created or linked child has none, so it follows the ranked ones. `unlink` clears it.
+- **The notice:** the same `plan` notice as any other change, if the task was or is now under the root.
+- **Who may:** anyone, as today. The refusal of a worker's change [below](#who-may-change-it) covers the new operation only, since these three are in `/v1` already and workers use them. What a worker placed shows under its name in `--since` and in the notice.
 
 ### Who may change it
 
 | Who | May |
 | --- | --- |
-| The orchestrator | Place, reorder, split, merge and drop inside a phase, with a reason |
-| The orchestrator, after the user's answer | Add, drop, reorder or pass a phase, change a gate, or move work from one phase to another when that changes what a gate promises |
+| The orchestrator | Place, reorder, split, merge and drop inside a phase, and move work between phases when every gate still promises the same, with a reason |
+| The orchestrator, after the user's answer | Start the roadmap, add, drop, reorder or pass a phase, change a gate, or move work from one phase to another when that changes what a gate promises |
 | The user | Anything |
-| A worker | Nothing. It creates follow-up work unplaced and links it to its own task ([below](#in-the-workers-brief)) |
+| A worker | Nothing, by the rules it is given. It creates follow-up work unplaced and links it to its own task ([below](#in-the-workers-brief)) |
+
+A gate promises its criteria. Moving a task changes that when a criterion needs the task: moving the config swap out of Phase 2 does, and moving a cleanup doesn't. For a phase whose criterion is that every task under it is closed, moving open work out does, and moving work in doesn't. If the orchestrator isn't sure, it asks.
 
 **A change that needs the user is a [decision](procedures.md#decisions)**, so it reaches them the way every other question does. The orchestrator raises it on the phase, or on the root for the order of phases, with the dry run as its text:
 
@@ -137,7 +170,7 @@ This split is a convention, as `--force` is. The server can't tell an orchestrat
 
 ### Who is told
 
-A new notice kind, `plan`, goes to subscribers that name it, as `step` does. One change makes one notice, however many tasks it moved: `app roadmap: app-41 moved from Phase 2 to Later (radio not chosen yet)`, or `app roadmap: 6 changes (split the importer)`. A holder isn't told that its task moved, because its work is the same. A gate that passes is a `closed` notice already.
+A new notice kind, `plan`, goes to subscribers that name it, as `step` does. One write makes one notice, however many tasks it moved. Its task is the project's root, and its source is the write's first `placed` event, in the order of its changes, so a repeated read writes no second one ([Notices](notices.md)). It reads: `app roadmap: app-41 moved from Phase 2 to Later (radio not chosen yet)`, or `app roadmap: 6 changes (split the importer)`. A holder isn't told that its task moved, because its work is the same. A gate that passes is a `closed` notice already.
 
 ## What the plan looked like on a date
 
@@ -147,7 +180,8 @@ A new notice kind, `plan`, goes to subscribers that name it, as `step` does. One
 
 1. No task is ever deleted, so every task of the old plan is still in the project.
 2. A task whose `updated_at` is before the date hasn't changed since. It is taken as it is. (`updated_at` is the database's clock and events have `musterd`'s, so the server allows a few minutes between them.)
-3. For each of the others, the server reads its events after the date through the `event_task` index, newest first, and undoes them: titles, criteria, status, deferral, parent and rank.
+3. For each of the others, the server reads its events after the date through the `event_task` index, newest first, and undoes them: titles, criteria, status, deferral, priority, parent, rank and `blocks` links. Priority orders the siblings that have no rank.
+4. The root on that date comes from the root's own `placed` event, which names the one before it.
 
 | What | Works from | Needs `GET /v1/events` |
 | --- | --- | --- |
@@ -158,7 +192,7 @@ A new notice kind, `plan`, goes to subscribers that name it, as `step` does. One
 
 So the endpoint is [a slice of its own](#building-it), and the dated view doesn't wait for it.
 
-**Limits, which the answer states.** Events are kept for 365 days, then [archived](backup-and-recovery.md#event-retention), so an older date is refused (exit 1). An imported project has no history from before its import. The committed [snapshots](#the-file-docsroadmapmd) in git go back as far as the file does. Claims and leases aren't rebuilt: this is the plan's history, not the agents'.
+**Limits, which the answer states.** Events are kept for 365 days, then [archived](backup-and-recovery.md#event-retention), so an older date is refused (exit 1). An imported project has no history from before its import. The committed [snapshots](#the-file-docsroadmapmd) in git go back as far as the file does. Claims, leases and run steps aren't rebuilt: this is the plan's history, not the agents'. So a dated view has no `in flight`, and nothing in it is `stale` or `ahead`.
 
 ## How agents use it
 
@@ -179,7 +213,7 @@ app roadmap · Phase 2 of 3 is current · 3 in flight · 1 on you · 3 unplaced
       ◐ app-44  Ring buffer sizes                 host-a:app-ring    build
       ◆ app-45  Pick the radio                    on you
       ○ app-46  Drop counters                     ready
-  … app-22  Rollout                               5 open · waits on app-21
+  ▸ app-22  Rollout                               5 open, all waiting
   app-4   Phase 3: remote updates                 to come            7 open
 ◷ app-5   Later                                   look again Mar 1   11 parked
 ∞ app-6   Upkeep                                  standing           24 done · 2 open
@@ -219,7 +253,9 @@ It is capped at 2 KiB, and titles and criteria are fenced as data, as the rest o
 
 1. **priority 0**, wherever it is, because urgent is urgent;
 2. **the plan**, phase by phase, depth first. An audit comes just before the task it serves, so work is finished before more is started. Anything under a deferred ancestor is left out, however deep;
-3. **unplaced work**, in today's order, so that nothing ready is hidden.
+3. **unplaced work**, in today's order.
+
+So one kind of ready task is left out: a task whose parent isn't deferred but whose phase is. `muster ready` without the option still lists it.
 
 Without the option nothing changes: `ready` stays priority, then age. That order is read from an index, a page at a time, across all projects ([Data model](data-model.md#the-task-status-index)), and scripts rely on it. The plan's order needs one project, so `--by roadmap` without one is refused (exit 1). A claim checks its candidate exactly as it does now, so a plan that changes at the same moment can cost a worse choice, never a double claim.
 
@@ -248,15 +284,15 @@ Drift is where the plan and the work disagree. The server computes it, and each 
 
 | Kind | When | Do |
 | --- | --- | --- |
-| `unplaced` | an open task has no path to the root, and serves no task that has one | place it. The answer suggests an epic when a task it is linked to is in one |
+| `unplaced` | an open task has no path up to the root, and serves no task that has one | place it. The answer suggests an epic when a task it is linked to is in one |
 | `done_but_open` | every task of an epic is closed and the epic is open. Not said of a standing phase | close it, or check the gate |
 | `open_under_closed` | an open task is under a closed epic | move it, or reopen the epic |
-| `stale` | an open node in a phase under way has not changed for 14 days, and is neither held nor deferred | do it, move it to Later, or drop it |
+| `stale` | in a phase under way, or a standing one where work has started, an open task has had no event for 14 days, or neither has an open epic nor anything under it. Not said of what is held or deferred, or of an epic with a held task | do it, move it to Later, or drop it |
 | `empty` | an open epic has no tasks | plan it, or drop it |
 | `ahead` | a task is claimed in a later phase with a gate, while the current one has ready work | nothing, if it was meant |
 | `order` | a node is blocked by one that is unplaced or comes after it | move one of them |
 
-- **Stale is judged by `updated_at`.** Any write moves it, a link or a sibling's among them, so a node may look fresher than it is but never staler.
+- **Stale is judged by `updated_at`,** which every event on a task moves. Work on a task doesn't write its epic, so an epic takes the newest `updated_at` of its own and of everything under it, closed tasks and the tasks that serve them included. When a whole epic is stale, the epic is named and not each task. A write that only touched a task, such as a new link to it, counts too, so a node may look fresher than it is.
 - **Unplaced work is shown, never hidden or refused.** A bug found at night has to be recordable without a view of the plan. Its count is in the first line of every view, and it goes to nobody as an alarm: placing work is the orchestrator's job, not the user's.
 - **Upkeep keeps the count meaningful.** Bug fixes, CI and dependency updates have a place there, so "unplaced" always means that nobody has decided yet.
 - **Later keeps ideas out of `ready`.** Deferring a phase hides its direct children from `ready`, by [today's rule](lifecycle.md). Only the direct parent counts there, so Later is kept flat. When its date comes, its tasks turn ready and send their notices, and the orchestrator puts it off again or moves some up. Nothing is parked for ever without another look.
@@ -265,7 +301,7 @@ Drift is where the plan and the work disagree. The server computes it, and each 
 
 - **Each project has its own roadmap**, or none. `project.roadmap` names one of the project's own epics. A project without one works as today, and `muster roadmap` says how to start one.
 - **A project with its own procedure needs nothing more.** Say project `app` has its own `pr`, with no audit step. Its nodes show `build`, `ci` and `merge`, because the step comes from the run and the run from `app`'s definition. Nothing in the roadmap knows any step by name.
-- **Starting one.** For a project with epics: `muster roadmap init "App" --adopt`. For a new one: `muster import plan.md --from markdown --project app` already makes [an epic of each heading](cli-and-api.md#markdown-plans), in the plan's order, and then the same command.
+- **Starting one.** For a project with epics: `muster roadmap init "App" --adopt`. For a new one: `muster import plan.md --from markdown --project app` already makes [an epic of each heading](cli-and-api.md#markdown-plans), in the plan's order, and then the same command. Either way each open phase [has a gate](#starting-a-roadmap) from the start, so the first of them is the current phase.
 - **Each orchestrator runs its own projects' plans.** Its projects are those it [watches](ui/DESIGN.md#12-agents-orchestrators-and-each-projects-agents), so `plan` notices reach the right one. When two watch the same project, their changes are safe, because changes under the same epic conflict and the second one is applied to the new order. `--before` and `--after` name a task, not a position, so the second still means what it said.
 - **There is no order between projects**, since nothing records one, so picking work in plan order takes one project.
 - **A task of another project** may be under an epic here, since `parent_of` crosses projects. It shows with its own id. It counts as placed in that project too, so it isn't drift in either.
@@ -280,7 +316,7 @@ An entry has two lines, with these fields:
 | --- | --- | --- | --- |
 | project | its key, and the root epic's title | the project's name | `project.roadmap` |
 | answers for it | its first responder, and how long since it was seen; `quiet 5 d` in gray | `no orchestrator` | the live subscriptions, by [the Agents tab's rule](ui/DESIGN.md#12-agents-orchestrators-and-each-projects-agents) |
-| current phase | which it is of the phases with a gate (`Phase 2 of 3`), and its title | `no roadmap`, with the number of open tasks; or `every gate passed` | the tree |
+| current phase | which it is of the phases with a gate (`Phase 2 of 3`), and its title | `no roadmap`, with the number of open tasks; `every gate passed`; or `no phase has a gate` | the tree |
 | progress | the current phase's done, dropped, held and open tasks | nothing | the tree |
 | in flight | how many of the project's tasks somebody holds | nothing | the claims |
 | on you | how many wait on a person: tasks blocked on one, and open decisions for one | nothing | as the needs-you queue |
@@ -321,7 +357,7 @@ All of it is additive to `/v1` ([Versioning](versioning.md#cli-and-server-compat
 | Operation | Request |
 | --- | --- |
 | `getRoadmap` | `GET /v1/projects/{key}/roadmap?under=ID&closed=true&at=T&since=T`, or `?summary=true` for [the list's fields](#every-projects-roadmap) alone, without the nodes |
-| `changeRoadmap` | `POST /v1/projects/{key}/roadmap`: `{"reason", "dry_run", "changes": [...]}`, each a `root`, a `place` or a `replace`, at most 100 changes that write at most 500 tasks, with an idempotency key as every write has |
+| `changeRoadmap` | `POST /v1/projects/{key}/roadmap`: `{"reason", "dry_run", "changes": [...]}`, each a `root` (with the epics it adopts), a `place` or a `replace` ([the form](#changing-the-plan)), at most 100 changes that write at most 500 tasks, with an idempotency key as every write has |
 | `readyTasks`, `claimNext` (today's) | gain an optional `by`: `roadmap`. An older server refuses it (exit 1), as it does any field it doesn't know |
 | `showTask`, `listProjects` (today's) | gain an optional `place`, and an optional `roadmap` |
 
@@ -375,21 +411,32 @@ Every tool here has either a plan that is a view of the work or a plan that some
 
 ## Building it
 
-Each slice is one pull request, with its docs and tests. Slices 4 to 9 need 3, and don't need each other unless they say so.
+Each slice is one pull request, with its docs and tests. They are in an order that can be built, and *Needs* names what has to be merged before each.
 
-| Slice | What | Lane |
-| --- | --- | --- |
-| 1. Contract | `muster-core`: the tree, its order, a phase's state, drift, `decide_roadmap` for `place` and `replace`, and rank arithmetic, with a fixed-seed property test: no sequence of changes loses a task, gives one two parents or changes the order of tasks it didn't name. The `Store` methods and `MemStore`, the `muster-api` types, `openapi.yaml`, and the migration checked on 4.0.1 with rows | `contract` |
-| 2. Store and server | The two operations and `showTask`'s `place`; the raced rows above; the refusal of a launched agent's change; export, import and `verify`; the read measured at N4's scale | store, server |
-| 3. CLI | `muster roadmap` with `init`, `place`, `replace` and `apply`, and `--all` with the first responder's rule in `muster-core`; the run step on each node; the place in `show`; the brief's section; `edit --acceptance`; goldens and `muster schema` | cli |
-| 4. Our own plan | The skills' and AGENTS.md's lines; the generated block; the two tools removed. Then, by the orchestrator and with the user's approval of the dry run: the root, `muster-10` and `muster-11` as its phases, Phase 4's gate, Upkeep and Later, and the 36 open tasks placed. No task on the server changes before this | docs |
-| 5. Picking work | `--by roadmap` in `ready`, `claim`, `muster run`, `rex-agent spawn --next` and `fanout` | server, cli, rex-agent |
-| 6. Notices | The `plan` kind, one for each change, and `muster watch --notice plan` | server |
-| 7. UI | The Roadmap tab, its list of projects and both narrow forms ([wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is)); the graph's bands in plan order, and its `f`; the by-step board narrowed to a phase; decisions on an epic in the needs-you queue | ui |
-| 8. History | `--at` and `--since`, from the tasks' own events | store, cli |
-| 9. `GET /v1/events` | The missing endpoint, with `since` and `project`: a contract change, then the server's part, bounded as `muster-250` says. It gives the log of plan changes, and the scrubber can be built on it | contract, server |
+| Slice | What | Needs | Lane |
+| --- | --- | --- | --- |
+| 1. Contract | `muster-core`: the tree, its order, a phase's state, drift, `decide_roadmap` for `place` and `replace`, and rank arithmetic, with a fixed-seed property test: no sequence of changes loses a task, gives one two parents or changes the order of tasks it didn't name. The `Store` methods and `MemStore`, the `muster-api` types, `openapi.yaml`, and the migration checked on 4.0.1 with rows. A parameter whose slice isn't built yet is refused (exit 1) | — | `contract` |
+| 2. Store and server | The two operations and `showTask`'s `place`; the `placed` event of `create`, `link` and `unlink`; the raced rows above; the refusal of a launched agent's change; export, import and `verify`; the read measured at N4's scale | 1 | store, server |
+| 3. CLI | `muster roadmap` with `init`, `place`, `replace` and `apply`, and `--all` with the first responder's rule in `muster-core`; the run step on each node; the place in `show`; the brief's section; `edit --acceptance`; `--markdown --into`; goldens and `muster schema` | 2 | cli |
+| 4. Picking work | `--by roadmap` in `ready`, `claim`, `muster run`, `rex-agent spawn --next` and `fanout` | 3 | server, cli, rex-agent |
+| 5. Notices | The `plan` kind, one for each write, and `muster watch --notice plan` | 3 | server, cli |
+| 6. Our own plan | The skills' and AGENTS.md's lines, which name the commands of 3, 4 and 5; the generated block; the two tools removed. Then, by the orchestrator and with the user's approval of the dry run: `muster roadmap init "Muster" --adopt muster-10 muster-11`, Phase 4's criteria, Upkeep and Later, and the 36 open tasks placed. `muster-69` and `muster-286`, whose tasks are all closed, are closed and not adopted. No task on the server changes before this | 3, 4, 5 | docs |
+| 7. History | `--at` and `--since`, from the tasks' own events, and with them the counts of what was added (`+3 since Dec 16`) | 3 | store, server, cli |
+| 8. UI | The Roadmap tab as the second, with [what that moves](#the-tab-keys-move); its list of projects and both narrow forms ([wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is)); *Changed* and stepping through time, which read `since` and `at`; the graph's bands in plan order, and its `f`; the by-step board narrowed to a phase; decisions on an epic in the needs-you queue | 3, 7 | ui |
+| 9. `GET /v1/events` | The missing endpoint, with `since` and `project`: a contract change, then the server's part, bounded as `muster-250` says. It gives the log of plan changes, and the scrubber can be built on it | 2 | contract, server |
 
-After slice 4 the plan is in Muster and agents can read it. If anything has to wait, it is 8 and 9.
+After slice 3 agents can read a plan, and after slice 6 this project's own plan is in Muster. If anything has to wait, it is 7 and 9. If 7 waits, the UI can be built without *Changed* and time stepping, which then come with 7.
+
+### The tab keys move
+
+The Roadmap tab goes between the overview and the graph, so five of today's tabs move up by one: `1` Overview, `2` Roadmap, `3` Graph, `4` Agents, `5` Inbox, `6` Health, `7` Debrief. Addresses such as `@graph` and `@roadmap` name a view and not its place, so none of them changes. Slice 8 changes together:
+
+- `TABS` in [`keys.rs`](../crates/muster-ui/src/keys.rs), which the tab row and the keys come from, and its tests;
+- the tests of `crates/muster-ui` that press a number or read a tab's name (`src/live/mod.rs`, `src/live/term.rs`, `tests/live.rs`, `tests/overview.rs`, `tests/screens.rs`);
+- the golden images and their text twins, in `crates/muster-ui/tests/golden/`: every one that shows the tab row, the numbers in a narrow key row, or a line such as `+1 more → 3 Agents`;
+- the key list in [the UI's README](ui/README.md), and each number it and [DESIGN.md](ui/DESIGN.md) give for a built view. Until then both describe the UI as it is.
+
+Wireframes 01 to 12 keep the numbers they were drawn with, and DESIGN.md says so. The pull request says that the keys moved, since fingers remember them.
 
 ## Decisions taken
 
@@ -404,7 +451,7 @@ The user took all nine recommendations on 2026-12-30:
 | 5 | Who changes the plan? | The orchestrator inside a phase. Phases and gates after the user's answer to a decision | The orchestrator alone, with a notice; or every change through the user |
 | 6 | Where do ideas go? | A Later phase, deferred to a date | In a document until somebody makes a task |
 | 7 | Is upkeep part of the plan? | Yes, as a standing phase | No, left out of the count by a label |
-| 8 | When is a node stale? | After 14 days without a change, in a phase under way | Another number, or a setting for each project |
+| 8 | When is a node stale? | After 14 days without an event, in a phase under way | Another number, or a setting for each project |
 | 9 | When is the generated block committed? | When a phase ends, or when the user asks | Weekly, by a pull request; or never, with the file ending at Phase 3 |
 
-The same day the user asked for [the list of every project's roadmap](#every-projects-roadmap) as the tab's first view, each with the orchestrator that answers for it.
+The same day the user asked for [the list of every project's roadmap](#every-projects-roadmap) as the tab's first view, each with the orchestrator that answers for it. They also placed the tab: right after the overview and before the graph ([what moves](#the-tab-keys-move)).
