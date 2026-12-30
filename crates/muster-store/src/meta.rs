@@ -712,7 +712,8 @@ mod tests {
     use tokio::sync::Barrier;
 
     use super::*;
-    use crate::surreal::tests::{counter, migrated, raw};
+    use crate::StoredResponse;
+    use crate::surreal::tests::{answered, counter, ctx, migrated, raw};
     use crate::surreal::{ConnectOptions, Credentials};
     use crate::test_runtime::run;
 
@@ -739,37 +740,44 @@ mod tests {
 
     /// Two writes whose first attempts both finish their reads and writes before either
     /// commits, so that they really overlap; a retry doesn't wait. Returns the two answers and
-    /// how many attempts ran. A write answered busy wrote nothing (docs/concurrency.md, "Retries
-    /// and timeouts") and is sent again, as its caller would, up to 50 times, which only ends a
-    /// hang: so both answers are the write's own.
+    /// how many attempts ran. A busy write is sent again under its own key ([`answered()`]), so
+    /// both answers are the write's own; one that was stored all the same is replayed, and fails
+    /// the test.
     async fn overlapping<T, F>(store: &SurrealStore, body: F) -> ([StoreResult<T>; 2], u32)
     where
         F: AsyncFn(&Tx, usize) -> Result<T, Fail>,
     {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let call = CALLS.fetch_add(1, Ordering::SeqCst);
         let gate = Barrier::new(2);
         let attempts = AtomicU32::new(0);
         let (gate, attempts, body) = (&gate, &attempts, &body);
         let one = |writer: usize| async move {
+            let key = format!("overlapping-{call}-{writer}");
+            let ctx = &ctx("mac:racer", &key, 0, Timestamp::now());
+            let respond = &|_: &T| StoredResponse {
+                status: 200,
+                content_type: "application/json".to_owned(),
+                body: Vec::new(),
+            };
             let waited = AtomicBool::new(false);
             let waited = &waited;
-            let mut sent = 0;
-            loop {
-                let answer = store
-                    .write(|tx| async move {
-                        attempts.fetch_add(1, Ordering::SeqCst);
-                        let result = body(&tx, writer).await;
-                        if !waited.swap(true, Ordering::SeqCst) {
-                            gate.wait().await;
-                        }
-                        (tx, result)
-                    })
-                    .await;
-                sent += 1;
-                if sent == 50 || !matches!(answer, Err(StoreError::Busy)) {
-                    break answer;
+            let answer = answered(|| {
+                store.write_once(ctx, respond, |tx| async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let result = body(&tx, writer).await;
+                    if !waited.swap(true, Ordering::SeqCst) {
+                        gate.wait().await;
+                    }
+                    (tx, result)
+                })
+            });
+            answer.await.map(|written| match written {
+                Written::Fresh(value) => value,
+                Written::Replayed(_) => {
+                    panic!("writer {writer} was answered busy, but its write was stored")
                 }
-                tokio::time::sleep(core::time::Duration::from_millis(20)).await;
-            }
+            })
         };
         let (a, b) = tokio::join!(one(0), one(1));
         ([a, b], attempts.load(Ordering::SeqCst))

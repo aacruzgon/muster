@@ -2729,6 +2729,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// What `send` answers once it isn't busy. A busy write wrote nothing (docs/concurrency.md,
+    /// "Retries and timeouts"), so it is sent again, as its caller would. Fifty sends only end a
+    /// hang. `send` uses one idempotency key, so a busy write that was stored is answered
+    /// [`Written::Replayed`], which its test must refuse where it expects a write.
+    pub(crate) async fn answered<T, Fut>(send: impl Fn() -> Fut) -> StoreResult<Written<T>>
+    where
+        Fut: Future<Output = StoreResult<Written<T>>>,
+    {
+        for _ in 1..50 {
+            match send().await {
+                Err(StoreError::Busy) => tokio::time::sleep(Duration::from_millis(20)).await,
+                answer => return answer,
+            }
+        }
+        send().await
+    }
+
     const N: Param = Param::new("n");
 
     async fn set_counter(store: &SurrealStore, n: i64) {
