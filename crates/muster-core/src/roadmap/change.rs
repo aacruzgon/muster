@@ -214,6 +214,9 @@ pub enum RoadmapError {
         /// The epic.
         parent: TaskId,
     },
+    /// The task to take out or replace isn't the project's, and nor is what it is under.
+    #[error("{0} is another project's, and isn't under an epic of this one")]
+    NotTheProjects(TaskId),
     /// The task to go beside is under nothing.
     #[error("{0} isn't under an epic, so nothing has a place beside it")]
     NoPlace(TaskId),
@@ -581,6 +584,7 @@ impl<'a> Working<'a> {
         let parent = match to {
             Destination::Out => {
                 if task.parent.is_some() {
+                    self.is_ours(id)?;
                     self.named.insert(id.clone());
                     self.touch(id);
                     let task = self.task_mut(id)?;
@@ -608,6 +612,15 @@ impl<'a> Working<'a> {
             return Err(RoadmapError::Cycle(id.clone()));
         }
         self.insert(id, &parent, to)
+    }
+
+    /// Refuses a task that is neither the project's nor under an epic of it.
+    fn is_ours(&self, id: &TaskId) -> Result<(), RoadmapError> {
+        let parent = self.task(id)?.parent.as_ref();
+        if id.project != *self.project && parent.is_none_or(|p| p.project != *self.project) {
+            return Err(RoadmapError::NotTheProjects(id.clone()));
+        }
+        Ok(())
     }
 
     /// Puts `id` at its place under `parent`, with a rank there. The open siblings before it
@@ -717,6 +730,7 @@ impl<'a> Working<'a> {
 
     /// Whether an open task can be closed for others to take its place.
     fn may_replace(&self, id: &TaskId) -> Result<(), RoadmapError> {
+        self.is_ours(id)?;
         let task = self.task(id)?;
         if let Some(holder) = &task.holder {
             return Err(RoadmapError::Held {

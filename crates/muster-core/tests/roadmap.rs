@@ -1030,6 +1030,41 @@ fn a_reason_is_1_to_1000_characters() {
     assert!(serde_json::from_str::<PlanReason>(r#""""#).is_err());
 }
 
+#[test]
+fn a_change_to_one_plan_leaves_another_projects_alone() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.task(3, Some(2));
+    let [epic, first, second, ours]: [TaskId; 4] =
+        ["uwb-1", "uwb-2", "uwb-3", "uwb-4"].map(|s| s.parse().unwrap());
+    for (id, of, parent) in [
+        (&epic, 2, None),
+        (&first, 3, Some(&epic)),
+        (&second, 3, Some(&epic)),
+        (&ours, 3, Some(&id(2))),
+    ] {
+        let mut task = b.get(of).clone();
+        task.id = id.clone();
+        task.parent = parent.cloned();
+        b.0.tasks.push(task);
+    }
+    let out = |task: &TaskId| RoadmapChange::Place {
+        task: task.clone(),
+        to: Destination::Out,
+    };
+    let swap = |old: &TaskId, new: &TaskId| RoadmapChange::Replace {
+        old: vec![old.clone()],
+        with: vec![new.clone()],
+    };
+    for change in [out(&first), swap(&first, &second), swap(&first, &id(3))] {
+        let refused = Err(RoadmapError::NotTheProjects(first.clone()));
+        assert_eq!(b.decide(vec![change]), refused);
+    }
+    // Under an epic here, it is in this plan.
+    assert!(b.decide(vec![out(&ours)]).is_ok());
+    assert!(b.decide(vec![swap(&ours, &id(3))]).is_ok());
+}
+
 /// A fixed-seed xorshift64* generator.
 struct Rng(u64);
 
