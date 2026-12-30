@@ -399,6 +399,8 @@ class GuardShellTest(launch.Base):
                 # A shift with no closing line, then a heredoc whose quote would hide the rest.
                 "((1<<a)); $(cat <<a\nit's\na); pkill x; echo 'c'",
                 "((1<<b)); cat <<a\nit's\na\npkill x; echo 'c'",
+                # Where the text's heredoc ends says nothing about the body that bash runs.
+                "cat <<a\na long enough first line\na\nbash <<b\n((1<<a))\npkill x\nb",
         ):
             self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
 
