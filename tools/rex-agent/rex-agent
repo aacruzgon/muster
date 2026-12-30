@@ -4357,7 +4357,9 @@ def _shell_reads_stdin(prog, words, stdin):
             break
         if words[k] in ("--help", "--version"):
             return False
-        if _short_flags(words[k], "s") and not _is_posix(words, k):
+        # bash reads what it is fed for `+s` too.
+        flag = words[k].replace("+", "-", 1) if prog == "bash" else words[k]
+        if _short_flags(flag, "s") and not _is_posix(words, k):
             return True
         k = _after_flag(prog, words, k)
     return k >= len(words) or words[k] in stdin  # else a script file
