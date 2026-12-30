@@ -739,7 +739,9 @@ mod tests {
 
     /// Two writes whose first attempts both finish their reads and writes before either
     /// commits, so that they really overlap; a retry doesn't wait. Returns the two answers and
-    /// how many attempts ran.
+    /// how many attempts ran. A write answered busy wrote nothing (docs/concurrency.md, "Retries
+    /// and timeouts") and is sent again, as its caller would, up to 50 times, which only ends a
+    /// hang: so both answers are the write's own.
     async fn overlapping<T, F>(store: &SurrealStore, body: F) -> ([StoreResult<T>; 2], u32)
     where
         F: AsyncFn(&Tx, usize) -> Result<T, Fail>,
@@ -750,16 +752,24 @@ mod tests {
         let one = |writer: usize| async move {
             let waited = AtomicBool::new(false);
             let waited = &waited;
-            store
-                .write(|tx| async move {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    let result = body(&tx, writer).await;
-                    if !waited.swap(true, Ordering::SeqCst) {
-                        gate.wait().await;
-                    }
-                    (tx, result)
-                })
-                .await
+            let mut sent = 0;
+            loop {
+                let answer = store
+                    .write(|tx| async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        let result = body(&tx, writer).await;
+                        if !waited.swap(true, Ordering::SeqCst) {
+                            gate.wait().await;
+                        }
+                        (tx, result)
+                    })
+                    .await;
+                sent += 1;
+                if sent == 50 || !matches!(answer, Err(StoreError::Busy)) {
+                    break answer;
+                }
+                tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+            }
         };
         let (a, b) = tokio::join!(one(0), one(1));
         ([a, b], attempts.load(Ordering::SeqCst))
@@ -810,10 +820,8 @@ mod tests {
                 (Ok(p), Err(e)) | (Err(e), Ok(p)) => (p, e),
                 other => panic!("not one winner: {other:?}"),
             };
-            // Refused, naming the winner, or busy past the retries, having written nothing.
             assert!(
-                matches!(&loser, StoreError::RepoMapped(k) if *k == winner.key)
-                    || matches!(loser, StoreError::Busy),
+                matches!(&loser, StoreError::RepoMapped(k) if *k == winner.key),
                 "{loser:?}"
             );
             assert_eq!(mappings(&store).await, 1);
@@ -993,8 +1001,7 @@ mod tests {
                 other => panic!("not one winner: {other:?}"),
             };
             assert!(
-                matches!(&loser, StoreError::ProjectExists(k) if *k == key)
-                    || matches!(loser, StoreError::Busy),
+                matches!(&loser, StoreError::ProjectExists(k) if *k == key),
                 "{loser:?}"
             );
             assert_eq!(projects(&store).await.unwrap(), [winner]);

@@ -11,12 +11,15 @@
 //! Each test skips, with a message, when there is no `surreal` binary, unless
 //! `MUSTER_REQUIRE_SURREAL=1`, and then it fails.
 
+#[path = "support/answered.rs"]
+mod answered;
 #[path = "support/runtime.rs"]
 mod runtime;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 
+use answered::answered;
 use jiff::Timestamp;
 use muster_core::{
     AgentId, EditGuard, IdempotencyKey, Link, LinkKind, Priority, ProjectKey, ProjectName, Status,
@@ -487,18 +490,22 @@ fn concurrent_creates_in_one_project_get_distinct_numbers() {
         };
         let uwb = seed_project(&server, "uwb").await;
         let mut numbers = BTreeSet::new();
+        let mut busy = 0;
         for round in 0..20 {
             let (ca, cb) = (ctx(), ctx());
-            let (a, b) = tokio::join!(
-                store.create_task(&ca, new_task(&uwb, &format!("a{round}")), &response),
-                store.create_task(&cb, new_task(&uwb, &format!("b{round}")), &response),
+            let (ta, tb) = (format!("a{round}"), format!("b{round}"));
+            let ((a, a_busy), (b, b_busy)) = tokio::join!(
+                answered(|| store.create_task(&ca, new_task(&uwb, &ta), &response)),
+                answered(|| store.create_task(&cb, new_task(&uwb, &tb), &response)),
             );
-            for t in [fresh(a.unwrap()), fresh(b.unwrap())] {
+            busy += u32::from(a_busy) + u32::from(b_busy);
+            for t in [fresh(a), fresh(b)] {
                 assert!(numbers.insert(t.id.number.get()), "{} twice", t.id);
             }
         }
         assert_eq!(numbers, (1..=40).collect());
         assert_eq!(next_number(&server, &uwb).await, 41);
+        eprintln!("two creates in one project, 20 times: {busy} answered busy");
     });
 }
 
@@ -522,29 +529,16 @@ fn twenty_parallel_creates_in_one_project_get_twenty_consecutive_numbers() {
                 let c = ctx();
                 gate.wait().await;
                 let title = format!("parallel {n}");
-                let mut busy = 0;
-                let task = loop {
-                    match store
-                        .create_task(&c, new_task(&uwb, &title), &response)
-                        .await
-                    {
-                        Ok(written) => break fresh(written),
-                        Err(StoreError::Busy) => {
-                            busy += 1;
-                            assert!(busy < 50, "{title}: busy {busy} times");
-                            tokio::time::sleep(core::time::Duration::from_millis(20)).await;
-                        }
-                        Err(e) => panic!("{title}: {e:?}"),
-                    }
-                };
-                (title, task, busy)
+                let create = || store.create_task(&c, new_task(&uwb, &title), &response);
+                let (task, busy) = answered(create).await;
+                (title, fresh(task), busy)
             });
         }
         let mut numbers = BTreeMap::new();
         let mut busy = 0;
         while let Some(joined) = creating.join_next().await {
             let (title, task, b) = joined.unwrap();
-            busy += b;
+            busy += u32::from(b);
             assert_eq!(task.title.as_str(), title);
             assert!(
                 numbers.insert(task.id.number.get(), title).is_none(),
@@ -569,7 +563,7 @@ fn twenty_parallel_creates_in_one_project_get_twenty_consecutive_numbers() {
             );
         }
         assert_eq!(task_count(&server).await, 20);
-        eprintln!("twenty parallel creates: {busy} busy answers, retried");
+        eprintln!("twenty parallel creates: {busy} answered busy, and sent again");
     });
 }
 
