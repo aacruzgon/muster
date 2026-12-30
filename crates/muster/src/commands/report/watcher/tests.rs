@@ -63,6 +63,9 @@ enum Flaw {
     ChecksReadOnce,
 }
 
+/// Makes the error that a read fails with.
+type Failing = fn() -> GithubError;
+
 /// Muster and GitHub, for one run of `pr` and its pull request.
 struct World {
     clock: Arc<Stopped>,
@@ -86,7 +89,7 @@ struct State {
     /// Reads fail with this, each once, the last first.
     failures: Vec<GithubError>,
     /// Reading a workflow run's jobs fails with this while it is set.
-    jobs_fail: Option<fn() -> GithubError>,
+    jobs_fail: Option<Failing>,
     /// Muster refuses every report while this is set.
     refuses: bool,
     /// The board is empty while this is set: the run has ended.
@@ -1064,7 +1067,7 @@ const fn refused_jobs() -> GithubError {
 #[test]
 fn what_fails_while_jobs_are_read_holds_everything_unless_it_is_about_the_pull_request() {
     let hour = Duration::from_hours(1);
-    let errors: [(fn() -> GithubError, Option<Duration>); 7] = [
+    let errors: [(Failing, Option<Duration>); 7] = [
         (
             || GithubError::Limited(Until::After(Duration::from_hours(1))),
             Some(hour),
