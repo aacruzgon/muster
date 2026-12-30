@@ -81,6 +81,10 @@ pub struct GraphRead {
     /// follows a live run. None until they are read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defined: Option<Vec<ProcedureView>>,
+    /// Why the last read of the procedures failed, a line for each project whose read did: its
+    /// are then as last read, or missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defined_failures: Vec<String>,
 }
 
 /// One project's graph, and the revisions of the project's tasks when it was read.
@@ -241,6 +245,7 @@ pub fn read_with(
         not_read,
         failure,
         defined: None,
+        defined_failures: Vec::new(),
     })
 }
 
@@ -333,6 +338,7 @@ pub fn read_projects_with(
         not_read,
         failure,
         defined: None,
+        defined_failures: Vec::new(),
     })
 }
 
@@ -434,33 +440,55 @@ pub fn read(
         previous,
     );
     Answer::of(read.map(|read| {
-        let kept = previous.and_then(|p| p.defined.clone());
+        let (defined, defined_failures) = defined(client, procedures_of, previous);
         GraphRead {
-            defined: defined(client, procedures_of, kept),
+            defined,
+            defined_failures,
             ..read
         }
     }))
 }
 
-/// The procedures of `projects`, one request a project. With none to ask of, or when one
-/// can't be read, `kept`: a list with a project's missing would say that it has none.
+/// The procedures of `projects`, one request a project, and a line for each that wasn't read.
+/// As with the graphs, a project whose read the server refuses keeps what was read of it
+/// before and the others are read all the same; with no answer, no more is asked for. With no
+/// project to ask of, what `previous` has.
 fn defined(
     client: &Client,
     projects: &[ProjectKey],
-    kept: Option<Vec<ProcedureView>>,
-) -> Option<Vec<ProcedureView>> {
+    previous: Option<&GraphRead>,
+) -> (Option<Vec<ProcedureView>>, Vec<String>) {
+    let kept = previous.and_then(|p| p.defined.as_ref());
     if projects.is_empty() {
-        return kept;
+        let failures = previous.map(|p| p.defined_failures.clone());
+        return (kept.cloned(), failures.unwrap_or_default());
     }
     let mut out = Vec::new();
+    let mut failures = Vec::new();
+    let mut answers = true;
     for project in projects {
-        let path = format!("/projects/{project}/procedures");
-        match client.read::<ProcedureList>(&path, &[]) {
-            Ok(list) => out.extend(list.procedures),
-            Err(_) => return kept,
+        if answers {
+            let path = format!("/projects/{project}/procedures");
+            match client.read::<ProcedureList>(&path, &[]) {
+                Ok(list) => {
+                    out.extend(list.procedures);
+                    continue;
+                }
+                Err(e) if answered(&e) => {
+                    failures.push(format!("{project}: procedures not read: {}", why(&e)));
+                }
+                Err(e) => {
+                    answers = false;
+                    failures.push(format!("procedures not read: {}", why(&e)));
+                }
+            }
         }
+        let of = |p: &&ProcedureView| p.project == *project;
+        out.extend(kept.into_iter().flatten().filter(of).cloned());
     }
-    Some(out)
+    // Nothing read, now or before, isn't a list that is empty.
+    let unread = !failures.is_empty() && kept.is_none() && out.is_empty();
+    ((!unread).then_some(out), failures)
 }
 
 /// [`read_projects_with`] `project`, or from a server that has no such route [`read_with`]

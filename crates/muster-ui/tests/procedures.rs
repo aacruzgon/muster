@@ -983,6 +983,15 @@ fn the_runs_by_step_name_no_procedure_they_have_not_read() {
     }
 }
 
+/// Until the procedures are read, the commands name one that a run has pinned.
+#[test]
+fn the_runs_by_step_name_a_procedure_a_run_pinned_until_they_are_read() {
+    let mut s = idle(None);
+    s.procedures = vec![pr()];
+    let text = text_of(&graph(&s, 171, 57, &by_step()));
+    assert!(text.contains("--procedure pr"), "{text}");
+}
+
 /// The explanation scrolls with the boards, and the view draws at any size.
 #[test]
 fn the_runs_by_step_with_no_run_scroll_and_draw_at_any_size() {

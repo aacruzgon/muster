@@ -688,6 +688,20 @@ pub fn defined(s: &Snapshot) -> Option<&[ProcedureView]> {
     }
 }
 
+/// Why some project's procedures aren't read, or aren't as of now, a line each. They are
+/// asked for after the graph, so while none are read its failure is theirs.
+pub fn not_defined(s: &Snapshot) -> Vec<String> {
+    let all = |why: &str| vec![format!("procedures not read: {why}")];
+    match &s.graph {
+        Some(Answer::Answered(read)) => match &read.failure {
+            Some(why) if read.defined.is_none() && read.defined_failures.is_empty() => all(why),
+            _ => read.defined_failures.clone(),
+        },
+        Some(Answer::Failed(why)) => all(why),
+        _ => Vec::new(),
+    }
+}
+
 /// A board for each of [`defined`], its steps' columns with no run in them.
 pub fn empty_boards(s: &Snapshot) -> Vec<Board<'_>> {
     let column = |step: &StepView| Column {

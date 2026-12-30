@@ -85,9 +85,14 @@ fn summary(boards: &[Board<'_>], idle: bool) -> String {
 /// What the view says of itself with no live run: what it lists, how a run starts, and that
 /// there is no procedure to start one of, in lines of at most `room` cells.
 fn explained(m: &Model<'_>, boards: &[Board<'_>], room: u16) -> Vec<(String, Pen)> {
-    // The one that is defined here; a name to fill in when none is known.
-    let named = boards.iter().find(|b| b.name == "pr").or(boards.first());
-    let name = named.map_or("NAME", |b| b.name);
+    // One that is defined here; until those are read, one that a run has pinned, which is
+    // defined too; a name to fill in when none is known.
+    let mut names: Vec<&str> = boards.iter().map(|b| b.name).collect();
+    if runs::defined(m.snapshot).is_none() {
+        names.extend(m.snapshot.procedures.iter().map(|p| p.name.as_str()));
+    }
+    let pr = names.iter().find(|name| **name == "pr");
+    let name = pr.or(names.first()).copied().unwrap_or("NAME");
     let mut said = vec![
         (
             "by step: each live run, under the step it is at".to_owned(),
@@ -102,13 +107,15 @@ fn explained(m: &Model<'_>, boards: &[Board<'_>], room: u16) -> Vec<(String, Pen
             Ink::Fg,
         ),
     ];
-    if runs::defined(m.snapshot).is_some_and(<[_]>::is_empty) {
+    let not_read = runs::not_defined(m.snapshot);
+    if not_read.is_empty() && runs::defined(m.snapshot).is_some_and(<[_]>::is_empty) {
         said.push((
             "no procedure is defined yet; to define one:".to_owned(),
             Ink::Warn,
         ));
         said.push(("    muster procedure define FILE".to_owned(), Ink::Fg));
     }
+    said.extend(not_read.into_iter().map(|line| (line, Ink::Warn)));
     let lines = |(text, ink): (String, Ink)| {
         // Kept as it is where it fits: wrapping would take its indent.
         let fits = width(&text) <= usize::from(room);

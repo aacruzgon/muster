@@ -1627,14 +1627,24 @@ impl View {
         };
         if self.screen.view() == Screen::Graph && self.snapshot.answered_at.is_some() {
             let tasks = self.snapshot.tasks.clone();
-            let procedures_of = match self.graph.options.laid_out {
-                screens::graph::LaidOut::Steps => crate::runs::without_runs(&self.snapshot),
-                screens::graph::LaidOut::Links => Vec::new(),
+            let procedures_of = if self.shows_steps() {
+                crate::runs::without_runs(&self.snapshot)
+            } else {
+                Vec::new()
             };
             let hops = self.graph.options.hops;
             // The reader is gone only when the loop is ending.
             let _ = tx.send((tasks, self.snapshot.unblocked(), hops, procedures_of));
         }
+    }
+
+    /// Whether the graph's by-step view is what the pane shows: laid out, under no detail,
+    /// and on a pane wide enough for any screen.
+    fn shows_steps(&self) -> bool {
+        self.graph.options.laid_out == screens::graph::LaidOut::Steps
+            && self.opened.is_none()
+            && self.details.is_empty()
+            && self.size.cols >= screens::LEAST_COLS
     }
 
     /// Opens `focus`'s detail screen over what is shown, and asks for its full read.
@@ -2972,6 +2982,68 @@ mod tests {
             view.input(super::Input::Interrupt).expect("handled"),
             Step::Quit
         );
+    }
+
+    /// A detail over the by-step view hides it, as a pane too narrow does, so nothing is asked
+    /// for it.
+    #[test]
+    fn the_procedures_are_not_asked_for_while_the_view_is_hidden() {
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(include_str!("../../tests/fixtures/graph.json"))
+            .expect("a snapshot");
+        let (ask, asked) = std::sync::mpsc::channel();
+        view.graph.ask = Some(ask);
+        view.key('2');
+        view.key('g');
+        while asked.try_recv().is_ok() {}
+        let procedures = |view: &super::View| {
+            view.ask_graph();
+            asked.try_recv().expect("the graph is asked for").3
+        };
+        assert_ne!(procedures(&view), []);
+        view.open(crate::focus::Focus::NeedsYou);
+        assert_eq!(procedures(&view), []);
+        view.details.clear();
+        view.opened = Some(("mus-88".parse().expect("an id"), 0));
+        assert_eq!(procedures(&view), []);
+        view.opened = None;
+        view.size.cols = crate::screens::LEAST_COLS - 1;
+        assert_eq!(procedures(&view), []);
+        view.size.cols = crate::screens::LEAST_COLS;
+        assert_ne!(procedures(&view), []);
+    }
+
+    /// The key row has `g` for a click, and every view, in both forms at every width.
+    #[test]
+    fn a_click_on_g_does_what_the_key_does_at_any_width() {
+        use crate::screens::graph::LaidOut;
+        for world in [
+            include_str!("../../tests/fixtures/graph.json"),
+            include_str!("../../tests/fixtures/procedures.json"),
+        ] {
+            for text in [false, true] {
+                for cols in [
+                    30, 40, 47, 54, 55, 56, 57, 70, 99, 100, 120, 149, 150, 171, 240,
+                ] {
+                    let mut view = still(None, None);
+                    view.snapshot = serde_json::from_str(world).expect("a snapshot");
+                    (view.size.cols, view.size.rows) = (cols, 40);
+                    view.text_form = text;
+                    view.key('2');
+                    view.compose().expect("a frame");
+                    for to in [LaidOut::Steps, LaidOut::Links] {
+                        click(&mut view, &Target::Key('g'));
+                        assert_eq!(view.graph.options.laid_out, to, "{cols} {text}");
+                    }
+                    if cols >= 47 {
+                        for key in ['1', '3', '4', '5', '6'] {
+                            let there = view.hot.iter().any(|(_, t)| *t == Target::Key(key));
+                            assert!(there, "{key} at {cols} {text}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// `g` lays the runs out by step and back, each from the top; what changes the graph alone
