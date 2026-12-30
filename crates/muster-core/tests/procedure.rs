@@ -661,8 +661,6 @@ fn an_author_reports_no_check_and_no_record() {
     }
 }
 
-/// A verdict counts for the round its task was spawned for only: not after a retry, and not
-/// for a spawned task the store found that serves another step or run.
 #[test]
 fn a_pass_names_a_whole_head_or_none() {
     let world = World::new();
@@ -673,6 +671,8 @@ fn a_pass_names_a_whole_head_or_none() {
     }
 }
 
+/// A verdict counts for the round its task was spawned for only: not after a retry, and not
+/// for a spawned task the store found that serves another step or run.
 #[test]
 fn a_void_rounds_verdict_is_refused() {
     let head = sha(1);
@@ -931,7 +931,6 @@ fn a_gate_needs_every_earlier_pass_of_this_round_and_head() {
     }
 }
 
-/// The gate answers its caller: what a step's `by` rule refuses, the read refuses too.
 /// An open decision shuts the gate of the `decision` step, and no other's.
 #[test]
 fn an_open_decision_shuts_only_the_decision_steps_gate() {
@@ -960,6 +959,7 @@ fn an_open_decision_shuts_only_the_decision_steps_gate() {
     assert_eq!(asked(&world), Ok(()));
 }
 
+/// The gate answers its caller: what a step's `by` rule refuses, the read refuses too.
 #[test]
 fn a_gate_is_shut_to_a_caller_who_may_not_report_its_step() {
     let asked = |world: &World, by: StepBy, caller: &str, launcher: Option<&str>| {

@@ -223,6 +223,7 @@ mod tests {
     fn a_cut_never_splits_a_character_or_a_word() {
         assert_eq!(word_start_after("relay caf\u{e9}", 4), 11);
         assert_eq!(word_start_after("\u{e9}\u{e9} ab", 4), 4);
+        assert_eq!(word_start_after("\u{2713}abc", 4), 3);
         assert_eq!(word_start_after("ab, cd", 3), 3);
         assert_eq!(word_start_after("ab, cd", 4), 2);
         assert_eq!(word_start_after("ab", 9), 0);
