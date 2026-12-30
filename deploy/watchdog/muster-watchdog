@@ -39,33 +39,74 @@ die() {
   exit 1
 }
 
-# Kills a process and all it started. Each is stopped before its children are listed, so
-# that none starts another meanwhile. SIGKILL, because the SIGTERM that launchd sends what
-# a job leaves behind can be ignored.
-kill_tree() {
+# Stops a process and all it started, and adds their ids to the caller's `tree`. Each is
+# stopped before its children are listed, so that none starts another meanwhile.
+stop_tree() {
   local child
   kill -STOP "$1" 2>/dev/null
+  tree+=("$1")
   for child in $(ps -A -o pid= -o ppid= | awk -v parent="$1" '$2 == parent { print $1 }'); do
-    kill_tree "$child"
+    stop_tree "$child"
   done
-  kill -KILL "$1" 2>/dev/null
+}
+
+# Kills a notifier with all it started: its process group, which has any child whose own parent
+# has exited, and its tree, which has any child in another group. Nothing is killed before the
+# whole tree is listed: the end of one process can end another (a pipe that closes, or the
+# SIGHUP that `bounded` tells of), whose children would then have no parent to be found by.
+# SIGKILL, because the SIGTERM that launchd sends what a job leaves behind can be ignored.
+kill_notifier() {
+  local tree=()
+  stop_tree "$1"
+  kill -KILL -- "-$1" "${tree[@]}" 2>/dev/null
+}
+
+# Ends this script with a status, as a signal's trap, and first its notifier if there is one:
+# `$!`, the only command it starts in the background, known as soon as that runs. Before then
+# `$!` is unset, which `set -u` would take for an error.
+# shellcheck disable=SC2329 # the traps call it
+interrupted() {
+  set +u
+  [[ -z "$!" ]] || kill_notifier "$!"
+  exit "$1"
 }
 
 # Runs a notifier and kills it, with all it started, if it is still running after
 # NOTIFY_SECONDS: no run starts while one lasts, so a notifier that never returns would
 # stop the watchdog for good. macOS has no timeout(1).
+#
+# The notifier gets a process group of its own (`set -m`), because stop_tree stops processes:
+# the kernel sends SIGHUP to all of a group that is orphaned with a stopped process in it. In
+# launchd's session macOS takes a group for orphaned as soon as a process that launchd
+# inherited exits in it, so in a shared group that SIGHUP could end this script before it
+# wrote its state. launchd ends what a job leaves in the job's own group only, so a signal
+# that ends this script ends the notifier first; the traps are set before the launch, so that
+# no signal finds a notifier without them.
+#
+# A process that a notifier leaves in the background when it exits by itself isn't killed: on
+# macOS it lives on, and on Linux systemd ends it with the unit.
 bounded() {
-  "$@" &
-  local pid=$! deadline=$((SECONDS + NOTIFY_SECONDS))
+  local pid deadline result
+  trap 'interrupted 129' HUP
+  trap 'interrupted 130' INT
+  trap 'interrupted 143' TERM
+  set -m
+  "$@" </dev/null &
+  pid=$!
+  set +m
+  deadline=$((SECONDS + NOTIFY_SECONDS))
   while kill -0 "$pid" 2>/dev/null; do
     if ((SECONDS > deadline)); then
       printf '%s the notifier still ran after %s s: killed\n' "$(now)" "$NOTIFY_SECONDS" >&2
-      kill_tree "$pid"
+      kill_notifier "$pid"
       break
     fi
     sleep 0.2
   done
   wait "$pid" 2>/dev/null
+  result=$?
+  trap - HUP INT TERM
+  return "$result"
 }
 
 # notify TITLE MESSAGE
