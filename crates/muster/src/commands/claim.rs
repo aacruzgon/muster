@@ -67,6 +67,7 @@ pub(super) fn execute(
                 project: shared::optional_project(ctx, host)?,
                 labels: std::collections::BTreeSet::new(),
                 lease: args.lease,
+                by: None,
             },
         )?,
     };

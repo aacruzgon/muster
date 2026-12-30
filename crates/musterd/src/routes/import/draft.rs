@@ -173,6 +173,7 @@ impl Draft {
             defer_until: task.defer_until,
             rev: Revision::FIRST,
             created_at: self.now,
+            rank: None,
             created_by: task.created_by,
             updated_at: self.now,
         })
@@ -244,6 +245,7 @@ impl Draft {
                 name,
                 repos: Vec::new(),
                 next_number: self.next,
+                roadmap: None,
                 created_at: self.now,
             },
         ));

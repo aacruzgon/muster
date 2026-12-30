@@ -860,6 +860,7 @@ fn claim(ctx: &Context, task: Option<&TaskId>, lease: Lease) -> Result<ClaimResp
         project,
         labels: std::collections::BTreeSet::new(),
         lease: Some(lease),
+        by: None,
     };
     shared::post(ctx, "/claims", &body)
 }

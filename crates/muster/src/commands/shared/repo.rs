@@ -243,6 +243,7 @@ mod tests {
             name: key.parse().unwrap(),
             repos,
             next_number: serde_json::from_value(serde_json::json!(1)).unwrap(),
+            roadmap: None,
             created_at: "2026-11-24T00:00:00Z".parse().unwrap(),
         }
     }
