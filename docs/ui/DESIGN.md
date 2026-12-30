@@ -248,15 +248,17 @@ A link from each worker to the orchestrator that spawned it (`Muster-Agent-Paren
 **Decided on the tab's pull request (2026-12-22),** [PR #704](https://github.com/aacruzgon/muster/pull/704): the attention line keeps naming the current orchestrator with one or none, and keeps its age (`quiet 12m`).
 
 ### 13 Roadmap: where the project is
-*Design, 2026-12-30 (muster-816), not built. The model behind it is [the living roadmap](../living-roadmap.md) ([ADR 0013](../decisions/0013-living-roadmap.md), proposed): a project's phases are the epics under one root, in an order Muster keeps, and a phase's gate is its acceptance criteria.*
+*Design, 2026-12-30 (muster-816), not built. It draws [the living roadmap](../living-roadmap.md) ([ADR 0013](../decisions/0013-living-roadmap.md)), which is data and not a view: a project's phases are the epics under one root, in an order Muster keeps, and a phase's gate is its acceptance criteria.*
 
 The Roadmap tab (`7`, `@roadmap`) answers "where is the project, what comes next, and is the plan still true?". The graph (04) shows what waits on what, and its by-step mode where each run stands. This view shows the plan that both are part of. Its position on the screen is order, never time: Muster has no estimates, so there is no timeline.
 
-**The plan** fills the right of the pane, one project at a time. A vertical spine carries the phases from top to bottom, and each gate is a bar across it: filled when passed, hollow when not. The **current phase** is open and the others are a line each (`e` opens one). A phase's line has its state, its counts and a gray bar of done, dropped, held and open work, with no percentage. Under the current phase are its epics and their open tasks, in plan order, each with its [display status](#3-information-architecture), the **step and round of its run**, by the names of the project's own procedure, its holder and its lease. A task on you is indigo, and a stale one has the ochre edge. The gate shows its criteria in words, and how many tasks are left before it; Muster doesn't know whether a criterion holds, so it draws no check beside one. **Later** says when it is looked at again. A **standing** phase, such as Upkeep, has no gate and a dotted spine. **Unplaced** work comes last, with where it was found and the epic it may belong to.
+**The list comes first** (`@roadmap`), when there are several projects: every roadmap, one entry each, collapsed to two lines. An entry has the project, **the orchestrator that answers for it** (its first responder, [12](#12-agents-orchestrators-and-each-projects-agents), or `no orchestrator`), its current phase, that phase's progress, what is in flight, how many need you, and its drift; [the fields](../living-roadmap.md#every-projects-roadmap) are listed with where each comes from. Projects with active work are first, then paused ones, then those with no roadmap, which show the command that makes one. `⏎` or a click anywhere on an entry opens it, a click on its `◆` opens it at the first task on you, and one on its drift opens the drift. `esc`, or a click on `‹ all roadmaps`, goes back to the same entry. **With one project the tab opens straight into its roadmap**, and there is no way back to show.
+
+**The plan** fills the right of the pane when a roadmap is open (`@roadmap/app`). A vertical spine carries the phases from top to bottom, and each gate is a bar across it: filled when passed, hollow when not. The **current phase** is open and the others are a line each (`e` opens one). A phase's line has its state, its counts and a gray bar of done, dropped, held and open work, with no percentage. Under the current phase are its epics and their open tasks, in plan order, each with its [display status](#3-information-architecture), the **step and round of its run**, by the names of the project's own procedure, its holder and its lease. A task on you is indigo, and a stale one has the ochre edge. The gate shows its criteria in words, and how many tasks are left before it; Muster doesn't know whether a criterion holds, so it draws no check beside one. **Later** says when it is looked at again. A **standing** phase, such as Upkeep, has no gate and a dotted spine. **Unplaced** work comes last, with where it was found and the epic it may belong to.
 
 **The left column** has, from the top:
 
-- **Projects:** a line for each, with its current phase, what is in flight and what is on you, or `no roadmap`. `p` or a click changes project.
+- **All roadmaps:** the way back to the list, then a line for each project, with its current phase, what is in flight and what is on you. A click changes project.
 - **Focus:** the epics where each current orchestrator's workers hold claims (each agent's `orchestrator`, [12](#12-agents-orchestrators-and-each-projects-agents)). It is worked out, so it is never out of date (P6). An orchestrator declares its focus by moving work up.
 - **Next:** what `muster ready --by roadmap` lists, so the human sees what an agent would take.
 - **Drift:** each kind with its tasks, in gray. It is the orchestrator's to fix, so it is never in *needs you* and never an interrupt (P1, P4). `d` shows the drift alone.
@@ -268,7 +270,9 @@ The Roadmap tab (`7`, `@roadmap`) answers "where is the project, what comes next
 
 **The plan in the past.** `[` and `]` step by day and show the plan as it was, under 03's teal frame. This comes from the tasks' own events and needs no new endpoint. Stepping by event does ([what works from what](../living-roadmap.md#what-the-plan-looked-like-on-a-date)).
 
-**The narrow text form** (below 100 columns, `t`, and `muster view @roadmap --text`) has the same order in one column: the first line's state, the phases, the current phase's gate, epics and open tasks with their step, then next, drift, focus and the other projects. `muster roadmap` prints the same lines.
+**The mouse** does everything a key does ([section 5](#5-interactions)): an entry, a phase, an epic, a task, a kind of drift, a change and each key named in the key row answer a click, folds open by a click on their count, and the wheel scrolls.
+
+**The narrow text forms** (below 100 columns, `t`, and `muster view --text`) keep both states. The list has two lines for each project, with the same fields. An open roadmap has the same order in one column: the first line's state, the phases, the current phase's gate, epics and open tasks with their step, then next, drift, focus and the way back. `muster roadmap --all` and `muster roadmap` print the same lines.
 
 | State | What it shows |
 | --- | --- |
@@ -277,7 +281,7 @@ The Roadmap tab (`7`, `@roadmap`) answers "where is the project, what comes next
 | The answer was cut short | which counts aren't whole, as the graph says it |
 | A server without the route | that this server has no roadmap yet |
 
-*Data:* one `GET /v1/projects/{key}/roadmap` for the project shown, read again when one of its tasks changes, and one for each other project's line; the claims and agents the UI already reads.
+*Data:* one `GET /v1/projects/{key}/roadmap` for the project shown, read again when one of its tasks changes, and one with `summary=true` for each other project's entry, read again on the same terms; the claims and agents the UI already reads.
 
 ## 5. Interactions
 
