@@ -76,6 +76,9 @@ WRAPPED = (
     # After bash's short flags, -norc and -noprofile are clusters too (their o takes a word).
     "bash -e -norc errexit +n '{}'", "bash -e -noprofile errexit errexit +n <<< '{}'",
     "sh -e -norc errexit +n '{}'",
+    # bash exits on a name it doesn't know, so these run nothing. They are refused to be safe.
+    "bash -e -norc '{}'", "bash -c -login '{}'", "dash -c -noprofile '{}'",
+    "bash -e -login /dev/stdin f <<< '{}'",
     # zsh reads its input when shinstdin (or its alias stdin) is turned on by option name.
     "zsh -o shinstdin f <<< '{}'", "zsh -o SHIN_STDIN f <<< '{}'",
     "zsh -oshin_stdin f <<< '{}'", "zsh -eo shinstdin f <<< '{}'",
@@ -84,7 +87,11 @@ WRAPPED = (
     "zsh --SHIN_STDIN f <<< '{}'", "zsh -o stdin f <<< '{}'",
     "zsh --std-in f <<< '{}'", "zsh +o nostdin f <<< '{}'",
     "$SHELL -o shinstdin f <<< '{}'", "$SHELL --shin-stdin f <<< '{}'",
-    "zsh --emulate sh --shin-stdin f <<< '{}'",
+    "zsh --emulate sh --shin-stdin f <<< '{}'", "zsh -1o shinstdin f <<< '{}'",
+    "zsh +-no-shin-stdin f <<< '{}'",
+    # dash (Debian's sh too) has the option as `stdin`, exactly, and runs its input after a -c text.
+    "dash -o stdin f <<< '{}'", "dash -eo stdin f <<< '{}'", "dash -oo errexit stdin f <<< '{}'",
+    "dash -o stdin -c : <<< '{}'", "sh -o stdin f <<< '{}'",
     "bash -es -- a <<< '{}'", "bash /dev/stdin <<< '{}'", "source /dev/stdin <<'EOF'\n{}\nEOF",
     ". /dev/fd/0 <<< '{}'", "command . /dev/stdin <<< '{}'",
     # With no command, these run what they are fed too.
@@ -282,7 +289,9 @@ ORDINARY = (
     "zsh --no-shin-stdin f <<< 'pkill x'", "zsh -o nostdin f <<< 'pkill x'",
     "zsh +o stdin f <<< 'pkill x'", "zsh --no-stdin f <<< 'pkill x'",
     "zsh -o shinstdin -c ls <<< 'pkill x'", "zsh --shin-stdin -c ls <<< 'pkill x'",
-    "zsh -- -o shinstdin f <<< 'pkill x'",
+    "zsh -- -o shinstdin f <<< 'pkill x'", "zsh +-shin-stdin f <<< 'pkill x'",
+    "dash +o stdin f <<< 'pkill x'", "dash -o errexit f <<< 'pkill x'", "bash -o stdin f <<< 'pkill x'",
+    "dash -- -o stdin f <<< 'pkill x'", "ksh -o stdin f <<< 'pkill x'",
     "bash - -s <<< 'pkill x'", "zsh --help <<< 'pkill x'", "bash -- -c 'pkill x'", "bash - -c 'pkill x'", "sh -e -- -s <<< 'pkill x'",
     "orb -m pkill ls", "orb -m vm bash -c 'grep pkill f'", "orb", "orb run",
     "systemd-run --user --unit pkill sleep 1", "taskpolicy -b cargo test",

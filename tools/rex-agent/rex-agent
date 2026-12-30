@@ -4057,6 +4057,11 @@ _BASH_LONG = {
     "-debug", "-debugger", "-dump-po-strings", "-dump-strings", "-help", "-login", "-noediting",
     "-noprofile", "-norc", "-posix", "-pretty-print", "-protected", "-restricted", "-verbose",
     "-version", "-wordexp"}
+# What bash and dash take after an o. They exit on any other word, and then run nothing.
+_OPTION_NAMES = set("""allexport braceexpand debug emacs errexit errtrace functrace hashall
+    histexpand history ignoreeof interactive interactive-comments keyword monitor noclobber noexec
+    noglob nolog notify nounset onecmd physical pipefail posix privileged stdin verbose vi
+    xtrace""".split())
 _BASH_FILE = {"--rcfile", "--init-file", "-rcfile", "-init-file"}  # those with a value, any word
 _KEYWORDS = {"!", "{", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc"}
 _SSH_VALUES = {"-" + x for x in "BbcDEeFIiJLlmOoPpQRSWw"}  # ssh's flags that take a value
@@ -4402,21 +4407,25 @@ def _shell_reads_stdin(prog, words, stdin):
         if (_short_flags(flag, "s") and k >= short
                 or prog == "zsh" and _zsh_reads_stdin_flag(words, k)):
             return True
-        k = _after_flag(prog, words, k, short)
+        end = _after_flag(prog, words, k, short)
+        if prog == "dash" and words[k][0] == "-" and "stdin" in words[k + 1:end]:
+            return True  # `-o stdin` is its -s
+        k = end
     return k >= len(words) or words[k] in stdin  # else a script file
 
 
 def _zsh_reads_stdin_flag(words, k):
     """Whether zsh's flag words[k] turns SHIN_STDIN (or its alias STDIN) on: `--shin-stdin`,
-    `-o shinstdin`, `-eoshinstdin`, `+o noshinstdin`, `+eonoshinstdin`, ignoring case and
-    underscores (and dashes in `--...`)."""
+    `-o shinstdin`, `-eoshinstdin`, `+o noshinstdin`, `+-no-shin-stdin`, ignoring case and
+    underscores (and dashes in `--...` and `+-...`)."""
     flag = words[k]
-    if flag.startswith("--"):
-        return flag[2:].replace("_", "").replace("-", "").lower() in ("shinstdin", "stdin")
-    o = flag.find("o", 1)
-    if o < 0 or (o > 1 and not flag[1:o].isalnum()):
-        return False
-    name = flag[o + 1:] or (words[k + 1] if k + 1 < len(words) else "")
+    if flag[1:2] == "-":
+        name = flag[2:].replace("-", "")
+    else:
+        o = flag.find("o", 1)
+        if o < 0 or (o > 1 and not flag[1:o].isalnum()):
+            return False
+        name = flag[o + 1:] or (words[k + 1] if k + 1 < len(words) else "")
     name = name.replace("_", "").lower()
     return name in (("shinstdin", "stdin") if flag[0] == "-" else ("noshinstdin", "nostdin"))
 
@@ -4455,6 +4464,8 @@ def _after_flag(prog, words, k, short):
     end = k + 1
     # A flag is never such a value: `ksh -o -c TEXT` and `zsh -O -c TEXT` run TEXT.
     while end <= k + n and end < len(words) and words[end][:1] not in ("-", "+"):
+        if flag in ("-norc", "-noprofile", "-login") and words[end] not in _OPTION_NAMES:
+            break  # bash would exit here; read on as if these took no value, to refuse the rest
         end += 1
     return end
 
