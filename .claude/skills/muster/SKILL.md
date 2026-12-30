@@ -185,7 +185,15 @@ you look like a worker of it.
    Check the result with `muster show ID --brief`: that text is all the worker gets from
    Muster. The worktree's branch comes from `spawn -w` itself, which tells the worker which
    branch it is on.
-3. **Hand it out:** `rex-agent spawn --task ID --name NAME [-w] [--role ROLE]` claims the task as
+3. **Hand it out.** A task that will end in a pull request follows its project's procedure by
+   default, where the project defines one (`muster procedure list --project P`): before you spawn,
+   create it with `--procedure <name>`, or run `muster procedure start ID <name>`. Steps 4 to 6
+   then [follow the run](#a-task-that-follows-a-procedure): it makes the audit task; the merge is
+   recorded (here by `tools/merge-pr ID`, elsewhere by `muster step pass ID merge` with its
+   evidence), which closes the task; and you close its worker with `rex-agent close NAME`, without
+   `--done`.
+
+   `rex-agent spawn --task ID --name NAME [-w] [--role ROLE]` claims the task as
    the worker and starts it with its brief (`muster show ID --brief`); nothing else is needed.
    Text on standard input (`- < extra.md`) is appended under "From the orchestrator", for a
    one-off line that doesn't belong on the task. `rex-agent spawn --next --project P` takes
@@ -196,7 +204,7 @@ you look like a worker of it.
    the project audits. **An audit is a task too** ([audit tasks](#audit-tasks)).
 5. **Merge** by the project's rule, and an outside contributor's pull request only when the owner
    has said so in the conversation.
-6. **Close the task:**
+6. **Close the task**, if it has no run (a run closes its own):
    - the worker still holds it: `rex-agent close NAME --done` (closes with the worker's last
      report), or the worker closed it itself before you closed its pane;
    - nobody holds it (the worker died and its lease ran out), or another agent does:

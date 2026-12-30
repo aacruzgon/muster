@@ -462,6 +462,11 @@ them; its README says what each needs).
 never handed out). This replaces claiming by hand (`MUSTER_AGENT=<worker> muster --json claim
 <id> --lease 8h`, token saved to a file).
 
+A task that will end in a pull request follows its project's procedure by default, where the
+project defines one (`muster procedure list --project P`): before the spawn, create it with
+`--procedure NAME` or run `muster procedure start ID NAME`. The `muster` skill, "A task that
+follows a procedure", says what you do then.
+
 ```sh
 rex-agent spawn --task muster-14 --name m-r1 -w --role build                # brief from the task
 rex-agent spawn --task muster-14 --name m-r1 -w --role build - < extra.md   # plus your own lines
@@ -534,7 +539,8 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
 - **`rex-agent close NAME`** stops the keeper and releases the task with the last report as a
   `report` note (skipped if the Stop hook already left it); `--done` closes the task with that
   report instead, `--blocked REASON` blocks it on a person. To close the task yourself, do it
-  before `close` (or use `--done`); close then says the claim was already over.
+  before `close` (or use `--done`); close then says the claim was already over. A procedure's run
+  closes its own task, so close that task's worker without `--done`.
 - **A dead worker gives its task back:** `status`, `wait`, `revive` and the keeper release it
   with a `progress` note once Rex answers and neither its pane nor a tab named after it runs
   anything but a shell (so a worker Rex is restoring keeps it). `revive` releases only what it
@@ -637,8 +643,9 @@ to take up its workers. The whole design is in Muster's `docs/rex-agent-integrat
 - **Only start it when the user asked for unattended work on that queue:** any agent can create a
   ready task. Look at `muster ready` first, and start small (`--max 2`).
 - **You free the slots.** A worker that leaves its task open for your merge keeps its slot until you
-  `rex-agent close NAME --done`. A worker that closed its own task has its tab closed for it
-  (`--keep-tabs` leaves it); its worktree and branch stay for you to merge and remove.
+  `rex-agent close NAME --done` (no `--done` where a procedure's run closes the task). A worker
+  that closed its own task has its tab closed for it (`--keep-tabs` leaves it); its worktree and
+  branch stay for you to merge and remove.
 - **A blocked worker** frees its slot and keeps its tab. Put the answer on the task (a note, or its
   body), then `muster unblock` it: a new worker gets it. As many blocked workers as slots pause it.
 - **Skipped:** tasks labelled `decision` or `audit` (`--label`, `--skip-label`), and tasks that came
