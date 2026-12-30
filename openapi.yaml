@@ -4724,7 +4724,7 @@ components:
           - 'null'
           items:
             type: string
-            description: A check's name, with no control characters
+            description: A check's name, not blank, with no control characters
             maxLength: 200
             minLength: 1
           description: 'The outside checks a check step''s reporter waits for, by name: 1 to 32, on no other kind of step. The server stores them and doesn''t read them'

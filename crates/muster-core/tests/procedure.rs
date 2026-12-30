@@ -1107,8 +1107,8 @@ fn a_definitions_gates_heads_and_templates_are_checked() {
     }
 }
 
-/// Only a check step names checks: 1 to 32 different names, each 1 to 200 characters with no
-/// control characters. Anything else in a name is the reporter's to understand.
+/// Only a check step names checks: 1 to 32 different names, each 1 to 200 characters, not
+/// blank, with no control characters. Anything else in a name is the reporter's to understand.
 #[test]
 fn only_a_check_step_names_checks_and_their_form_is_checked() {
     let with = |step: usize, checks: Value| validated(|d| d["step"][step]["checks"] = checks);
@@ -1135,6 +1135,12 @@ fn only_a_check_step_names_checks_and_their_form_is_checked() {
     ] {
         assert_eq!(with(1, checks.clone()), refused(1), "{checks}");
     }
+    // The refusal names the rule that a blank name breaks, since it meets the others.
+    assert_eq!(
+        with(1, json!([" "])).unwrap_err().to_string(),
+        "invalid checks at ci: only a check step names them, 1 to 32 different names, each 1 to \
+         200 characters, not blank, with no control characters"
+    );
     for step in [0, 2, 3, 4, 5] {
         assert_eq!(with(step, named(1)), refused(step));
         assert_eq!(with(step, Value::Null), Ok(()));

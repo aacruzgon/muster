@@ -516,7 +516,9 @@ pub(crate) fn check_names_body() -> ArrayBuilder {
         .schema_type(Type::String)
         .min_length(Some(1))
         .max_length(Some(200))
-        .description(Some("A check's name, with no control characters"));
+        .description(Some(
+            "A check's name, not blank, with no control characters",
+        ));
     check_names()
         .items(name)
         .min_items(Some(1))

@@ -87,7 +87,7 @@ next = "audit"
 on_fail = "build"
 ```
 
-- **For `musterd` they are opaque names.** It checks their form when the procedure is defined: only on a `check` step, 1 to 32 names, each of 1 to 200 characters with no control characters, none twice. It stores them and shows them. It doesn't say who reported each one.
+- **For `musterd` they are opaque names.** It checks their form when the procedure is defined: only on a `check` step, 1 to 32 names, each of 1 to 200 characters, not blank, with no control characters, none twice. It stores them and shows them. It doesn't say who reported each one.
 - **For the GitHub reporter each is the name of a GitHub Actions job,** which is also the name of its check. A commit status, another app's check, or a check that a workflow makes through the API doesn't count.
 - **`audit` isn't among them.** It is the next step's work, and requiring it here would hold every run for good.
 - **It is additive.** A definition without `checks` means what it means today. An older client ignores the field. An older server refuses to define it, and can't read a definition that has it, so the order of [the deploy](#deploying-it-and-going-back) matters.

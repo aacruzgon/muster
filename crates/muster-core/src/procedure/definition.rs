@@ -221,10 +221,10 @@ pub enum ProcedureError {
     #[error("invalid gate configuration at {0}")]
     Gate(String),
     /// A step that isn't a check names checks, or a check step names none, more than 32, one
-    /// twice, or one that isn't 1 to 200 characters without control characters.
+    /// twice, or one that is blank, over 200 characters or has a control character.
     #[error(
         "invalid checks at {0}: only a check step names them, 1 to 32 different names, each 1 to \
-         200 characters with no control characters"
+         200 characters, not blank, with no control characters"
     )]
     Checks(String),
     /// The head and reset step don't describe a valid head reset.
