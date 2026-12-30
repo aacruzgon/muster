@@ -1,6 +1,6 @@
 # Duplicate tasks: a warning at create, and closing what a merge finishes
 
-**Status: designed, not built** (muster-847, asked for by the user on 2026-12-30; [its decisions](#decisions-taken) were taken that day). As each [slice](#building-it) lands, its rules move into [CLI and API](cli-and-api.md), [Lifecycle](lifecycle.md) and [Tools](../tools/README.md#merge-pr).
+**Status: designed; [slice 1](#building-it), `merge-pr --also-closes`, is built** (muster-847, asked for by the user on 2026-12-30; [its decisions](#decisions-taken) were taken that day). As each [slice](#building-it) lands, its rules move into [CLI and API](cli-and-api.md), [Lifecycle](lifecycle.md) and [Tools](../tools/README.md#merge-pr).
 
 Two open tasks, muster-339 and muster-352, were found to be work already done under muster-564 and muster-567. Nothing linked the pairs, so each merge closed one task and left the other open. This design adds:
 

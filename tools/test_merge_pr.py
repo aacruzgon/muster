@@ -31,6 +31,8 @@ class World:
         self.merge, self.record, self.calls = merge, record, []
         self.lost = False  # a record that failed was taken all the same, and its answer lost
         self.detached = False  # somebody detaches the run as a record is taken
+        self.others = {}  # the tasks --also-closes may name, as `muster show` answers them
+        self.fail = {}  # (verb, id): the answers its next calls get, one each, instead of musterd's
         # A run of the procedure's earlier version has an `issue` step after the merge. ISSUE says
         # what GitHub answers about that run's issue, look after look; the last one stays.
         old = issue is not None or step == "issue"
@@ -46,6 +48,14 @@ class World:
         self.calls.append(argv)
         words = [w for w in argv if w != "--json"]
         code, out, err = 0, "", ""
+        cmd = words[3:] if words[1:2] == ["--agent"] else words[1:]
+        if words[0] == "muster" and (cmd[0] in ("link", "close") or cmd[:2] == ["procedure",
+                                                                              "detach"]):
+            return self.change(argv, cmd)
+        if words[0] == "muster" and cmd[0] == "show" and cmd[1] != "muster-9":
+            if cmd[1] not in self.others:
+                return subprocess.CompletedProcess(argv, 2, "", "error: no task %s" % cmd[1])
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.others[cmd[1]]), "")
         if words[0] != "gh" and "show" in words:
             out = json.dumps({"task": self.task, "links": []})
         elif "gate" in words:
@@ -67,6 +77,9 @@ class World:
             code, err = self.record
             if code == 0 or self.lost:  # the run moves on, as musterd moves it
                 run = self.task["procedure"]
+                fields = [argv[n + 1] for n, w in enumerate(argv) if w == "--evidence"]
+                run["evidence"][words[words.index("pass") + 2]] = {
+                    "fields": dict(f.split("=", 1) for f in fields)}
                 if run["step"] == "merge" and run["start"]:
                     run["step"] = "issue"
                 else:
@@ -78,6 +91,35 @@ class World:
         else:
             raise AssertionError(argv)
         return subprocess.CompletedProcess(argv, code, out, err)
+
+    def other(self, i, links=(), **fields):
+        """Adds a task --also-closes may name: open, held by nobody, unless FIELDS say otherwise."""
+        self.others[i] = {"task": dict({"id": i, "kind": "task", "status": "open"}, **fields),
+                          "links": [dict(zip(("from", "kind", "to"), l)) for l in links]}
+        return self.others[i]["task"]
+
+    def change(self, argv, cmd):
+        """A link, a detach or a close of another task, as musterd takes it, or the failure that
+        `fail` holds for it."""
+        verb = "detach" if cmd[0] == "procedure" else cmd[0]
+        i = cmd[2] if verb == "detach" else cmd[1]
+        failures = self.fail.get((verb, i))
+        if failures:
+            return subprocess.CompletedProcess(argv, *failures.pop(0))
+        t = self.others[i]["task"]
+        if verb == "link":
+            self.others[i]["links"].append({"from": i, "kind": cmd[2], "to": cmd[3]})
+        elif verb == "detach":
+            t["procedure"]["ended"] = "detached"
+        elif t.get("procedure") and not t["procedure"].get("ended"):  # as musterd refuses it
+            return subprocess.CompletedProcess(argv, 1, "", "the run is at %s"
+                                               % t["procedure"]["step"])
+        elif t["status"] == "closed":
+            return subprocess.CompletedProcess(argv, 1, "", "%s is closed" % i)
+        else:
+            t.update(status="closed", outcome=cmd[cmd.index("--outcome") + 1])
+            t.pop("claim", None)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(t), "")
 
     def made(self, *words):
         """The calls that hold WORDS in a row."""
@@ -295,6 +337,215 @@ class MergePr(unittest.TestCase):
             self.assertIn("would", out)
             self.assertTrue(w.made("procedure", "gate"))
             self.assertFalse(w.made("gh", "pr", "merge") or w.made("step", "pass"), state)
+
+
+REPORT = "Finished by PR #17, merged as %s, for muster-9" % MERGE
+LIVE_RUN = {"step": "audit", "round": 1, "evidence": {"build": {"fields": {"pr": 40}}}}
+
+
+class AlsoCloses(unittest.TestCase):
+    """--also-closes, row by row of docs/duplicate-tasks.md's "Closing other tasks at the merge"."""
+
+    setUp = MergePr.setUp
+    merge = MergePr.merge
+
+    def changed(self, w):
+        """The links, detaches and closes merge-pr asked for."""
+        return w.made("link") + w.made("procedure", "detach") + w.made("close")
+
+    def test_a_task_nobody_holds_is_linked_and_closed_as_done_after_the_merge(self):
+        for status in ("open", "blocked"):
+            w = World()
+            w.other("muster-12", status=status)
+            code, out, err = self.merge(w, "--agent", "orch", "--also-closes", "muster-12")
+            self.assertEqual((code, err), (0, ""), status)
+            read, gate = w.made("show", "muster-12"), w.made("procedure", "gate")
+            merged, step = w.made("gh", "pr", "merge"), w.made("step", "pass")
+            link, close = w.made("link"), w.made("close")
+            self.assertEqual(link, [["muster", "--agent", "orch", "link", "muster-12", "relates_to",
+                                     "muster-9"]])
+            self.assertEqual(close, [["muster", "--agent", "orch", "close", "muster-12", "--force",
+                                      "--outcome", "done", "--report", REPORT]])
+            order = [w.calls.index(c[0]) for c in (read, gate, merged, step, link, close)]
+            self.assertEqual(order, sorted(order), status)
+            self.assertEqual(w.others["muster-12"]["task"]["outcome"], "done")
+            self.assertIn("closed muster-12 as done, finished by #17 for muster-9", out)
+            self.assertFalse(w.made("procedure", "detach"))
+
+    def test_a_task_a_worker_holds_is_closed_and_the_holder_named(self):
+        w = World()
+        w.other("muster-12", status="in_progress", claim={"agent": "mac:w-1", "epoch": 2})
+        code, out, err = self.merge(w, "--also-closes", "muster-12")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(w.made("close", "muster-12", "--force")), 1)
+        self.assertIn("mac:w-1 held it, and is sent taken_back", out)
+        self.assertEqual(w.others["muster-12"]["task"]["status"], "closed")
+
+    def test_a_task_with_a_live_run_has_it_detached_first_and_its_pull_request_left_open(self):
+        w = World()
+        w.other("muster-12", procedure=dict(LIVE_RUN))
+        code, out, err = self.merge(w, "--also-closes", "muster-12")
+        self.assertEqual((code, err), (0, ""))
+        detach, close = w.made("procedure", "detach"), w.made("close")
+        self.assertEqual(detach, [["muster", "procedure", "detach", "muster-12", "--reason",
+                                   REPORT]])
+        self.assertLess(w.calls.index(detach[0]), w.calls.index(close[0]))
+        self.assertIn("its pull request #40 stays open on GitHub", out)
+        self.assertEqual([c for c in w.calls if c[0] == "gh" and "40" in c], [])
+        self.assertEqual(w.others["muster-12"]["task"]["outcome"], "done")
+
+    def test_a_task_that_serves_a_live_run_is_closed_and_the_retry_printed(self):
+        for round_, waits in ((1, True), (2, False)):
+            w = World()
+            w.other("muster-7", procedure=dict(LIVE_RUN, round=round_))
+            w.other("muster-13", labels=["audit"],
+                    serves={"task": "muster-7", "step": "audit", "round": 1})
+            code, out, err = self.merge(w, "--also-closes", "muster-13")
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(w.others["muster-13"]["task"]["outcome"], "done")
+            self.assertEqual("muster step retry muster-7 audit" in out, waits, round_)
+            self.assertFalse(w.made("procedure", "detach") or w.made("close", "muster-7"))
+
+    def test_a_task_in_another_project_is_closed_the_same_way(self):
+        w = World()
+        w.other("web-3")
+        code, out, err = self.merge(w, "--also-closes", "web-3")
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(w.made("link", "web-3", "relates_to", "muster-9"))
+        self.assertEqual(w.made("close")[0][-1], REPORT)
+        self.assertIn("it is in another project, web", out)
+
+    def test_a_task_already_closed_is_left_as_it_is(self):
+        w = World()
+        w.other("muster-12", status="closed", outcome="wontfix")
+        code, out, err = self.merge(w, "--also-closes", "muster-12")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.changed(w), [])
+        self.assertIn("muster-12 is already closed (wontfix): left as it is", out)
+
+    def test_two_tasks_linked_already_are_not_linked_again(self):
+        for link in (("muster-9", "blocks", "muster-12"), ("muster-12", "relates_to", "muster-9")):
+            w = World()
+            w.other("muster-12", links=[link])
+            self.assertEqual(self.merge(w, "--also-closes", "muster-12")[0], 0)
+            self.assertEqual(w.made("link"), [], link)
+            self.assertEqual(len(w.made("close")), 1)
+
+    def test_a_missing_task_the_task_itself_or_an_epic_stops_everything_before_the_merge(self):
+        for named, why in (("muster-404", "muster-404, which doesn't exist"),
+                           ("muster-9", "names muster-9 itself"),
+                           ("muster-20", "muster-20 is an epic")):
+            w = World()
+            w.other("muster-12")
+            w.other("muster-20", kind="epic")
+            code, _, err = self.merge(w, "--also-closes", "muster-12," + named)
+            self.assertEqual(code, 1, named)
+            self.assertIn("not merged", err)
+            self.assertIn(why, err)
+            self.assertFalse(w.made("procedure", "gate") or w.made("gh", "pr", "merge")
+                             or w.made("step", "pass") or self.changed(w), named)
+
+    def test_a_comma_list_and_repeats_close_each_task_once_in_order(self):
+        w = World()
+        for i in ("muster-12", "muster-13", "muster-14"):
+            w.other(i)
+        code, _, err = self.merge(w, "--also-closes", "muster-12,muster-13",
+                                  "--also-closes", "muster-12", "--also-closes", "muster-14")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual([c[c.index("close") + 1] for c in w.made("close")],
+                         ["muster-12", "muster-13", "muster-14"])
+
+    def test_a_run_that_doesnt_end_as_done_closes_nothing_else(self):
+        w = World(gate=(1, "the run is at audit"))
+        w.other("muster-12")
+        self.assertEqual(self.merge(w, "--also-closes", "muster-12")[0], 1)
+        self.assertEqual(self.changed(w), [])
+
+        w = World()
+        w.other("muster-12")
+
+        def breaches(argv, **kw):
+            p = w(argv, **kw)
+            if "step" in argv:
+                w.task["procedure"]["ended"] = "breached"
+            return p
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(mp.subprocess, "run", breaches):
+            with self.assertRaises(mp.Refused):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    mp.merge("muster-9", ["muster"], also=["muster-12"])
+        self.assertEqual(self.changed(w), [])
+
+    def test_a_failed_close_leaves_the_others_and_a_second_run_finishes_it(self):
+        w = World()
+        w.other("muster-12")
+        w.other("muster-13")
+        w.fail[("close", "muster-12")] = [(6, "", "no answer")]
+        code, out, err = self.merge(w, "--also-closes", "muster-12,muster-13")
+        self.assertEqual(code, 1)
+        self.assertIn("#17 is merged and recorded on muster-9", err)
+        self.assertIn("muster-12 (its close failed: no answer)", err)
+        self.assertIn("Run the same command again", err)
+        self.assertNotIn("muster-13 (", err)
+        self.assertEqual(w.others["muster-12"]["task"]["status"], "open")
+        self.assertEqual(w.others["muster-13"]["task"]["outcome"], "done")
+        # Again: the run is done, so nothing is merged or recorded, and only muster-12 is left.
+        w.calls = []
+        code, out, err = self.merge(w, "--also-closes", "muster-12,muster-13")
+        self.assertEqual((code, err), (0, ""))
+        self.assertFalse(w.made("gh", "pr", "merge") or w.made("step", "pass"))
+        self.assertEqual(w.made("link"), [])  # linked by the first run
+        self.assertEqual(w.made("close"), [["muster", "close", "muster-12", "--force", "--outcome",
+                                            "done", "--report", REPORT]])
+        self.assertIn("muster-13 is already closed (done)", out)
+        self.assertEqual(w.others["muster-12"]["task"]["outcome"], "done")
+
+    def test_a_close_that_fails_after_its_detach_isnt_detached_again(self):
+        w = World()
+        w.other("muster-12", procedure=dict(LIVE_RUN))
+        w.fail[("close", "muster-12")] = [(1, "", "conflict")]
+        code, _, err = self.merge(w, "--also-closes", "muster-12")
+        self.assertEqual(code, 1)
+        self.assertIn("muster-12 (its close failed: conflict)", err)
+        self.assertEqual(len(w.made("procedure", "detach")), 1)
+        w.calls = []
+        self.assertEqual(self.merge(w, "--also-closes", "muster-12")[0], 0)
+        self.assertFalse(w.made("procedure", "detach") or w.made("link"))
+        self.assertEqual(w.others["muster-12"]["task"]["outcome"], "done")
+
+    def test_a_failed_link_leaves_its_task_open_until_a_second_run(self):
+        w = World()
+        w.other("muster-12", procedure=dict(LIVE_RUN))
+        w.fail[("link", "muster-12")] = [(1, "", "no answer")]
+        code, _, err = self.merge(w, "--also-closes", "muster-12")
+        self.assertEqual(code, 1)
+        self.assertIn("muster-12 (its link failed: no answer)", err)
+        self.assertFalse(w.made("procedure", "detach") or w.made("close"))
+        w.calls = []
+        self.assertEqual(self.merge(w, "--also-closes", "muster-12")[0], 0)
+        self.assertEqual([c[1] for c in self.changed(w)], ["link", "procedure", "close"])
+
+    def test_a_dry_run_says_what_it_would_do_to_each_and_changes_nothing(self):
+        w = World()
+        w.other("muster-12", procedure=dict(LIVE_RUN), claim={"agent": "mac:w-1", "epoch": 1})
+        w.other("muster-13", links=[("muster-13", "relates_to", "muster-9")])
+        w.other("muster-14", status="closed", outcome="done")
+        code, out, err = self.merge(w, "--dry-run", "--also-closes", "muster-12,muster-13,muster-14")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("would merge #17", out)
+        self.assertIn("would link it relates_to muster-9, detach its run (#40 would stay open on "
+                      "GitHub), then close muster-12 as done\n  mac:w-1 held it", out)
+        self.assertIn("would close muster-13 as done", out)
+        self.assertIn("muster-14 is already closed (done): it would be left as it is", out)
+        self.assertFalse(w.made("gh", "pr", "merge") or w.made("step", "pass") or self.changed(w))
+
+    def test_a_worker_never_closes_others(self):
+        w = World()
+        w.other("muster-12")
+        code, _, err = self.merge(w, "--also-closes", "muster-12", MUSTER_TASK="muster-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(w.calls, [])
 
 
 if __name__ == "__main__":

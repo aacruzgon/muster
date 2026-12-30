@@ -84,9 +84,23 @@ The orchestrator's merge of a task that follows [the `pr` procedure](../docs/pro
 ```sh
 tools/merge-pr muster-9 --dry-run      # asks the gate and GitHub, merges nothing
 tools/merge-pr muster-9                # --agent NAME where MUSTER_AGENT isn't set
+tools/merge-pr muster-9 --also-closes muster-12,muster-15 --dry-run
 ```
 
 It asks `muster procedure gate muster-9 merge` and stops if the answer is no. Then it merges the pull request the run records with `gh pr merge N --merge --match-head-commit HEAD`, so GitHub refuses a head other than the audited one, and records the merge with `muster step pass`. Recording the merge ends the run and closes the task. A run started under an earlier version of `pr` has one more step, `issue`: once GitHub says that its issue is closed, the script records that too. It closes no issue: if the merge left the issue open, close it and run the script again. Run it again too if it stopped anywhere after the merge: it only does what is left, and says so when nothing is. A task with no run is refused, and is merged with `gh pr merge` as before. It refuses a worker (`MUSTER_LAUNCHER`, `REX_AGENT_RUN` or `MUSTER_TASK` is set) before it merges, whatever kind of agent it is; `musterd`'s gate refuses an author of the change, by its machine and name; and `rex-agent`'s guard hook refuses the command, as it does `gh pr merge`.
+
+**`--also-closes ID`** (repeated, or a comma list) names other tasks whose work the same pull request finished ([Duplicate tasks](../docs/duplicate-tasks.md#closing-other-tasks-at-the-merge)). A task that is a duplicate of another isn't one: close it as `duplicate`. Before anything is merged, the script reads each named task, and a missing task, `TASK` itself or an epic stops it (an epic is closed by hand, since that passes a phase's gate). `--dry-run` prints what would happen to each. Once `TASK`'s run is done, and not before, each named task is linked `ID relates_to TASK` unless the two are linked already, and closed with `muster close ID --force --outcome done`, the report "Finished by PR #N, merged as SHA, for TASK":
+
+| The named task | What happens |
+| --- | --- |
+| Open or blocked, held by nobody | Closed |
+| Held by a worker | Closed: the worker gets `taken_back`, and the script prints who held it |
+| Has a live run | The run is detached first, with the report as its reason, and its audit task is voided as in any detach. The script prints the run's pull request, which stays open on GitHub |
+| Serves a live run, such as another task's audit | Closed. The run still waits at its step, so the script prints it with `muster step retry` |
+| In another project | Closed the same way |
+| Already closed | Left as it is, and the script says so |
+
+Naming a task is the decision to close it, so the script doesn't ask again; the task's events record the forced close. A link, a detach or a close that fails doesn't stop the other tasks: the script names what is left and exits 1, and the same command run again does only that, also once `TASK`'s run is done.
 
 ## `rex-agent`
 
