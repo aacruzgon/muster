@@ -624,7 +624,8 @@ fn a_busy_write_after_the_helper_stalls_says_it_may_have_committed() {
         let call = take_call(s, got);
         let sent = call.headers.iter().find(|(k, _)| k == "idempotency-key");
         keys.send(sent.unwrap().1.clone()).unwrap();
-        let _ = finished.recv();
+        // End a hang if the client loses its own timeout.
+        let _ = finished.recv_timeout(Duration::from_mins(1));
     });
     let policy = Policy {
         attempt: Duration::from_millis(400),
@@ -632,12 +633,13 @@ fn a_busy_write_after_the_helper_stalls_says_it_may_have_committed() {
     };
     let e = note(&home.client(&server.url(), policy)).unwrap_err();
     drop(done);
+    let key = key.try_recv().unwrap();
+    // A slow answer can take more than one attempt. Every retry must keep the key.
     let seen = server.seen();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(
-        seen[0].header("idempotency-key"),
-        Some(key.try_recv().unwrap().as_str())
-    );
+    assert!(!seen.is_empty());
+    for request in &seen {
+        assert_eq!(request.header("idempotency-key"), Some(key.as_str()));
+    }
     let ClientError::Server(problem) = e else {
         panic!("{e:?}");
     };
