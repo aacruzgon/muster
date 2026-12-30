@@ -33,12 +33,14 @@
 
 #[path = "support/gave_up.rs"]
 mod gave_up;
+#[path = "support/pause.rs"]
+mod pause;
 #[path = "support/runtime.rs"]
 mod runtime;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use gave_up::{GaveUp, GaveUps};
@@ -57,6 +59,7 @@ use muster_store::{
 };
 use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
+use pause::Pause;
 use runtime::run;
 use serde_json::{Value, json};
 use surrealdb::Surreal;
@@ -420,66 +423,6 @@ async fn defer_until(store: &SurrealStore, id: &TaskId, until: Timestamp) {
 // ---------------------------------------------------------------------------------------------
 // Pausing a write inside its transaction
 // ---------------------------------------------------------------------------------------------
-
-/// Holds the first call of a write's `respond` until the test releases it.
-/// Dropping the test's handle also releases the write, including on panic.
-struct Pause(Arc<PausedWrite>);
-
-#[derive(Default)]
-struct PausedWrite {
-    reached: tokio::sync::Notify,
-    released: Mutex<bool>,
-    release: Condvar,
-    calls: AtomicU32,
-}
-
-impl Pause {
-    fn new() -> Self {
-        Self(Arc::new(PausedWrite::default()))
-    }
-
-    fn writer(&self) -> Arc<PausedWrite> {
-        Arc::clone(&self.0)
-    }
-
-    /// Waits until the paused write has read, decided and written, and holds its transaction.
-    async fn reached(&self) {
-        tokio::time::timeout(Duration::from_secs(5), self.0.reached.notified())
-            .await
-            .expect("the paused write reached its respond");
-    }
-
-    /// Lets the paused write go on to its commit.
-    fn release(&self) {
-        *self.0.released.lock().unwrap() = true;
-        self.0.release.notify_one();
-    }
-
-    fn calls(&self) -> u32 {
-        self.0.calls.load(Ordering::SeqCst)
-    }
-}
-
-impl Drop for Pause {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-impl PausedWrite {
-    /// Called from `respond`, inside the write's transaction. Retries pass straight through.
-    fn hold(&self) {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            tokio::task::block_in_place(|| {
-                self.reached.notify_one();
-                let _released = self
-                    .release
-                    .wait_while(self.released.lock().unwrap(), |released| !*released)
-                    .unwrap();
-            });
-        }
-    }
-}
 
 #[test]
 fn a_failed_assertion_while_a_write_is_paused_shuts_down_the_runtime() {

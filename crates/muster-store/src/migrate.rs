@@ -219,8 +219,15 @@ pub struct MigrateOptions {
 
 impl Default for MigrateOptions {
     fn default() -> Self {
+        // The crate's unit tests migrate small databases, and one that never settles must fail
+        // them in minutes: 15 minutes each would outlast a whole run of the tests.
+        let settle_timeout = if cfg!(test) {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_mins(15)
+        };
         Self {
-            settle_timeout: Duration::from_mins(15),
+            settle_timeout,
             poll_every: Duration::from_millis(250),
         }
     }
@@ -2138,7 +2145,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                started.elapsed() < MigrateOptions::default().settle_timeout / 3,
+                started.elapsed() < MigrateOptions::default().settle_timeout,
                 "it didn't wait"
             );
             assert!(
@@ -2175,7 +2182,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                started.elapsed() < MigrateOptions::default().settle_timeout / 3,
+                started.elapsed() < MigrateOptions::default().settle_timeout,
                 "it didn't wait"
             );
             assert!(
