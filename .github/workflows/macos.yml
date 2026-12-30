@@ -3,8 +3,8 @@
 # backup jobs run there, and some code and tests exist only there.
 #
 # It runs on GitHub-hosted Apple Silicon runners: 3 CPUs (M1), 7 GB of memory and, at the least,
-# 14 GB of free disk. No Intel runner is used. ci.yml's comments on the runners, the disk, the cache,
-# the security settings and the concurrency groups hold here too.
+# 14 GB of free disk. No Intel runner is used. ci.yml's comments on the runners, the disk, the cache
+# and the security settings hold here too; the concurrency groups differ (below).
 #
 # A draft pull request runs nothing here, since an account gets only 5 macOS jobs at once: marking
 # it ready starts the run (`ready_for_review`). The whole run of a draft is skipped, and GitHub shows
@@ -25,9 +25,13 @@ on:
 permissions:
   contents: read
 
+# One group per pull request, as in ci.yml. Pushes to main, unlike ci.yml's, share one group, so a
+# newer merge cancels the older commit's run: an account gets only 5 macOS jobs at once and a run
+# takes 4 (docs/development/pull-requests.md, "macOS"). A manual run is grouped by its commit, so no
+# push cancels it.
 concurrency:
-  group: macos-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: macos-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
   CARGO_TERM_COLOR: always

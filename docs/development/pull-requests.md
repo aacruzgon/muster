@@ -107,6 +107,7 @@ A pull request's CI runs the `ci.yml` of the pull request's own branch, so a bra
 `check-macos` is a required check like `check`: the CLI, `rex-agent` and some backup jobs run on Macs, and some code and tests exist only there. It leaves out what doesn't depend on the system: fmt, `cargo doc`, the doc-tests, and the tests of `.github/scripts/`.
 
 - **A draft runs nothing on macOS**, because an account gets only 5 macOS jobs at once. `gh pr ready <n>` starts the run, so a macOS failure can show up only then. A later push to a ready pull request runs it again.
+- **On `main`, a newer merge cancels the older commit's macOS run**, for the same limit: only the newest commit, which holds the earlier merges, is tested. So a failure that only macOS shows is reported against a later commit than the one that brought it in, and while merges land faster than a run takes, none finishes. A cancelled run can show `check-macos` as failed on its commit, and a job it stops saves no [cache](#the-disk-the-cache-and-the-security-settings). Linux still tests each push to `main`, and a push cancels no manual run.
 - **On a draft, GitHub shows `check-macos` as skipped, and counts that as passed.** Marking the pull request ready starts a run that replaces it. So [the merge rule](#the-merge-rule) asks for a `check-macos` that says `pass`, never `skipping`.
 - **Its machine has 7 GB of memory**, and one `rustc`, for `surrealdb_core`, takes up to 6.3 GB, so at most 2 compile at once.
 
@@ -131,7 +132,7 @@ Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them an
 
 ### Nightly and weekly results
 
-Some checks run on a schedule, never on a pull request, and report on `main` without blocking anything ([Testing](../testing.md#what-runs-nightly-and-weekly)): `.github/workflows/nightly.yml`, on GitHub-hosted Linux runners at 02:30 Toronto time (`deny-fresh`, `surrealdb-newest`, `faults`, and on Sundays `mutants`). macOS needs no nightly run, since every push to `main` runs `macos.yml`. A failing one opens an issue titled `Nightly: ...` or comments on the one already open, and closes it once it passes again; the weekly mutation run comments its surviving mutants on one `Weekly: ...` issue, which stays open.
+Some checks run on a schedule, never on a pull request, and report on `main` without blocking anything ([Testing](../testing.md#what-runs-nightly-and-weekly)): `.github/workflows/nightly.yml`, on GitHub-hosted Linux runners at 02:30 Toronto time (`deny-fresh`, `surrealdb-newest`, `faults`, and on Sundays `mutants`). macOS needs no nightly run, since `macos.yml` tests the newest commit of `main` after each merge ([macOS](#macos)). A failing one opens an issue titled `Nightly: ...` or comments on the one already open, and closes it once it passes again; the weekly mutation run comments its surviving mutants on one `Weekly: ...` issue, which stays open.
 
 **The orchestrator reads them before merging**, once a day, before the first merge:
 
