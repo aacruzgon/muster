@@ -808,9 +808,9 @@ rex-agent spawn --account work [--require-quota] ...
   of a guard against mistakes: a kill inside a script or `python3 -c` or run by `docker exec`, one
   named by a variable (`$K 1`) or by a substitution used as the command itself, text that a
   substitution produces and `eval`, `sh -c` or a shell's input then runs, nested backticks with a
-  heredoc inside, `ksh` `TEXT` without `-c` or `ksh +c` / `-eoc`, a `$SHELL` that is `dash`
+  heredoc inside, `ksh TEXT` without `-c`, `ksh +c /dev/stdin` or `-eoc /dev/stdin`, a `$SHELL` that is `dash`
   (`$SHELL` is read as `bash` and `zsh`), one whose pids went through a file, and one in text piped
-  into a shell. Many distinct heredoc delimiters are slow (~12 s at 100,000 characters), though
+  into a shell. Many distinct heredoc delimiters are slow (2 to 14 s measured at 100,000 characters), though
   still refused; a command too large to read, or one it can't read within 60 s, is refused (fails
   closed). Added after `pkill -f '<pat>' -n` (on macOS
   `-n` after the pattern is a second pattern) killed every `claude -n` worker at once. Denying
