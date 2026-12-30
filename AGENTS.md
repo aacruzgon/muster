@@ -97,11 +97,12 @@ read a `SKILL.md` directly if your agent has no skill loader:
 - **If your task follows the `pr` procedure** (`muster show "$MUSTER_TASK"` prints a `run`), its
   gates want evidence, and the run closes the task, so don't `muster close` it. When your work is
   pushed, its body finished and `gh pr ready <n>` run, pass the `build` step instead of noting the
-  number, then report and stop; you needn't wait for CI:
+  number, then report and stop; you needn't wait for CI, or poll it:
   `muster step pass "$MUSTER_TASK" build --evidence pr=<n> --evidence head="$(git rev-parse HEAD)"
   --evidence branch=<your branch> --report "<your report>"`. A CI failure, an audit's finding or
   the user's answer that sends the run back reaches you as a `sent_back` notice: fix it, push, and
-  pass `build` again with the new head. After any other later push, a merge of `main` included, run
+  pass `build` again with the new head. A `step` notice that CI passed (`pr: ci → audit`) needs
+  nothing from you. After any other later push, a merge of `main` included, run
   `muster step head "$MUSTER_TASK" --head <sha>`. Raise a question for the user with
   `muster decision raise "$MUSTER_TASK" --question "<text>"` (the run waits for the answer before
   the merge), and never answer one addressed to `person`

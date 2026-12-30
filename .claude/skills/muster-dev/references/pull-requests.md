@@ -105,7 +105,8 @@ muster step pass "$MUSTER_TASK" build --evidence pr=<n> --evidence head="$(git r
   --evidence branch=agent/<name> --report "<your report>"
 # the worker, after any later push that isn't followed by another `build` pass
 muster step head "$MUSTER_TASK" --head "$(git rev-parse HEAD)"
-# the orchestrator, once every CI run on the head is success or skipped
+# CI: the reporter passes or fails `ci` by itself. The orchestrator does it by hand only while
+# the reporter is away or not installed, once every CI run on the head is success or skipped
 muster step pass <id> ci --evidence head=<sha>
 # the auditor, on the audited task (<id>), one of: verdict pass, verdict fail, the fix it pushed
 muster step pass <id> audit --evidence head=<sha>

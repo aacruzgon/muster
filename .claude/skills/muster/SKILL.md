@@ -112,8 +112,9 @@ muster step pass "$MUSTER_TASK" build --evidence pr=17 --evidence head=<full sha
   --evidence branch=agent/w --report "<your report>"
 ```
 
-Then stop: waiting is the run's job. A `sent_back` notice says that a later step failed and why:
-fix it and pass the step again. If you push anything else, report it:
+Then stop: waiting is the run's job, so don't poll CI. A `step` notice that a check passed
+(`uwb-17 pr: ci → audit`) needs nothing from you. A `sent_back` notice says that a later step
+failed and why: fix it and pass the step again. If you push anything else, report it:
 `muster step head "$MUSTER_TASK" --head <full sha>`. Ask the user with
 `muster decision raise "$MUSTER_TASK" --question "<text>"`; the answer comes as an `answered`
 notice. Never answer a decision addressed to `person`.
@@ -218,14 +219,14 @@ only what you have looked at. Send `step` notices to yourself (`muster watch --p
 | --- | --- |
 | (no run yet) | create the task with it: `muster create "<title>" --body - --procedure pr`, or `muster procedure start ID pr` |
 | `build` | spawn a worker as for any task; it passes the step itself. If it died after opening its pull request: `muster step pass ID build --force --evidence pr=<n> --evidence head=<sha> --evidence branch=<b> --report -` |
-| `ci` | read CI on the run's head, then `muster step pass ID ci --evidence head=<sha>` or `muster step fail ID ci --reason "<what failed>"` |
+| `ci` | wait for the `step` notice: the CI reporter ([`muster report github`](https://github.com/aacruzgon/muster/blob/main/docs/ci-events.md)) passes or fails the step, so don't poll GitHub. Only if it isn't installed or is away (`muster doctor`'s `reporters` check): read CI on the run's head, then `muster step pass ID ci --evidence head=<sha>` or `muster step fail ID ci --reason "<what failed>"` |
 | `audit` | the run made the audit task, ready: spawn the auditor ([below](#audit-tasks)). If the audit task was closed with no verdict, `muster step retry ID audit` makes another |
 | `decisions` | it waits for the user. Show them the question (`muster show ID`); only they answer it |
 | `merge` | once the merge rule holds, `tools/merge-pr ID`, which asks `muster procedure gate ID merge` first, then records the merge: the run ends and the task closes as `done` |
 | `issue` | only a run started under an [earlier version](https://github.com/aacruzgon/muster/blob/main/docs/procedures.md#the-pr-lifecycle) of `pr`: the merge left its issue open. Close it (`gh issue close <n>`) and run `tools/merge-pr ID` again |
 
-- **A push nobody reported** makes the run's head stale: `muster step head ID --head <sha>`. It goes
-  back to `ci`, and the audit it had is void.
+- **A push nobody reported** makes the run's head stale. The CI reporter reports it; without one,
+  `muster step head ID --head <sha>`. The run goes back to `ci`, and the audit it had is void.
 - **`muster close --outcome done` is refused while the run is live**, with `--force` too, and so is
   `rex-agent close NAME --done`. Close the worker without `--done` once it has passed `build`.
 - **To leave the procedure:** `muster procedure detach ID --reason "<why>"`, then close the task by

@@ -13,6 +13,7 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
 | `muster-surreal.service` | system | dedicated user `muster` | `/var/lib/muster/surreal` (SurrealKV), on the internal NVMe |
 | `musterd.service` | user, with lingering on | `me` | `~/.local/state/musterd/` (`StateDirectory=musterd`): the machine-token hashes (`machine-tokens.toml`), the notifier's cursor and the P7 job's receipts. Logs go to journald; idempotency records are `request` rows in SurrealDB |
 | `muster-backup.timer` | user | `me` | Hourly exports in `~/.local/share/muster/exports/` ([Backup](backup-and-recovery.md)); it owns the exports, not `musterd` |
+| `muster-report-github.service` | user, [installed on request](#the-ci-reporter) | `me` | `~/.local/state/muster/report-github/`: its lock, and `gh`'s empty configuration. Logs go to journald |
 | `muster-archive.timer` | user | `me` | Monthly event archiving (events older than 365 days) and full-text table compaction (`ALTER TABLE task/note COMPACT`), writing archives and `compaction.json` in `~/.local/share/muster/exports/` ([Event retention](backup-and-recovery.md#event-retention)) |
 
 - **`muster-surreal`** pins the SurrealDB version: the binary sits at `/opt/muster/surreal-<version>` and the unit starts that exact path. It is hardened with `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes` and `PrivateTmp=yes`, which suit a system unit with its own user. `ProtectSystem=strict` makes `/var/lib` read-only unless the unit names the directory, so it sets `StateDirectory=muster/surreal`, which creates `/var/lib/muster/surreal` owned by `User=muster` and is the only place it writes.
@@ -103,7 +104,7 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
 
   Set `p7_expected = true` in the same `[health]` table on the PC after upgrading `musterd` and receiving the first P7 receipt. This setting makes `p7_copy` and `drill` fail if `~/.local/state/musterd/p7-receipt.json` is missing. By default, a missing receipt leaves both checks unlisted. The hourly backup checks use `backups_expected` independently.
 
-  **A deployment with a CI reporter names it,** in the same table, by its agent id. Then `muster doctor` lists the `reporters` check ([below](#health-and-observability)), which warns when runs wait for a reporter that has gone quiet. An agent that isn't written `<machine>:<name>` stops `musterd` from starting, as any wrong value does; one that is misspelt is reported as never seen, once a run waits. The reporter is [`muster report github`](cli-and-api.md#muster-report-github). This deployment doesn't run it yet ([CI results as events](ci-events.md)), so it doesn't need the setting before it does:
+  **A deployment with a CI reporter names it,** in the same table, by its agent id. Then `muster doctor` lists the `reporters` check ([below](#health-and-observability)), which warns when runs wait for a reporter that has gone quiet. An agent that isn't written `<machine>:<name>` stops `musterd` from starting, as any wrong value does; one that is misspelt is reported as never seen, once a run waits. The reporter is [`muster report github`](cli-and-api.md#muster-report-github). Set it once [the reporter is installed](#the-ci-reporter):
 
   ```toml
   [health]
@@ -465,6 +466,33 @@ Both run [`deploy/watchdog/install-watchdog.sh`](../deploy/watchdog/install-watc
 - **What it remembers, and its log.** `~/.local/state/muster-watchdog/state`. Every failing run is a line in `~/Library/Logs/muster-watchdog.log` (macOS) or `journalctl --user -u muster-watchdog` (Linux).
 - **What it can't see.** Nothing is checked while the watching machine is off or asleep. A watcher that has lost its own network (away from the tailnet, or Tailscale off) is told the server is unreachable, which from there it is. And nothing watches the watchdog. A Linux user timer runs only while its user has a session, or lingers (`loginctl enable-linger`).
 
+### The CI reporter
+
+[`muster report github`](cli-and-api.md#muster-report-github) reports GitHub's check results to the [procedure runs](procedures.md) that wait for them, so nobody polls GitHub ([CI results as events](ci-events.md)). It runs beside `musterd`, as the same user, with no `sudo`, and is opt-in. One install serves one project. Deploy a `musterd` and a CLI that know it first, in [this order](ci-events.md#deploying-it-and-going-back).
+
+1. **Make a token** on GitHub, under Settings > Developer settings > Fine-grained tokens: the owner's account, only this repository, **Pull requests: read** and **Actions: read**, for a year ([why these](ci-events.md#its-github-token)).
+2. **Install it.** The first command prints each change and makes none. The second asks for the token on the terminal, without showing it, and tries it before it installs anything:
+
+   ```sh
+   bash deploy/install-pc.sh --reporter --dry-run
+   bash deploy/install-pc.sh --reporter
+   ```
+
+   It installs `muster-report-github.service` for the project `muster` (`--project KEY` names another), enables it and starts it. Run again, it changes only what is missing or old.
+3. **Name it in `musterd.toml`**, as [Configuration](#configuration) shows, and restart `musterd`. From then on `muster doctor` warns when runs wait and the reporter is away.
+
+| To | Do |
+| --- | --- |
+| See what it does | `journalctl --user -u muster-report-github`: a JSON line for each wake, judgement and report |
+| See what it would report now | `MUSTER_AGENT=ci-reporter muster report github --dry-run --token-file ~/.config/muster/github.token`, which writes nothing and may run beside it |
+| Renew the token, before it expires | `bash deploy/install-pc.sh --reporter --new-token`. The old one stays until GitHub has taken the new one |
+| Change its unit | Run the installer again from an up-to-date checkout. `cargo xtask deploy` replaces the binary and restarts it, and never changes a unit |
+| Remove it | `bash deploy/install-pc.sh --reporter --uninstall`, then revoke the token on GitHub and take `reporters` out of `musterd.toml` |
+
+- **While it is away** runs wait at `ci`, and the orchestrator can report by hand, as before ([Pull requests](development/pull-requests.md#who-does-what)). [When it goes wrong](ci-events.md#when-it-goes-wrong) lists each failure and where it shows.
+- **Its memory** is bounded by the unit's `MemoryMax=192M`: `gh event listen` holds about 27 MiB for each of at most four pull requests. That comes on top of the 1,904 MiB that [N9](requirements.md#non-functional) gives SurrealDB and `musterd`.
+- **On a Mac that runs `musterd`** it is a LaunchAgent, installed by `install-local-mac.sh --reporter` with the same options ([Quick start on macOS](quickstart-macos.md#ci-results-from-github)).
+
 ### Not added
 
 - **No Prometheus or Grafana on the PC.** They would take memory and disk on a machine that is already over-committed: Muster's 2 GB (N9) sits beside the PC's other work. `/metrics` stays the standard text format, so anyone can scrape it from another machine.
@@ -505,7 +533,7 @@ A machine whose `musterd` is on another machine runs one `muster helper` per use
   3. change both pins, and the version where the script's header and the list above name it, in one pull request;
   4. once it is merged, run `sudo bash deploy/install-pc.sh` on the PC. It installs the new release beside the old one and moves the link, so the next backup uses it. To go back, point the link at the old directory: `sudo ln -sfn age-<old version>/age /opt/muster/age`.
 - **Install, once, by hand in the Tailscale admin console:** disable key expiry for the PC (`host-a`) and the Mac (`host-b`). A node key expires 180 days after its node was added ([spike P0.8](spikes/p0-8.md)). An expired key takes the node off the tailnet until someone logs it in again, and the Mac then can't reach `musterd`. `muster doctor` warns while either key has an expiry.
-- `cargo xtask deploy` ([`xtask/src/deploy.rs`](../xtask/src/deploy.rs)), run on the Mac, builds `HEAD` for the Mac, sends `HEAD` to the PC over SSH (`git archive`, into `~/.cache/muster-deploy`) and builds it there, then **stops `musterd`, puts the new binaries in `~/.local/bin`, runs `musterd admin migrate`, starts the new `musterd` and waits for `/readyz`**, all in one SSH session. The CLI and `musterd` on the Mac are updated last, so client and server never drift. It refuses a working tree with changes, since the PC builds `HEAD`. The PC builds its own binaries because it is `x86_64-unknown-linux-gnu`: cross-compiling SurrealDB's C dependencies from the Mac would need a Linux toolchain there. `--dry-run` prints the steps and runs none; `--server-only` leaves the Mac alone; The PC's SSH name comes from `--host` or `MUSTER_DEPLOY_HOST`, such as `me@host-a`, and has no default; `--unit`, the server's directories and `--ready-timeout` (default `2m`) point it at a stand-in.
+- `cargo xtask deploy` ([`xtask/src/deploy.rs`](../xtask/src/deploy.rs)), run on the Mac, builds `HEAD` for the Mac, sends `HEAD` to the PC over SSH (`git archive`, into `~/.cache/muster-deploy`) and builds it there, then **stops `musterd`, puts the new binaries in `~/.local/bin`, runs `musterd admin migrate`, starts the new `musterd` and waits for `/readyz`**, all in one SSH session. Then it restarts [the CI reporter](#the-ci-reporter) if it runs there (`--reporter-unit`), which would otherwise stay on the old binary. The CLI and `musterd` on the Mac are updated last, so client and server never drift. It refuses a working tree with changes, since the PC builds `HEAD`. The PC builds its own binaries because it is `x86_64-unknown-linux-gnu`: cross-compiling SurrealDB's C dependencies from the Mac would need a Linux toolchain there. `--dry-run` prints the steps and runs none; `--server-only` leaves the Mac alone; The PC's SSH name comes from `--host` or `MUSTER_DEPLOY_HOST`, such as `me@host-a`, and has no default; `--unit`, the server's directories and `--ready-timeout` (default `2m`) point it at a stand-in.
   - **A deploy that raises the oldest CLI the server supports** (`MIN_CLI_VERSION` in [`crates/musterd/src/lib.rs`](../crates/musterd/src/lib.rs)) refuses every request from an older CLI from then on ([Versioning](versioning.md#cli-and-server-compatibility)); the first deploy of 0.2.0 is one. Two things don't update themselves:
     - **Don't deploy during a long `muster run`.** A run started by a CLI older than the minimum can't renew, close, block or release from the deploy on: its claim ends when the lease runs out, and its report stays only in its temporary file, whose path it prints. A run of 0.2.0 as this deploys it, or newer, then asks the newly installed `muster` instead ([muster run](cli-and-api.md#muster-run)); no older one can.
     - **Rebuild any installed `muster-ui`** (`cargo build --release -p muster-ui`, then put it where you run it from): until then it reports that the server needs a newer CLI.

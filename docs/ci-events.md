@@ -1,6 +1,6 @@
 # CI results as events
 
-**Status: being built.** Of phase 1, the contract, the server's part and the command are there: a step's `checks`, the holder's `step` notice for a check that passed, the `reporters` check, and [`muster report github`](cli-and-api.md#muster-report-github). Its installation, and `checks` in this repository's own procedure, aren't, so nothing here uses it yet. The rest is designed, not built ([ADR 0012](decisions/0012-ci-results-as-events.md), proposed on 2026-12-29). The user approved phase 1 that day, added phase 1b, and decided not to build phase 2 now. Phases 1 and 1b are designed in full, and phase 2 is a sketch. [No decision is open](#decisions-for-the-user). Until phase 1 is built, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
+**Status: phase 1 is built, and not yet installed here.** It is a step's `checks`, the holder's `step` notice for a check that passed, the `reporters` check, [`muster report github`](cli-and-api.md#muster-report-github), and [its installer](operations.md#the-ci-reporter). This repository's own procedure names its `checks`. The user [deploys and installs it](#deploying-it-and-going-back). The rest is designed, not built ([ADR 0012](decisions/0012-ci-results-as-events.md), proposed on 2026-12-29). The user approved phase 1 that day, added phase 1b, and decided not to build phase 2 now. Phases 1 and 1b are designed in full, and phase 2 is a sketch. [No decision is open](#decisions-for-the-user). Until the reporter runs, and whenever it is away, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
 
 When a pull request's required checks are all green, or one has failed, its [procedure run](procedures.md) should move by itself, and the agents concerned should get a notice. Nobody should have to poll GitHub.
 
@@ -191,6 +191,7 @@ One process that reads GitHub every few minutes replaces every agent that polled
 - **An idle worker needn't be woken by good news.** It has nothing to do, and a turn it ends sends the orchestrator a needless report. So `rex-agent` leaves a green `step` in the worker's inbox, where the next prompt's hook, or a Codex worker's watcher, finds it. `sent_back` is pushed as today.
   - **How it knows one.** A pushed `rex` line carries no kind, only `[muster #1843] muster-118 pr: ci → audit (head 3f2a1c9)`. `rex-agent` already knows lease notices by their wording, and does the same here: the line names the task of the worker's own live claim and has the form `<procedure>: <step> → <step>`, without `failed` or `reset`. A test on each side pins the wording. A line it doesn't recognise is delivered, which costs a turn and loses nothing.
   - **It isn't recorded as delivered.** The inbox leaves out numbers in `rex-agent`'s log of delivered notices, so a green `step` is kept out of that log, and only noted in the worker's run log.
+  - **`rex-agent` comes first.** One without this rule wakes the worker at each green result, once `musterd` sends the notice. So the new `rex-agent` is installed where workers run [before `musterd` is deployed](#deploying-it-and-going-back).
 - **The orchestrator subscribes once:** `muster watch --notice step`, beside the kinds it wants kept.
 
 ### While the Mac sleeps
@@ -477,7 +478,7 @@ No test talks to GitHub or to the live server.
 | The token | On the same rig: `gh` gets it in its environment and in no argument; the log and the errors never hold it, a refused token (401) included; a token file that others can read is refused |
 | Being away | On the same rig: with `gh` failing, the reporter starts, gets notices and polls, and its `last_seen` doesn't move. After a good read it does |
 | The gates | `decide_step`'s tests already cover repeats, stale heads and authors. New ones cover the form of `checks` and the holder's `step` notice |
-| The unit and the installer | The installer's `--dry-run` and its steps against stand-ins, as [the watchdog's](operations.md#the-watchdog) are tested. `systemd-analyze verify` on the unit |
+| The unit and the installer | The installer's steps and its `--dry-run`, as on Linux and as on macOS, against stand-ins for `systemctl`, `launchctl`, `muster` and `gh`: a token that GitHub refuses is never kept, and none is ever shown or in an argument. `systemd-analyze verify` on the unit. CI also starts the unit under its own user's systemd, with a stand-in `muster` that looks at what it was given: the token, its state folder, and no other place to write |
 | Sorting comments | A pure function, with a case for each row of [Whose comment it is](#whose-comment-it-is), for a bot's login with and without `[bot]`, and for a person whose login is the App's bare name. Planted mistakes make tests fail: the association taken for the permission, no answer taken for `write`, the editor not looked at, and an editor who has lost the permission taken for one who has it |
 | Posting as the App | Python tests beside `rex-agent`'s others, with a key made for the test, the real `openssl`, a stand-in `gh` and a local server in place of GitHub. The JSON Web Token's signature and claims are right. The token asks for one repository, and for the permission of its kind of post: `issues: write` only with `--issue`, or after a 403 on a conversation. The key and both tokens are in no argument, file, output or log, also when GitHub answers 401. The token is revoked after a failed post too. With the key missing, readable by others or refused, `gh` never runs. `--check` warns of a permission beyond the two, and of one that is missing |
 | What may be published | On the same stand-ins, each refused before the key is touched: a symbolic link to a file outside, a hard link, a path with `..`, a file in neither folder, one under `.git`, a folder or a pipe, a private key or a token in the text or deep in a review's file, and 60,001 bytes. The message never holds the secret. With a false `gh` and `openssl` first in `PATH`, and `OPENSSL_CONF`, `GH_HOST`, `GH_DEBUG` and proxies set, the real ones run and see none of it. A planted mistake, checking the name and not the opened file, makes a test fail |
@@ -509,24 +510,26 @@ On the server's host, as the user that runs `musterd`, with no `sudo`. It is a s
    bash deploy/install-pc.sh --reporter
    ```
 
+   It is for the project `muster` unless `--project` names another.
+
    It does this, and running it again changes only what is missing or old:
    1. checks that `muster status` works and that `gh` is there, and says so if it is older than 2.105.0, since then there are only sweeps;
-   2. asks for the token on the terminal, without showing it, and writes `~/.config/muster/github.token` with mode 600. It never takes it as an argument, and keeps a file that is there;
-   3. runs `muster report github --once --dry-run` with it, and stops if GitHub refuses the token. Then it opens one event stream for a few seconds and says whether GitHub takes the token there, since its pages don't say so for a fine-grained one. If it doesn't, the install goes on with sweeps only;
+   2. asks for the token on the terminal, without showing it. It takes only a fine-grained one, and never as an argument. It keeps a file that is there;
+   3. runs `muster report github --once --dry-run` with it, reads one workflow run and one pull request, and stops if GitHub refuses any of it. Only then does it write a new token to `~/.config/muster/github.token`, with mode 600. It also opens one event stream for a few seconds and says whether GitHub takes the token there, since its pages don't say so for a fine-grained one. If it doesn't, the install goes on with sweeps only;
    4. installs the unit in `~/.config/systemd/user`, enables it and starts it. The user lingers already, for `musterd`.
 3. **Add** `reporters = ["pc:ci-reporter"]` to `[health]` in `musterd.toml`, and restart `musterd`.
 
 **The unit** is hardened as `musterd.service` is: `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=yes`, with a `StateDirectory=` for its lock and `gh`'s empty configuration. It has `Restart=always`, with 30 seconds between tries, and comes after `musterd.service` without needing it, so a deploy that stops `musterd` doesn't stop the reporter.
 
-**A new token,** before the old one expires: write it to the file and `systemctl --user restart muster-report-github`, since systemd copies the credential at each start.
+**A new token,** before the old one expires: `--reporter --new-token` asks for it, tries it, replaces the old one only if GitHub takes it, and restarts the unit, since systemd copies the credential at each start.
 
-**`--reporter --uninstall`** stops the unit and removes it and the token file. The token itself is revoked on GitHub.
+**`--reporter --uninstall`** stops the unit and removes it, its state and the token file. The token itself is revoked on GitHub.
 
 **On a Mac that runs `musterd`:** `bash deploy/install-local-mac.sh --reporter` does the same with a LaunchAgent, `dev.muster.report-github`.
 
 #### Deploying it, and going back
 
-1. Deploy `musterd` and the CLI with slices 1 to 3.
+1. Install `rex-agent` with slice 4 on every machine where workers run (`bash tools/rex-agent/install.sh`), so that [a green result doesn't wake them](#who-is-told). Then deploy `musterd` and the CLI, at slice 3 or later.
 2. Define `pr` again, with `checks`. New runs follow it, and live runs keep their version.
 3. [Install the reporter](#installing-it), and subscribe the orchestrator to `step`.
 
