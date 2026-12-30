@@ -89,6 +89,15 @@ WRAPPED = (
     "$SHELL -o shinstdin f <<< '{}'", "$SHELL --shin-stdin f <<< '{}'",
     "zsh --emulate sh --shin-stdin f <<< '{}'", "zsh -1o shinstdin f <<< '{}'",
     "zsh +-no-shin-stdin f <<< '{}'",
+    # zsh's digit short flags, glued -o<name> (whose letters aren't flags), +-emulate and trailing `-`.
+    "zsh -1c '{}'", "zsh +1c '{}'", "$SHELL -1c '{}'",
+    "zsh -1s f <<< '{}'", "$SHELL -1s f <<< '{}'",
+    "zsh -ocorrect -s f <<< '{}'", "zsh -eocorrect -s f <<< '{}'", "zsh +ocorrect -s f <<< '{}'",
+    "$SHELL -ocorrect -s f <<< '{}'", "zsh -coerrexit '{}'", "zsh -1coerrexit '{}'",
+    "zsh -1soerrexit f <<< '{}'",
+    "zsh +-emulate sh <<< '{}'", "zsh +-emulate sh -c '{}'", "zsh +-emulate sh -s f <<< '{}'",
+    "zsh +-emulate sh +-no-shin-stdin f <<< '{}'", "$SHELL +-emulate sh <<< '{}'",
+    "zsh -c- '-x; {}'", "zsh -1c- '{}'", "zsh -1s- f <<< '{}'",
     # dash (Debian's sh too) has the option as `stdin`, exactly, and runs its input after a -c text.
     "dash -o stdin f <<< '{}'", "dash -eo stdin f <<< '{}'", "dash -oo errexit stdin f <<< '{}'",
     "dash -o stdin -c : <<< '{}'", "sh -o stdin f <<< '{}'",
@@ -290,6 +299,10 @@ ORDINARY = (
     "zsh +o stdin f <<< 'pkill x'", "zsh --no-stdin f <<< 'pkill x'",
     "zsh -o shinstdin -c ls <<< 'pkill x'", "zsh --shin-stdin -c ls <<< 'pkill x'",
     "zsh -- -o shinstdin f <<< 'pkill x'", "zsh +-shin-stdin f <<< 'pkill x'",
+    "zsh +1s f <<< 'pkill x'", "zsh -ocorrect run.sh <<< 'pkill x'",
+    "zsh -oshwordsplit run.sh <<< 'pkill x'", "zsh +-emulate sh run.sh <<< 'pkill x'",
+    "zsh +-evallineno run.sh <<< 'pkill x'", "zsh -e- -c 'pkill x'",
+    "zsh -e- -s f <<< 'pkill x'", "zsh +- -s f <<< 'pkill x'", "zsh + -c 'pkill x'",
     "dash +o stdin f <<< 'pkill x'", "dash -o errexit f <<< 'pkill x'", "bash -o stdin f <<< 'pkill x'",
     "dash -- -o stdin f <<< 'pkill x'", "ksh -o stdin f <<< 'pkill x'",
     "bash - -s <<< 'pkill x'", "zsh --help <<< 'pkill x'", "bash -- -c 'pkill x'", "bash - -c 'pkill x'", "sh -e -- -s <<< 'pkill x'",
@@ -587,10 +600,34 @@ class GuardShellTest(launch.Base):
             self.assertEqual(self.ra._commands(command)[-1].wrappers, {"xargs"}, command)
 
     def test_a_long_flag_is_read_in_time(self):
-        for flag in "sc":  # the flags looked for in a cluster
-            started = time.monotonic()
-            self.assertIsNone(self.ra.kill_rule("bash -" + flag * 40000 + "1 <<< x"))
-            self.assertLess(time.monotonic() - started, 2, flag)
+        for shell, tail in (("bash", "1"), ("zsh", "!")):
+            for flag in "sc":  # the flags looked for in a cluster
+                started = time.monotonic()
+                self.assertIsNone(self.ra.kill_rule("%s -%s%s <<< x" % (shell, flag * 40000, tail)))
+                self.assertLess(time.monotonic() - started, 2, (shell, flag))
+
+    def test_every_shell_option_name_is_recognized(self):
+        expected = {
+            "allexport", "braceexpand", "debug", "emacs", "errexit", "errtrace", "functrace",
+            "hashall", "histexpand", "history", "ignoreeof", "interactive", "interactive-comments",
+            "keyword", "monitor", "noclobber", "noexec", "noglob", "nolog", "notify", "nounset",
+            "onecmd", "physical", "pipefail", "posix", "privileged", "stdin", "verbose", "vi",
+            "xtrace",
+        }
+        self.assertEqual(self.ra._OPTION_NAMES, expected)
+        for name in sorted(expected):
+            self.assertEqual(self.ra.kill_rule("bash -e -norc %s +n 'pkill x'" % name),
+                             "pkill/killall", name)
+            self.assertIsNone(self.ra.guard_reason("bash -e -norc %s +n 'echo ok'" % name,
+                                                   self.tmp.name), name)
+            self.assertEqual(self.ra.kill_rule("bash -e -login %s /dev/stdin f <<< 'pkill x'" % name),
+                             "pkill/killall", name)
+            self.assertIsNone(self.ra.guard_reason("bash -e -login %s run.sh <<< 'pkill x'" % name,
+                                                   self.tmp.name), name)
+        # An unknown word isn't consumed as an option name.
+        self.assertEqual(self.ra.kill_rule("bash -e -norc 'pkill x'"), "pkill/killall")
+        self.assertEqual(self.ra.kill_rule("bash -e -login /dev/stdin f <<< 'pkill x'"),
+                         "pkill/killall")
 
     def test_many_flags_are_read_in_time(self):
         for command in ("orb" + " -s" * 100000 + " ls", "sudo" + " -s" * 100000 + " ls",

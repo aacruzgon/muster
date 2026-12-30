@@ -810,9 +810,9 @@ rex-agent spawn --account work [--require-quota] ...
   substitution produces and `eval`, `sh -c` or a shell's input then runs, nested backticks with a
   heredoc inside, `ksh TEXT` without `-c`, `ksh +c /dev/stdin` or `-eoc /dev/stdin`, a `$SHELL` that is `dash`
   (`$SHELL` is read as `bash` and `zsh`), one whose pids went through a file, and one in text piped
-  into a shell. Many distinct heredoc delimiters are slow (2 to 14 s measured at 100,000 characters), though
-  still refused; a command too large to read, or one it can't read within 60 s, is refused (fails
-  closed). Added after `pkill -f '<pat>' -n` (on macOS
+  into a shell. Many distinct heredoc delimiters are slow (2 to 21 s measured at ~100,000
+  characters, longest with many short delimiters), though still refused; a command too large to
+  read, or one it can't read within 60 s, is refused (fails closed). Added after `pkill -f '<pat>' -n` (on macOS
   `-n` after the pattern is a second pattern) killed every `claude -n` worker at once. Denying
   `Bash(pkill:*)` and `Bash(killall:*)` in `~/.claude/settings.json` covers main sessions too.
 - **The brief isn't on the command line:** the worker is told to read `runs/<name>/task.md`, so a
