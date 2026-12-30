@@ -10,15 +10,17 @@ targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
 [advisories]
 version = 2
 yanked = "deny"
+# Every unmaintained crate. From 0.22.0 cargo-deny's default is `workspace`, which reports only
+# the workspace's direct dependencies, so a new one further down would pass.
+unmaintained = "all"
 # Advisories that reach us only through the `surrealdb` dependency and have no fix we can apply.
 # Each is reviewed when SurrealDB is upgraded; remove the entry when the advisory stops matching.
 ignore = [
-    # Unmaintained crates inside SurrealDB (bincode in its memory engine, chrono in its types,
-    # humantime in its object store and RPC), with no maintained release to move to. Muster's own
-    # code uses none of them.
-    { id = "RUSTSEC-2025-0141", reason = "bincode, via surrealmx in surrealdb's memory engine" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono, via surrealdb-types and surrealdb-core" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime, via surrealdb-rpc and surrealdb-core; Muster parses durations with jiff instead" },
+    # Unmaintained crates that only SurrealDB brings in, with no patched release to move to.
+    # Muster's own code uses none of them.
+    { id = "RUSTSEC-2025-0141", reason = "bincode, unmaintained; used by surrealmx, surrealdb's memory engine" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono, unmaintained; used by surrealdb's crates and by revision and object_store under them" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime, unmaintained; used by surrealdb-rpc and by object_store under surrealdb-core" },
 ]
 
 [licenses]

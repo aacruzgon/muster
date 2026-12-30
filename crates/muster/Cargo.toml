@@ -23,7 +23,7 @@ hex.workspace = true
 fastrand.workspace = true
 zstd.workspace = true
 # `muster run`: the signals it catches and passes on, with the process that sent each
-# (`extended-siginfo`: a small C shim, built with the `cc` that `ring` already needs).
+# (`extended-siginfo`: a small C shim, built with the `cc` that `aws-lc-sys` already needs).
 signal-hook = { workspace = true, features = ["extended-siginfo"] }
 # `process`: `prctl(PR_SET_DUMPABLE)` on Linux, before a claim token is read from a
 # descriptor; `socket` and `uio`: the socket pair `--token-socket` sends over `SCM_RIGHTS`
@@ -63,6 +63,6 @@ proptest.workspace = true
 insta.workspace = true
 tempfile.workspace = true
 # The HTTPS test (`client.rs`): a CA and a server certificate made in the test, and a TLS
-# server for them, with `ring` as ureq has.
-rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+# server for them, with `aws-lc-rs` as ureq has.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
