@@ -624,6 +624,8 @@ fn an_agent_from_before_orchestrators_were_recorded_has_none_until_it_reports_on
         }
         assert_eq!(server.sql(rows).await.unwrap()[0], before);
 
+        // The store opens only on the newest schema.
+        let _ = migrate::migrate(&admin).await.unwrap();
         let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
             .await
             .unwrap();
@@ -711,6 +713,8 @@ fn the_roadmap_migration_adds_two_fields_widens_three_sets_and_keeps_every_row()
         }
         assert_eq!(server.sql(rows).await.unwrap()[0], before);
 
+        // The store opens only on the newest schema.
+        let _ = migrate::migrate(&admin).await.unwrap();
         let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
             .await
             .unwrap();
