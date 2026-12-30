@@ -111,8 +111,8 @@ impl ReportError {
         let refused = |one: &Unread| matches!(one.error, GithubError::Refused { .. });
         match self {
             Self::Unread(unread) if unread.iter().any(refused) => ExitCode::Unauthorized,
-            Self::Unread(_) => ExitCode::Internal,
-            Self::State { .. }
+            Self::Unread(_)
+            | Self::State { .. }
             | Self::Signals(_)
             | Self::Github(
                 GithubError::Unreadable { .. } | GithubError::Query | GithubError::TooMany(_),
