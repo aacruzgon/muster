@@ -9,6 +9,7 @@
 #[path = "support/answered.rs"]
 mod answered;
 #[path = "support/pause.rs"]
+#[expect(dead_code, reason = "only the claim and lifecycle tests count calls")]
 mod pause;
 #[path = "support/runtime.rs"]
 mod runtime;
@@ -597,19 +598,23 @@ fn a_forced_race_of_two_mappings_of_one_remote_leaves_one_every_run() {
                     (w, answer)
                 });
             }
-            // Both transactions must be held before either can commit. If one never reaches
-            // respond, the bounded wait fails and dropping the pauses frees the other.
-            tokio::join!(pauses[0].reached(), pauses[1].reached());
+            // Both transactions must be held before either can commit. Report a writer
+            // that returns early before the bounded wait for its pause expires.
+            tokio::select! {
+                () = async {
+                    tokio::join!(pauses[0].reached(), pauses[1].reached());
+                } => {}
+                result = racing.join_next() => {
+                    let (w, answer) = result.expect("two writers spawned").unwrap();
+                    panic!("run {n}: writer {w} returned before both writes paused: {answer:?}");
+                }
+            }
             for pause in &pauses {
                 pause.release();
             }
             let mut winner = None;
             let mut refused = None;
             for (w, answer) in racing.join_all().await {
-                assert!(
-                    pauses[w].calls() > 0,
-                    "run {n}: writer {w} never reached its commit"
-                );
                 match answer {
                     Ok(written) => {
                         assert!(winner.is_none(), "run {n}: two winners");

@@ -1740,7 +1740,8 @@ mod paging_tests {
                 if from > started && rolls.below(100) < stops {
                     continue 'calls;
                 }
-                let sizes = paging.sizes(REPLY / 8, MAX_CHANGE_SETS, Versionstamp::from_raw(from));
+                let stamp = Versionstamp::from_raw(from);
+                let sizes = paging.sizes(REPLY / 8, MAX_CHANGE_SETS, stamp);
                 let full = sizes.map(|size| usize::try_from(size.get()).unwrap());
                 // Stamps count from 1.
                 let ahead = &feed[usize::try_from(from - 1).unwrap()..];
@@ -1758,7 +1759,13 @@ mod paging_tests {
                     // A pass after the first reads again what the first read.
                     again += u32::from(!taken && (met || passes.len() > 1));
                     met |= pages.iter().flatten().any(|row| row.size() > 100);
-                    paging.failed(Versionstamp::from_raw(from), sizes);
+                    paging.failed(stamp, sizes);
+                    // Retrying the same oversized page would loop forever.
+                    assert_eq!(
+                        paging.sizes(REPLY / 8, MAX_CHANGE_SETS, stamp),
+                        [n(1); 2],
+                        "a failed read from {from} must retry one change set per table"
+                    );
                     continue 'calls;
                 }
                 paging.read_pages(&[&pages[0], &pages[1]]);
