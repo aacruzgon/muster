@@ -374,7 +374,7 @@ fn a_token_that_is_open_to_others_is_refused_before_gh_runs() {
     let did = hub.report(&r, &["--once", "--token-file", &hub.token(0o640)]);
     assert_eq!(did.code, 8, "{did:?}");
     assert!(did.stderr.contains("accessible to others"), "{did:?}");
-    assert!(hub.lines("calls").is_empty());
+    assert_eq!(hub.lines("calls"), Vec::<String>::new());
 }
 
 #[test]
@@ -414,7 +414,7 @@ fn a_person_or_a_worker_cant_be_the_reporter() {
         assert_eq!(worker.code, 1, "{worker:?}");
         assert!(worker.stderr.contains("a worker can't be"), "{worker:?}");
     }
-    assert!(hub.lines("calls").is_empty());
+    assert_eq!(hub.lines("calls"), Vec::<String>::new());
 }
 
 #[test]

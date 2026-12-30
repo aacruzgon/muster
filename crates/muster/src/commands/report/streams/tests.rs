@@ -41,9 +41,10 @@ fn end(streams: &mut Streams<'_>, inbox: &Receiver<Wake>, now: Duration) -> Opti
 #[test]
 fn output_on_either_stream_is_one_wake_until_it_is_taken() {
     let (mut streams, inbox) = running("echo listening >&2; read x; exec sleep 600");
-    assert!(streams.want(&[17], START).is_empty());
+    assert_eq!(streams.want(&[17], START), Vec::<u64>::new());
     assert_eq!(streams.next(), Some(START));
-    assert!(streams.tend(START).is_empty());
+    let failed = streams.tend(START);
+    assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(next(&inbox), Wake::Event { pull: 17 });
     assert!(streams.live(17));
     assert_eq!(streams.next(), None);

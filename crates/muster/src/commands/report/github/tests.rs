@@ -55,7 +55,7 @@ fn the_recorded_pull_requests_are_read() {
 #[test]
 fn a_missing_pull_request_is_left_out_and_another_error_fails_the_read() {
     let missing = r#"{"data":{"repository":{"id":"R","p9":null}},"errors":[{"type":"NOT_FOUND"}]}"#;
-    assert!(read_pulls(missing.as_bytes()).unwrap().is_empty());
+    assert_eq!(read_pulls(missing.as_bytes()).unwrap(), BTreeMap::new());
     let broken = r#"{"data":{"repository":{"id":"R"}},"errors":[{"message":"something"}]}"#;
     let e = read_pulls(broken.as_bytes()).unwrap_err();
     assert!(matches!(e, GithubError::Query), "{e:?}");

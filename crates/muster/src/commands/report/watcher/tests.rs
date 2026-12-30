@@ -516,7 +516,7 @@ fn a_run_is_watched_from_the_step_that_names_checks_on() {
 fn green_checks_pass_the_step_once_and_the_run_is_left_alone_after_it() {
     watching(Mode::Report, |world, clock, written, _, watcher| {
         watcher.turn().unwrap();
-        assert!(world.reports().is_empty());
+        assert_eq!(world.reports(), []);
         world.all_end(Conclusion::Success);
         event(watcher);
         assert_eq!(
@@ -564,7 +564,7 @@ fn a_draft_whose_checks_were_skipped_goes_back_after_10_minutes() {
         assert_eq!(left(watcher), MINUTE);
         clock.pass(MINUTE.saturating_sub(Duration::from_nanos(1)));
         event(watcher);
-        assert!(world.reports().is_empty());
+        assert_eq!(world.reports(), []);
         clock.pass(left(watcher));
         watcher.turn().unwrap();
         let why =
@@ -588,7 +588,7 @@ fn a_dry_run_says_what_it_would_report_and_reports_nothing() {
             (shown[0].report, shown[0].detail.as_deref()),
             ("head", Some(H2))
         );
-        assert!(world.reports().is_empty());
+        assert_eq!(world.reports(), []);
         assert_eq!(world.state.borrow().subscribed, 0);
     });
 }
@@ -609,7 +609,7 @@ fn a_new_head_is_reported_once_two_reads_30_seconds_apart_agree() {
         clock.pass(Duration::from_nanos(1));
         world.pull(|p| p.head = H3.to_owned());
         event(watcher);
-        assert!(world.reports().is_empty());
+        assert_eq!(world.reports(), []);
         clock.pass(SECOND_READ);
         watcher.turn().unwrap();
         assert_eq!(
@@ -637,7 +637,7 @@ fn a_head_that_is_the_runs_by_the_second_read_isnt_reported() {
         });
         clock.pass(SECOND_READ);
         watcher.turn().unwrap();
-        assert!(world.reports().is_empty());
+        assert_eq!(world.reports(), []);
     });
 }
 
@@ -652,7 +652,7 @@ fn a_head_the_run_has_seen_before_is_left_to_a_person_and_logged_once() {
             watcher.turn().unwrap();
             clock.pass(MINUTE);
         }
-        assert!(world.reports().is_empty());
+        assert_eq!(world.reports(), []);
         assert_eq!(written.count("ignored"), 1);
         assert_eq!(watcher.shown()[0].report, "nothing");
     });
@@ -668,7 +668,7 @@ fn a_conflict_that_keeps_the_checks_from_starting_goes_back_after_10_minutes() {
         watcher.turn().unwrap();
         clock.pass((10 * MINUTE).saturating_sub(Duration::from_nanos(1)));
         event(watcher);
-        assert!(world.reports().is_empty());
+        assert_eq!(world.reports(), []);
         clock.pass(Duration::from_nanos(1));
         watcher.turn().unwrap();
         let why = "merge conflict with the base branch: GitHub starts no checks until it is \
@@ -687,7 +687,7 @@ fn a_conflict_that_only_one_of_two_reads_shows_is_none() {
             event(watcher);
             clock.pass(SECOND_READ);
         }
-        assert!(world.reports().is_empty());
+        assert_eq!(world.reports(), []);
         world.pull(|p| p.mergeable = Mergeable::Conflicting);
         event(watcher);
         clock.pass(SECOND_READ);
@@ -717,7 +717,7 @@ fn a_conflicts_10_minutes_count_from_the_heads_arrival() {
         watcher.turn().unwrap();
         clock.pass((9 * MINUTE).saturating_sub(Duration::from_nanos(1)));
         event(watcher);
-        assert!(world.reports().is_empty());
+        assert_eq!(world.reports(), []);
         clock.pass(Duration::from_nanos(1));
         watcher.turn().unwrap();
         assert_eq!(world.reports().len(), 1);
@@ -733,7 +733,7 @@ fn a_conflict_beside_checks_changes_nothing() {
             watcher.turn().unwrap();
             clock.pass(MINUTE);
         }
-        assert!(world.reports().is_empty());
+        assert_eq!(world.reports(), []);
         world.all_end(Conclusion::Success);
         event(watcher);
         assert_eq!(world.reports()[0].0, ReportOutcome::Pass);
@@ -753,7 +753,7 @@ fn a_forks_or_a_closed_pull_request_is_never_reported_on() {
                 event(watcher);
                 clock.pass(MINUTE);
             }
-            assert!(world.reports().is_empty());
+            assert_eq!(world.reports(), []);
             assert_eq!(written.count("ignored"), 1);
         });
     }
@@ -818,7 +818,7 @@ fn after_a_sleep_everything_is_read_again_at_once() {
         world.all_end(Conclusion::Success);
         clock.pass(MINUTE);
         watcher.turn().unwrap();
-        assert!(world.reports().is_empty());
+        assert_eq!(world.reports(), []);
         clock.sleep(60 * MINUTE);
         watcher.turn().unwrap();
         assert_eq!(world.reports().len(), 1);
