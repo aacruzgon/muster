@@ -280,6 +280,7 @@ jobs:
       STORE_SHARDS: "80"
       STORE_SHARDS_A_WEEK: "8" # store-0 to store-7
       CAP_MINUTES: "240"
+      MEMORY_MAX: 12G # of the runner's 16 GB: a mutant that allocates without end is killed there
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
