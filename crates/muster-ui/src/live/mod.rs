@@ -3105,7 +3105,7 @@ mod tests {
                 .iter()
                 .map(|p| p.key.clone())
                 .collect();
-            assert!(!every.is_empty());
+            assert_ne!(every, []);
             assert_eq!(procedures(), if expected { every } else { Vec::new() });
             view.key('g');
             assert_eq!(procedures(), []);
