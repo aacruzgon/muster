@@ -98,6 +98,10 @@ WRAPPED = (
     "zsh +-emulate sh <<< '{}'", "zsh +-emulate sh -c '{}'", "zsh +-emulate sh -s f <<< '{}'",
     "zsh +-emulate sh +-no-shin-stdin f <<< '{}'", "$SHELL +-emulate sh <<< '{}'",
     "zsh -c- '-x; {}'", "zsh -1c- '{}'", "zsh -1s- f <<< '{}'",
+    "zsh -cb '-x; {}'", "zsh -bc '-x; {}'", "zsh -c -b '-x; {}'", "zsh -cbo correct '-x; {}'",
+    "zsh --emulate sh -f -b -c '{}'", "zsh '-c ' '{}'", "zsh '-1c ' '{}'", "zsh '-s ' f <<< '{}'",
+    # only zsh's flags end at a `+`, and only zsh splits glued `-o<name>` in _short_flags.
+    "bash + -c '{}'", "dash + -c '{}'", "bash + -s f <<< '{}'", "ksh -eoc '{}'",
     # dash (Debian's sh too) has the option as `stdin`, exactly, and runs its input after a -c text.
     "dash -o stdin f <<< '{}'", "dash -eo stdin f <<< '{}'", "dash -oo errexit stdin f <<< '{}'",
     "dash -o stdin -c : <<< '{}'", "sh -o stdin f <<< '{}'",
@@ -303,6 +307,8 @@ ORDINARY = (
     "zsh -oshwordsplit run.sh <<< 'pkill x'", "zsh +-emulate sh run.sh <<< 'pkill x'",
     "zsh +-evallineno run.sh <<< 'pkill x'", "zsh -e- -c 'pkill x'",
     "zsh -e- -s f <<< 'pkill x'", "zsh +- -s f <<< 'pkill x'", "zsh + -c 'pkill x'",
+    "zsh +- -c 'pkill x'", "zsh + -s f <<< 'pkill x'", "zsh +e- -c 'pkill x'",
+    "zsh -1- -c 'pkill x'", "zsh -cb '-x; echo ok' 'pkill x'",
     "dash +o stdin f <<< 'pkill x'", "dash -o errexit f <<< 'pkill x'", "bash -o stdin f <<< 'pkill x'",
     "dash -- -o stdin f <<< 'pkill x'", "ksh -o stdin f <<< 'pkill x'",
     "bash - -s <<< 'pkill x'", "zsh --help <<< 'pkill x'", "bash -- -c 'pkill x'", "bash - -c 'pkill x'", "sh -e -- -s <<< 'pkill x'",

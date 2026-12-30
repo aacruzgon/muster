@@ -4440,12 +4440,13 @@ def _zsh_ends_flags(word):
 
 def _short_flags(prog, word, flag):
     """Whether WORD is a cluster of PROG's one-letter flags with FLAG among them. In zsh, digit
-    flags (`-1c`, `-1s`) are valid, a trailing `-` ends options (`-c-`), and an `o` starts the
-    option's name, so letters after it aren't flags (`-ocorrect` has no `-c`). A regex with a run
-    of letters on each side of FLAG takes the square of the word's length."""
+    flags (`-1c`, `-1s`) are valid, a trailing `-` ends options (`-c-`), trailing whitespace is
+    ignored (`'-c '`), and an `o` starts the option's name, so letters after it aren't flags
+    (`-ocorrect` has no `-c`). A regex with a run of letters on each side of FLAG takes the square
+    of the word's length."""
     if prog == "zsh":
         word, has_o, _ = word.partition("o")
-        pat = r"-[a-zA-Z0-9]+" if has_o else r"-[a-zA-Z0-9]+-?"
+        pat = r"-[a-zA-Z0-9]+" if has_o else r"-[a-zA-Z0-9]+(?:-|\s+)?"
     else:
         pat = r"-[a-zA-Z]+"
     return flag in word and bool(re.fullmatch(pat, word))
@@ -4493,6 +4494,8 @@ def _shell_script(prog, words):
         if word in ("-", "--") or prog == "zsh" and word in ("+", "+-"):  # the end of its flags
             k += 1
             break
+        if prog == "zsh" and asked and re.search(r"\s\S", word):
+            break  # no flag has a space inside: the TEXT, after `-cb`
         # `sh +c TEXT` runs too, and bash's long -norc has a c.
         asked = asked or k >= short and _short_flags(prog, word.replace("+", "-", 1), "c")
         k = _after_flag(prog, words, k, short)
