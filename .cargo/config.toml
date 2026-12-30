@@ -2,3 +2,10 @@
 # `cargo xtask openapi`, which writes openapi.yaml (docs/cli-and-api.md, "The HTTP API").
 [alias]
 xtask = "run --package xtask --"
+
+# aws-lc (rustls' crypto provider) otherwise seeds its generator from CPU jitter entropy, which
+# takes about 26 ms at a process's first random draw (measured on an Apple Silicon Mac): over the
+# CLI's whole start budget (N9) for every HTTPS command. Without it, aws-lc seeds from the
+# operating system, plus the CPU's random instruction where there is one.
+[env]
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
