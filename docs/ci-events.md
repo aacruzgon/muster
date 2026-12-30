@@ -188,8 +188,9 @@ One process that reads GitHub every few minutes replaces every agent that polled
 | A new head after `ci` | `step` | Nothing for the task's holder. The auditor whose round is void gets `sent_back` |
 
 - **No new notice kind.** The one new rule is for the green case, and is built: when a run passes a `check` step, its holder is sent the `step` notice without subscribing. Before, the holder heard only of failures. It is in `muster_core::run_notice`.
-- **An idle worker needn't be woken by good news.** It has nothing to do, and a turn it ends sends the orchestrator a needless report. So `rex-agent` leaves a green `step` in the worker's inbox, where the next prompt's hook, or a Codex worker's watcher, finds it. `sent_back` is pushed as today.
+- **An idle worker needn't be woken by good news.** While its pull request goes on to the audit it has nothing to do, and a turn it ends sends the orchestrator a needless report. So `rex-agent` leaves a green `step` in the worker's inbox, where the next prompt's hook, or a Codex worker's watcher, finds it. `sent_back` is pushed as today.
   - **How it knows one.** A pushed `rex` line carries no kind, only `[muster #1843] muster-118 pr: ci → audit (head 3f2a1c9)`. `rex-agent` already knows lease notices by their wording, and does the same here: the line names the task of the worker's own live claim and has the form `<procedure>: <step> → <step>`, without `failed` or `reset`. A test on each side pins the wording. A line it doesn't recognise is delivered, which costs a turn and loses nothing.
+  - **Its limit: a check that leads to a `work` step.** There the holder does have work to do, and `rex-agent` keeps the pass quiet all the same, since the line doesn't say what kind the next step is. The holder finds it at its next prompt, and nothing else tells it. `pr` has no such step. In a procedure that has one, the orchestrator, which gets the same notice, tells the worker.
   - **It isn't recorded as delivered.** The inbox leaves out numbers in `rex-agent`'s log of delivered notices, so a green `step` is kept out of that log, and only noted in the worker's run log.
   - **`rex-agent` comes first.** One without this rule wakes the worker at each green result, once `musterd` sends the notice. So the new `rex-agent` is installed where workers run [before `musterd` is deployed](#deploying-it-and-going-back).
 - **The orchestrator subscribes once:** `muster watch --notice step`, beside the kinds it wants kept.
@@ -510,7 +511,7 @@ On the server's host, as the user that runs `musterd`, with no `sudo`. It is a s
    bash deploy/install-pc.sh --reporter
    ```
 
-   It is for the project `muster` unless `--project` names another.
+   It is for the project `muster`, or for the installed job's on a rerun, unless `--project` names another.
 
    It does this, and running it again changes only what is missing or old:
    1. checks that `muster status` works and that `gh` is there, and says so if it is older than 2.105.0, since then there are only sweeps;
@@ -530,7 +531,7 @@ On the server's host, as the user that runs `musterd`, with no `sudo`. It is a s
 #### Deploying it, and going back
 
 1. Install `rex-agent` with slice 4 on every machine where workers run (`bash tools/rex-agent/install.sh`), so that [a green result doesn't wake them](#who-is-told). Then deploy `musterd` and the CLI, at slice 3 or later.
-2. Define `pr` again, with `checks`. New runs follow it, and live runs keep their version.
+2. Define `pr` again, with `checks`. New runs follow it, and live runs keep their version. The reporter leaves those alone, so the orchestrator goes on reporting `ci` and new heads for them by hand until they end.
 3. [Install the reporter](#installing-it), and subscribe the orchestrator to `step`.
 
 **After step 2, `musterd` can't simply go back to a binary from before slice 1.** That one refuses fields it doesn't know when it reads a definition from the store too, not only when one is defined. So every run that follows the new version stops there: its steps can't be passed, failed or gated. A definition can't be deleted. So let the new server run for a few days before step 2, and roll back after it only to a binary that has slice 1. If an older one is unavoidable, first detach the runs of the new version (`muster procedure detach`) and close their tasks by hand. Even then the older `musterd admin verify`, which reads every definition, fails, and with it the hourly restore test, until the newer binary is back. Before step 2 a rollback needs nothing. After step 3, take `reporters` out of `musterd.toml` before going back to a binary from before slice 2, which refuses to start on a setting it doesn't know.

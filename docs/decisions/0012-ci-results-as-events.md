@@ -1,6 +1,6 @@
 # 0012. CI results reach Muster as evidence from a reporter; a webhook is an optional second source
 
-- **Status:** proposed on 2026-12-29. The user decided all nine of the design's questions that day ([Decisions for the user](../ci-events.md#decisions-for-the-user)), and added comments from people (phase 1b). Of phase 1, the contract, the server's part and the command are built: a step's `checks`, the holder's `step` notice, the `reporters` check and `muster report github`. Its installation and phase 1b aren't ([Building it](../ci-events.md#building-it))
+- **Status:** proposed on 2026-12-29. The user decided all nine of the design's questions that day ([Decisions for the user](../ci-events.md#decisions-for-the-user)), and added comments from people (phase 1b). Phase 1 is built: a step's `checks`, the holder's `step` notice, the `reporters` check, `muster report github` and its installer. Phase 1b isn't ([Building it](../ci-events.md#building-it))
 - **Date:** 2026-12-29
 
 ## Context

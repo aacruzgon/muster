@@ -106,8 +106,11 @@ muster step pass "$MUSTER_TASK" build --evidence pr=<n> --evidence head="$(git r
 # the worker, after any later push that isn't followed by another `build` pass
 muster step head "$MUSTER_TASK" --head "$(git rev-parse HEAD)"
 # CI: the reporter passes or fails `ci` by itself. The orchestrator does it by hand only while
-# the reporter is away or not installed, once every CI run on the head is success or skipped
+# the reporter is away or not installed, or when the run follows a version of `pr` whose `ci` step
+# names no `checks` (`muster show <id>` prints the version, `muster procedure show pr --version <n>`
+# its checks): it passes once every CI run on the head is success or skipped
 muster step pass <id> ci --evidence head=<sha>
+muster step fail <id> ci --reason "<what failed>"
 # the auditor, on the audited task (<id>), one of: verdict pass, verdict fail, the fix it pushed
 muster step pass <id> audit --evidence head=<sha>
 muster step fail <id> audit --reason "<the must-fix findings>"
