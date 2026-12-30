@@ -65,6 +65,8 @@ WRAPPED = (
     "bash +s f <<< '{}'", "bash -posix +s f <<< '{}'", "sh +es f <<< '{}'", "$SHELL +s f <<< '{}'",
     # What bash reads as a script file, dash takes for the option's name before a -c.
     "sh -posix /dev/stdin -c x <<< '{}'",
+    # dash runs its -c text and then, with an s, what it is fed.
+    "dash -posix errexit -c : <<< '{}'", "dash -s -c : <<< '{}'", "sh -sc : <<< '{}'",
     "bash -es -- a <<< '{}'", "bash /dev/stdin <<< '{}'", "source /dev/stdin <<'EOF'\n{}\nEOF",
     ". /dev/fd/0 <<< '{}'", "command . /dev/stdin <<< '{}'",
     # With no command, these run what they are fed too.
@@ -252,6 +254,7 @@ ORDINARY = (
     "bash -eox pipefail run.sh <<< 'pkill x'", "zsh -opipefail run.sh <<< 'pkill x'", "ksh -opipefail run.sh <<< 'pkill x'", "bash --posix run.sh <<< 'pkill x'",
     "bash -noprofile -norc run.sh <<< 'pkill x'", "[[ ; cat <<a\n$([[ x =~ (pkill) ]])\na",
     "bash -noprofile run.sh <<< 'pkill x'", "bash -login run.sh <<< 'pkill x'",
+    "sh -c ls <<< 'pkill x'", "dash -c ls <<< 'pkill x'", "bash -s -c ls <<< 'pkill x'",
     "bash -posix run.sh <<< 'pkill x'", "zsh --emulate sh run.sh <<< 'pkill x'",
     "bash -norc -posix run.sh <<< 'pkill x'", "bash --norc -posix -posix run.sh <<< 'pkill x'",
     "batch -f j <<< 'pkill x'", "at -mf j <<< 'pkill x'", "at -c 5 <<< 'pkill x'",

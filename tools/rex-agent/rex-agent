@@ -4511,9 +4511,12 @@ def _unwrap(cmd, wrappers=()):
         return out
     prog, scripted = _program(seg[0]), []
     if prog in _SHELL_PROGRAMS:
-        scripts = dict.fromkeys(_shell_script(kind, seg) for kind in _shell_kinds(prog))
+        kinds = _shell_kinds(prog)
+        scripts = dict.fromkeys(_shell_script(kind, seg) for kind in kinds)
         scripted = [c for script in scripts if script is not None for c in _commands(script, seen)]
-        if None not in scripts:  # else one of them may read its input
+        # One without a TEXT may read its input, and dash does after its TEXT: `dash -s -c TEXT`.
+        if None not in scripts and not (
+                "dash" in kinds and _shell_reads_stdin("dash", seg, ("/dev/stdin", "/dev/fd/0"))):
             return scripted
     elif prog == "su":
         for k, word in enumerate(seg):
