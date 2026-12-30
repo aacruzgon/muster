@@ -264,7 +264,7 @@ fn within(
 /// Whether `part` is under `limit` percent of `whole`; never for a `whole` of 0, which
 /// has no share to fall short of.
 fn share_below(part: u64, whole: u64, limit: u64) -> bool {
-    whole > 0 && u128::from(part) * 100 < u128::from(whole) * u128::from(limit)
+    u128::from(part) * 100 < u128::from(whole) * u128::from(limit)
 }
 
 /// A machine's reading as `musterd` keeps it: the machine of the caller's token, and when
@@ -515,6 +515,39 @@ mod tests {
         );
     }
 
+    /// Each figure at the most it may be: 100 percent, a part as large as its whole, 16 GPUs.
+    #[test]
+    fn a_reading_with_every_figure_at_its_limit_is_taken() {
+        let mut full = calm();
+        full.cpu_pressure = Some(100.0);
+        full.memory_pressure = Some(100.0);
+        full.memory_available_mib = full.memory_total_mib;
+        full.swap_used_mib = full.swap_total_mib;
+        full.disk_free_mib = full.disk_total_mib;
+        full.gpus = vec![
+            GpuReading {
+                busy_percent: 100,
+                memory_used_mib: 8_192,
+                memory_total_mib: 8_192,
+            };
+            MachineReading::MAX_GPUS
+        ];
+        assert_eq!(full.check(), Ok(()));
+    }
+
+    /// `as_str` and `Display` are each level's serde name.
+    #[test]
+    fn a_memory_level_is_shown_by_its_wire_name() {
+        for level in [
+            MemoryLevel::Normal,
+            MemoryLevel::Warn,
+            MemoryLevel::Critical,
+        ] {
+            assert_eq!(serde_json::to_value(level).unwrap(), level.as_str());
+            assert_eq!(level.to_string(), level.as_str());
+        }
+    }
+
     /// `as_str` and `Display` are each strain's serde name.
     #[test]
     fn a_strain_is_shown_by_its_wire_name() {
@@ -572,6 +605,8 @@ mod tests {
         assert_eq!(r.strains(), [Strain::Disk, Strain::GpuMemory]);
         r.gpus[0].memory_used_mib = 7_782;
         assert_eq!(r.strains(), [Strain::Disk], "a busy GPU alone is no strain");
+        r.disk_free_mib = 50_000;
+        assert_eq!(r.strains(), [], "exactly 10 % of the disk is free");
         // A whole of 0 has no share to fall short of.
         let mut r = calm();
         r.disk_total_mib = 0;

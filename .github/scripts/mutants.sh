@@ -6,8 +6,9 @@
 #
 # Environment: PART (core, or store-N, the Nth of the week's store shards from 0), STORE_SHARDS,
 # STORE_SHARDS_A_WEEK, CAP_MINUTES; SHARD_WEEK, the week number (weeks since 1970-01-01, UTC) that
-# picks the store's shards, the same for every job of a run; RUNNER_TEMP and GITHUB_STEP_SUMMARY
-# from the runner.
+# picks the store's shards, the same for every job of a run; MEMORY_MAX, the most memory that all
+# this starts may take together, as cgroup v2's memory.max takes it (no limit without it);
+# RUNNER_TEMP and GITHUB_STEP_SUMMARY from the runner.
 #
 # Exits non-zero only when a crate couldn't be tested: a failing baseline (cargo-mutants exit 4),
 # a usage or internal error. Missed mutants (2), timeouts (3) and the wall-clock cap (124) are
@@ -24,6 +25,20 @@ mkdir -p "$out_root"
 export CARGO_TARGET_DIR="$PWD/target"
 
 failed=0
+
+# A mutant can make a loop endless, and one that allocates on each turn fills the runner long
+# before its test times out: two did on 2026-12-29, one at 4 GB a second, and the runners shut down
+# with their reports. So this shell moves into a cgroup with a limit, which everything it starts
+# inherits. At the limit the kernel kills the largest process in it, the test: the mutant is
+# caught, and the run goes on. The runner's own processes are outside. Without swap, or the test
+# would slow the machine down for minutes first.
+cgroup=/sys/fs/cgroup/mutants
+if [[ -n "${MEMORY_MAX:-}" ]]; then
+  sudo mkdir -p "$cgroup"
+  echo "$MEMORY_MAX" | sudo tee "$cgroup/memory.max" > /dev/null
+  echo 0 | sudo tee "$cgroup/memory.swap.max" > /dev/null
+  echo "$$" | sudo tee "$cgroup/cgroup.procs" > /dev/null
+fi
 
 count_lines() { if [[ -f "$1" ]]; then grep -c . "$1" || true; else echo 0; fi; }
 
@@ -108,5 +123,14 @@ case "${PART:?}" in
   *) echo "mutants: PART is core or store-N, not $PART" >&2; exit 2 ;;
 esac
 
+# memory.peak counts the file cache too, which the kernel takes back at the limit: a peak near the
+# limit with no process killed isn't a shortage.
+if [[ -n "${MEMORY_MAX:-}" ]]; then
+  {
+    echo
+    echo "Memory, file cache included: at most $(( $(cat "$cgroup/memory.peak") >> 20 )) MiB of $MEMORY_MAX;" \
+      "processes killed at the limit: $(awk '$1 == "oom_kill" { print $2 }' "$cgroup/memory.events")."
+  } >> "$report"
+fi
 cat "$report" >> "$GITHUB_STEP_SUMMARY"
 exit "$failed"

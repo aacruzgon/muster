@@ -597,3 +597,43 @@ fn the_past_is_the_holder_the_run_and_the_open_decisions_at_an_event() {
     past.then(&entry(EventVerb::ProcedureStarted, Json::Null, imported));
     assert_eq!(past.run, None);
 }
+
+#[test]
+fn a_label_is_the_run_a_task_holds() {
+    let run = |version: u32| -> Run {
+        serde_json::from_value(json!({
+            "name": "pr", "version": version, "step": "ci", "since": now(), "round": 1,
+            "rounds": {"build": 1, "ci": 1}, "head": HEAD, "heads": [HEAD], "start": {},
+            "evidence": {}, "authors": [], "breaches": 0
+        }))
+        .unwrap()
+    };
+    let label = RunLabel {
+        name: "pr".into(),
+        version: NonZeroU32::new(2).unwrap(),
+        head: Some(HEAD.into()),
+    };
+    assert_eq!(RunLabel::of(&run(2)), Some(label));
+    assert_eq!(RunLabel::of(&run(0)), None, "no version is 0");
+}
+
+/// The last move back is the one the run's holder is told of; a retry of the step the run was
+/// sent back to is none, and one with nothing before it is.
+#[test]
+fn the_past_keeps_the_last_time_a_run_was_sent_back_and_the_steps_left_since() {
+    let why = |past: &Past| past.back.as_ref().map(|b| b.why.as_str().to_owned());
+    let left = |past: &Past| past.back.as_ref().map(|b| b.left.clone()).unwrap();
+    let mut past = Past::default();
+    past.then(&moved(EventVerb::StepReset, "audit", "audit", none()));
+    assert_eq!(why(&past).as_deref(), Some("the step was retried"));
+    past.then(&moved(EventVerb::StepReset, "audit", "ci", none()));
+    assert_eq!(why(&past).as_deref(), Some("the run was reset"));
+    past.then(&moved(EventVerb::StepFailed, "ci", "build", because("red")));
+    assert_eq!(why(&past).as_deref(), Some("red"));
+    assert_eq!(left(&past), BTreeSet::new());
+    past.then(&moved(EventVerb::StepReset, "build", "build", none()));
+    assert_eq!(why(&past).as_deref(), Some("red"));
+    past.then(&moved(EventVerb::StepPassed, "build", "ci", none()));
+    assert_eq!(why(&past).as_deref(), Some("red"));
+    assert_eq!(left(&past), BTreeSet::from(["build".to_owned()]));
+}

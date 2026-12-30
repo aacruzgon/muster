@@ -44,3 +44,21 @@ impl Note {
         self.body.chars().count() as u64
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_notes_text_is_its_body_in_characters() {
+        let note = |body: &str| Note {
+            task: "uwb-17".parse().unwrap(),
+            author: "mac:w1".parse().unwrap(),
+            kind: NoteKind::Progress,
+            body: body.to_owned(),
+            created_at: Timestamp::UNIX_EPOCH,
+        };
+        assert_eq!(note("").text_len(), 0);
+        assert_eq!(note("caf\u{e9} \u{2713}").text_len(), 6);
+    }
+}

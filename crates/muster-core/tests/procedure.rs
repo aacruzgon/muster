@@ -9,13 +9,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use muster_core::{
-    AgentId, Claim, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, Credential, DECISION_BYTES,
-    DECISION_OPTIONS, DECISIONS, Decision, DecisionAddressee, DecisionError, EventVerb, Evidence,
-    GateActor, GateError, HolderAction, HolderRefusal, LastClaim, LeaseLost, NotReady, Outcome,
-    Priority, ProcedureDef, ProcedureError, Readiness, Revision, Run, RunEnd, RunError, Serves,
-    StepAction, StepBy, StepChange, StepFacts, Task, TaskKind, TaskParts, TaskState, Title,
-    answer_decision, check_decisions, check_gate, decide_holder_action, decide_step,
-    raise_decision,
+    AgentId, Claim, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, Closure, Credential,
+    DECISION_BYTES, DECISION_OPTIONS, DECISIONS, Decision, DecisionAddressee, DecisionError,
+    EventVerb, Evidence, GateActor, GateError, HolderAction, HolderRefusal, LastClaim, LeaseLost,
+    NotReady, Outcome, Priority, ProcedureDef, ProcedureError, Readiness, Revision, Run, RunEnd,
+    RunError, Serves, StepAction, StepBy, StepChange, StepFacts, Task, TaskKind, TaskParts,
+    TaskState, Title, answer_decision, check_decisions, check_gate, decide_holder_action,
+    decide_step, raise_decision,
 };
 use serde_json::{Value, json};
 
@@ -661,6 +661,16 @@ fn an_author_reports_no_check_and_no_record() {
     }
 }
 
+#[test]
+fn a_pass_names_a_whole_head_or_none() {
+    let world = World::new();
+    for bad in ["abc", ""] {
+        let fields = evidence("build", bad);
+        let refused = world.decide(WORKER, &holding(0), None, passing("build", &fields));
+        assert_eq!(refused, Err(GateError::InvalidHead), "{bad:?}");
+    }
+}
+
 /// A verdict counts for the round its task was spawned for only: not after a retry, and not
 /// for a spawned task the store found that serves another step or run.
 #[test]
@@ -862,6 +872,13 @@ fn a_decision_step_waits_for_every_answer() {
     world.open.clear();
     let answered = person(&world, StepAction::DecisionsAnswered).unwrap();
     assert_eq!(answered.run.step, "merge");
+    assert_eq!(
+        person(&World::at("ci", &head), StepAction::DecisionsAnswered),
+        Err(GateError::WrongStep {
+            current: "ci".into(),
+            requested: "decisions".into()
+        })
+    );
 }
 
 /// A change to a run that no request makes.
@@ -912,6 +929,34 @@ fn a_gate_needs_every_earlier_pass_of_this_round_and_head() {
         );
         assert_eq!(passed, Err(missing), "{what}");
     }
+}
+
+/// An open decision shuts the gate of the `decision` step, and no other's.
+#[test]
+fn an_open_decision_shuts_only_the_decision_steps_gate() {
+    let head = sha(1);
+    let asked = |world: &World| {
+        let facts = StepFacts {
+            task: &world.parent,
+            definition: &world.definition,
+            run: &world.run,
+            decisions: &world.open,
+            readiness: Readiness::Ready(ClaimMode::Fresh),
+            spawned: None,
+            now: world.parent.created_at,
+        };
+        check_gate(&facts, &agent(REPORTER), None, &world.run.step)
+    };
+    let mut world = World::at("audit", &head);
+    world.open = vec![question()];
+    world.pass("audit", &head, "");
+    assert_eq!(world.run.step, "decisions");
+    assert_eq!(asked(&world), Err(GateError::OpenDecisions));
+    world.open.clear();
+    assert_eq!(asked(&world), Ok(()));
+    let mut world = World::at("merge", &head);
+    world.open = vec![question()];
+    assert_eq!(asked(&world), Ok(()));
 }
 
 /// The gate answers its caller: what a step's `by` rule refuses, the read refuses too.
@@ -1077,6 +1122,10 @@ fn a_definitions_gates_heads_and_templates_are_checked() {
             Err(ProcedureError::Gate(PATH[step].into())),
             "{field} = {value}"
         );
+    }
+    // Work and task steps may name the reporter they have anyway.
+    for (step, by) in [(0, "holder"), (2, "task_holder")] {
+        assert_eq!(validated(|d| d["step"][step]["by"] = json!(by)), Ok(()));
     }
     // A head field needs a reset step, a `sha` in some step, and no check of it before the
     // reset.
@@ -1305,6 +1354,142 @@ fn a_65th_head_is_refused() {
     assert_eq!((back.run.heads.len(), back.run.head), (64, Some(seen)));
 }
 
+/// A run starts on an open task that isn't an epic and follows no live run, at a version from 1.
+#[test]
+fn a_run_starts_only_on_a_task_that_can_follow_it() {
+    let world = World::new();
+    let start = |version: u32, change: &dyn Fn(&mut TaskParts)| {
+        let mut parts = world.parent.clone().into_parts();
+        parts.state = TaskState::Open;
+        change(&mut parts);
+        let task = Task::new(parts).unwrap();
+        let (by, now) = (agent(REPORTER), task.created_at);
+        let none = Evidence::new();
+        Run::start(&task, &world.definition, version, none, &[], &by, now).map(drop)
+    };
+    let following = |run: &Run| {
+        let run = run.clone();
+        move |parts: &mut TaskParts| parts.procedure = Some(Box::new(run.clone()))
+    };
+    assert_eq!(start(1, &|_| {}), Ok(()));
+    let ended = world.run.abandon().unwrap().run;
+    assert_eq!(start(1, &following(&ended)), Ok(()), "its last run ended");
+    let refused = Err(GateError::CannotStart);
+    assert_eq!(start(1, &following(&world.run)), refused, "a live run");
+    assert_eq!(start(0, &|_| {}), refused, "version 0");
+    let epic = |parts: &mut TaskParts| parts.kind = TaskKind::Epic;
+    assert_eq!(start(1, &epic), refused, "an epic");
+    let closed = |parts: &mut TaskParts| {
+        parts.state = TaskState::Closed(Closure {
+            outcome: Outcome::Done,
+            report: None,
+        });
+    };
+    assert_eq!(start(1, &closed), refused, "a closed task");
+}
+
+/// Each kind of evidence takes its own values and no other's.
+#[test]
+fn evidence_is_taken_by_its_kind() {
+    let text = "\u{e9}".repeat(200);
+    let cases: [(&str, Vec<Value>, Vec<Value>); 4] = [
+        ("int", vec![json!(-7)], vec![json!("7")]),
+        (
+            "sha",
+            vec![json!(sha(1)), json!("f".repeat(64))],
+            vec![
+                json!(7),
+                json!("g".repeat(40)),
+                json!("A".repeat(40)),
+                json!("abc"),
+            ],
+        ),
+        (
+            "text",
+            vec![json!(""), json!(text)],
+            vec![json!(7), json!(format!("{text}a")), json!("a\u{7}")],
+        ),
+        (
+            "task",
+            vec![json!("pr-1")],
+            vec![json!(7), json!("pr"), json!("PR-1")],
+        ),
+    ];
+    let parent = held("pr-1", WORKER, token(0));
+    for (kind, taken, refused) in cases {
+        let mut definition = definition_json();
+        definition["start"] = json!({"evidence": {"field": kind}});
+        let definition: ProcedureDef = serde_json::from_value(definition).unwrap();
+        let start = |value: &Value| {
+            let evidence = serde_json::from_value(json!({"field": value})).unwrap();
+            let (by, now) = (agent(REPORTER), parent.created_at);
+            Run::start(&parent, &definition, 1, evidence, &[], &by, now).map(drop)
+        };
+        for value in &taken {
+            assert_eq!(start(value), Ok(()), "{kind}: {value}");
+        }
+        for value in &refused {
+            let wrong = Err(GateError::Evidence("field".into()));
+            assert_eq!(start(value), wrong, "{kind}: {value}");
+        }
+    }
+}
+
+/// A spawned task's body is at most 64 KiB, as a template and once its fields are filled in.
+#[test]
+fn a_spawned_tasks_body_names_its_task_and_is_at_most_64_kib() {
+    let head = sha(1);
+    let most = 64 * 1024;
+    let spawned = |body: &str| {
+        let mut definition = definition_json();
+        definition["step"][2]["task"]["body"] = json!(body);
+        let mut world = World::new();
+        world.definition = serde_json::from_value(definition).unwrap();
+        world.definition.validate().unwrap();
+        world.pass("build", &head, "");
+        let fields = evidence("ci", &head);
+        world
+            .decide(REPORTER, &Credential::NoToken, None, passing("ci", &fields))
+            .map(|change| change.spawn.unwrap().body)
+    };
+    assert_eq!(
+        spawned("{id}: {title} at {head}"),
+        Ok(format!("pr-1: Review at {head}"))
+    );
+    let whole = "b".repeat(most);
+    assert_eq!(spawned(&whole).as_ref(), Ok(&whole));
+    let filled = "b".repeat(most - head.len());
+    assert_eq!(
+        spawned(&format!("{filled}{{head}}")),
+        Ok(format!("{filled}{head}"))
+    );
+    assert_eq!(
+        spawned(&format!("{filled}b{{head}}")),
+        Err(GateError::SpawnText)
+    );
+}
+
+/// A spawned task is the one its run awaits only while the run is live, at its step, in its
+/// round, and awaits that very task.
+#[test]
+fn a_spawned_task_is_live_only_in_its_own_round() {
+    let world = World::at("audit", &sha(1));
+    let (task, serves) = &world.audits[0];
+    assert!(serves.is_live(&task.id, &world.run));
+    let others: [fn(&mut Run); 5] = [
+        |run| run.ended = Some(RunEnd::Detached),
+        |run| run.step = "merge".into(),
+        |run| run.round += 1,
+        |run| run.awaits = None,
+        |run| run.awaits = Some("pr-9".parse().unwrap()),
+    ];
+    for (n, change) in others.into_iter().enumerate() {
+        let mut run = world.run.clone();
+        change(&mut run);
+        assert!(!serves.is_live(&task.id, &run), "{n}");
+    }
+}
+
 /// `exclude` is a set that grows, and a definition takes only the values this build enforces:
 /// one it doesn't know would leave the exclusion unkept.
 #[test]
@@ -1326,6 +1511,84 @@ fn ended(task: &Task, how: ClaimEnd) -> Task {
     parts.state = TaskState::Open;
     parts.last_claim = Some(LastClaim::of(&claim, how));
     Task::new(parts).unwrap()
+}
+
+/// A new head sends a run back that is past the reset step, or at it if it is a `task` step,
+/// whose task was for the old head. A run before it, or at a check, only records the head.
+#[test]
+fn a_new_head_resets_a_run_past_the_reset_step_or_at_a_task() {
+    let (first, fix) = (sha(1), sha(2));
+    let mut by_task = definition_json();
+    by_task["on_new_head"] = json!("audit");
+    by_task["step"][1]["evidence"] = json!({});
+    let by_task: ProcedureDef = serde_json::from_value(by_task).unwrap();
+    by_task.validate().unwrap();
+    for (definition, step, round, verb) in [
+        (definition(), "build", 1, EventVerb::StepReported),
+        (definition(), "ci", 1, EventVerb::StepReported),
+        (definition(), "audit", 2, EventVerb::StepReset),
+        (by_task.clone(), "ci", 1, EventVerb::StepReported),
+        (by_task, "audit", 2, EventVerb::StepReset),
+    ] {
+        let mut world = World::at(step, &first);
+        world.definition = definition;
+        let reset = world.definition.on_new_head.clone().unwrap();
+        let at = if round == 1 { step } else { &reset };
+        let change = world
+            .decide(REPORTER, &Credential::NoToken, None, StepAction::Head(&fix))
+            .unwrap();
+        assert_eq!(change.events.len(), 1);
+        assert_eq!(change.events[0].verb, verb, "{step}, reset to {reset}");
+        assert_eq!((change.run.step.as_str(), change.run.round), (at, round));
+        let void = (round == 2).then(|| world.audits[0].0.id.clone());
+        assert_eq!(change.void, void, "{step}, reset to {reset}");
+    }
+}
+
+/// What the store finds as the spawned task doesn't change whose token a head came with: the
+/// holder of the run's own task is its author too, while an audit is live.
+#[test]
+fn the_runs_holder_reports_a_head_while_an_audit_is_live() {
+    let world = World::at("audit", &sha(1));
+    let fix = sha(2);
+    let change = world.decide(WORKER, &holding(0), Some(0), StepAction::Head(&fix));
+    assert_eq!(change.unwrap().run.head, Some(fix));
+}
+
+/// A verdict sent twice is no error for the auditor that gave it, and one for the auditor of an
+/// earlier round.
+#[test]
+fn a_verdict_given_again_is_taken_only_from_its_round() {
+    let head = sha(1);
+    let mut world = World::at("audit", &head);
+    let retry = StepAction::Retry("audit");
+    let change = world.decide(REPORTER, &Credential::NoToken, None, retry);
+    world.store(change.unwrap(), "mac:auditor-2");
+    world.pass("audit", &head, "");
+    assert_eq!(world.run.step, "merge");
+    let fields = evidence("audit", &head);
+    let verdict = passing("audit", &fields);
+    let again = world.decide("mac:auditor-2", &holding(2), Some(1), verdict);
+    assert_eq!(again.unwrap().events, []);
+    let earlier = world.decide("mac:auditor-1", &holding(1), Some(0), verdict);
+    assert!(
+        matches!(earlier, Err(GateError::WrongStep { .. })),
+        "{earlier:?}"
+    );
+}
+
+/// A pass revives the claim it is given under if that has expired, and only then.
+#[test]
+fn a_pass_revives_only_an_expired_claim() {
+    let fields = evidence("build", &sha(1));
+    let mut world = World::new();
+    let passed = |world: &World| world.decide(WORKER, &holding(0), None, passing("build", &fields));
+    assert_eq!(passed(&world).unwrap().revive, None);
+    world.parent = ended(&world.parent, ClaimEnd::Expired);
+    assert_eq!(
+        passed(&world).unwrap().revive,
+        Some(world.parent.id.clone())
+    );
 }
 
 /// The head a run already has is reported again and nothing is written, whoever reports it.
@@ -1526,6 +1789,20 @@ fn a_second_report_of_a_passed_breach_step_is_refused() {
 #[test]
 fn a_spawned_tasks_title_is_cut_to_fit() {
     let head = sha(1);
+    // The longest that fits is whole.
+    let mut world = World::new();
+    let mut parts = world.parent.clone().into_parts();
+    parts.title = Title::new("é".repeat(194)).unwrap();
+    world.parent = Task::new(parts).unwrap();
+    world.pass("build", &head, "");
+    let fields = evidence("ci", &head);
+    let ci = passing("ci", &fields);
+    let change = world.decide(REPORTER, &Credential::NoToken, None, ci);
+    assert_eq!(
+        change.unwrap().spawn.unwrap().title.as_str(),
+        format!("Audit {}", "é".repeat(194))
+    );
+
     let mut world = World::new();
     let mut parts = world.parent.clone().into_parts();
     parts.title = Title::new("é".repeat(200)).unwrap();
@@ -1791,6 +2068,21 @@ fn a_run_past_its_decision_step_takes_no_question() {
     }
 }
 
+/// An addressee reads back from the text it is stored as.
+#[test]
+fn a_decisions_addressee_is_a_person_or_an_agent_by_name() {
+    for (to, text) in [
+        (DecisionAddressee::Person, "person"),
+        (DecisionAddressee::Agent(agent(WORKER)), WORKER),
+    ] {
+        assert_eq!(serde_json::to_value(&to).unwrap(), text);
+        assert_eq!(
+            serde_json::from_value::<DecisionAddressee>(json!(text)).unwrap(),
+            to
+        );
+    }
+}
+
 #[test]
 fn a_decision_is_answered_once_by_its_addressee() {
     let held = raised(&[], None, "Which?", &[]).unwrap();
@@ -1798,6 +2090,11 @@ fn a_decision_is_answered_once_by_its_addressee() {
     assert_eq!(answered(&held, 1, "\n"), Err(DecisionError::NoAnswer));
     let long = "a".repeat(DECISION_BYTES + 1);
     assert_eq!(answered(&held, 1, &long), Err(DecisionError::AnswerSize));
+    assert_eq!(DECISION_BYTES, 8_192);
+    let longest = &long[1..];
+    let taken = answered(&held, 1, longest).unwrap();
+    assert_eq!(taken[0].answer.as_deref(), Some(longest));
+    assert_eq!(check_decisions(&taken), Ok(()));
     let now = held[0].at;
     assert_eq!(
         answer_decision(&held, 1, "that", &agent(WORKER), None, now),
@@ -1878,6 +2175,22 @@ fn a_run_its_definition_could_not_have_left_is_refused() {
     run.heads = (1..=64).map(sha).collect();
     run.authors = (0..64).map(|n| agent(&format!("mac:a{n}"))).collect();
     assert_eq!(definition.check_run(&run), Ok(()));
+    for (fields, taken) in [
+        (json!({"closed": 541, "head": head}), true),
+        (json!({"closed": 541, "head": "x"}), false),
+        (json!({"closed": 541, "more": head}), false),
+    ] {
+        let mut run = whole.clone();
+        run["evidence"]["issue"] = whole["evidence"]["ci"].clone();
+        run["evidence"]["issue"]["fields"] = fields.clone();
+        let run: Run = serde_json::from_value(run).unwrap();
+        let answer = if taken {
+            Ok(())
+        } else {
+            Err(evidence("issue"))
+        };
+        assert_eq!(definition.check_run(&run), answer, "{fields}");
+    }
     // A live run at a `task` step awaits a task, and no other does.
     let mut lost = world.run.clone();
     lost.awaits = None;

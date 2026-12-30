@@ -106,10 +106,7 @@ fn word_start_after(text: &str, max: usize) -> usize {
     if max >= text.len() {
         return 0;
     }
-    let mut start = text.len() - max;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
+    let mut start = text.ceil_char_boundary(text.len() - max);
     // A cut inside a word moves on to the word's end.
     let before_is_word = text[..start]
         .chars()
@@ -162,8 +159,11 @@ mod tests {
     /// Adds notes, each as long as is indexed or less, until `left` bytes of room remain.
     fn fill(t: &mut TaskText, left: usize) {
         while t.room() > left {
-            let len = (t.room() - left - 1).min(crate::INDEXED_CHARS);
+            let room = t.room();
+            let len = (room - left - 1).min(crate::INDEXED_CHARS);
             assert!(t.add_older_note(&"x".repeat(len)));
+            // Or this never ends.
+            assert_eq!(t.room(), room - len - 1);
         }
     }
 
@@ -183,6 +183,18 @@ mod tests {
         );
         assert!(!t.add_older_note("oldest"));
         assert!(!t.notes().contains("oldest"));
+    }
+
+    /// A note as long as the room left has none for its line's end, so it is cut too, and what is
+    /// kept of it fills the cap to the byte.
+    #[test]
+    fn a_note_as_long_as_the_room_left_is_cut() {
+        let mut t = text();
+        fill(&mut t, 5);
+        assert!(!t.add_older_note("a bcd"));
+        assert!(t.notes_cut());
+        assert!(t.notes().ends_with("x\n bcd\n"));
+        assert_eq!(t.notes().len(), NOTES_BYTES);
     }
 
     /// Notes that fill the cap to the byte leave no room: an older note, even an empty one, adds
@@ -211,6 +223,7 @@ mod tests {
     fn a_cut_never_splits_a_character_or_a_word() {
         assert_eq!(word_start_after("relay caf\u{e9}", 4), 11);
         assert_eq!(word_start_after("\u{e9}\u{e9} ab", 4), 4);
+        assert_eq!(word_start_after("\u{2713}abc", 4), 3);
         assert_eq!(word_start_after("ab, cd", 3), 3);
         assert_eq!(word_start_after("ab, cd", 4), 2);
         assert_eq!(word_start_after("ab", 9), 0);

@@ -390,13 +390,17 @@ mod tests {
                 ..sub("mac:d", None, &[NoticeKind::Ready])
             },
             sub("mac:e", Some("web"), &[NoticeKind::Health]),
+            Subscription {
+                expires_at: Some(now() + SignedDuration::from_secs(1)),
+                ..sub("mac:f", None, &[NoticeKind::Ready])
+            },
         ];
         let uwb: ProjectKey = "uwb".parse().unwrap();
         let ready = subscribers(&subs, Some(&uwb), NoticeKind::Ready, now());
         assert_eq!(
             ready,
-            BTreeSet::from([agent("mac:a")]),
-            "lapsed at its instant"
+            BTreeSet::from([agent("mac:a"), agent("mac:f")]),
+            "a subscription lapses at its instant"
         );
         // Health belongs to no project: a project's subscription that names it hears it.
         let health = subscribers(&subs, None, NoticeKind::Health, now());
@@ -452,6 +456,11 @@ mod tests {
             notices
                 .iter()
                 .all(|n| n.source == "ev1" && n.event.is_some())
+        );
+        // The holder is told with no subscription at all.
+        assert_eq!(
+            told(&event_notices(&facts, &[], now())),
+            [("mac:w1".to_owned(), NoticeKind::Expired)]
         );
     }
 
@@ -618,7 +627,9 @@ mod tests {
     fn a_batch_says_how_long_until_its_window_ends() {
         let mut batch = PushBatch::new(SignedDuration::from_secs(5));
         assert_eq!(batch.wait(now()), None, "nothing waits");
+        assert!(batch.is_empty());
         batch.add(agent("mac:a"), 1, now());
+        assert!(!batch.is_empty());
         batch.add(agent("mac:b"), 2, now() + SignedDuration::from_secs(3));
         assert_eq!(batch.wait(now()), Some(SignedDuration::from_secs(5)));
         let later = now() + SignedDuration::from_millis(3_500);
@@ -655,5 +666,13 @@ mod tests {
             Some(agent("mac:w1"))
         );
         assert_eq!(snapshot_holder(None), None);
+    }
+
+    /// A source is a notice's identity in its inbox, so two deferrals or two revisions of one
+    /// task must not share one.
+    #[test]
+    fn a_ready_from_a_scan_names_the_deferrals_end_or_the_revision() {
+        assert_eq!(deferral_source(now()), "defer:2026-12-10T12:00:00Z");
+        assert_eq!(revision_source(Revision::FIRST), "rev:1");
     }
 }
