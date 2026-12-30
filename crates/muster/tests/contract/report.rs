@@ -405,6 +405,7 @@ fn every_page_of_the_jobs_is_read_up_to_ten() {
     hub.answer("jobs-1", 200, &full);
     let did = hub.report(&r, &["--dry-run"]);
     assert_eq!(did.code, 9, "{did:?}");
+    assert_eq!(did.stdout, "", "{did:?}");
     assert!(did.stderr.contains("more a workflow run's jobs"), "{did:?}");
     assert_eq!(hub.called("/actions/runs/1/jobs?"), 10);
 
@@ -958,12 +959,9 @@ fn two_steps_with_checks_dont_send_a_run_round_and_round() {
     });
 }
 
-/// The jobs of one pull request's workflow run can't be read. The other is watched all the same,
-/// and the reporter counts as working.
-#[test]
-fn one_pull_request_that_cant_be_read_doesnt_keep_the_others_waiting() {
-    let Some(r) = defined() else { return };
-    at_ci(&r);
+/// `uwb-2` at `ci` too, with pull request 18 at [`H2`]. Its workflow run is the one returned, whose
+/// jobs GitHub won't show.
+fn beside_one_that_cant_be_read(r: &Rig, hub: &Hub) -> Value {
     let project = ["--project", "uwb"];
     let create = [
         "create",
@@ -989,24 +987,90 @@ fn one_pull_request_that_cant_be_read_doesnt_keep_the_others_waiting() {
     ];
     r.json(&[&pass[..], &evidence, &["--report", "done"]].concat());
 
-    let hub = Hub::new();
     let pull = |number: u64, head: &str, branch: &str| {
         json!({"number": number, "state": "OPEN", "isDraft": false, "isCrossRepository": false,
                "mergeable": "MERGEABLE", "headRefName": branch, "headRefOid": head})
     };
     let pulls = json!({"id": "R", "p17": pull(17, H1, "fix-relay"), "p18": pull(18, H2, "other")});
     hub.answer("pulls", 200, &json!({"data": {"repository": pulls}}));
-    let run = |id: u64, head: &str, branch: &str, conclusion: Option<&str>| {
-        json!({"id": id, "workflow_id": id, "event": "pull_request", "head_branch": branch,
-               "head_sha": head, "run_attempt": 1, "conclusion": conclusion,
-               "status": conclusion.map_or("queued", |_| "completed"),
-               "created_at": "2026-11-24T00:00:00Z", "updated_at": "2026-11-24T00:00:00Z",
-               "head_repository": {"full_name": "someone/project"}})
-    };
-    let bad = run(5, H2, "other", Some("success"));
+    hub.answer("jobs-5", 404, &json!({"message": "Not Found"}));
+    workflow_run(5, H2, "other", Some("success"))
+}
+
+fn workflow_run(id: u64, head: &str, branch: &str, conclusion: Option<&str>) -> Value {
+    json!({"id": id, "workflow_id": id, "event": "pull_request", "head_branch": branch,
+           "head_sha": head, "run_attempt": 1, "conclusion": conclusion,
+           "status": conclusion.map_or("queued", |_| "completed"),
+           "created_at": "2026-11-24T00:00:00Z", "updated_at": "2026-11-24T00:00:00Z",
+           "head_repository": {"full_name": "someone/project"}})
+}
+
+/// One reading does all it can, prints that, and only then fails, naming the one it couldn't
+/// read. That is the first of the two here, and the second.
+#[test]
+fn one_reading_does_the_rest_and_names_the_pull_request_it_couldnt_read() {
+    for (bad, good) in [(18, "uwb-1"), (17, "uwb-2")] {
+        let Some(r) = defined() else { return };
+        at_ci(&r);
+        let hub = Hub::new();
+        let other = beside_one_that_cant_be_read(&r, &hub);
+        let done = Some("success");
+        // Each of the two that are the good one's has a check.
+        let (head, branch) = if bad == 18 {
+            (H1, "fix-relay")
+        } else {
+            (H2, "other")
+        };
+        let mut runs = vec![if bad == 18 {
+            other
+        } else {
+            workflow_run(5, H1, "fix-relay", done)
+        }];
+        for (id, check) in (1..).zip(["check", "check-macos"]) {
+            let job = json!({"name": check, "run_attempt": 1, "status": "completed",
+                             "conclusion": done});
+            hub.answer(&format!("jobs-{id}"), 200, &json!({"jobs": [job]}));
+            runs.push(workflow_run(id, head, branch, done));
+        }
+        hub.answer("runs", 200, &json!({"workflow_runs": runs}));
+
+        let step = || r.json(&["show", good])["task"]["procedure"]["step"].clone();
+        let names = format!(
+            "couldn't read pull request #{bad} (uwb-{}): GitHub refuses",
+            bad - 16
+        );
+        let dry = hub.report(&r, &["--dry-run"]);
+        assert_eq!(dry.code, 8, "{dry:?}");
+        assert!(dry.stdout.starts_with(&format!("{good} at ci")), "{dry:?}");
+        assert!(dry.stdout.ends_with("  would report: pass\n"), "{dry:?}");
+        assert!(dry.stderr.contains(&names), "{dry:?}");
+        assert_eq!(step(), "ci");
+
+        let did = hub.report(&r, &["--once", "--json"]);
+        assert_eq!(did.code, 8, "{did:?}");
+        let printed: Value = serde_json::from_str(&did.stdout).unwrap();
+        let runs = printed["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 1, "{did:?}");
+        assert_eq!(
+            (&runs[0]["task"], &runs[0]["report"]),
+            (&json!(good), &json!("pass"))
+        );
+        assert!(did.stderr.contains(&names), "{did:?}");
+        assert_eq!(step(), "audit");
+    }
+}
+
+/// The jobs of one pull request's workflow run can't be read. The other is watched all the same,
+/// and the reporter counts as working.
+#[test]
+fn one_pull_request_that_cant_be_read_doesnt_keep_the_others_waiting() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    let bad = beside_one_that_cant_be_read(&r, &hub);
+    let run = workflow_run;
     let going = json!({"workflow_runs": [run(1, H1, "fix-relay", None), bad]});
     hub.answer("runs", 200, &going);
-    hub.answer("jobs-5", 404, &json!({"message": "Not Found"}));
     // Whatever a stream prints is a wake.
     hub.put("attached", "");
     Jumping { rig: &r }.report(&hub, |reporter| {

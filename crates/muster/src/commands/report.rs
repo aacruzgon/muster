@@ -36,7 +36,7 @@ use signal_hook::iterator::Signals;
 
 use self::github::{Gh, GithubError, Repository, Token, TokenError};
 use self::streams::Streams;
-use self::watcher::{Mode, Muster, Parts, Shown, TurnError, Watcher};
+use self::watcher::{Mode, Muster, Parts, Shown, TurnError, Unread, Watcher};
 use super::shared::evidence::segment;
 use super::shared::{self, Host, repo};
 use super::{Context, Output};
@@ -96,11 +96,22 @@ enum ReportError {
     Signals(#[source] io::Error),
     #[error(transparent)]
     Github(GithubError),
+    /// `--once` and `--dry-run` did the rest.
+    #[error("couldn't read {}", each(.0))]
+    Unread(Vec<Unread>),
+}
+
+fn each(unread: &[Unread]) -> String {
+    let each: Vec<_> = unread.iter().map(Unread::to_string).collect();
+    each.join("; ")
 }
 
 impl ReportError {
-    const fn exit_code(&self) -> ExitCode {
+    fn exit_code(&self) -> ExitCode {
+        let refused = |one: &Unread| matches!(one.error, GithubError::Refused { .. });
         match self {
+            Self::Unread(unread) if unread.iter().any(refused) => ExitCode::Unauthorized,
+            Self::Unread(_) => ExitCode::Internal,
             Self::State { .. }
             | Self::Signals(_)
             | Self::Github(
@@ -413,7 +424,15 @@ pub fn execute(
     });
     if once {
         let runs = read_once(&mut watcher, &*clock, &inbox, args.dry_run)?;
-        return print(ctx.output, host, gh.repository(), args.dry_run, &runs);
+        let unread = watcher.take_unread();
+        // With nothing but failures there is nothing to print, not even that no run waits.
+        if !runs.is_empty() || unread.is_empty() {
+            print(ctx.output, host, gh.repository(), args.dry_run, &runs)?;
+        }
+        if !unread.is_empty() {
+            return Err(ReportError::Unread(unread).into());
+        }
+        return Ok(());
     }
     log.say(json!({
         "event": "started", "project": server.project, "repository": gh.repository().to_string(),
@@ -462,7 +481,9 @@ fn keep_watching<M: Muster, G: github::Forge>(
     }
 }
 
-/// One reading, and a second one of what needs two: what was found and reported.
+/// One reading, and a second one of what needs two: what was found and reported. A pull request
+/// that GitHub wouldn't show keeps none of the others from it, and is left to
+/// [`Watcher::take_unread`].
 fn read_once<M: Muster, G: github::Forge>(
     watcher: &mut Watcher<'_, M, G>,
     clock: &dyn Clock,

@@ -37,7 +37,7 @@ Checked on 2026-12-29 with `gh` 2.107.0, its source, this repository's pull requ
 
 `--comments-since` and `--agent-login` come with [phase 1b](#phase-1b-comments-from-people). The rest is built.
 
-It runs until it is stopped. `--once` makes one pass and exits; if it finds a new head or a conflict, it waits the 30 seconds for [the second read](#what-it-reports-and-when). `--dry-run` makes one pass too, reports nothing and doesn't wait. Each of them prints each watched run with its pull request, its head, whether it has a merge conflict, each required check's state and what would be reported.
+It runs until it is stopped. `--once` makes one pass and exits; if it finds a new head or a conflict, it waits the 30 seconds for [the second read](#what-it-reports-and-when). `--dry-run` makes one pass too, reports nothing and doesn't wait. Each of them prints each watched run with its pull request, its head, whether it has a merge conflict, each required check's state and what would be reported. If GitHub won't show one of the pull requests, they still do the others, and then [fail with its name](cli-and-api.md#muster-report-github).
 
 ### Where it runs, and as whom
 

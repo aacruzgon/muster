@@ -9,6 +9,7 @@ use muster_core::ExitCode;
 use super::*;
 use crate::client::ClientError;
 use crate::commands::report::judge::{Conclusion, Job};
+use crate::commands::report::read_once;
 use crate::commands::report::tests::{Stopped, Written};
 
 const H1: &str = "1111111111111111111111111111111111111111";
@@ -92,9 +93,11 @@ struct State {
     jobs_fail: Option<Failing>,
     /// Muster refuses every report while this is set.
     refuses: bool,
+    /// The second read of the workflow runs is refused.
+    second_refused: bool,
     /// The board is empty while this is set: the run has ended.
     gone: bool,
-    /// Another run, `uwb-2`: its step, and whether its pull request is open.
+    /// Another run, `uwb-2`: its step, and whether its pull request, at [`H1`], is open.
     beside: Option<(&'static str, bool)>,
     /// Changes the world before each read.
     chaos: Option<fastrand::Rng>,
@@ -109,6 +112,8 @@ struct State {
     on_fail: &'static str,
     run_read: Option<TaskView>,
     checks_read: Option<Vec<WorkflowRun>>,
+    /// How often the workflow runs were read since the pull requests were.
+    listed: usize,
 }
 
 impl State {
@@ -205,6 +210,7 @@ impl World {
                 failures: Vec::new(),
                 jobs_fail: None,
                 refuses: false,
+                second_refused: false,
                 gone: false,
                 beside: None,
                 chaos: None,
@@ -215,6 +221,7 @@ impl World {
                 on_fail: "build",
                 run_read: None,
                 checks_read: None,
+                listed: 0,
             }),
         }
     }
@@ -435,9 +442,13 @@ impl Forge for World {
         self.github()?;
         let mut state = self.state.borrow_mut();
         state.checks_read = None;
+        state.listed = 0;
         let first = state.pull.clone().map(|p| (PULL, p));
         let second = state.beside.zip(state.pull.clone());
-        let second = second.map(|((_, open), p)| (PULL + 1, Pull { open, ..p }));
+        let second = second.map(|((_, open), p)| {
+            let head = H1.to_owned();
+            (PULL + 1, Pull { open, head, ..p })
+        });
         let all = first.into_iter().chain(second);
         Ok(all.filter(|(n, _)| numbers.contains(n)).collect())
     }
@@ -445,7 +456,11 @@ impl Forge for World {
     fn runs(&self, head: &str) -> Result<Vec<WorkflowRun>, GithubError> {
         self.github()?;
         let mut state = self.state.borrow_mut();
-        if head != state.pull.as_ref().unwrap().head {
+        state.listed += 1;
+        if state.second_refused && state.listed == 2 {
+            return Err(refused_jobs());
+        }
+        if head != state.pull.as_ref().unwrap().head && state.beside.is_none() {
             return Ok(Vec::new());
         }
         let run = |flow: &Flow| WorkflowRun {
@@ -793,6 +808,8 @@ fn a_new_head_is_reported_once_two_reads_30_seconds_apart_agree() {
         watcher.turn().unwrap();
         world.pull(|p| p.head = H2.to_owned());
         event(watcher);
+        // What one read shows isn't shown as reported.
+        assert_eq!(watcher.shown()[0].report, "nothing");
         assert_eq!(watcher.next_due(), clock.steady() + SECOND_READ);
         clock.pass(SECOND_READ.saturating_sub(Duration::from_nanos(1)));
         event(watcher);
@@ -1022,7 +1039,8 @@ fn a_pull_request_that_cant_be_read_is_put_off_alone() {
         world.all_end(Conclusion::Success);
         world.set(|s| s.jobs_fail = Some(refused_jobs));
         for seconds in [30, 60, 120, 240, 300, 300] {
-            watcher.turn().unwrap_err();
+            watcher.turn().unwrap();
+            assert_eq!(watcher.take_unread().len(), 1);
             let pause = Duration::from_secs(seconds);
             // The board is read at a notice all the same.
             assert_eq!(watcher.hold, None);
@@ -1045,12 +1063,12 @@ fn a_pull_request_that_cant_be_read_is_put_off_alone() {
         assert!(presence.working(clock));
         world.all_end(Conclusion::Success);
         world.set(|s| s.jobs_fail = Some(refused_jobs));
-        watcher.take(&EVENT);
-        watcher.turn().unwrap_err();
+        event(watcher);
         assert_eq!(watcher.next_due(), clock.steady() + AFTER_FAILURE[0]);
         world.set(|s| s.jobs_fail = None);
         clock.pass(AFTER_FAILURE[0]);
         watcher.turn().unwrap();
+        assert_eq!(watcher.take_unread().len(), 0);
         assert_eq!(world.reports().len(), 1);
     });
 }
@@ -1089,7 +1107,8 @@ fn what_fails_while_jobs_are_read_holds_everything_unless_it_is_about_the_pull_r
         watching(Mode::Report, |world, clock, _, _, watcher| {
             world.all_end(Conclusion::Success);
             world.set(|s| s.jobs_fail = Some(error));
-            watcher.turn().unwrap_err();
+            assert_eq!(watcher.turn().is_err(), held.is_some(), "{:?}", error());
+            assert_eq!(watcher.take_unread().is_empty(), held.is_some());
             let until = held.map(|wait| clock.steady() + wait);
             assert_eq!(watcher.hold, until, "{:?}", error());
             // While everything is held, not even the board is read.
@@ -1113,11 +1132,50 @@ fn a_pull_request_without_checks_to_read_doesnt_make_up_for_one_that_cant_be_rea
                 s.jobs_fail = Some(refused_jobs);
             });
             world.all_end(Conclusion::Success);
-            watcher.turn().unwrap_err();
+            watcher.turn().unwrap();
+            assert_eq!(watcher.take_unread().len(), 1, "{beside:?}");
             assert_eq!(watcher.shown().len(), 1, "{beside:?}");
             assert!(!presence.working(clock), "{beside:?}");
         });
     }
+}
+
+/// The second read that a new head needs is made beside one that can't be read, and what is
+/// said to be reported was.
+#[test]
+fn one_reading_goes_on_beside_a_pull_request_that_cant_be_read() {
+    let once = |watcher: &mut Watcher<'_, World, World>, clock: &Stopped, dry_run| {
+        let (_wakes, inbox) = std::sync::mpsc::channel();
+        let found = read_once(watcher, clock, &inbox, dry_run).unwrap();
+        let found: Vec<_> = found.iter().map(|s| (s.pull_request, s.report)).collect();
+        let unread = watcher.take_unread();
+        let unread: Vec<_> = unread.iter().map(ToString::to_string).collect();
+        (found, unread)
+    };
+    let why = "pull request #18 (uwb-2): GitHub refuses to show a workflow run's jobs (HTTP 404): \
+               does the token have the permission?";
+    for (mode, reports) in [(Mode::Report, 1), (Mode::Say, 0)] {
+        watching(mode, |world, clock, _, _, watcher| {
+            world.set(|s| {
+                s.beside = Some(("ci", true));
+                s.jobs_fail = Some(refused_jobs);
+            });
+            world.all_end(Conclusion::Success);
+            world.pull(|p| p.head = H2.to_owned());
+            let (found, unread) = once(watcher, clock, mode == Mode::Say);
+            assert_eq!(found, [(PULL, "head")]);
+            assert_eq!(unread, [why]);
+            assert_eq!(world.reports().len(), reports);
+        });
+    }
+    // It is refused between the judgement and the report, so nothing was reported.
+    watching(Mode::Report, |world, clock, _, _, watcher| {
+        world.all_end(Conclusion::Success);
+        world.set(|s| s.second_refused = true);
+        let (found, unread) = once(watcher, clock, false);
+        assert_eq!((found.len(), unread.len()), (0, 1));
+        assert_eq!(world.reports(), []);
+    });
 }
 
 /// It subscribes only after a good read, which is also what makes it count as working.

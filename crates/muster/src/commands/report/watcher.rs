@@ -201,6 +201,8 @@ struct Entry {
     hold: Option<Duration>,
     /// How many times in a row that was so.
     failures: usize,
+    /// What GitHub said the last time, if its last read failed.
+    unread: Option<GithubError>,
 }
 
 impl Entry {
@@ -218,6 +220,7 @@ impl Entry {
             shown: None,
             hold: None,
             failures: 0,
+            unread: None,
         }
     }
 
@@ -293,13 +296,19 @@ struct Failed {
     runs: Vec<WorkflowRun>,
 }
 
-/// What a pass over the due runs came to.
+/// A pull request that GitHub wouldn't show, or not in a way that can be read.
 #[derive(Debug)]
-struct Reading {
-    /// Whether GitHub was read well.
-    good: bool,
-    /// The first error that is about one pull request only.
-    alone: Option<GithubError>,
+pub(super) struct Unread {
+    task: TaskId,
+    pull: u64,
+    pub(super) error: GithubError,
+}
+
+impl core::fmt::Display for Unread {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self { task, pull, error } = self;
+        write!(f, "pull request #{pull} ({task}): {}", said(error))
+    }
 }
 
 /// The reporter's memory between two wakes. All of it can be lost: the next reads say it again.
@@ -467,11 +476,25 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             .collect()
     }
 
+    /// The pull requests whose last read failed, for errors that were only about them.
+    pub(super) fn take_unread(&mut self) -> Vec<Unread> {
+        let unread = |(id, entry): (&TaskId, &mut Entry)| {
+            let error = entry.unread.take()?;
+            Some(Unread {
+                task: id.clone(),
+                pull: entry.watch.as_ref()?.pull,
+                error,
+            })
+        };
+        self.entries.iter_mut().filter_map(unread).collect()
+    }
+
     /// Does what is due.
     ///
     /// # Errors
-    /// The first read or report that failed. It is logged, and done again later. After one that
-    /// is about a single pull request, everything else was done all the same.
+    /// The first read or report that failed. It is logged, and done again later. One that is
+    /// about a single pull request is none: everything else is done all the same, and
+    /// [`Watcher::take_unread`] has it.
     pub(super) fn turn(&mut self) -> Result<(), TurnError> {
         let (now, steady) = (self.clock.now(), self.clock.steady());
         self.notice_sleep(now, steady);
@@ -494,18 +517,18 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         if !(sweep || self.board || due) {
             return Ok(());
         }
-        let reading = self
+        let good = self
             .pass(sweep, steady)
             .inspect_err(|error| self.failed(error))?;
         self.failures = 0;
-        if reading.good {
+        if good {
             self.presence.read(self.clock);
         }
         if sweep {
             self.sweep = steady + SWEEP;
         }
         self.subscribe();
-        reading.alone.map_or(Ok(()), |error| Err(error.into()))
+        Ok(())
     }
 
     /// A wall clock that ran ahead of the steady one means that the machine slept. Events were
@@ -555,19 +578,19 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
     }
 
     /// Logs what GitHub wouldn't say of one run's pull request, and puts off only that one.
-    fn put_off(&mut self, id: &TaskId, watch: &Watch, error: &GithubError) {
+    fn put_off(&mut self, id: &TaskId, watch: &Watch, error: GithubError) {
         let steady = self.clock.steady();
         let entry = self.entry(id);
         let pause = pause_after(entry.failures);
         entry.failures += 1;
         entry.hold = Some(steady + pause);
         entry.read_at(steady + pause);
-        self.say(
-            id,
-            watch,
-            json!({"event": "read_failed", "of": "github", "error": said(error),
-                   "again_in_seconds": pause.as_secs()}),
-        );
+        // What was about to be reported wasn't.
+        entry.shown = None;
+        let line = json!({"event": "read_failed", "of": "github", "error": said(&error),
+                          "again_in_seconds": pause.as_secs()});
+        entry.unread = Some(error);
+        self.say(id, watch, line);
     }
 
     /// Subscribes to the project's `step` notices, once GitHub answers.
@@ -588,7 +611,8 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
     }
 
     /// One reading: the board, the runs that are due, their pull requests, and what follows.
-    fn pass(&mut self, sweep: bool, steady: Duration) -> Result<Reading, TurnError> {
+    /// Says whether GitHub was read well.
+    fn pass(&mut self, sweep: bool, steady: Duration) -> Result<bool, TurnError> {
         self.read_board()?;
         let due: Vec<TaskId> = self
             .entries
@@ -619,15 +643,11 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         }
         if watched.is_empty() && !sweep {
             self.tend_streams(steady);
-            return Ok(Reading {
-                good: false,
-                alone: None,
-            });
+            return Ok(false);
         }
         let numbers: BTreeSet<u64> = watched.iter().map(|(_, w)| w.pull).collect();
         let pulls = self.github.pulls(&Vec::from_iter(numbers))?;
-        let mut alone = None;
-        let mut judged = false;
+        let (mut judged, mut put_off) = (false, false);
         for (id, watch) in watched {
             let entry = self.entry(&id);
             entry.read = Some(steady);
@@ -638,12 +658,13 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                     let entry = self.entry(&id);
                     entry.hold = None;
                     entry.failures = 0;
+                    entry.unread = None;
                     judged |= entry.ours && watch.checks.is_some();
                 }
                 // What GitHub won't say of one pull request doesn't keep the others waiting.
                 Err(TurnError::Github(e)) if of_one(&e) => {
-                    self.put_off(&id, &watch, &e);
-                    alone.get_or_insert(e);
+                    self.put_off(&id, &watch, e);
+                    put_off = true;
                 }
                 Err(e) => {
                     // Its turn comes again, with what GitHub or Muster asks for in between.
@@ -656,10 +677,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         self.tend_streams(steady);
         // If GitHub refuses every one that waits for checks, it may be the token that can't read
         // them, and a reporter with that token isn't working.
-        Ok(Reading {
-            good: judged || alone.is_none(),
-            alone,
-        })
+        Ok(judged || !put_off)
     }
 
     /// Brings the entries up to the board: new runs, those that moved, those that are gone.
@@ -793,7 +811,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         let finding = Finding::Head(pull.head.clone());
         if self.mode == Mode::Say || steady < first + SECOND_READ {
             self.entry(id).read_again(first + SECOND_READ);
-            self.show_finding(id, watch, pull, Vec::new(), &finding);
+            self.show_first(id, watch, pull, Vec::new(), &finding);
             return Ok(());
         }
         self.show_finding(id, watch, pull, Vec::new(), &finding);
@@ -926,7 +944,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         }
         if self.mode == Mode::Say || steady < first + SECOND_READ {
             self.entry(id).read_again(again);
-            self.show_finding(id, watch, pull, shown, &finding);
+            self.show_first(id, watch, pull, shown, &finding);
             return Ok(());
         }
         self.show_finding(id, watch, pull, shown, &finding);
@@ -1095,6 +1113,27 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         self.entries
             .get_mut(id)
             .expect("a run that is looked at is on the board")
+    }
+
+    /// Shows what a second read has to agree with: `--dry-run` doesn't wait for that one, and
+    /// says what would be reported if it did.
+    fn show_first(
+        &mut self,
+        id: &TaskId,
+        watch: &Watch,
+        pull: &Pull,
+        checks: Vec<ShownCheck>,
+        finding: &Finding,
+    ) {
+        if self.mode == Mode::Say {
+            self.show_finding(id, watch, pull, checks, finding);
+            return;
+        }
+        let why = match finding {
+            Finding::Head(head) => format!("only one read has shown the new head {head}"),
+            _ => "only one read has shown the merge conflict".to_owned(),
+        };
+        self.show(id, watch, pull.mergeable, checks, ("nothing", Some(why)));
     }
 
     fn show_finding(
