@@ -482,6 +482,8 @@ mod tests {
         let mut calls = Vec::new();
         let mut read = sizes.iter().copied();
         let keep = sized_prefix(&ids, budgets, |asked| {
+            // Or the loop never ends, and `calls` grows until memory runs out.
+            assert!(!asked.is_empty(), "a call that sizes nothing");
             calls.push(asked.len());
             let sizes: Vec<u64> = read.by_ref().take(asked.len()).collect();
             async move { Ok(sizes) }
