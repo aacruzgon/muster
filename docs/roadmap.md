@@ -213,7 +213,11 @@ From the review of Rex 1.1.0's previews (2026-12-25, [#998](https://github.com/a
 
 From the user's decision of 2026-12-29:
 
-- **CI results as events** ([the design](ci-events.md), [ADR 0012](decisions/0012-ci-results-as-events.md)): `muster report github` reports each pull request's CI result to its run, so nobody polls GitHub (muster-787). Then it relays people's comments on a pull request to the agent that works on it ([phase 1b](ci-events.md#phase-1b-comments-from-people)). A webhook listener outside `musterd` is only sketched, and not built unless the reporter falls short (muster-788).
+- **CI results as events** ([the design](ci-events.md), [ADR 0012](decisions/0012-ci-results-as-events.md)): `muster report github` reports each pull request's CI result to its run, so nobody polls GitHub (muster-787, built). Then it relays people's comments on a pull request to the agent that works on it ([phase 1b](ci-events.md#phase-1b-comments-from-people)). A webhook listener outside `musterd` is only sketched, and not built unless the reporter falls short (muster-788).
+
+From the user's request of 2026-12-30:
+
+- **A living roadmap** ([the design](living-roadmap.md), [ADR 0013](decisions/0013-living-roadmap.md), accepted that day): the plan kept in Muster as the project's epics in order, read by people and agents, with this file's live part generated from it (muster-816). Nothing is built yet; its slices are in [Building it](living-roadmap.md#building-it).
 
 From the restore review (2026-12-08), for later:
 

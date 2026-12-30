@@ -23,7 +23,7 @@ enum Task {
     Openapi(openapi::Args),
     /// Install HEAD on the server and the Mac: build, stop musterd, migrate, start it and wait
     /// for /readyz.
-    Deploy(deploy::Args),
+    Deploy(Box<deploy::Args>),
 }
 
 fn main() -> anyhow::Result<()> {

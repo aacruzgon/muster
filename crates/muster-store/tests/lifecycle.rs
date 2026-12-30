@@ -24,13 +24,13 @@
 //! Each test skips, with a message, when there is no `surreal` binary, unless
 //! `MUSTER_REQUIRE_SURREAL=1`, and then it fails.
 
+#[path = "support/pause.rs"]
+mod pause;
 #[path = "support/runtime.rs"]
 mod runtime;
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::BTreeSet;
-use std::sync::{Arc, Barrier};
-use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
@@ -45,6 +45,7 @@ use muster_store::{
     StoredResponse, SurrealStore, WriteContext, Written,
 };
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
+use pause::Pause;
 use runtime::run;
 use serde_json::{Value, json};
 
@@ -383,68 +384,6 @@ fn stranger() -> ClaimToken {
     ClaimToken::from_hex("0f".repeat(32)).unwrap()
 }
 
-// ---------------------------------------------------------------------------------------------
-// Pausing a write inside its transaction
-// ---------------------------------------------------------------------------------------------
-
-/// Pauses the first call of the `respond` it is given to: that call meets the test at
-/// [`Pause::reached`], then waits for [`Pause::release`]. Later calls, the write's retries,
-/// pass straight through. [`Pause::calls`] counts every call.
-#[derive(Clone)]
-struct Pause {
-    barrier: Arc<Barrier>,
-    fired: Arc<AtomicBool>,
-    calls: Arc<AtomicU32>,
-}
-
-impl Pause {
-    fn new() -> Self {
-        Self {
-            barrier: Arc::new(Barrier::new(2)),
-            fired: Arc::new(AtomicBool::new(false)),
-            calls: Arc::new(AtomicU32::new(0)),
-        }
-    }
-
-    /// Called from `respond`, inside the write's transaction.
-    fn hold(&self) {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if !self.fired.swap(true, Ordering::SeqCst) {
-            tokio::task::block_in_place(|| {
-                self.barrier.wait();
-                self.barrier.wait();
-            });
-        }
-    }
-
-    async fn meet(&self) {
-        let barrier = Arc::clone(&self.barrier);
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::task::spawn_blocking(move || {
-                barrier.wait();
-            }),
-        )
-        .await
-        .expect("the paused write reached its respond")
-        .unwrap();
-    }
-
-    /// Waits until the paused write has read, decided and written, and holds its transaction.
-    async fn reached(&self) {
-        self.meet().await;
-    }
-
-    /// Lets the paused write go on to its commit.
-    async fn release(&self) {
-        self.meet().await;
-    }
-
-    fn calls(&self) -> u32 {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
-
 /// A claim of `id` by A at `now`, paused in its transaction once it has decided and written.
 fn paused_claim(
     store: &SurrealStore,
@@ -452,7 +391,7 @@ fn paused_claim(
     id: &TaskId,
     now: Timestamp,
 ) -> tokio::task::JoinHandle<Result<Written<ClaimGranted>, StoreError>> {
-    let (s, p, task) = (store.clone(), pause.clone(), id.clone());
+    let (s, p, task) = (store.clone(), pause.writer(), id.clone());
     tokio::spawn(async move {
         let respond = move |g: &ClaimGranted| {
             p.hold();
@@ -1532,7 +1471,7 @@ fn a_claim_never_commits_after_its_parent_is_deferred() {
                     .await
                     .unwrap();
             }
-            pause.release().await;
+            pause.release();
             let result = claiming.await.unwrap();
             assert_eq!(pause.calls(), 1, "the claim decided once");
             if bump {
@@ -1602,7 +1541,7 @@ fn a_claim_of_a_child_conflicts_with_a_block_or_reopen_of_its_parent() {
                         .map(drop)
                         .unwrap(),
                 }
-                pause.release().await;
+                pause.release();
                 let g = fresh(claiming.await.unwrap().unwrap());
                 assert_eq!(g.task, c);
                 let want = if bump { 2 } else { 1 };
@@ -1644,7 +1583,7 @@ fn a_revival_in_passing_never_commits_after_a_blocker_reopens() {
 
             let now = t0() + secs(5);
             let pause = Pause::new();
-            let gate = pause.clone();
+            let gate = pause.writer();
             let (st, task, token) = (store.clone(), held.clone(), granted.token.clone());
             let closing_task = tokio::spawn(async move {
                 let respond = move |written: &Task| {
@@ -1668,7 +1607,7 @@ fn a_revival_in_passing_never_commits_after_a_blocker_reopens() {
                 "open",
                 "the reopen committed while the close held its snapshot"
             );
-            pause.release().await;
+            pause.release();
             let result = closing_task.await.unwrap();
             assert_eq!(pause.calls(), 1, "bump {bump}: the close decided once");
             let task = store.task(&held).await.unwrap();
@@ -1713,7 +1652,7 @@ fn a_revival_never_commits_after_its_parent_is_deferred() {
 
             let now = t0() + secs(5);
             let pause = Pause::new();
-            let held = pause.clone();
+            let held = pause.writer();
             let (st, task, token) = (store.clone(), child.clone(), granted.token.clone());
             let renewing = tokio::spawn(async move {
                 let respond = move |renewed: &muster_store::Renewed| {
@@ -1732,7 +1671,7 @@ fn a_revival_never_commits_after_its_parent_is_deferred() {
                     .await
                     .unwrap();
             }
-            pause.release().await;
+            pause.release();
             let result = renewing.await.unwrap();
             assert_eq!(pause.calls(), 1, "bump {bump}: the renewal decided once");
             let task = store.task(&child).await.unwrap();
@@ -1778,7 +1717,7 @@ fn a_forced_block_racing_the_holders_renewal_ends_released_either_way() {
             let g = claim(&store, A, t0(), &id, 60).await;
             let now = t0() + secs(10);
             let pause = Pause::new();
-            let p = pause.clone();
+            let p = pause.writer();
             let (s, task, token) = (store.clone(), id.clone(), g.token.clone());
             if renewal_first {
                 let blocking_task = tokio::spawn(async move {
@@ -1795,7 +1734,7 @@ fn a_forced_block_racing_the_holders_renewal_ends_released_either_way() {
                     .await
                     .unwrap();
                 let _ = fresh(r);
-                pause.release().await;
+                pause.release();
                 let _ = fresh(blocking_task.await.unwrap().unwrap());
                 assert_eq!(pause.calls(), 2, "the block conflicted and ran again");
             } else {
@@ -1811,7 +1750,7 @@ fn a_forced_block_racing_the_holders_renewal_ends_released_either_way() {
                 let _ = block(&store, ORCH, now, blocking(&id, Credential::Force))
                     .await
                     .unwrap();
-                pause.release().await;
+                pause.release();
                 let e = renewing.await.unwrap().unwrap_err();
                 assert_eq!(lost(&e), LeaseLost::Released);
                 assert_eq!(pause.calls(), 1, "the renewal's retry was refused");
@@ -1846,7 +1785,7 @@ fn a_duplicate_close_racing_the_unlink_of_its_edge_keeps_one_rule() {
             link(&store, LinkKind::Duplicates, &dup, &kept).await;
             let edge = Link::new(LinkKind::Duplicates, dup.clone(), kept.clone()).unwrap();
             let pause = Pause::new();
-            let p = pause.clone();
+            let p = pause.writer();
             let s = store.clone();
             if close_first {
                 let e2 = edge.clone();
@@ -1866,7 +1805,7 @@ fn a_duplicate_close_racing_the_unlink_of_its_edge_keeps_one_rule() {
                 )
                 .await
                 .unwrap();
-                pause.release().await;
+                pause.release();
                 let e = unlinking.await.unwrap().unwrap_err();
                 assert!(matches!(e, StoreError::DuplicateEdgeKept), "{e:?}");
                 assert_eq!(
@@ -1900,7 +1839,7 @@ fn a_duplicate_close_racing_the_unlink_of_its_edge_keeps_one_rule() {
                         .await
                         .unwrap(),
                 );
-                pause.release().await;
+                pause.release();
                 let e = closing_task.await.unwrap().unwrap_err();
                 assert!(matches!(e, StoreError::DuplicateWithoutEdge), "{e:?}");
                 assert_eq!(

@@ -29,15 +29,15 @@
  ◷ deferred                    │
  ✓ closed (faded)              │                                            ▌◑ mus-92 quiet 34m
  ━ critical path   ─ blocks    │                                            ▌D6: peer-check modes…
-                               │
- FOLDED ────────────────────── │                                             ◑ mus-95
- gfs closed 141 ✓              │                                             C4: muster run (clai…
- mus closed 65 ✓               │
- uwb closed 161 ✓              │  mus                                        ○ mus-76                                                                        +38 open
- open, further off 97          │  no epic                                    ready work 0                                                                    2 deferred
-                               │
- WHOLE GRAPH ───────────────── │                                             ○ mus-77
-                               │                                             ready work 1
+ g  runs by procedure step     │
+                               │                                             ◑ mus-95
+ FOLDED ────────────────────── │                                             C4: muster run (clai…
+ gfs closed 141 ✓              │
+ mus closed 65 ✓               │  mus                                        ○ mus-76                                                                        +38 open
+ uwb closed 161 ✓              │  no epic                                    ready work 0                                                                    2 deferred
+ open, further off 97          │
+                               │                                             ○ mus-77
+ WHOLE GRAPH ───────────────── │                                             ready work 1
                                │
                                │                                             ○ mus-78
                                │                                             ready work 2
@@ -54,4 +54,4 @@
                                │                                             ○ uwb-148
                                │ +18 open in 1 more band with nothing on the frontier
                                │ ◀ closed work folds into its epic band · e expands                                                                      ↓ +5 more · j
-  +  more hops    -  fewer    c  critical path    e  expand    j  down    k  up    t  text form    r  read now    q  quit                                        at @graph
+  g  by step    +  more hops    -  fewer    c  critical path    e  expand    j  down    k  up    t  text form    r  read now    q  quit                          at @graph

@@ -521,9 +521,24 @@ const COMMON: [Want; 3] = [may(Does::TextForm), may(Does::ReadNow), must(Does::Q
 /// The key row of a view with no tab row over it: its `own` keys, then the other views',
 /// so that a click reaches each of them from here too.
 fn view_keys(c: &mut Canvas, screen: Screen, own: &[Want], address: &str) {
+    let wanted = view_row(screen, own);
+    fitted_keys(c, &keys::row(On::view(screen), &wanted), address);
+}
+
+/// [`view_keys`] for a form with so many keys of its own that another view's would find no
+/// room beside the address: they all must be there, and the address is cut.
+fn every_view_keys(c: &mut Canvas, screen: Screen, own: &[Want], address: &str) {
+    let wanted: Vec<Want> = view_row(screen, own)
+        .into_iter()
+        .map(Want::required)
+        .collect();
+    fitted_keys(c, &keys::row(On::view(screen), &wanted), address);
+}
+
+/// The keys of such a row: `own`, the other views' and the common ones.
+fn view_row(screen: Screen, own: &[Want]) -> Vec<Want> {
     let others = TABS.iter().filter(|(_, tab)| *tab != screen.view());
-    let wanted: Vec<Want> = own
-        .iter()
+    own.iter()
         .copied()
         .chain(others.map(|(_, tab)| {
             let view = Does::View(*tab);
@@ -534,8 +549,7 @@ fn view_keys(c: &mut Canvas, screen: Screen, own: &[Want], address: &str) {
             }
         }))
         .chain(COMMON)
-        .collect();
-    fitted_keys(c, &keys::row(On::view(screen), &wanted), address);
+        .collect()
 }
 
 /// The key row of a screen under its tab row: its `own` keys, then the common ones.

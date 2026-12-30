@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
 use muster::client::{Client, ClientError};
-use muster_api::{GRAPH_MAX_TASKS, Graph, LinkView, ProjectGraph, TaskView};
+use muster_api::{
+    GRAPH_MAX_TASKS, Graph, LinkView, ProcedureList, ProcedureView, ProjectGraph, TaskView,
+};
 use muster_core::{DisplayStatus, LinkKind, ProjectKey, Revision, Status, TaskId, TaskKind};
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +76,15 @@ pub struct GraphRead {
     /// [`GraphRead::at`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The latest version of each procedure of each project, `GET
+    /// /v1/projects/{key}/procedures`: the steps that the by-step view draws while no task
+    /// follows a live run. None until they are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defined: Option<Vec<ProcedureView>>,
+    /// Why the last read of the procedures failed, a line for each project whose read did: its
+    /// are then as last read, or missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defined_failures: Vec<String>,
 }
 
 /// One project's graph, and the revisions of the project's tasks when it was read.
@@ -233,6 +244,8 @@ pub fn read_with(
         roots: out,
         not_read,
         failure,
+        defined: None,
+        defined_failures: Vec::new(),
     })
 }
 
@@ -324,6 +337,8 @@ pub fn read_projects_with(
         roots: Vec::new(),
         not_read,
         failure,
+        defined: None,
+        defined_failures: Vec::new(),
     })
 }
 
@@ -406,12 +421,13 @@ pub fn read(
     snapshot: &Snapshot,
     hops: u8,
     previous: Option<&GraphRead>,
+    procedures_of: &[ProjectKey],
 ) -> Answer<GraphRead> {
     let open: Vec<DisplayStatus> = DisplayStatus::ALL
         .into_iter()
         .filter(|status| *status != DisplayStatus::Closed)
         .collect();
-    Answer::of(read_either_with(
+    let read = read_either_with(
         |project, hops| client.project_graph(project, &open, Some(hops)),
         |id, depth| {
             client.read(
@@ -422,7 +438,57 @@ pub fn read(
         snapshot,
         hops,
         previous,
-    ))
+    );
+    Answer::of(read.map(|read| {
+        let (defined, defined_failures) = defined(client, procedures_of, previous);
+        GraphRead {
+            defined,
+            defined_failures,
+            ..read
+        }
+    }))
+}
+
+/// The procedures of `projects`, one request a project, and a line for each that wasn't read.
+/// As with the graphs, a project whose read the server refuses keeps what was read of it
+/// before and the others are read all the same; with no answer, no more is asked for. With no
+/// project to ask of, what `previous` has.
+fn defined(
+    client: &Client,
+    projects: &[ProjectKey],
+    previous: Option<&GraphRead>,
+) -> (Option<Vec<ProcedureView>>, Vec<String>) {
+    let kept = previous.and_then(|p| p.defined.as_ref());
+    if projects.is_empty() {
+        let failures = previous.map(|p| p.defined_failures.clone());
+        return (kept.cloned(), failures.unwrap_or_default());
+    }
+    let mut out = Vec::new();
+    let mut failures = Vec::new();
+    let mut answers = true;
+    for project in projects {
+        if answers {
+            let path = format!("/projects/{project}/procedures");
+            match client.read::<ProcedureList>(&path, &[]) {
+                Ok(list) => {
+                    out.extend(list.procedures);
+                    continue;
+                }
+                Err(e) if answered(&e) => {
+                    failures.push(format!("{project}: procedures not read: {}", why(&e)));
+                }
+                Err(e) => {
+                    answers = false;
+                    failures.push(format!("procedures not read: {}", why(&e)));
+                }
+            }
+        }
+        let of = |p: &&ProcedureView| p.project == *project;
+        out.extend(kept.into_iter().flatten().filter(of).cloned());
+    }
+    // Nothing read, now or before, isn't a list that is empty.
+    let unread = !failures.is_empty() && kept.is_none() && out.is_empty();
+    ((!unread).then_some(out), failures)
 }
 
 /// [`read_projects_with`] `project`, or from a server that has no such route [`read_with`]

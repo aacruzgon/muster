@@ -1060,6 +1060,56 @@ fn one_reading_does_the_rest_and_names_the_pull_request_it_couldnt_read() {
     }
 }
 
+/// GitHub fails altogether once the first run has moved on: that is printed, and then the failure.
+#[test]
+fn what_was_reported_is_printed_even_if_github_then_fails() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    let mut runs = vec![beside_one_that_cant_be_read(&r, &hub)];
+    let done = Some("success");
+    for (id, check) in (1..).zip(["check", "check-macos"]) {
+        let job = json!({"name": check, "run_attempt": 1, "status": "completed",
+                         "conclusion": done});
+        hub.answer(&format!("jobs-{id}"), 200, &json!({"jobs": [job]}));
+        runs.push(workflow_run(id, H1, "fix-relay", done));
+    }
+    hub.answer("runs", 200, &json!({"workflow_runs": runs}));
+    hub.answer("jobs-5", 502, &json!({}));
+    let did = hub.report(&r, &["--once"]);
+    assert_eq!(did.code, 6, "{did:?}");
+    assert!(did.stderr.contains("HTTP 502"), "{did:?}");
+    assert!(did.stdout.starts_with("uwb-1 at ci"), "{did:?}");
+    assert!(did.stdout.ends_with("  reported: pass\n"), "{did:?}");
+    assert_eq!(run_of(&r)["step"], "audit");
+}
+
+/// Neither can be read: one is refused, which gives the exit code, and one has an answer that is
+/// no JSON. Both are named, and nothing is printed.
+#[test]
+fn every_pull_request_that_couldnt_be_read_is_named() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    let refused = beside_one_that_cant_be_read(&r, &hub);
+    let garbled = workflow_run(1, H1, "fix-relay", Some("success"));
+    hub.answer("runs", 200, &json!({"workflow_runs": [garbled, refused]}));
+    hub.put("jobs-1", "HTTP/2.0 200 X\r\n\r\nno json");
+    let did = hub.report(&r, &["--once"]);
+    assert_eq!((did.code, did.stdout.as_str()), (8, ""), "{did:?}");
+    for name in ["pull request #17 (uwb-1)", "pull request #18 (uwb-2)"] {
+        assert!(did.stderr.contains(name), "{did:?}");
+    }
+}
+
+#[test]
+fn without_a_run_one_reading_says_so() {
+    let Some(r) = defined() else { return };
+    let did = Hub::new().report(&r, &["--once"]);
+    let says = "no run waits for someone/project\n";
+    assert_eq!((did.code, did.stdout.as_str()), (0, says), "{did:?}");
+}
+
 /// The jobs of one pull request's workflow run can't be read. The other is watched all the same,
 /// and the reporter counts as working.
 #[test]

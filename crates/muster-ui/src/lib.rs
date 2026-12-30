@@ -141,7 +141,7 @@ pub fn run() -> anyhow::Result<()> {
     match &cli.command {
         Some(Command::Render(args)) => render(args),
         Some(Command::Snapshot { out }) => {
-            let snapshot = read_once(None, true)?;
+            let snapshot = read_once(None, GraphReads::EdgesAndProcedures)?;
             let json = serde_json::to_string_pretty(&snapshot)?;
             write_out(out, json.as_bytes())
         }
@@ -207,17 +207,35 @@ fn clients() -> anyhow::Result<(Client, Client)> {
     Ok((viewer, you))
 }
 
+/// What [`read_once`] reads of the graph screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphReads {
+    Nothing,
+    /// The dependency graph's edges.
+    Edges,
+    /// Those, and the procedures that the by-step view of a snapshot file draws, which
+    /// `render` has no form of.
+    EdgesAndProcedures,
+}
+
 /// One snapshot of the server, with what it holds for you, what `focus`'s detail screen
-/// reads in full, and with `graph` the dependency graph's edges.
-fn read_once(focus: Option<&Focus>, graph: bool) -> anyhow::Result<Snapshot> {
+/// reads in full, and what `graph` says of the graph screen.
+fn read_once(focus: Option<&Focus>, graph: GraphReads) -> anyhow::Result<Snapshot> {
     let (client, you) = clients()?;
     let now = Timestamp::now();
     let mut snapshot =
         Snapshot::fetch(&client, now, &Snapshot::empty(now)).context("reading the server")?;
     snapshot.you = Some(ForYou::fetch(&you, now));
     snapshot.history = Some(History::answer(&client, &snapshot, None));
-    if graph {
-        snapshot.graph = Some(frontier::read(&client, &snapshot, frontier::HOPS, None));
+    if graph != GraphReads::Nothing {
+        let procedures_of = if graph == GraphReads::EdgesAndProcedures {
+            runs::without_runs(&snapshot)
+        } else {
+            Vec::new()
+        };
+        let hops = frontier::HOPS;
+        let read = frontier::read(&client, &snapshot, hops, None, &procedures_of);
+        snapshot.graph = Some(read);
     }
     if let Some(focus) = focus {
         let wanted = focus::wanted(&snapshot, focus, now);
@@ -301,9 +319,14 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
         ScreenArg::NeedsYou => Some(Focus::NeedsYou),
         _ => None,
     };
+    let graph = if args.screen == ScreenArg::Graph {
+        GraphReads::Edges
+    } else {
+        GraphReads::Nothing
+    };
     let snapshot = match &args.snapshot {
         Some(path) => read_snapshot(path)?,
-        None => read_once(focus.as_ref(), args.screen == ScreenArg::Graph)?,
+        None => read_once(focus.as_ref(), graph)?,
     };
     let r = Render {
         screen: screen(args.screen),

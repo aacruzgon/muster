@@ -108,6 +108,17 @@ Such a process, on either machine, can:
 
   The flags were checked against the 4.0.1 source, and `--deny-http=` and the MCP tools against 4.0.1 itself.
 
+## The CI reporter's GitHub token
+
+[The CI reporter](operations.md#the-ci-reporter) is the only part of Muster that holds a GitHub credential, and only where the user installed it. `musterd` has none and never talks to GitHub.
+
+- **What it can do:** read this repository's pull requests and workflow runs. It is a fine-grained token for one repository, with Pull requests: read and Actions: read. It can't push, merge, comment, set a status or approve a run. The installer refuses any other kind of token.
+- **Where it is:** `~/.config/muster/github.token`, mode 600, read by the rule of the password files above. The unit gets a copy through `LoadCredential=`. On a Mac the reporter reads the file itself.
+- **Who gets it:** `gh` alone, in its environment, never in an argument. It isn't in the reporter's log or errors. Every process of the same user can read it, as [everything else that user has](#what-your-own-processes-can-do).
+- **If it leaks:** revoke it on GitHub, make another, and run the installer with `--new-token`.
+
+What a result from GitHub may do in Muster is in [CI results as events](ci-events.md#security): a report is evidence under the reporter's own name, and no text from GitHub goes into it.
+
 ## The P7 copy job
 
 **This deployment's.** The Mac's [copy to the P7](backup-and-recovery.md#the-copy-to-the-p7) and its weekly drill run unattended, so the two keys they use ask no one first.

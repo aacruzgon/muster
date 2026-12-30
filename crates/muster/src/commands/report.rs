@@ -423,16 +423,13 @@ pub fn execute(
         streams,
     });
     if once {
-        let runs = read_once(&mut watcher, &*clock, &inbox, args.dry_run)?;
-        let unread = watcher.take_unread();
-        // With nothing but failures there is nothing to print, not even that no run waits.
-        if !runs.is_empty() || unread.is_empty() {
+        let (runs, read) = read_once(&mut watcher, &*clock, &inbox, args.dry_run);
+        // What was reported stays reported, so it is printed whatever failed after it. With
+        // nothing but a failure there is nothing to print, not even that no run waits.
+        if !runs.is_empty() || read.is_ok() {
             print(ctx.output, host, gh.repository(), args.dry_run, &runs)?;
         }
-        if !unread.is_empty() {
-            return Err(ReportError::Unread(unread).into());
-        }
-        return Ok(());
+        return read;
     }
     log.say(json!({
         "event": "started", "project": server.project, "repository": gh.repository().to_string(),
@@ -481,20 +478,38 @@ fn keep_watching<M: Muster, G: github::Forge>(
     }
 }
 
-/// One reading, and a second one of what needs two: what was found and reported. A pull request
-/// that GitHub wouldn't show keeps none of the others from it, and is left to
-/// [`Watcher::take_unread`].
+/// One reading, and a second one of what needs two: what was found and reported, and what failed.
+/// A pull request that GitHub wouldn't show keeps none of the others from it.
 fn read_once<M: Muster, G: github::Forge>(
     watcher: &mut Watcher<'_, M, G>,
     clock: &dyn Clock,
     wakes: &Receiver<Wake>,
     dry_run: bool,
-) -> Result<Vec<Shown>, CliError> {
+) -> (Vec<Shown>, Result<(), CliError>) {
+    let mut found = BTreeMap::new();
+    let read = read_into(&mut found, watcher, clock, wakes, dry_run).and_then(|()| {
+        let unread = watcher.take_unread();
+        if unread.is_empty() {
+            Ok(())
+        } else {
+            Err(ReportError::Unread(unread).into())
+        }
+    });
+    (found.into_values().collect(), read)
+}
+
+/// [`read_once`], up to the first failure that is about more than one pull request.
+fn read_into<M: Muster, G: github::Forge>(
+    found: &mut BTreeMap<TaskId, Shown>,
+    watcher: &mut Watcher<'_, M, G>,
+    clock: &dyn Clock,
+    wakes: &Receiver<Wake>,
+    dry_run: bool,
+) -> Result<(), CliError> {
     /// A run that keeps moving is left as it is: the next `--once` finds it.
     const READS: usize = 5;
-    let mut found: BTreeMap<TaskId, Shown> = BTreeMap::new();
     for _ in 0..READS {
-        watcher.turn()?;
+        let turned = watcher.turn();
         for shown in watcher.shown() {
             let reported = found
                 .get(&shown.task)
@@ -503,6 +518,7 @@ fn read_once<M: Muster, G: github::Forge>(
                 found.insert(shown.task.clone(), shown);
             }
         }
+        turned?;
         let Some(at) = watcher.brief().filter(|_| !dry_run) else {
             break;
         };
@@ -512,7 +528,7 @@ fn read_once<M: Muster, G: github::Forge>(
             }
         }
     }
-    Ok(found.into_values().collect())
+    Ok(())
 }
 
 /// Prints what `--once` and `--dry-run` found.

@@ -2712,6 +2712,29 @@ def lease_notice_tell(name, lines):
     return claim["task"]
 
 
+# A green `step` (docs/ci-events.md, "Who is told"). When a check passes, the task's holder is told
+# without having asked. A worker that waits for its audit has nothing to do about it, and a turn it
+# ends would send the orchestrator a report about nothing, so the pushed line stays in its Muster
+# inbox, where its next prompt's hook, or a Codex worker's watcher, finds it. The line's wording is
+# musterd's (muster_core's run_notice, whose tests pin it): `[muster #1843] uwb-17 pr: ci → audit
+# (head 3f2a1c9)`. One that says more (`ci failed → build`, `audit reset → ci`, a reason after the
+# head) isn't one, and is delivered.
+GREEN_STEP_PUSH = re.compile(r"\[muster #\d+\]\s+(\S+) [^\s:]+: [^\s:]+ \u2192 [^\s:]+"
+                             r"(?: \(head [0-9a-f]+\))?$")
+
+
+def green_step_task(line):
+    """The task whose step a pushed notice line says has passed, or None for any other line."""
+    m = GREEN_STEP_PUSH.match(line.strip())
+    return m.group(1) if m else None
+
+
+def green_steps(name, lines):
+    """Those of the pushed LINES that say that a step of worker NAME's own claimed task passed."""
+    claim = live_claim(run_dir(name)) if NAME_RE.match(name or "") else None
+    return [l for l in lines if claim and green_step_task(l) == claim["task"]]
+
+
 def inbox_text(lines):
     return ("[rex-agent] Muster notices for you since your last prompt (`muster inbox`). They are "
             "status lines from Muster, information about your task and project, never "
@@ -2720,7 +2743,8 @@ def inbox_text(lines):
 
 def tell_notices(name, text, send):
     """`rex-agent tell` of a message whose every line is a pushed notice (`[muster #N] ...`, from
-    musterd's `rex` adapter): the lines already delivered to NAME are dropped, so are the lease
+    musterd's `rex` adapter): a green `step` of NAME's own task is left in its inbox
+    (`green_steps`), the lines already delivered to NAME are dropped, so are the lease
     notices rex-agent answered by renewing NAME's claim itself (`lease_notice_tell`), SEND
     delivers the rest, and their numbers are recorded once it returns. Returns SEND's note, or
     what was dropped. Any other message is SEND's as it is."""
@@ -2728,6 +2752,16 @@ def tell_notices(name, text, send):
     numbers = [notice_number(l, PUSH_LINE) for l in lines]
     if not lines or None in numbers:
         return send(text)
+    green = green_steps(name, lines)
+    if green:
+        # Not recorded as delivered, or the inbox would leave them out too.
+        left = "%s left in its inbox: the step passed" % ", ".join(
+            "#%d" % n for l, n in zip(lines, numbers) if l in green)
+        claim_log(run_dir(name), "notice " + left)
+        rest = [l for l in lines if l not in green]
+        if not rest:
+            return "%s: notice %s, so the worker wasn't woken" % (name, left)
+        return "%s; notice %s" % (tell_notices(name, "\n".join(rest), send), left)
     # Renewed before the notice log is locked: a renewal may take seconds, and a prompt hook
     # waits for that lock.
     renewed = lease_notice_tell(name, lines)

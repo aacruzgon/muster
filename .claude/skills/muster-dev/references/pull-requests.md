@@ -105,8 +105,12 @@ muster step pass "$MUSTER_TASK" build --evidence pr=<n> --evidence head="$(git r
   --evidence branch=agent/<name> --report "<your report>"
 # the worker, after any later push that isn't followed by another `build` pass
 muster step head "$MUSTER_TASK" --head "$(git rev-parse HEAD)"
-# the orchestrator, once every CI run on the head is success or skipped
+# CI: the reporter passes or fails `ci` by itself. The orchestrator does it by hand only while
+# the reporter is away or not installed, or when the run follows a version of `pr` whose `ci` step
+# names no `checks` (`muster show <id>` prints the version, `muster procedure show pr --version <n>`
+# its checks): it passes once every CI run on the head is success or skipped
 muster step pass <id> ci --evidence head=<sha>
+muster step fail <id> ci --reason "<what failed>"
 # the auditor, on the audited task (<id>), one of: verdict pass, verdict fail, the fix it pushed
 muster step pass <id> audit --evidence head=<sha>
 muster step fail <id> audit --reason "<the must-fix findings>"
@@ -176,7 +180,8 @@ in the conversation, and is only read, never checked out or run
 
 Then `gh pr merge <n> --merge` (a merge commit; never squash), or `tools/merge-pr <task>` for a task
 that follows the `pr` procedure ([Tools](../../../../tools/README.md#merge-pr)). Watch `main`'s CI (a cancelled macOS run with no job
-run was replaced, not red: read a later commit's), and close the
-task (`rex-agent close NAME --done`, or `muster close ID --force --report -` if nobody holds it).
+run was replaced, not red: read a later commit's), and close a task
+with no run (`rex-agent close NAME --done`, or `muster close ID --force --report -` if nobody holds
+it). A run closes its own task: there, `rex-agent close NAME` without `--done`.
 Before the day's first merge, read the [nightly results](../../../../docs/development/pull-requests.md#nightly-and-weekly-results).
 A red `main` is fixed before anything else merges.

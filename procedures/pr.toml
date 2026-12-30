@@ -21,13 +21,15 @@ kind = "work"
 evidence = { pr = "int", head = "sha", branch = "text" }
 next = "ci"
 
-# The orchestrator's, or a script's: every CI run on the head succeeded or was skipped, and
-# `check-macos` says pass, since on a draft it is skipped.
+# The CI reporter's (docs/ci-events.md): it passes the step once each of `checks` is green on the
+# head, and fails it with the reason when one is red. They are the jobs that the ruleset on `main`
+# requires. While the reporter is away, the orchestrator does the same by hand.
 [[step]]
 name = "ci"
 kind = "check"
 by = "not_author"
 evidence = { head = "sha" }
+checks = ["check", "check-macos", "deny", "links", "openapi"]
 next = "audit"
 on_fail = "build"
 

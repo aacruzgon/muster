@@ -1,0 +1,41 @@
+# The CI reporter (docs/ci-events.md; docs/operations.md, "The CI reporter"): a user unit beside
+# musterd.service, which it needs only as every client does. Installed on request by
+# deploy/install-pc.sh --reporter, which fills in __PROJECT__. `cargo xtask deploy` restarts it
+# after it has replaced ~/.local/bin/muster.
+
+[Unit]
+Description=Muster's CI reporter (muster report github)
+Documentation=https://github.com/aacruzgon/muster/blob/main/docs/operations.md#the-ci-reporter
+# Only the order at boot. It neither starts nor stops with musterd: while that is down, as in a
+# deploy, the reporter tries again.
+After=musterd.service
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/muster --project __PROJECT__ report github --token-file ${CREDENTIALS_DIRECTORY}/github.token
+# Its name in Muster, <machine>:ci-reporter, which musterd.toml's [health] reporters repeats.
+Environment=MUSTER_AGENT=ci-reporter
+# For `gh`.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=30
+# It ends at once unless a request to musterd is under way.
+TimeoutStopSec=30s
+# `gh event listen` holds 27 MiB, and at most four run. On top of the 1,904 MiB that N9 gives
+# SurrealDB and musterd (docs/operations.md, "Memory").
+MemoryMax=192M
+NoNewPrivileges=yes
+ProtectSystem=strict
+# read-only, never "yes", as in musterd.service: "yes" hides the credential.
+ProtectHome=read-only
+PrivateTmp=yes
+# ~/.local/state/muster/report-github: its lock, and `gh`'s empty configuration.
+StateDirectory=muster/report-github
+StateDirectoryMode=0700
+# The GitHub token, copied at each start into $CREDENTIALS_DIRECTORY (mode 0400). A new token
+# therefore needs a restart, and a missing file fails the start with 243/CREDENTIALS, tried again
+# every 30 seconds.
+LoadCredential=github.token:%h/.config/muster/github.token
+
+[Install]
+WantedBy=default.target

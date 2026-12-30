@@ -120,6 +120,17 @@ It shows what needs you, who holds what, the dependency graph and the server's c
 
 Rex is Muster's deepest integration: `rex-agent spawn --task` starts a worker on a task in its own pane, renews from the worker's hooks and releases the moment it dies ([rex-agent integration](rex-agent-integration.md)). `rex-agent` ships in the repository as `tools/rex-agent/`, with its own install script and generic defaults ([its README](../tools/rex-agent/README.md)): from this checkout, `bash tools/rex-agent/install.sh --dry-run`, then without `--dry-run`. Without it, `muster run` works in a Rex pane as in any other terminal.
 
+## CI results from GitHub
+
+If your project's tasks follow a [procedure](procedures.md) with a step that waits for GitHub's checks, `muster report github` can report them, so that nobody polls GitHub ([CI results as events](ci-events.md)). It needs [`gh`](https://cli.github.com) and a read-only token of its own ([which](ci-events.md#its-github-token)), and the project has to map its repository (`muster project map`). It is a LaunchAgent, `dev.muster.report-github`:
+
+```sh
+bash deploy/install-local-mac.sh --reporter --project demo --dry-run
+bash deploy/install-local-mac.sh --reporter --project demo
+```
+
+It asks for the token without showing it, tries it, and starts the reporter. Then add the lines it prints to `~/.config/muster/musterd.toml` and restart `musterd` (`launchctl kickstart -k gui/$(id -u)/dev.muster.musterd`), so that `muster doctor` says when the reporter is away. Its log is `~/Library/Logs/muster-report-github.log`. `--reporter --new-token` renews the token, and `--reporter --uninstall` removes it all. While the Mac sleeps nothing is reported, and it catches up when the Mac wakes.
+
 ## Upgrade
 
 ```sh
@@ -128,7 +139,7 @@ git pull
 bash deploy/install-local-mac.sh
 ```
 
-The script rebuilds, installs the new binaries, stops `musterd`, migrates the database (taking an export first, `~/.local/share/muster/exports/pre-migrate-*.surql`), and starts the new `musterd`. Agents see exit 6 for those seconds, and their leases outlast it. By hand, the same steps are:
+The script rebuilds, installs the new binaries, stops `musterd`, migrates the database (taking an export first, `~/.local/share/muster/exports/pre-migrate-*.surql`), and starts the new `musterd`. It restarts [the CI reporter](#ci-results-from-github) too, if you installed it. Agents see exit 6 for those seconds, and their leases outlast it. By hand, the same steps are:
 
 ```sh
 launchctl bootout gui/$(id -u)/dev.muster.musterd
@@ -285,7 +296,7 @@ HOME="$SCRATCH" MUSTER_LABEL_PREFIX=dev.muster.test \
 | `~/.local/share/muster/exports` | Hourly and daily backups, pre-migration exports |
 | `~/.local/state/musterd` | The machine-token hashes, the notifier's cursor and the search index |
 | `~/.local/run/musterd` | `musterd`'s admin socket: `musterd admin` commands need `XDG_RUNTIME_DIR=~/.local/run` |
-| `~/Library/LaunchAgents/dev.muster.*.plist` | The three agents |
+| `~/Library/LaunchAgents/dev.muster.*.plist` | The three agents, and [the CI reporter](#ci-results-from-github)'s if you installed it |
 | `~/Library/Logs/muster/` | `surreal.log`, `musterd.log` (JSON lines), `backup.log` |
 
 ## When something is wrong

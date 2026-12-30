@@ -732,6 +732,31 @@ fn links_to_closed_tasks_past_the_limit_are_said_to_be_missing_alone() {
     assert_eq!((graph.truncated, graph.closed_truncated), (false, false));
 }
 
+/// A closed task's parent takes a place of its own, and one without a parent takes one: with both
+/// places taken, the next closed task has none.
+#[test]
+fn a_closed_task_and_its_parent_take_a_place_each() {
+    let mut board = Board::default();
+    board
+        .task("p-1", Ready)
+        .task("p-2", Closed)
+        .task("p-3", Closed)
+        .epic("p-4", Closed)
+        .parent("p-4", "p-3")
+        .blocks("p-2", "p-1")
+        .blocks("p-3", "p-1");
+    let graph = board.asked(
+        &[Ready],
+        1,
+        Limits {
+            tasks: 3,
+            links: 100,
+        },
+    );
+    assert_eq!(ids(&graph), ["p-1", "p-3", "p-4"]);
+    assert_eq!((graph.truncated, graph.closed_truncated), (false, true));
+}
+
 #[test]
 fn open_work_is_kept_before_closed_and_the_latest_closed_before_the_rest() {
     let mut board = Board::default();

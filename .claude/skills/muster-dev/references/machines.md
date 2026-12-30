@@ -88,7 +88,7 @@ cargo xtask deploy
 
 It builds `HEAD` on the Mac and, over SSH, on the PC; on the PC it stops `musterd`, installs
 the binaries in `~/.local/bin`, runs `musterd admin migrate`, starts `musterd` and waits for
-`/readyz`; the Mac's binaries are replaced last ([Install and update](../../../../docs/operations.md#install-and-update)).
+`/readyz`, then restarts the CI reporter if it runs there; the Mac's binaries are replaced last ([Install and update](../../../../docs/operations.md#install-and-update)).
 Agents see exit 6 while `musterd` is down; leases outlast it. A failed migration leaves
 `musterd` stopped; a drifted schema exits 78 and the deploy shows the journal.
 
@@ -100,4 +100,6 @@ sudo bash deploy/install-pc.sh --dry-run
 sudo bash deploy/install-pc.sh
 ```
 
-The user types these: give them the commands, never run `sudo` yourself.
+The user types these: give them the commands, never run `sudo` yourself. The CI reporter's unit is
+installed and changed with `bash deploy/install-pc.sh --reporter`, without `sudo`, and that is the
+user's step too ([Operations](../../../../docs/operations.md#the-ci-reporter)).

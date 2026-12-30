@@ -4,10 +4,15 @@
 #
 #   sudo bash deploy/install-pc.sh [--dry-run] [--user NAME]
 #   bash deploy/install-pc.sh --watchdog [--dry-run] [--interval SECONDS] [--uninstall]
+#   bash deploy/install-pc.sh --reporter [--dry-run] [--project KEY] [--new-token] [--uninstall]
 #
 # --watchdog does none of the server's steps below and runs without sudo: it installs only
 # the watchdog, for a Linux machine that watches a Muster server elsewhere with
 # `muster doctor` (deploy/watchdog/install-watchdog.sh; docs/operations.md, "The watchdog").
+#
+# --reporter does none of them either and runs without sudo, as the user that runs musterd: it
+# installs only the CI reporter (deploy/reporter/install-reporter.sh; docs/operations.md, "The CI
+# reporter").
 #
 # Run it from a checkout of the repository on the PC: it installs the files under deploy/
 # that sit beside it. --dry-run prints every change and makes none; it runs without sudo
@@ -62,10 +67,15 @@ if [[ "${1:-}" == --watchdog ]]; then
   shift
   exec bash "$(dirname "${BASH_SOURCE[0]}")/watchdog/install-watchdog.sh" "$@"
 fi
+if [[ "${1:-}" == --reporter ]]; then
+  shift
+  exec bash "$(dirname "${BASH_SOURCE[0]}")/reporter/install-reporter.sh" "$@"
+fi
 
 usage() {
   echo "usage: sudo bash $0 [--dry-run] [--user NAME]" >&2
   echo "       bash $0 --watchdog [--dry-run] [--interval SECONDS] [--uninstall]" >&2
+  echo "       bash $0 --reporter [--dry-run] [--project KEY] [--new-token] [--uninstall]" >&2
   exit 2
 }
 DRY_RUN=0

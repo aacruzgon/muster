@@ -306,6 +306,11 @@ pub(crate) const fn may(does: Does) -> Want {
 }
 
 impl Want {
+    /// The same key, there whatever the room.
+    pub(crate) const fn required(self) -> Self {
+        Self { must: true, ..self }
+    }
+
     /// With what it does put another way there.
     pub(crate) const fn saying(self, word: &'static str) -> Self {
         Self {

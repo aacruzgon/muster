@@ -47,6 +47,8 @@ impl Server {
             &format!(
                 "echo \"systemctl $* XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR\" >> {log}\n\
                  case \"$*\" in\n\
+                 *is-active*) [ -e reporter-runs ] ;;\n\
+                 *\"restart muster-report-github\") [ ! -e reporter-fails ] ;;\n\
                  *ActiveState*) echo {state} ;;\n\
                  *ExecMainStatus*) echo {status} ;;\n\
                  esac"
@@ -89,6 +91,7 @@ impl Server {
                 runtime,
                 timeout_secs,
                 "/opt/surreal-stand-in",
+                "muster-report-github",
             ])
             .env("HOME", root)
             .env_remove("XDG_RUNTIME_DIR")
@@ -139,9 +142,32 @@ fn a_deploy_stops_migrates_with_the_new_binary_starts_and_waits_for_readyz() {
             "systemctl --user start musterd XDG_RUNTIME_DIR=/run/user/UID",
             "systemctl --user show -p ActiveState --value musterd XDG_RUNTIME_DIR=/run/user/UID",
             "curl -s -o /dev/null -w %{http_code} -m 2 http://100.64.0.1:7070/readyz",
+            "systemctl --user is-active --quiet muster-report-github XDG_RUNTIME_DIR=/run/user/UID",
         ]
     );
     assert!(server.installed("musterd") && server.installed("muster"));
+}
+
+/// It would stay on the old binary. The deploy is done whether or not it starts again.
+#[test]
+fn a_reporter_that_runs_is_restarted_once_musterd_is_ready() {
+    let restart = "systemctl --user restart muster-report-github XDG_RUNTIME_DIR=/run/user/UID";
+    for fails in [false, true] {
+        let server = Server::new(0, "active", 0, 200);
+        fs::write(server.home.path().join("reporter-runs"), "").unwrap();
+        if fails {
+            fs::write(server.home.path().join("reporter-fails"), "").unwrap();
+        }
+        let (status, calls) = server.switch("5");
+        assert_eq!(status, Some(0), "{calls:#?}");
+        assert_eq!(calls.last().map(String::as_str), Some(restart));
+    }
+    // One that isn't ready is what the deploy reports, and the reporter is left as it is.
+    let server = Server::new(0, "active", 0, 503);
+    fs::write(server.home.path().join("reporter-runs"), "").unwrap();
+    let (status, calls) = server.switch("1");
+    assert_eq!(status, Some(1), "{calls:#?}");
+    assert!(!calls.iter().any(|call| call == restart), "{calls:#?}");
 }
 
 #[test]
