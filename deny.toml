@@ -13,11 +13,9 @@ yanked = "deny"
 # Advisories that reach us only through the `surrealdb` dependency and have no fix we can apply.
 # Each is reviewed when SurrealDB is upgraded; remove the entry when the advisory stops matching.
 ignore = [
-    # Unmaintained crates inside SurrealDB (bincode in its memory engine, chrono in its types,
-    # humantime in its object store and RPC), with no maintained release to move to. Muster's own
-    # code uses none of them.
+    # Unmaintained crates inside SurrealDB (bincode in its memory engine, humantime in its object
+    # store and RPC), with no maintained release to move to. Muster's own code uses neither.
     { id = "RUSTSEC-2025-0141", reason = "bincode, via surrealmx in surrealdb's memory engine" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono, via surrealdb-types and surrealdb-core" },
     { id = "RUSTSEC-2026-0542", reason = "humantime, via surrealdb-rpc and surrealdb-core; Muster parses durations with jiff instead" },
 ]
 
