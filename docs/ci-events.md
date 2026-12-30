@@ -1,6 +1,6 @@
 # CI results as events
 
-**Status: being built.** Of phase 1, the contract is there: a step's `checks`, and the name of the doctor check. The rest is designed, not built ([ADR 0012](decisions/0012-ci-results-as-events.md), proposed on 2026-12-29). The user approved phase 1 that day, added phase 1b, and decided not to build phase 2 now. Phases 1 and 1b are designed in full, and phase 2 is a sketch. [No decision is open](#decisions-for-the-user). Until phase 1 is built, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
+**Status: being built.** Of phase 1, the contract and the server's part are there: a step's `checks`, the holder's `step` notice for a check that passed, and the `reporters` check. The rest, the reporter itself included, is designed, not built ([ADR 0012](decisions/0012-ci-results-as-events.md), proposed on 2026-12-29). The user approved phase 1 that day, added phase 1b, and decided not to build phase 2 now. Phases 1 and 1b are designed in full, and phase 2 is a sketch. [No decision is open](#decisions-for-the-user). Until phase 1 is built, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
 
 When a pull request's required checks are all green, or one has failed, its [procedure run](procedures.md) should move by itself, and the agents concerned should get a notice. Nobody should have to poll GitHub.
 
@@ -202,7 +202,7 @@ The reporter and `musterd` are on the server's host, so nothing waits for the Ma
 
 | Failure | What happens to runs | Where it shows |
 | --- | --- | --- |
-| The reporter is stopped | They wait at `ci` | `muster doctor`'s new check, `reporters`, and so a `health` notice; the UI's horizon, after 4 hours at one step |
+| The reporter is stopped | They wait at `ci` | `muster doctor`'s `reporters` check, and so a `health` notice; the UI's horizon, after 4 hours at one step |
 | The server's host is down | Nothing moves, since `musterd` is down with it. The reporter sweeps everything at its start | [The watchdog](operations.md#the-watchdog), on another machine |
 | The token expired or was revoked, GitHub is down, or the rate limit is spent | They wait. It tries again, and waits as long as GitHub asks | Its log, which says which of these it is, and `reporters` once it has read nothing for 15 minutes |
 | The token file is missing | The unit doesn't start (`243/CREDENTIALS`), and systemd tries again | `reporters`, and `systemctl --user status muster-report-github` |
@@ -215,7 +215,7 @@ The reporter and `musterd` are on the server's host, so nothing waits for the Ma
 | The orchestrator reports by hand meanwhile | Its report counts, and the reporter's repeat changes nothing | The evidence's *reported by* |
 | The reporter is wrong | A run moves too early, or goes back | The evidence names `<machine>:ci-reporter`, in the UI and the events. GitHub's ruleset still blocks the merge |
 
-- **The `reporters` check** is opt-in: `[health] reporters = ["pc:ci-reporter"]` in `musterd.toml`. It warns when a run has waited over 15 minutes at a step that names `checks` and no listed agent was seen in that time. With no run waiting it is quiet, so a reporter on a Mac that sleeps overnight warns nobody.
+- **The `reporters` check** (built, [Operations](operations.md#health-and-observability)) is opt-in: `[health] reporters = ["pc:ci-reporter"]` in `musterd.toml`. It warns when a run has waited over 15 minutes at a step that names `checks` and no listed agent was seen in that time. With no run waiting it is quiet, so a reporter on a Mac that sleeps overnight warns nobody.
 - **Being seen means working.** Every request but a [passive](cli-and-api.md#the-http-api) `GET` refreshes an agent's `last_seen`, and a write can't be passive. So the reporter has two modes:
   - **Working:** its last good read of GitHub is under 15 minutes old. Its requests are ordinary, and it moves its inbox's read position on (`POST /v1/inbox/read`) after each batch. Otherwise the long poll would answer at once with the same notices, and the unread-inboxes check would warn.
   - **Away:** 15 minutes have passed without a good read, or it has just started and has had none. Then **every** request is a passive `GET`: the runs, the tasks and the inbox, which it polls with `after=` to keep its place without a write. It subscribes, moves the read position and reports only after the next good read. So neither a notice that arrives meanwhile nor launchd restarting it over and over makes it look alive.

@@ -3,6 +3,7 @@
 
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::io;
 use std::path::Path;
 
@@ -14,14 +15,14 @@ use muster_api::{CheckLevel, CheckResult, DoctorCheck, DoctorReport};
 use muster_core::doctor::{
     BACKUP_FAIL_AGE, BACKUP_WARN_AGE, COMPACTION_WARN_AGE, DRILL_FAIL_AGE, MACHINES_HEARD_WITHIN,
     MEMORY_FAIL_PERCENT, MEMORY_WARN_PERCENT, NOTIFIER_LAG_P95_FAIL, NOTIFIER_LAG_P95_WARN,
-    NOTIFIER_LAG_P99_WARN, P7_COPY_WARN_AGE, READ_LATENCY_P95, READ_LATENCY_P99, WRITE_LATENCY_P95,
-    WRITE_LATENCY_P99,
+    NOTIFIER_LAG_P99_WARN, P7_COPY_WARN_AGE, READ_LATENCY_P95, READ_LATENCY_P99,
+    REPORTERS_SEEN_WITHIN, WRITE_LATENCY_P95, WRITE_LATENCY_P99,
 };
 use muster_core::{
-    ClockCheck, INBOX_PAGE, LeasePolicy, MachineSample, MachineState, NoticeKind, Subscription,
-    assess_machine, subscribers,
+    Agent, AgentId, ClockCheck, INBOX_PAGE, LeasePolicy, MachineSample, MachineState, NoticeKind,
+    ProcedureDef, Subscription, assess_machine, subscribers,
 };
-use muster_store::{Store, StoreResult, UnreadInbox};
+use muster_store::{AgentScope, LiveRun, RunFilter, Store, StoreError, StoreResult, UnreadInbox};
 use tokio::time::{error::Elapsed, timeout};
 
 use crate::AppState;
@@ -130,6 +131,7 @@ pub(crate) async fn checks<S: Store>(
         unread,
         subscriptions,
         machines,
+        reporters,
     ) = tokio::join!(
         timeout(crate::READYZ_TIMEOUT, store.status()),
         host::surreal_sync(state.config()),
@@ -153,6 +155,10 @@ pub(crate) async fn checks<S: Store>(
             READ_TIMEOUT,
             store.machine_samples(now - MACHINES_HEARD_WITHIN)
         ),
+        timeout(
+            READ_TIMEOUT,
+            Box::pin(read_reporting(store, &state.config().health.reporters, now))
+        ),
     );
     let mut checks = Vec::new();
     database_checks(db, sync, definitions, state.vitals(), &mut checks);
@@ -168,21 +174,7 @@ pub(crate) async fn checks<S: Store>(
     if let Some(percent) = disk {
         checks.push(disk_check(percent));
     }
-    if let Some(enabled) = linger {
-        checks.push(if enabled {
-            check(
-                DoctorCheck::Lingering,
-                CheckLevel::Ok,
-                "systemd user lingering is enabled",
-            )
-        } else {
-            check(
-                DoctorCheck::Lingering,
-                CheckLevel::Fail,
-                "systemd user lingering is disabled",
-            )
-        });
-    }
+    checks.extend(linger.map(lingering_check));
     checks.push(clock_check(&clock));
     checks.extend(keys.as_deref().map(tailscale_check));
     checks.push(conflict_check(&hour));
@@ -207,7 +199,21 @@ pub(crate) async fn checks<S: Store>(
     ));
     checks.push(health_watch_check(subscriptions, now));
     checks.push(machine_pressure_check(machines, now));
+    checks.extend(reporters_check(
+        reporters,
+        &state.config().health.reporters,
+        now,
+    ));
     checks
+}
+
+fn lingering_check(enabled: bool) -> CheckResult {
+    let (level, detail) = if enabled {
+        (CheckLevel::Ok, "systemd user lingering is enabled")
+    } else {
+        (CheckLevel::Fail, "systemd user lingering is disabled")
+    };
+    check(DoctorCheck::Lingering, level, detail)
 }
 
 fn database_checks(
@@ -926,6 +932,131 @@ pub(crate) fn machine_pressure_check(
         CheckLevel::Ok,
         detail.join("; "),
     )
+}
+
+/// What `reporters` is judged by.
+#[derive(Debug, Default)]
+struct Reporting {
+    /// The runs that have waited over [`REPORTERS_SEEN_WITHIN`] at a step that names `checks`,
+    /// the longest first.
+    waiting: Vec<LiveRun>,
+    /// The agents not retired. Read only when a run waits.
+    agents: Vec<Agent>,
+}
+
+/// Reads what [`reporters_check`] needs: nothing with no reporter to watch for.
+async fn read_reporting<S: Store>(
+    store: &S,
+    reporters: &[AgentId],
+    now: Timestamp,
+) -> StoreResult<Reporting> {
+    let mut found = Reporting::default();
+    if reporters.is_empty() {
+        return Ok(found);
+    }
+    // A run names its step, and the definition it pinned says whether that names checks. Few
+    // definitions are in use at once, so each is read once.
+    let mut naming = BTreeMap::new();
+    for run in store.list_runs(&RunFilter::default()).await? {
+        if now.duration_since(run.since) <= REPORTERS_SEEN_WITHIN {
+            continue;
+        }
+        let pinned = (run.task.project.clone(), run.name.clone(), run.version);
+        let steps = match naming.entry(pinned) {
+            Entry::Occupied(read) => read.into_mut(),
+            Entry::Vacant(unread) => {
+                let (project, name, version) = unread.key();
+                let steps = match store.get_procedure(project, name, Some(*version)).await {
+                    Ok(found) => names_checks(found.definition),
+                    Err(StoreError::NotFound(_)) => Vec::new(),
+                    Err(error) => return Err(error),
+                };
+                unread.insert(steps)
+            }
+        };
+        if steps.contains(&run.step) {
+            found.waiting.push(run);
+        }
+    }
+    if !found.waiting.is_empty() {
+        found.agents = store.agents(AgentScope::NotRetired).await?;
+    }
+    Ok(found)
+}
+
+/// The steps of a definition that name the checks they wait for.
+fn names_checks(definition: ProcedureDef) -> Vec<String> {
+    let steps = definition.step.into_iter();
+    steps
+        .filter(|step| step.checks.is_some())
+        .map(|step| step.name)
+        .collect()
+}
+
+/// `reporters`: `warn` when a run has waited over 15 minutes at a step that names `checks` and
+/// none of `[health] reporters` was seen in that time (docs/ci-events.md, "When it goes
+/// wrong"). Quiet while no run waits, so a reporter on a machine that sleeps warns nobody. Not
+/// listed with no reporter to watch for.
+fn reporters_check(
+    result: TimedRead<Reporting>,
+    reporters: &[AgentId],
+    now: Timestamp,
+) -> Option<CheckResult> {
+    if reporters.is_empty() {
+        return None;
+    }
+    let mins = REPORTERS_SEEN_WITHIN.as_mins();
+    let (level, detail) = match result {
+        Ok(Ok(found)) if found.waiting.is_empty() => (
+            CheckLevel::Ok,
+            format!("no run has waited over {mins} min at a step that names checks"),
+        ),
+        Ok(Ok(Reporting { waiting, agents })) => {
+            let mut seen = false;
+            let named: Vec<String> = reporters
+                .iter()
+                .map(|id| match agents.iter().find(|agent| agent.id == *id) {
+                    Some(agent) => {
+                        let ago = now.duration_since(agent.last_seen);
+                        seen |= ago <= REPORTERS_SEEN_WITHIN;
+                        format!("{id} last seen {} min ago", ago.as_mins().max(0))
+                    }
+                    None => format!("{id} never seen, or not for 30 days"),
+                })
+                .collect();
+            let first: Vec<String> = waiting
+                .iter()
+                .take(10)
+                .map(|run| format!("{} at {}", run.task, run.step))
+                .collect();
+            let runs = match waiting.len() {
+                1 => "1 run has".to_owned(),
+                n => format!("{n} runs have"),
+            };
+            let level = if seen {
+                CheckLevel::Ok
+            } else {
+                CheckLevel::Warn
+            };
+            (
+                level,
+                format!(
+                    "{}; {runs} waited over {mins} min for checks (up to 10 shown): {}",
+                    named.join(", "),
+                    first.join(", ")
+                ),
+            )
+        }
+        Ok(Err(error)) => (
+            CheckLevel::Fail,
+            format!("could not read the runs that wait for a reporter: {error}"),
+        ),
+        Err(_) => (
+            CheckLevel::Fail,
+            no_answer("read the runs that wait for a reporter"),
+        ),
+    };
+    Some(check(DoctorCheck::Reporters, level, detail))
 }
 
 fn deadline_check(hour: &Hour) -> CheckResult {

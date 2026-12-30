@@ -1348,6 +1348,88 @@ async fn machine_pressure_reads_samples_within_one_hour() {
     assert!(!pressure.detail.contains("stale"), "{}", pressure.detail);
 }
 
+fn waiting(tasks: u32) -> Vec<LiveRun> {
+    let run = |n| LiveRun {
+        task: format!("uwb-{n}").parse().unwrap(),
+        name: "pr".into(),
+        version: core::num::NonZeroU32::MIN,
+        step: "ci".into(),
+        round: 1,
+        since: time() - SignedDuration::from_hours(1),
+    };
+    (1..=tasks).map(run).collect()
+}
+
+fn seen(id: &AgentId, ago: SignedDuration) -> Agent {
+    Agent {
+        id: id.clone(),
+        kind: muster_core::AgentKind::Other,
+        model: None,
+        launcher: None,
+        run: None,
+        orchestrator: None,
+        first_seen: time() - SignedDuration::from_hours(9),
+        last_seen: time() - ago,
+        retired_at: None,
+    }
+}
+
+/// One reporter seen in the last 15 minutes is enough, whoever the others are.
+#[tokio::test]
+async fn reporters_warns_when_runs_wait_and_none_of_them_was_seen() {
+    let ids: Vec<AgentId> = ["pc:ci-reporter", "mac:ci-reporter"]
+        .map(|id| id.parse().unwrap())
+        .into();
+    let [pc, mac] = [&ids[0], &ids[1]];
+    let judge = |waiting, agents| {
+        let found = Reporting { waiting, agents };
+        reporters_check(Ok(Ok(found)), &ids, time()).unwrap()
+    };
+    let limit = SignedDuration::from_mins(15);
+    let past = limit + SignedDuration::from_secs(1);
+    let long = SignedDuration::from_hours(2);
+    for (agents, level) in [
+        (vec![], CheckLevel::Warn),
+        (vec![seen(pc, past)], CheckLevel::Warn),
+        (vec![seen(pc, past), seen(mac, long)], CheckLevel::Warn),
+        (vec![seen(pc, limit)], CheckLevel::Ok),
+        (vec![seen(pc, long), seen(mac, limit)], CheckLevel::Ok),
+        // Its clock is ahead of the server's last reading.
+        (vec![seen(pc, -limit)], CheckLevel::Ok),
+        (
+            vec![seen(&"pc:other".parse().unwrap(), SignedDuration::ZERO)],
+            CheckLevel::Warn,
+        ),
+    ] {
+        let found = judge(waiting(1), agents.clone());
+        assert_eq!(found.level, level, "{agents:?}");
+        assert_eq!(judge(vec![], agents).level, CheckLevel::Ok, "nothing waits");
+    }
+    let many = judge(waiting(11), vec![seen(mac, long)]);
+    let detail = "pc:ci-reporter never seen, or not for 30 days, \
+                  mac:ci-reporter last seen 120 min ago; \
+                  11 runs have waited over 15 min for checks (up to 10 shown): uwb-1 at ci,";
+    assert!(many.detail.starts_with(detail), "{}", many.detail);
+    assert!(many.detail.ends_with("uwb-10 at ci"), "{}", many.detail);
+
+    let broken = StoreError::Unavailable("gone".into());
+    let failed = reporters_check(Ok(Err(broken)), &ids, time()).unwrap();
+    assert_eq!(failed.level, CheckLevel::Fail);
+    let elapsed = timeout(Duration::ZERO, core::future::pending::<()>())
+        .await
+        .unwrap_err();
+    let late = reporters_check(Err(elapsed), &ids, time()).unwrap();
+    assert_eq!(late.level, CheckLevel::Fail);
+    let none = Reporting {
+        waiting: waiting(1),
+        agents: vec![],
+    };
+    assert!(
+        reporters_check(Ok(Ok(none)), &[], time()).is_none(),
+        "no reporter to watch for"
+    );
+}
+
 #[tokio::test]
 async fn compaction_check_is_unlisted_until_receipt_exists_and_warns_when_stale_or_broken() {
     let dir = tempfile::tempdir().unwrap();

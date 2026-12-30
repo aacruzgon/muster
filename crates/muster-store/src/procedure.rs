@@ -54,6 +54,8 @@ pub struct LiveRun {
     pub task: TaskId,
     /// Procedure name.
     pub name: String,
+    /// The version it pinned.
+    pub version: NonZeroU32,
     /// Current step.
     pub step: String,
     /// The step's round.
