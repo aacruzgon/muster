@@ -217,7 +217,7 @@ From the user's decision of 2026-12-29:
 
 From the user's request of 2026-12-30:
 
-- **A living roadmap** ([the design](living-roadmap.md), [ADR 0013](decisions/0013-living-roadmap.md), accepted that day): the plan kept in Muster as the project's epics in order, read by people and agents, with this file's live part generated from it (muster-816). Nothing is built yet; its slices are in [Building it](living-roadmap.md#building-it).
+- **A living roadmap** ([the design](living-roadmap.md), [ADR 0013](decisions/0013-living-roadmap.md), accepted that day): the plan kept in Muster as the project's epics in order, read by people and agents, with this file's live part generated from it (muster-816). Its contract is built (muster-835), and nothing reads or changes a roadmap yet; its slices are in [Building it](living-roadmap.md#building-it).
 
 From the restore review (2026-12-08), for later:
 
