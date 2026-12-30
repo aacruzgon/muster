@@ -281,6 +281,11 @@ class LinuxTest(Base):
             _, calls = self.install()
             self.assertEqual(any("event listen" in c for c in calls), streams, version)
 
+    def test_an_unnamed_machine_is_left_to_the_user_to_fill_in(self):
+        os.remove(self.path(".config/muster/config.toml"))
+        said, _ = self.install(token=NEW)
+        self.assertIn('reporters = ["<machine>:ci-reporter"]', said)
+
     def test_what_is_missing_is_said_before_anything_is_asked(self):
         for name in ("no-server", "old-muster"):
             self.write(name)

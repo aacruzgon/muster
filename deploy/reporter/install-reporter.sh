@@ -269,7 +269,7 @@ else
   fi
 fi
 
-machine="$(sed -n 's/^[[:space:]]*machine[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONF/config.toml" 2>/dev/null | head -n 1)"
+machine="$(sed -n 's/^[[:space:]]*machine[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONF/config.toml" 2>/dev/null | head -n 1)" || machine=""
 say "Done. Its log: $LOG. Left to you, once:"
 note "- in $CONF/musterd.toml, so that muster doctor says when the reporter is away:"
 note "    [health]"
