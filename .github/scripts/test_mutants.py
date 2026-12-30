@@ -135,7 +135,9 @@ class MutantsReport(unittest.TestCase):
         runner_temp.mkdir()
         if reports:
             for name, content in reports.items():
-                path = runner_temp / "reports" / name / "mutants-report.md"
+                # As download-artifact lays them out: a folder each, but none for a lone artifact.
+                folder = runner_temp / "reports" / (name if len(reports) > 1 else "")
+                path = folder / "mutants-report.md"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
         if issues is None:
@@ -236,6 +238,18 @@ class MutantsReport(unittest.TestCase):
         self.assertIn("(more in the run: this comment is full)", body)
         self.assertLess(len(body), 65536)
 
+    def test_the_comment_is_full_at_60000_bytes_and_says_so_once(self):
+        head = len(self.run_report("success", "success", reports={"a": "", "b": ""})[2])
+        for size, full in ((60000, False), (60001, True)):
+            with self.subTest(size=size):
+                first = "x" * (size - head - 1)
+                reports = {"a": first, "b": "y", "c": "" if size == 60000 else "z" * 60000}
+                done, _, body = self.run_report("success", "success", reports=reports)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(first, body)
+                self.assertEqual(body.endswith("y"), not full)
+                self.assertEqual(body.count("(more in the run: this comment is full)"), int(full))
+
     def test_mutants_skipped_after_week_succeeded_is_reported(self):
         done, calls, body = self.run_report("success", "skipped")
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -256,7 +270,11 @@ class MutantsReport(unittest.TestCase):
             r"^  ([a-z-]+):\n((?:(?:    .*)?\n)+)", NIGHTLY.split("\njobs:\n")[1], re.M,
         ))
         week_if = re.search(r"^    if: (.+)$", jobs["mutants-week"], re.M)[1]
+        self.assertEqual(week_if, "github.event.schedule == '30 2 * * 0' || inputs.run == 'weekly'")
         report = jobs["mutants-report"]
+        self.assertIn(
+            "    permissions:\n      contents: read\n      issues: write\n    steps:\n", report,
+        )
         self.assertIn("    needs: [mutants-week, mutants]\n", report)
         self.assertIn(
             f"    if: always() && github.ref == 'refs/heads/main' && ({week_if})\n",

@@ -60,7 +60,8 @@ fi
 if [[ "$mutants_result" != "skipped" ]]; then
   # An issue comment holds 65,536 characters. Each job's summary has its whole report.
   found=0
-  for report in "$runner_temp"/reports/*/mutants-report.md; do
+  # download-artifact gives each artifact a folder, but puts a lone one straight into reports/.
+  for report in "$runner_temp"/reports/mutants-report.md "$runner_temp"/reports/*/mutants-report.md; do
     [ -f "$report" ] || continue
     found=1
     if (( $(wc -c < "$body") + $(wc -c < "$report") > 60000 )); then
