@@ -2449,6 +2449,13 @@ mod paging_tests {
                 )
                 .await;
                 let Ok(sets) = result else {
+                    // Without the failed span, retrying from the same stamp can ask for the
+                    // same oversized page forever. A single change set fits MODEL_REPLY.
+                    assert_eq!(
+                        paging.sizes(MODEL_REPLY / 8, n(100), Versionstamp::from_raw(from)),
+                        [n(1); 2],
+                        "run {run}: a failed read from {from} must retry one change set a page"
+                    );
                     continue;
                 };
                 let more = paging.cut_short() || sets.len() >= 100;
