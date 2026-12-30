@@ -191,7 +191,9 @@ you look like a worker of it.
    then [follow the run](#a-task-that-follows-a-procedure): it makes the audit task; the merge is
    recorded (here by `tools/merge-pr ID`, elsewhere by `muster step pass ID merge` with its
    evidence), which closes the task; and you close its worker with `rex-agent close NAME`, without
-   `--done`.
+   `--done`. Those steps are `pr`'s; another project's procedure may have different steps (for
+   example, its own checks before its audit; `muster procedure show <name> --project P` lists
+   them).
 
    `rex-agent spawn --task ID --name NAME [-w] [--role ROLE]` claims the task as
    the worker and starts it with its brief (`muster show ID --brief`); nothing else is needed.
