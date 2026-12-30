@@ -576,6 +576,11 @@ fn a_server_that_doesnt_answer_in_time_is_asked_again_under_the_same_key() {
     );
 }
 
+fn busy() -> Reply {
+    let problem = muster_api::Problem::new(ExitCode::Busy, "busy").unwrap();
+    Reply::Answer(problem.status(), serde_json::to_string(&problem).unwrap())
+}
+
 /// A busy answer refuses only the attempt it answers: after one whose answer was lost in the
 /// helper, the command says so, as it does without one.
 #[test]
@@ -585,8 +590,7 @@ fn a_busy_write_after_an_answer_the_helper_lost_says_it_may_have_committed() {
             if lost && n == 0 {
                 sleep(Duration::from_secs(3));
             }
-            let busy = muster_api::Problem::new(ExitCode::Busy, "busy").unwrap();
-            Reply::Answer(busy.status(), serde_json::to_string(&busy).unwrap())
+            busy()
         });
         let home = Home::new(&server.url());
         let _running = home.serve(options());
@@ -606,6 +610,40 @@ fn a_busy_write_after_an_answer_the_helper_lost_says_it_may_have_committed() {
         let detail = problem.detail();
         assert_eq!(detail.contains("may have committed"), lost, "{detail}");
     }
+}
+
+/// Once the helper has the whole call, the CLI can't rule out a write even if the helper
+/// never says it began one. Keep the socket open until the retry has been answered.
+#[test]
+fn a_busy_write_after_the_helper_stalls_says_it_may_have_committed() {
+    let server = Keeping::start(|_, _| busy());
+    let home = Home::new(&server.url());
+    let (keys, key) = mpsc::channel();
+    let (done, finished) = mpsc::channel::<()>();
+    home.false_helper(move |s, got| {
+        let call = take_call(s, got);
+        let sent = call.headers.iter().find(|(k, _)| k == "idempotency-key");
+        keys.send(sent.unwrap().1.clone()).unwrap();
+        let _ = finished.recv();
+    });
+    let policy = Policy {
+        attempt: Duration::from_millis(400),
+        ..patient()
+    };
+    let e = note(&home.client(&server.url(), policy)).unwrap_err();
+    drop(done);
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].header("idempotency-key"),
+        Some(key.try_recv().unwrap().as_str())
+    );
+    let ClientError::Server(problem) = e else {
+        panic!("{e:?}");
+    };
+    assert_eq!(problem.code(), ExitCode::Busy);
+    let detail = problem.detail();
+    assert!(detail.contains("may have committed"), "{detail}");
 }
 
 /// What isn't as the helper makes it is never connected to, and the helper refuses it too.
