@@ -44,6 +44,7 @@ fn held_task() -> Task {
         }),
         claim_epoch: e2,
         defer_until: None,
+        rank: None,
         rev: Revision::FIRST,
         created_by: Some("mac:w9".parse().unwrap()),
         created_at: t0,
@@ -68,6 +69,7 @@ fn no_task_response_carries_a_claim_token() {
     let detail = serde_json::to_string(&TaskDetail {
         task: view.clone(),
         links: Vec::new(),
+        place: None,
         notes: None,
         events: None,
         notes_next: None,
@@ -288,6 +290,7 @@ fn a_bad_project_name_is_refused_at_the_boundary() {
         name: "UWB".parse().unwrap(),
         repos: Vec::new(),
         next_number: muster_core::TaskNumber::FIRST,
+        roadmap: None,
         created_at: "2026-11-24T00:00:00Z".parse().unwrap(),
     };
     let mut line = serde_json::to_value(ExportLine::Project(ProjectView::from(&project))).unwrap();
@@ -316,6 +319,7 @@ fn a_project_view_keeps_the_projects_name() {
         name: "UWB positioning".parse().unwrap(),
         repos: Vec::new(),
         next_number: muster_core::TaskNumber::FIRST,
+        roadmap: None,
         created_at: "2026-11-24T00:00:00Z".parse().unwrap(),
     };
     let view = ProjectView::from(&project);
@@ -614,6 +618,7 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
             },
         ],
         next_number: muster_core::TaskNumber::FIRST,
+        roadmap: Some("uwb-1".parse().unwrap()),
         created_at: t0(),
     };
     let subscription = SubscriptionView {
@@ -753,6 +758,12 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
         ),
         ("GateView", json!({"allowed":true}), reread::<GateView>),
         ("RunList", json!({"runs":[]}), reread::<RunList>),
+        ("RoadmapView", v(&roadmap_view()), reread::<RoadmapView>),
+        (
+            "RoadmapChanges",
+            v(&roadmap_changes()),
+            reread::<RoadmapChanges>,
+        ),
         ("TaskView", v(&held), reread::<TaskView>),
         ("TaskView", v(&closed), reread::<TaskView>),
         ("TaskView", v(&blocked), reread::<TaskView>),
@@ -787,6 +798,7 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
                 events: Some(vec![by_agent.clone(), by_reaper.clone()]),
                 notes_next: Some("12.0".into()),
                 events_next: Some("12.1".into()),
+                place: Some(place_view()),
             }),
             reread::<TaskDetail>,
         ),
@@ -998,6 +1010,192 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
     ]
 }
 
+/// A plan with something in every field: a phase under way with an audited task, a closed one, and
+/// work nobody placed.
+fn plan_facts() -> muster_core::PlanFacts {
+    use muster_core::{DisplayStatus, PlanTask};
+    let task = |n: u32, parent: Option<u32>, display| {
+        let mut parts = held_task().into_parts();
+        parts.id = format!("uwb-{n}").parse().unwrap();
+        parts.last_claim = None;
+        let parent = parent.map(|n| format!("uwb-{n}").parse().unwrap());
+        PlanTask::of(&Task::new(parts).unwrap(), parent, display)
+    };
+    let epic = |n, parent| PlanTask {
+        kind: TaskKind::Epic,
+        holder: None,
+        ..task(n, parent, DisplayStatus::Waiting)
+    };
+    let mut phase = epic(2, Some(1));
+    phase.acceptance = vec!["no frame lost in 24 h".into()];
+    let mut held = task(3, Some(2), DisplayStatus::Claimed);
+    held.run = Some(muster_core::PlanRun {
+        step: "audit".into(),
+        round: 2,
+        past_first: true,
+    });
+    let mut on_person = task(4, Some(2), DisplayStatus::OnPerson);
+    on_person.blocked_on = Some(muster_core::BlockedOn::Person);
+    on_person.defer_until = Some(t0());
+    let mut done = task(5, Some(2), DisplayStatus::Closed);
+    done.outcome = Some(muster_core::Outcome::Done);
+    let found = task(6, None, DisplayStatus::Ready);
+    let blocks = |from: &str, to: &str| {
+        let kind = muster_core::LinkKind::Blocks;
+        muster_core::Link::new(kind, from.parse().unwrap(), to.parse().unwrap()).unwrap()
+    };
+    muster_core::PlanFacts {
+        project: "uwb".parse().unwrap(),
+        root: Some("uwb-1".parse().unwrap()),
+        other_roots: BTreeSet::new(),
+        tasks: vec![epic(1, None), phase, held, on_person, done, found],
+        links: vec![blocks("uwb-6", "uwb-3")],
+        cut: ["uwb-2".parse().unwrap()].into(),
+        truncated: false,
+    }
+}
+
+fn roadmap_view() -> RoadmapView {
+    let whole = muster_core::PlanView::Plan {
+        under: None,
+        closed: true,
+    };
+    let read = muster_core::roadmap(&plan_facts(), &whole, t0()).unwrap();
+    RoadmapView::try_from(&read).unwrap()
+}
+
+fn place_view() -> PlaceView {
+    let place = muster_core::place_of(&plan_facts(), &"uwb-4".parse().unwrap());
+    PlaceView::try_from(&place.unwrap()).unwrap()
+}
+
+fn roadmap_changes() -> RoadmapChanges {
+    let body: RoadmapBody = serde_json::from_value(json!({
+        "reason": "split it", "dry_run": true, "changes": [
+            {"change": "root", "title": "App", "adopt": ["uwb-1"]},
+            {"change": "place", "task": "uwb-4", "out": true},
+            {"change": "place", "task": "uwb-6", "after": "uwb-5"},
+            {"change": "replace", "old": ["uwb-4"], "with": ["uwb-6"]}
+        ]
+    }))
+    .unwrap();
+    let mut facts = plan_facts();
+    for task in &mut facts.tasks {
+        task.holder = None;
+        task.run = None;
+    }
+    let request = body.try_into().unwrap();
+    let next = "uwb-7".parse().unwrap();
+    let decision = muster_core::decide_roadmap(&facts, &next, &request, None, t0()).unwrap();
+    RoadmapChanges::new(facts.project, &request.reason, true, &decision)
+}
+
+#[test]
+fn a_roadmap_view_says_what_the_design_draws() {
+    let view = v(&roadmap_view());
+    assert_eq!(
+        view["root"],
+        json!({"id": "uwb-1", "title": "Fix the parser"})
+    );
+    let current = &view["current"];
+    assert_eq!((&current["number"], &view["gates"]), (&json!(1), &json!(1)));
+    assert_eq!(current["state"], "under_way");
+    let progress = json!({"done": 1, "dropped": 0, "open": 2, "held": 1, "cut": true});
+    assert_eq!(current["progress"], progress);
+    let nodes = view["nodes"].as_array().unwrap();
+    assert_eq!(nodes[0]["gate"], json!(["no frame lost in 24 h"]));
+    assert_eq!(nodes[1]["run"], json!({"step": "audit", "round": 2}));
+    assert_eq!(nodes[1]["position"], json!({"at": 1, "of": 3}));
+    assert_eq!(view["unplaced"][0]["id"], "uwb-6");
+    assert_eq!(
+        view["drift"],
+        json!([
+            {"kind": "unplaced", "task": "uwb-6", "about": "uwb-3", "epic": "uwb-2"},
+            {"kind": "order", "task": "uwb-3", "about": "uwb-6"}
+        ])
+    );
+    let place = v(&place_view());
+    assert_eq!(place["before"]["status"], "in_progress");
+    assert_eq!(place["after"]["outcome"], "done");
+    // Neither these nor any task shows a rank; only an export's line has one.
+    let mut parts = held_task().into_parts();
+    parts.rank = Some(muster_core::Rank::new("i").unwrap());
+    let ranked = Task::new(parts).unwrap();
+    assert!(v(&TaskView::from(&ranked)).get("rank").is_none());
+    assert_eq!(v(&TaskView::exported(&ranked))["rank"], "i");
+}
+
+#[test]
+fn a_changes_answer_names_what_it_did() {
+    let changes = v(&roadmap_changes());
+    assert_eq!(changes["root"]["id"], "uwb-7");
+    assert_eq!(changes["root"]["before"], "uwb-1");
+    let moved = changes["moved"].as_array().unwrap();
+    let ids: Vec<_> = moved.iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["uwb-1", "uwb-4", "uwb-6"]);
+    assert_eq!(moved[2]["to"]["id"], "uwb-2");
+    assert_eq!(moved[2]["replaces"][0]["id"], "uwb-4");
+    assert_eq!(changes["closed"][0]["id"], "uwb-4");
+    assert_eq!(changes["dry_run"], true);
+}
+
+/// The document's example (docs/living-roadmap.md, "Changing the plan") is a request, and a
+/// change whose fields don't go together isn't.
+#[test]
+fn a_roadmap_request_is_read_closed_and_each_change_has_one_meaning() {
+    let design = include_str!("../../../docs/living-roadmap.md");
+    let example = design.split_once("```json\n").unwrap().1;
+    let example = example.split_once("```").unwrap().0;
+    let body: RoadmapBody = serde_json::from_str(example).unwrap();
+    let request = muster_core::RoadmapRequest::try_from(body).unwrap();
+    assert_eq!(request.changes.len(), 3);
+
+    let read = |change: Value| -> Result<_, String> {
+        let body = json!({"reason": "why", "changes": [change]});
+        let body: RoadmapBody = serde_json::from_value(body).map_err(|e| e.to_string())?;
+        muster_core::RoadmapRequest::try_from(body).map_err(|e| e.to_string())
+    };
+    for (change, want) in [
+        (json!({"change": "root"}), "either the title"),
+        (
+            json!({"change": "root", "title": "App", "epic": "app-1"}),
+            "either the title",
+        ),
+        (
+            json!({"change": "root", "epic": "app-1", "adopt": ["app-2"], "adopt_all": true}),
+            "not both",
+        ),
+        (json!({"change": "place", "task": "app-2"}), "one of under"),
+        (
+            json!({"change": "place", "task": "app-2", "out": true, "under": "app-1"}),
+            "one of under",
+        ),
+        (
+            json!({"change": "place", "task": "app-2", "to": "app-1"}),
+            "unknown field `to`",
+        ),
+        (
+            json!({"change": "replace", "old": [], "with": [], "undeclared": 1}),
+            "unknown field `undeclared`",
+        ),
+        (
+            json!({"change": "drop", "task": "app-2"}),
+            "unknown variant",
+        ),
+    ] {
+        let refused = read(change.clone()).unwrap_err();
+        assert!(refused.contains(want), "{change}: {refused}");
+    }
+    let nulls = json!({"change": "place", "task": "app-2", "under": null, "after": "app-1"});
+    assert!(read(nulls).is_ok());
+    // The document closes each form, as serde does.
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let forms = &doc["components"]["schemas"]["RoadmapChangeBody"]["oneOf"];
+    for form in forms.as_array().unwrap() {
+        assert_eq!(form["additionalProperties"], false, "{form}");
+    }
+}
+
 /// `value` as JSON.
 fn v<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap()
@@ -1096,6 +1294,15 @@ fn every_request_body() -> Vec<(&'static str, Value, Reader)> {
             "AnswerDecisionBody",
             json!({"answer":"ok"}),
             reread::<AnswerDecisionBody>,
+        ),
+        (
+            "RoadmapBody",
+            json!({"reason": "why", "changes": [
+                {"change": "root", "title": "App", "adopt_all": true},
+                {"change": "place", "task": "app-2", "under": "app-1"},
+                {"change": "replace", "old": ["app-3"], "with": ["app-4"]}
+            ]}),
+            reread::<RoadmapBody>,
         ),
         ("EditTaskBody", json!({}), reread::<EditTaskBody>),
         ("ClaimBody", json!({}), reread::<ClaimBody>),
@@ -1414,6 +1621,7 @@ fn an_optional_request_field_may_be_null_or_absent() {
         ("ClaimBody", "lease"),
         ("NextClaimBody", "project"),
         ("NextClaimBody", "lease"),
+        ("NextClaimBody", "by"),
         ("RenewBody", "lease"),
         ("CloseBody", "token"),
         ("BlockBody", "token"),
@@ -1720,7 +1928,7 @@ fn serde_variants<T: DeserializeOwned + Debug>(probe: Value) -> Vec<String> {
 /// The places in `/v1` responses of the growing sets, after checking that
 /// `docs/versioning.md` still lists exactly these sets, each as worded here.
 fn growing_places() -> BTreeSet<&'static str> {
-    let declared: [(&str, &[&str]); 15] = [
+    let declared: [(&str, &[&str]); 17] = [
         (
             "a task's status, kind and outcome",
             &[
@@ -1731,11 +1939,18 @@ fn growing_places() -> BTreeSet<&'static str> {
                 "GraphTask/properties/kind",
                 "ProjectGraphTask/properties/status",
                 "ProjectGraphTask/properties/kind",
+                "RoadmapNodeView/properties/kind",
+                "RoadmapNodeView/properties/outcome",
+                "NeighbourView/properties/status",
+                "NeighbourView/properties/outcome",
             ],
         ),
         (
-            "a task's display status (in `GET /v1/projects/{key}/graph`)",
-            &["ProjectGraphTask/properties/display"],
+            "a task's display status (in a project's graph and roadmap)",
+            &[
+                "ProjectGraphTask/properties/display",
+                "RoadmapNodeView/properties/display",
+            ],
         ),
         (
             "what a blocked task waits on",
@@ -1743,6 +1958,7 @@ fn growing_places() -> BTreeSet<&'static str> {
                 "BlockedView/properties/on",
                 "GraphTask/properties/blocked_on",
                 "ProjectGraphTask/properties/blocked_on",
+                "RoadmapNodeView/properties/blocked_on",
             ],
         ),
         ("a link's kind", &["LinkView/properties/kind"]),
@@ -1787,6 +2003,17 @@ fn growing_places() -> BTreeSet<&'static str> {
         (
             "who can't claim a spawned task (a procedure step's `exclude`)",
             &[],
+        ),
+        (
+            "a phase's state",
+            &[
+                "CurrentPhaseView/properties/state",
+                "RoadmapNodeView/properties/phase",
+            ],
+        ),
+        (
+            "a roadmap's kinds of drift",
+            &["DriftCount/properties/kind", "DriftView/properties/kind"],
         ),
         (
             "and an export line's `record`",
