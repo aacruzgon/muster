@@ -804,10 +804,15 @@ rex-agent spawn --account work [--require-quota] ...
   command), in `su -c`, and behind `timeout`, `env`, `nice`, `xargs`, `orb`, `sshpass` and the
   like, a script that `python3` runs, and the command in
   `osascript`'s `do shell script "…"`; a command that only mentions one, in a quoted
-  string, a comment or a heredoc written to a file, passes. It still misses some, such as a kill inside a script
-  or `python3 -c` or run by `docker exec`, one named by a variable (`$K 1`), one whose pids went through a file, and one in
-  text piped into a shell. A command too large to read,
-  or one it can't read within 60 s, is refused. Added after `pkill -f '<pat>' -n` (on macOS
+  string, a comment or a heredoc written to a file, passes. It still misses some, as accepted limits
+  of a guard against mistakes: a kill inside a script or `python3 -c` or run by `docker exec`, one
+  named by a variable (`$K 1`) or by a substitution used as the command itself, text that a
+  substitution produces and `eval`, `sh -c` or a shell's input then runs, nested backticks with a
+  heredoc inside, `ksh TEXT` without `-c`, `ksh +c /dev/stdin` or `-eoc /dev/stdin`, a `$SHELL` that is `dash`
+  (`$SHELL` is read as `bash` and `zsh`), one whose pids went through a file, and one in text piped
+  into a shell. Many distinct heredoc delimiters are slow (2 to 14 s measured at 100,000 characters), though
+  still refused; a command too large to read, or one it can't read within 60 s, is refused (fails
+  closed). Added after `pkill -f '<pat>' -n` (on macOS
   `-n` after the pattern is a second pattern) killed every `claude -n` worker at once. Denying
   `Bash(pkill:*)` and `Bash(killall:*)` in `~/.claude/settings.json` covers main sessions too.
 - **The brief isn't on the command line:** the worker is told to read `runs/<name>/task.md`, so a
