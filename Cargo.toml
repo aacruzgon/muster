@@ -87,9 +87,11 @@ tantivy = { version = "0.27.0", default-features = false, features = ["mmap"] }
 regex = "1.13.2"
 rust-stemmers = "1.2.0"
 
-# CLI: blocking HTTP (N9: under 20 ms), with rustls (ring) and the platform verifier for an
-# HTTPS reverse proxy in front of `token` mode; no native-tls or OpenSSL.
-ureq = { version = "3.5.2", default-features = false, features = ["json", "rustls", "platform-verifier"] }
+# CLI: blocking HTTP (N9: under 20 ms), with rustls and the platform verifier for an HTTPS
+# reverse proxy in front of `token` mode; no native-tls or OpenSSL. Its provider is aws-lc-rs,
+# ureq's default from 3.6 and the one reqwest gives `musterd`: ring has no post-quantum key
+# exchange.
+ureq = { version = "3.6.1", default-features = false, features = ["json", "rustls", "platform-verifier"] }
 
 # The UI (`muster-ui`, roadmap U1): the cell grid ratatui's core draws, vello_cpu for the
 # pixels (the spike's renderer, docs/spikes/ui-kitty-pane.md), skrifa for the bundled font's

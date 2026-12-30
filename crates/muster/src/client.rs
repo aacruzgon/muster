@@ -1706,8 +1706,10 @@ mod tests {
                 .unwrap()
                 .signed_by(&key, &ca)
                 .unwrap();
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let config = rustls::ServerConfig::builder_with_provider(provider)
+            // The post-quantum hybrid alone, so the handshake fails if the CLI stops offering it.
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_no_client_auth()
