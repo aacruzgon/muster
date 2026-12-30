@@ -1,6 +1,6 @@
 # CI results as events
 
-**Status: designed, not built** ([ADR 0012](decisions/0012-ci-results-as-events.md), proposed on 2026-12-29). The user approved phase 1 that day, added phase 1b, and decided not to build phase 2 now. Phases 1 and 1b are designed in full, and phase 2 is a sketch. [No decision is open](#decisions-for-the-user). Until phase 1 is built, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
+**Status: being built.** Of phase 1, the contract is there: a step's `checks`, and the name of the doctor check. The rest is designed, not built ([ADR 0012](decisions/0012-ci-results-as-events.md), proposed on 2026-12-29). The user approved phase 1 that day, added phase 1b, and decided not to build phase 2 now. Phases 1 and 1b are designed in full, and phase 2 is a sketch. [No decision is open](#decisions-for-the-user). Until phase 1 is built, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
 
 When a pull request's required checks are all green, or one has failed, its [procedure run](procedures.md) should move by itself, and the agents concerned should get a notice. Nobody should have to poll GitHub.
 
@@ -87,7 +87,7 @@ next = "audit"
 on_fail = "build"
 ```
 
-- **For `musterd` they are opaque names.** It checks their form when the procedure is defined: only on a `check` step, 1 to 32 names, each at most 200 characters with no control characters, none twice. It stores them and shows them. It doesn't say who reported each one.
+- **For `musterd` they are opaque names.** It checks their form when the procedure is defined: only on a `check` step, 1 to 32 names, each of 1 to 200 characters, not blank, with no control characters, none twice. It stores them and shows them. It doesn't say who reported each one.
 - **For the GitHub reporter each is the name of a GitHub Actions job,** which is also the name of its check. A commit status, another app's check, or a check that a workflow makes through the API doesn't count.
 - **`audit` isn't among them.** It is the next step's work, and requiring it here would hold every run for good.
 - **It is additive.** A definition without `checks` means what it means today. An older client ignores the field. An older server refuses to define it, and can't read a definition that has it, so the order of [the deploy](#deploying-it-and-going-back) matters.

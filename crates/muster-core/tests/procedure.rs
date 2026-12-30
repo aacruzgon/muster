@@ -1107,6 +1107,49 @@ fn a_definitions_gates_heads_and_templates_are_checked() {
     }
 }
 
+/// Only a check step names checks: 1 to 32 different names, each 1 to 200 characters, not
+/// blank, with no control characters. Anything else in a name is the reporter's to understand.
+#[test]
+fn only_a_check_step_names_checks_and_their_form_is_checked() {
+    let with = |step: usize, checks: Value| validated(|d| d["step"][step]["checks"] = checks);
+    let named = |n: usize| json!((0..n).map(|i| format!("check {i}")).collect::<Vec<_>>());
+    let wide = "é".repeat(200);
+    for checks in [
+        Value::Null,
+        named(1),
+        named(32),
+        json!(["Test (linux, 1/3)", "test (linux, 1/3)", "✓ lint", wide]),
+    ] {
+        assert_eq!(with(1, checks.clone()), Ok(()), "{checks}");
+    }
+    let refused = |step: usize| Err(ProcedureError::Checks(PATH[step].into()));
+    for checks in [
+        json!([]),
+        named(33),
+        json!(["check", "deny", "check"]),
+        json!([""]),
+        json!([" "]),
+        json!(["check\n"]),
+        json!(["a\u{85}b"]),
+        json!(["check", "é".repeat(201)]),
+    ] {
+        assert_eq!(with(1, checks.clone()), refused(1), "{checks}");
+    }
+    // The refusal names the rule that a blank name breaks, since it meets the others.
+    assert_eq!(
+        with(1, json!([" "])).unwrap_err().to_string(),
+        "invalid checks at ci: only a check step names them, 1 to 32 different names, each 1 to \
+         200 characters, not blank, with no control characters"
+    );
+    for step in [0, 2, 3, 4, 5] {
+        assert_eq!(with(step, named(1)), refused(step));
+        assert_eq!(with(step, Value::Null), Ok(()));
+    }
+    // A definition without checks is stored as it was before there were any.
+    let bare = serde_json::to_value(definition()).unwrap();
+    assert_eq!(bare["step"][1].get("checks"), None);
+}
+
 /// `n` evidence fields of type `text`, each name as long as a name may be.
 fn text_fields(n: usize) -> Value {
     let fields = (0..n).map(|i| (format!("{i:0>64}"), json!("text")));

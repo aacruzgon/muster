@@ -509,6 +509,34 @@ pub(crate) fn evidence_rules_body() -> Object {
         .description(Some("Required evidence fields and their types, at most 32"))
         .build()
 }
+/// The checks a definition sent to the server may name, by `muster_core::ProcedureDef::validate`'s
+/// rules. An answer's ([`check_names`]) names no limit, as with [`evidence_rules_body`].
+pub(crate) fn check_names_body() -> ArrayBuilder {
+    let name = ObjectBuilder::new()
+        .schema_type(Type::String)
+        .min_length(Some(1))
+        .max_length(Some(200))
+        .description(Some(
+            "A check's name, not blank, with no control characters",
+        ));
+    check_names()
+        .items(name)
+        .min_items(Some(1))
+        .max_items(Some(32))
+        .unique_items(true)
+        .description(Some(
+            "The outside checks a check step's reporter waits for, by name: 1 to 32, on no other \
+             kind of step. The server stores them and doesn't read them",
+        ))
+}
+pub(crate) fn check_names() -> ArrayBuilder {
+    ArrayBuilder::new()
+        .schema_type(SchemaType::from_iter([Type::Array, Type::Null]))
+        .items(text("A check's name", None))
+        .description(Some(
+            "The outside checks a check step's reporter waits for, by name",
+        ))
+}
 pub(crate) fn evidence_rules() -> Object {
     use muster_core::EvidenceKind::{Int, Sha, Task, Text};
     ObjectBuilder::new()

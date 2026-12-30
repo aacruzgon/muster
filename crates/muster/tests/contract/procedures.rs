@@ -44,6 +44,7 @@ name = "ci"
 kind = "check"
 by = "not_author"
 evidence = { head = "sha" }
+checks = ["check", "check-macos"]
 next = "audit"
 on_fail = "build"
 
@@ -1185,6 +1186,14 @@ fn text_output_shows_the_run_and_the_decisions() {
         shown
             .stdout
             .contains("  merge  record by not_author  head:sha merge:sha  breach  next issue"),
+        "{}",
+        shown.stdout
+    );
+    assert!(
+        shown.stdout.contains(
+            "  ci  check by not_author  head:sha  next audit, on fail build\n    \
+             checks: check | check-macos\n  audit  "
+        ),
         "{}",
         shown.stdout
     );

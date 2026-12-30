@@ -26,6 +26,10 @@
       {
         "breach": false,
         "by": "not_author",
+        "checks": [
+          "check",
+          "check-macos"
+        ],
         "evidence": {
           "head": "sha"
         },

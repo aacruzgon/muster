@@ -3974,7 +3974,9 @@ async fn export_tasks_with_procedures_returns_lines_of_the_document() {
                "defined_by": "mac:orch", "defined_at": at, "definition": {
                    "name": "pr", "start": {"evidence": {"issue": "int"}}, "step": [
                        {"name": "build", "kind": "work", "evidence": {"head": "sha"},
-                        "next": "audit"},
+                        "next": "ci"},
+                       {"name": "ci", "kind": "check", "by": "not_author",
+                        "checks": ["deny", "check"], "next": "audit"},
                        {"name": "audit", "kind": "task",
                         "task": {"title": "Audit", "body": "", "exclude": "authors"}}]}}),
         json!({"record": "task", "schema": "muster.task/1", "id": "uwb-1", "title": "Follows",
@@ -4004,6 +4006,15 @@ async fn export_tasks_with_procedures_returns_lines_of_the_document() {
         let exported = srv.check("exportTasks", export, StatusCode::OK, None).await;
         assert_eq!(exported.text().lines().count(), count, "{query}");
     }
+    // A step's checks went in with the import and come out again, in their order.
+    let export = Req::get("/v1/export?procedures=true&project=uwb");
+    let exported = srv.check("exportTasks", export, StatusCode::OK, None).await;
+    let text = exported.text();
+    let line: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(
+        line["definition"]["step"][1]["checks"],
+        json!(["deny", "check"])
+    );
 }
 
 #[tokio::test]
