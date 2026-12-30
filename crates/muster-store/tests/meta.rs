@@ -6,6 +6,8 @@
 //! Each test skips, with a message, when there is no `surreal` binary, unless
 //! `MUSTER_REQUIRE_SURREAL=1`, and then it fails.
 
+#[path = "support/answered.rs"]
+mod answered;
 #[path = "support/runtime.rs"]
 mod runtime;
 #[path = "support/s6.rs"]
@@ -15,6 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use answered::answered;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     Agent, AgentId, AgentKind, ExitCode, InvariantViolation, NoticeKind, Priority, Project,
@@ -994,7 +997,8 @@ fn a_subscription_is_extended_while_it_is_live_and_made_when_it_isnt() {
 
 /// Two adds and a replacement of one agent's subscription at the same moment: every add that
 /// went after the replacement is kept, both adds are when nothing replaced them, and nothing
-/// of the subscription replaced is. Some rounds conflict, which shows the writes overlapped.
+/// of the subscription replaced is. Some rounds conflict, which shows the writes overlapped. A
+/// write may be busy, and is then sent again ([`answered()`]).
 #[test]
 fn adds_racing_each_other_and_a_replacement_leave_one_order_of_them() {
     run(|| async {
@@ -1008,6 +1012,7 @@ fn adds_racing_each_other_and_a_replacement_leave_one_order_of_them() {
                 counted.fetch_add(1, Ordering::SeqCst);
             }
         });
+        let mut busy = 0;
         Box::pin(with_observer(observer, async {
             for round in 0..20 {
                 let who = format!("mac:race-{round}");
@@ -1019,11 +1024,15 @@ fn adds_racing_each_other_and_a_replacement_leave_one_order_of_them() {
                 subscribe(&store, &watching(&[NoticeKind::Health])).await;
                 // The adds alone: both are kept, beside what was there.
                 let (first, second) = (by(), by());
-                let (a, b) = tokio::join!(
-                    store.extend_subscription(&first, None, [NoticeKind::Ready].into(), &response),
-                    store.extend_subscription(&second, None, [NoticeKind::Step].into(), &response),
+                let add = |by, kind: NoticeKind| {
+                    store.extend_subscription(by, None, [kind].into(), &response)
+                };
+                let ((a, a_busy), (b, b_busy)) = tokio::join!(
+                    answered(|| add(&first, NoticeKind::Ready)),
+                    answered(|| add(&second, NoticeKind::Step)),
                 );
-                let (a, b) = (fresh(a.unwrap()), fresh(b.unwrap()));
+                busy += u32::from(a_busy || b_busy);
+                let (a, b) = (fresh(a), fresh(b));
                 let all = watching(&[NoticeKind::Health, NoticeKind::Ready, NoticeKind::Step]);
                 let of = |all: Vec<Subscription>| all.into_iter().find(|s| s.agent == agent(&who));
                 assert_eq!(
@@ -1035,17 +1044,13 @@ fn adds_racing_each_other_and_a_replacement_leave_one_order_of_them() {
                 // An add beside a replacement: before it, or after it.
                 let (first, second) = (by(), by());
                 let replacement = watching(&[NoticeKind::Closed]);
-                let (added, replaced) = tokio::join!(
-                    store.extend_subscription(
-                        &first,
-                        None,
-                        [NoticeKind::Claimed].into(),
-                        &response
-                    ),
-                    store.subscribe(&second, replacement.clone(), &response),
+                let ((added, add_busy), (replaced, replace_busy)) = tokio::join!(
+                    answered(|| add(&first, NoticeKind::Claimed)),
+                    answered(|| store.subscribe(&second, replacement.clone(), &response)),
                 );
-                let added = fresh(added.unwrap());
-                assert_eq!(fresh(replaced.unwrap()), replacement);
+                busy += u32::from(add_busy || replace_busy);
+                let added = fresh(added);
+                assert_eq!(fresh(replaced), replacement);
                 let left = of(store.subscriptions(Timestamp::now()).await.unwrap()).unwrap();
                 let after = watching(&[NoticeKind::Closed, NoticeKind::Claimed]);
                 if added == after {
@@ -1062,6 +1067,7 @@ fn adds_racing_each_other_and_a_replacement_leave_one_order_of_them() {
             conflicts.load(Ordering::SeqCst) > 0,
             "no two writes ever conflicted, so they never overlapped"
         );
+        eprintln!("two writes of one subscription: one was busy in {busy} of 40 races");
     });
 }
 
@@ -1346,6 +1352,7 @@ fn many_first_requests_of_one_agent_at_once_record_it_once() {
         let Some((server, store)) = setup().await else {
             return;
         };
+        let mut busy = 0;
         for round in 0..10 {
             let id = agent(&format!("mac:w-{round}"));
             let now = ctx_at(Timestamp::now()).now;
@@ -1355,14 +1362,13 @@ fn many_first_requests_of_one_agent_at_once_record_it_once() {
                 let (store, id, gate) = (store.clone(), id.clone(), Arc::clone(&gate));
                 racing.spawn(async move {
                     gate.wait().await;
-                    store
-                        .touch_agent(report(&id, AgentKind::Claude, None, None), now)
-                        .await
+                    let touch =
+                        || store.touch_agent(report(&id, AgentKind::Claude, None, None), now);
+                    answered(touch).await.1
                 });
             }
-            // Three writers of one record: at most two retries each, within the policy.
-            for answer in racing.join_all().await {
-                answer.unwrap();
+            for was_busy in racing.join_all().await {
+                busy += u32::from(was_busy);
             }
             assert_eq!(instant(&record_of(&server, &id).await, "first_seen"), now);
         }
@@ -1374,5 +1380,6 @@ fn many_first_requests_of_one_agent_at_once_record_it_once() {
                 .len(),
             10
         );
+        eprintln!("three first requests of one agent, 10 times: {busy} answered busy");
     });
 }

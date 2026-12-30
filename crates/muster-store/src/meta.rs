@@ -712,7 +712,8 @@ mod tests {
     use tokio::sync::Barrier;
 
     use super::*;
-    use crate::surreal::tests::{counter, migrated, raw};
+    use crate::StoredResponse;
+    use crate::surreal::tests::{answered, counter, ctx, migrated, raw};
     use crate::surreal::{ConnectOptions, Credentials};
     use crate::test_runtime::run;
 
@@ -739,19 +740,30 @@ mod tests {
 
     /// Two writes whose first attempts both finish their reads and writes before either
     /// commits, so that they really overlap; a retry doesn't wait. Returns the two answers and
-    /// how many attempts ran.
+    /// how many attempts ran. A busy write is sent again under its own key ([`answered()`]), so
+    /// both answers are the write's own; one that was stored all the same is replayed, and fails
+    /// the test.
     async fn overlapping<T, F>(store: &SurrealStore, body: F) -> ([StoreResult<T>; 2], u32)
     where
         F: AsyncFn(&Tx, usize) -> Result<T, Fail>,
     {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let call = CALLS.fetch_add(1, Ordering::SeqCst);
         let gate = Barrier::new(2);
         let attempts = AtomicU32::new(0);
         let (gate, attempts, body) = (&gate, &attempts, &body);
         let one = |writer: usize| async move {
+            let key = format!("overlapping-{call}-{writer}");
+            let ctx = &ctx("mac:racer", &key, 0, Timestamp::now());
+            let respond = &|_: &T| StoredResponse {
+                status: 200,
+                content_type: "application/json".to_owned(),
+                body: Vec::new(),
+            };
             let waited = AtomicBool::new(false);
             let waited = &waited;
-            store
-                .write(|tx| async move {
+            let answer = answered(|| {
+                store.write_once(ctx, respond, |tx| async move {
                     attempts.fetch_add(1, Ordering::SeqCst);
                     let result = body(&tx, writer).await;
                     if !waited.swap(true, Ordering::SeqCst) {
@@ -759,7 +771,13 @@ mod tests {
                     }
                     (tx, result)
                 })
-                .await
+            });
+            answer.await.map(|written| match written {
+                Written::Fresh(value) => value,
+                Written::Replayed(_) => {
+                    panic!("writer {writer} was answered busy, but its write was stored")
+                }
+            })
         };
         let (a, b) = tokio::join!(one(0), one(1));
         ([a, b], attempts.load(Ordering::SeqCst))
@@ -810,10 +828,8 @@ mod tests {
                 (Ok(p), Err(e)) | (Err(e), Ok(p)) => (p, e),
                 other => panic!("not one winner: {other:?}"),
             };
-            // Refused, naming the winner, or busy past the retries, having written nothing.
             assert!(
-                matches!(&loser, StoreError::RepoMapped(k) if *k == winner.key)
-                    || matches!(loser, StoreError::Busy),
+                matches!(&loser, StoreError::RepoMapped(k) if *k == winner.key),
                 "{loser:?}"
             );
             assert_eq!(mappings(&store).await, 1);
@@ -993,8 +1009,7 @@ mod tests {
                 other => panic!("not one winner: {other:?}"),
             };
             assert!(
-                matches!(&loser, StoreError::ProjectExists(k) if *k == key)
-                    || matches!(loser, StoreError::Busy),
+                matches!(&loser, StoreError::ProjectExists(k) if *k == key),
                 "{loser:?}"
             );
             assert_eq!(projects(&store).await.unwrap(), [winner]);

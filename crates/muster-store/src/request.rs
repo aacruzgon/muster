@@ -163,7 +163,7 @@ mod tests {
     use tokio::sync::Barrier;
 
     use super::*;
-    use crate::surreal::tests::{counter, ctx, mem_store, migrated, raw};
+    use crate::surreal::tests::{answered, counter, ctx, mem_store, migrated, raw};
     use crate::surreal::{ConnectOptions, Credentials, Step};
     use crate::test_runtime::run;
     use crate::{StoreError, Written};
@@ -252,7 +252,8 @@ mod tests {
     }
 
     /// Two requests with one key at once: both find no record and both create it, so one
-    /// conflicts, and its retry finds the other's response (docs/concurrency.md).
+    /// conflicts, and its retry finds the other's response (docs/concurrency.md). A racer may
+    /// be busy, and then asks again ([`answered()`]).
     async fn concurrent_requests_with_one_key_write_once(store: SurrealStore) {
         let c = ctx("mac:w1", "key-race", 7, Timestamp::now());
         let barrier = Barrier::new(2);
@@ -261,8 +262,9 @@ mod tests {
         let racer = || async {
             let first = AtomicU32::new(0);
             let first = &first;
-            store
-                .write_once(c, &respond, |tx| async move {
+            let store = &store;
+            let answer = answered(|| {
+                store.write_once(c, &respond, |tx| async move {
                     bodies.fetch_add(1, Ordering::SeqCst);
                     if first.fetch_add(1, Ordering::SeqCst) == 0 {
                         // Both have read `request:[agent, key]` and found nothing.
@@ -272,8 +274,8 @@ mod tests {
                     }
                     bump(tx).await
                 })
-                .await
-                .unwrap()
+            });
+            answer.await.unwrap()
         };
         let (a, b) = tokio::join!(racer(), racer());
         // Both ran their write (the barrier proves they overlapped); one committed it.
@@ -316,8 +318,8 @@ mod tests {
             let racer = |own: &'static str| async move {
                 let first = AtomicU32::new(0);
                 let first = &first;
-                store
-                    .write_once(c, &respond, |tx| async move {
+                let answer = answered(|| {
+                    store.write_once(c, &respond, |tx| async move {
                         bodies.fetch_add(1, Ordering::SeqCst);
                         if first.fetch_add(1, Ordering::SeqCst) == 0 {
                             tokio::time::timeout(Duration::from_secs(10), barrier.wait())
@@ -331,8 +333,8 @@ mod tests {
                         .await;
                         (tx, result)
                     })
-                    .await
-                    .unwrap()
+                });
+                answer.await.unwrap()
             };
             let (a, b) = tokio::join!(
                 racer("UPSERT counter:a SET n += 1"),

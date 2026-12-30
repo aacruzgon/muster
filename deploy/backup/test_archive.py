@@ -1580,19 +1580,18 @@ class CompactionTests(unittest.TestCase):
                 compact_pass_file=pass_file,
             )
 
-            compact_done = threading.Event()
             compact_result: list[dict[str, object]] = []
 
             def run_c() -> None:
                 compact_result.append(ma.run_compaction(cfg))
-                compact_done.set()
 
             c_thread = threading.Thread(target=run_c, daemon=True)
             c_thread.start()
             self.assertTrue(started.wait(timeout=10.0), "compaction never reached /sql")
 
             backup_entered = threading.Event()
-            backup_saw_compact_done: list[bool] = []
+            receipt = export_dir / ma.COMPACT_RECEIPT_FILENAME
+            backup_saw_receipt: list[bool] = []
             backup_cfg = mb.Config(
                 export_dir=export_dir,
                 age_recipient="",
@@ -1610,7 +1609,9 @@ class CompactionTests(unittest.TestCase):
             )
 
             def fake_locked(*_args: object, **_kwargs: object) -> dict[str, object]:
-                backup_saw_compact_done.append(compact_done.is_set())
+                # The receipt is the last thing compaction does under the lock. That its thread has
+                # returned proves nothing: it lets go of the lock first, and a backup may start then.
+                backup_saw_receipt.append(receipt.exists())
                 backup_entered.set()
                 return {"file": "ok"}
 
@@ -1621,12 +1622,13 @@ class CompactionTests(unittest.TestCase):
                 b_thread.start()
                 # Backup must stay blocked while compaction still holds `.backup.lock`.
                 self.assertFalse(backup_entered.wait(timeout=0.2))
+                self.assertFalse(receipt.exists(), "compaction ended before it was let go")
                 release.set()
                 c_thread.join(timeout=10.0)
                 b_thread.join(timeout=10.0)
 
             self.assertEqual(compact_result[0]["status"], "ok")
-            self.assertEqual(backup_saw_compact_done, [True])
+            self.assertEqual(backup_saw_receipt, [True])
 
     def test_compaction_failure_warns_without_failing_archive_run(self) -> None:
         """Every compaction failure (including unopenable `.backup.lock` and non-OSError
