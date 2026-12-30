@@ -68,6 +68,11 @@ fn the_cycle_check_sees_a_cycle_and_what_only_leads_to_one_or_from_one() {
 /// `n` links that close a ring of `2n` tasks only all together, for `n` of 2 to 8, all decided
 /// before any commits: exactly one is refused, as the cycle the others make, every run. The
 /// refused one may give up instead.
+///
+/// Giving up is limited over the test's runs together, not size by size. The more links race, the
+/// likelier that one of them gives up: with 8, one write can lose to more commits than it has
+/// attempts. A CI runner under load saw 7 busy answers in the 160 writes of 8 links, which is few,
+/// but they fell in 5 of its 20 runs.
 #[test]
 fn rings_that_many_links_close_together_stay_open_every_time() {
     run(|| async {
@@ -76,10 +81,11 @@ fn rings_that_many_links_close_together_stay_open_every_time() {
         };
         let racers = clients(&server, 8).await;
         let mut first = 1;
+        let mut gave_ups = GaveUps::default();
         for n in 2..=8_usize {
             let size = 2 * n;
             let pairs: Vec<(usize, usize)> = (0..n).map(|k| (2 * k, 2 * k + 1)).collect();
-            let mut gave_ups = GaveUps::default();
+            let mut short = 0;
             for run in 0..scale().rings {
                 let ids: Vec<TaskId> = (first..).take(size).map(|i| task(PROJECT, i)).collect();
                 first += u32::try_from(size).unwrap();
@@ -103,11 +109,15 @@ fn rings_that_many_links_close_together_stay_open_every_time() {
                     .into_iter()
                     .map(|(answer, _)| answer)
                     .collect();
-                let gave_up = answers.iter().filter_map(|a| match a {
-                    None => Some(GaveUp::TimedOut),
-                    Some(Linked::Busy) => Some(GaveUp::Busy),
-                    Some(Linked::Linked | Linked::Cycle) => None,
-                });
+                let gave_up: Vec<GaveUp> = answers
+                    .iter()
+                    .filter_map(|a| match a {
+                        None => Some(GaveUp::TimedOut),
+                        Some(Linked::Busy) => Some(GaveUp::Busy),
+                        Some(Linked::Linked | Linked::Cycle) => None,
+                    })
+                    .collect();
+                short += u32::from(!gave_up.is_empty());
                 gave_ups.count(gave_up).await;
                 let stored: BTreeSet<Edge> = edges(&server, "blocks").await.into_iter().collect();
                 let landed: Vec<bool> = pairs
@@ -133,8 +143,11 @@ fn rings_that_many_links_close_together_stay_open_every_time() {
                 }
                 server.sql("DELETE blocks;").await.unwrap();
             }
-            gave_ups.report(&format!("a ring of {n} racing links"));
+            let runs = scale().rings;
+            eprintln!("a ring of {n} racing links: a racer gave up in {short} of {runs} runs");
+            assert!(short < runs, "no ring of {n} links was judged whole");
         }
+        gave_ups.report("rings of 2 to 8 racing links");
     });
 }
 
