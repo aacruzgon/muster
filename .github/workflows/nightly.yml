@@ -330,11 +330,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Only for main, as nightly-report.
+  # Only for main, as nightly-report. Runs on every weekly run, even if mutants-week fails and
+  # mutants is skipped, so a red weekly run always comments on the issue.
   mutants-report:
     name: mutants-report
     needs: [mutants-week, mutants]
-    if: always() && github.ref == 'refs/heads/main' && needs.mutants.result != 'skipped'
+    if: always() && github.ref == 'refs/heads/main' && (github.event.schedule == '30 2 * * 0' || inputs.run == 'weekly')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -348,28 +349,14 @@ jobs:
       # One issue for every week's survivors: opened the first time, then a comment per run.
       # It is never closed automatically, since each run sees only its own shards.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.mutants.result != 'skipped'
         with:
           pattern: mutants-*
           path: ${{ runner.temp }}/reports
-      - name: Comment the week's surviving mutants on the issue
+      - name: Comment the week's mutation testing result on the issue
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          RESULT: ${{ needs.mutants.result }}
-        run: |
-          body="$RUNNER_TEMP/body.md"
-          {
-            printf '## Mutation testing at %s: %s\n\n' "$GITHUB_SHA" "$RESULT"
-            printf 'A mutant listed as missed survived: no test failed when the code was changed this way. '
-            printf 'Each job adds its part here; one that ended before it reported is missing.\n\nRun: %s\n' "$RUN_URL"
-          } > "$body"
-          # An issue comment holds 65,536 characters. Each job's summary has its whole report.
-          for report in "$RUNNER_TEMP"/reports/*/mutants-report.md; do
-            [ -f "$report" ] || continue
-            if (( $(wc -c < "$body") + $(wc -c < "$report") > 60000 )); then
-              printf '\n(more in the run: this comment is full)\n' >> "$body"
-              break
-            fi
-            cat "$report" >> "$body"
-          done
-          .github/scripts/report-issue.sh comment "Weekly: surviving mutants in muster-core and muster-store" "$body"
+          WEEK_RESULT: ${{ needs.mutants-week.result }}
+          MUTANTS_RESULT: ${{ needs.mutants.result }}
+        run: .github/scripts/mutants-report.sh
