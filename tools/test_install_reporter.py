@@ -1,0 +1,430 @@
+"""Tests of deploy/reporter/install-reporter.sh, which installs the CI reporter's job on Linux and
+on macOS (docs/ci-events.md, "Installing it"). Both are tried on either system: `uname`, `systemctl`,
+`launchctl`, `plutil`, `muster` and `gh` are stand-ins that log how they were called, and HOME is a
+temporary folder. Nothing asks GitHub, a Muster server or this machine's service manager.
+
+The one exception is RealUnitTest, which CI's `scripts` job runs under its own user's systemd
+(MUSTER_REQUIRE_SYSTEMD_USER=1): it installs the unit there, with a stand-in `muster`, and looks at
+what that one was given.
+
+Run: python3 -I -B -m unittest discover -s tools -p 'test_install_reporter.py'
+"""
+
+import json
+import os
+import plistlib
+import pty
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INSTALLER = os.path.join(REPO, "deploy", "reporter", "install-reporter.sh")
+UNIT = "muster-report-github.service"
+LABEL = "dev.muster.report-github"
+OLD = "github_pat_old0123456789"
+NEW = "github_pat_new0123456789"
+
+# Each stand-in logs its name and arguments; a file named after a call makes it fail.
+LOG = 'printf \'%s\\n\' "$(basename "$0") $*" >> "$HOME/calls"\n'
+STUBS = {
+    "uname": 'cat "$HOME/os"\n',
+    "systemctl": LOG,
+    "plutil": LOG,
+    "launchctl": LOG + """case "$1" in
+  print) [ -e "$HOME/loaded" ] ;;
+  bootstrap) touch "$HOME/loaded" ;;
+  bootout) rm -f "$HOME/loaded" ;;
+esac
+""",
+}
+MUSTER = LOG + """env >> "$HOME/muster-env"
+case "$*" in
+  status) [ ! -e "$HOME/no-server" ] ;;
+  "report github --help") [ ! -e "$HOME/old-muster" ] ;;
+  *"report github --once --dry-run --token-file "*)
+    for file; do :; done
+    cat "$file" >> "$HOME/tried"
+    if [ -e "$HOME/refused" ]; then echo "GitHub refused the token (401)" >&2; exit 8; fi
+    printf '{\\n  "dry_run": true,\\n  "repository": "someone/project",\\n  "runs": []\\n}\\n' ;;
+  *) exit 2 ;;
+esac
+"""
+GH = LOG + """echo "$GH_TOKEN $GH_CONFIG_DIR ${GITHUB_TOKEN-none} ${GH_HOST-none}" >> "$HOME/gh-env"
+case "$*" in
+  --version) cat "$HOME/gh-version" ;;
+  *"/actions/runs?"*) [ ! -e "$HOME/no-actions" ] ;;
+  *"/pulls?"*) echo 17 ;;
+  "event listen "*)
+    if [ -e "$HOME/no-streams" ]; then echo "HTTP 422: not enabled" >&2; exit 1; fi
+    exit 8 ;;
+esac
+"""
+
+
+def script(path, body):
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n" + body)
+    os.chmod(path, 0o755)
+
+
+class Base(unittest.TestCase):
+    system = "Linux"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = os.path.join(os.path.realpath(tmp.name), "home")
+        self.stubs = os.path.join(os.path.realpath(tmp.name), "stubs")
+        for folder in (self.stubs, self.path(".local/bin"), self.path(".config/muster")):
+            os.makedirs(folder)
+        for name, body in STUBS.items():
+            script(os.path.join(self.stubs, name), body)
+        script(self.path(".local/bin/muster"), MUSTER)
+        script(self.path(".local/bin/gh"), GH)
+        self.write("os", self.system)
+        self.write("gh-version", "gh version 2.107.0 (2026-12-10)\n")
+        self.write(".config/muster/config.toml",
+                   'server = "http://100.64.0.1:7070"\nmachine = "pc"\n')
+
+    def path(self, *parts):
+        return os.path.join(self.home, *parts)
+
+    def write(self, name, text=""):
+        with open(self.path(name), "w") as f:
+            f.write(text)
+
+    def read(self, name):
+        try:
+            with open(self.path(name)) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    @property
+    def token(self):
+        return self.read(".config/muster/github.token").strip()
+
+    def environment(self):
+        return {"HOME": self.home, "PATH": self.stubs + ":/usr/bin:/bin",
+                # What the caller's shell may have, and the job hasn't.
+                "MUSTER_TASK": "uwb-1", "MUSTER_TOKEN": "claim", "XDG_CONFIG_HOME": "/elsewhere",
+                "GITHUB_TOKEN": "another", "GH_HOST": "example.com"}
+
+    def install(self, *args, token=None, installer=INSTALLER, fails=False):
+        """Runs the installer, with TOKEN on its standard input; its output and the calls."""
+        self.write("calls")
+        done = subprocess.run(["/bin/bash", installer, *args], env=self.environment(), text=True,
+                              input="" if token is None else token + "\n", capture_output=True,
+                              timeout=60)
+        said = done.stdout + done.stderr
+        self.assertEqual(done.returncode != 0, fails, said)
+        calls = self.read("calls").splitlines()
+        for secret in (OLD, NEW):
+            self.assertNotIn(secret, said)
+            self.assertFalse([c for c in calls if secret in c])
+        return said, calls
+
+    def jobs(self, calls):
+        """The calls that change the service manager's jobs."""
+        reads = ("launchctl print", "launchctl print-disabled")
+        return [c for c in calls if c.startswith(("systemctl", "launchctl"))
+                and not c.startswith(reads)]
+
+
+class LinuxTest(Base):
+    def unit(self):
+        return self.read(".config/systemd/user/" + UNIT)
+
+    def test_an_install_tries_the_token_keeps_it_and_starts_the_unit(self):
+        said, calls = self.install(token=NEW)
+        self.assertEqual(self.token, NEW)
+        mode = os.stat(self.path(".config/muster/github.token")).st_mode
+        self.assertEqual(stat.S_IMODE(mode), 0o600)
+        self.assertEqual(self.jobs(calls), [
+            "systemctl --user daemon-reload", "systemctl --user enable " + UNIT,
+            "systemctl --user restart " + UNIT])
+        self.assertIn("muster --project muster report github --token-file "
+                      "${CREDENTIALS_DIRECTORY}/github.token\n", self.unit())
+        self.assertNotRegex(self.unit(), "ExecStart=.*__")
+        # What it tried is what it keeps, and it tried it before it installed anything.
+        self.assertEqual(self.read("tried").strip(), NEW)
+        self.assertLess(max(i for i, c in enumerate(calls) if c.startswith("gh ")),
+                        min(i for i, c in enumerate(calls) if c.startswith("systemctl ")))
+        self.assertIn("GitHub gives it event streams", said)
+        self.assertIn('reporters = ["pc:ci-reporter"]', said)
+
+    def test_only_gh_gets_the_token_and_the_callers_settings_reach_nobody(self):
+        self.install(token=NEW)
+        given = self.read("gh-env").splitlines()
+        config = self.path(".local/state/muster/report-github/gh")
+        self.assertEqual(set(given[1:]), {"%s %s none none" % (NEW, config)})
+        env = self.read("muster-env")
+        for word in (NEW, "MUSTER_TASK", "MUSTER_TOKEN", "XDG_CONFIG_HOME", "GITHUB_TOKEN"):
+            self.assertNotIn(word, env)
+
+    def test_the_reads_check_dont_make_the_reporter_look_alive(self):
+        # `muster status` is an ordinary read, so it is made under another name; `report github
+        # --dry-run` leaves no trace.
+        self.install(token=NEW)
+        env = self.read("muster-env").split("PATH=")
+        self.assertEqual(self.read("muster-env").count("MUSTER_AGENT=ci-reporter"), 1, env)
+
+    def test_a_second_run_changes_nothing_and_asks_nothing(self):
+        self.install(token=NEW)
+        said, calls = self.install()
+        self.assertEqual(self.jobs(calls), [
+            "systemctl --user enable " + UNIT, "systemctl --user start " + UNIT])
+        self.assertIn("kept", said)
+        self.assertEqual(self.token, NEW)
+
+    def test_another_project_changes_the_unit_and_restarts_it(self):
+        self.install(token=NEW)
+        _, calls = self.install("--project", "uwb")
+        self.assertIn("systemctl --user restart " + UNIT, calls)
+        self.assertIn("--project uwb report github", self.unit())
+        self.install("--project", "u|wb", fails=True)
+
+    def test_a_refused_token_is_not_kept_and_nothing_is_installed(self):
+        for refusal in ("refused", "no-actions"):
+            self.write(refusal)
+            _, calls = self.install(token=NEW, fails=True)
+            os.remove(self.path(refusal))
+            self.assertEqual(os.listdir(self.path(".config/muster")), ["config.toml"], refusal)
+            self.assertEqual(self.jobs(calls), [])
+            self.assertEqual(self.unit(), "")
+
+    def test_a_new_token_replaces_the_old_one_only_if_github_takes_it(self):
+        self.install(token=OLD)
+        self.write("refused")
+        self.install("--new-token", token=NEW, fails=True)
+        self.assertEqual(self.token, OLD)
+        os.remove(self.path("refused"))
+        _, calls = self.install("--new-token", token=NEW)
+        self.assertEqual(self.token, NEW)
+        # systemd copies the credential when the unit starts.
+        self.assertIn("systemctl --user restart " + UNIT, calls)
+
+    def test_what_isnt_a_fine_grained_token_is_never_tried(self):
+        for given in ("ghp_classic0123456789", "github_pat_a b", "github_pat_$(x)", ""):
+            _, calls = self.install(token=given, fails=True)
+            self.assertEqual(self.token, "", given)
+            self.assertEqual(self.read("tried"), "", given)
+            self.assertEqual(self.jobs(calls), [])
+
+    def test_a_token_that_is_pasted_isnt_shown(self):
+        ours, theirs = pty.openpty()
+        shown = b""
+        try:
+            running = subprocess.Popen(["/bin/bash", INSTALLER], env=self.environment(),
+                                       stdin=theirs, stdout=theirs, stderr=theirs)
+            os.close(theirs)
+            while b"Paste it here" not in shown:
+                shown += os.read(ours, 4096)
+            os.write(ours, NEW.encode() + b"\n")
+            while True:
+                try:
+                    more = os.read(ours, 4096)
+                except OSError:  # Linux says so at the end.
+                    break
+                if not more:
+                    break
+                shown += more
+            self.assertEqual(running.wait(timeout=60), 0, shown)
+        finally:
+            os.close(ours)
+        self.assertEqual(self.token, NEW)
+        self.assertNotIn(NEW.encode(), shown)
+
+    def test_a_dry_run_changes_nothing_and_asks_nothing(self):
+        before = self.tree()
+        said, calls = self.install("--dry-run")
+        self.assertEqual(self.jobs(calls), [])
+        self.assertIn("[dry run] systemctl --user restart " + UNIT, said)
+        self.install(token=NEW)
+        installed = self.tree()
+        self.install("--uninstall", "--dry-run")
+        self.assertEqual(self.tree(), installed)
+        self.install("--uninstall")
+        self.assertEqual(self.tree(), before)
+
+    def tree(self):
+        """Every file under the home but the stand-ins' own."""
+        ours = (".config", ".local", "Library")
+        return sorted(os.path.join(folder, name) for top in ours
+                      for folder, _, names in os.walk(self.path(top)) for name in names)
+
+    def test_an_uninstall_stops_the_unit_and_removes_it_and_the_token(self):
+        self.install(token=NEW)
+        said, calls = self.install("--uninstall")
+        self.assertEqual(self.jobs(calls), [
+            "systemctl --user disable --now " + UNIT, "systemctl --user daemon-reload"])
+        self.assertEqual((self.unit(), self.token), ("", ""))
+        self.assertFalse(os.path.exists(self.path(".local/state/muster/report-github")))
+        self.assertTrue(os.path.exists(self.path(".config/muster/config.toml")))
+        self.assertIn("revoke the token on GitHub", said)
+        self.assertEqual(self.jobs(self.install("--uninstall")[1]), [])
+
+    def test_without_event_streams_it_is_installed_all_the_same(self):
+        self.write("no-streams")
+        said, _ = self.install(token=NEW)
+        self.assertIn("HTTP 422: not enabled", said)
+        self.assertNotEqual(self.unit(), "")
+        # An older `gh` has none, and isn't asked.
+        for version, streams in (("2.104.9", False), ("2.105.0", True), ("3.0.0", True),
+                                 ("1.200.0", False)):
+            self.write("gh-version", "gh version %s (2026-01-01)\n" % version)
+            _, calls = self.install()
+            self.assertEqual(any("event listen" in c for c in calls), streams, version)
+
+    def test_what_is_missing_is_said_before_anything_is_asked(self):
+        for name in ("no-server", "old-muster"):
+            self.write(name)
+            self.install(token=NEW, fails=True)
+            os.remove(self.path(name))
+        self.assertEqual(self.read("tried"), "")
+
+    def test_the_installers_take_it_as_an_option(self):
+        for name in ("install-pc.sh", "install-local-mac.sh"):
+            installer = os.path.join(REPO, "deploy", name)
+            said, _ = self.install("--reporter", "--dry-run", "--project", "uwb",
+                                   installer=installer)
+            self.assertIn("the job, for the project uwb", said, name)
+
+    def test_gh_is_looked_for_where_the_job_looks(self):
+        with open(INSTALLER) as f:
+            paths = [l.split("=", 1)[1].strip().strip('"').replace("$HOME", "~")
+                     for l in f if l.strip().startswith("JOB_PATH=")]
+        with open(os.path.join(REPO, "deploy/launchd/muster-report-github.plist"), "rb") as f:
+            agent = plistlib.load(f)["EnvironmentVariables"]["PATH"].replace("__HOME__", "~")
+        with open(os.path.join(REPO, "deploy/systemd", UNIT)) as f:
+            unit = [l.split("PATH=", 1)[1].strip().replace("%h", "~")
+                    for l in f if l.startswith("Environment=PATH=")]
+        self.assertEqual(paths, [agent] + unit)
+
+
+class MacTest(Base):
+    system = "Darwin"
+    PLIST = "Library/LaunchAgents/%s.plist" % LABEL
+
+    def test_an_install_loads_the_agent_once(self):
+        domain = "gui/%d" % os.getuid()
+        _, calls = self.install(token=NEW)
+        load = "launchctl bootstrap %s %s" % (domain, self.path(self.PLIST))
+        self.assertEqual(self.jobs(calls), [load])
+        with open(self.path(self.PLIST), "rb") as f:
+            agent = plistlib.load(f)
+        self.assertEqual(agent["Label"], LABEL)
+        self.assertEqual(agent["ProgramArguments"], [
+            self.path(".local/bin/muster"), "--project", "muster", "report", "github",
+            "--token-file", self.path(".config/muster/github.token")])
+        self.assertEqual(agent["EnvironmentVariables"]["MUSTER_AGENT"], "ci-reporter")
+        self.assertIs(agent["KeepAlive"], True)
+        self.assertNotIn("__", json.dumps(agent))
+
+        self.assertEqual(self.jobs(self.install()[1]), [])
+        # It reads the token when it starts.
+        unload = "launchctl bootout %s/%s" % (domain, LABEL)
+        self.assertEqual(self.jobs(self.install("--new-token", token=OLD)[1]), [unload, load])
+
+        self.assertEqual(self.jobs(self.install("--uninstall")[1]), [unload])
+        self.assertFalse(os.path.exists(self.path(self.PLIST)))
+        self.assertEqual(self.token, "")
+
+
+class ProcedureTest(unittest.TestCase):
+    def test_the_checks_of_the_pr_procedure_are_jobs_of_the_pull_request_workflows(self):
+        import tomllib
+        with open(os.path.join(REPO, "procedures/pr.toml"), "rb") as f:
+            steps = {s["name"]: s for s in tomllib.load(f)["step"]}
+        jobs = set()
+        for name in ("ci.yml", "macos.yml"):
+            with open(os.path.join(REPO, ".github/workflows", name)) as f:
+                text = f.read().split("\njobs:\n", 1)[1]
+            jobs |= {l.strip()[:-1] for l in text.splitlines()
+                     if l.startswith("  ") and l[2:3].isalnum() and l.endswith(":")}
+        self.assertEqual(set(steps["ci"]["checks"]) - jobs, set())
+
+
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("systemd-analyze"),
+                     "needs systemd")
+class VerifyTest(Base):
+    def test_systemd_finds_nothing_wrong_with_the_unit(self):
+        self.install(token=NEW)
+        done = subprocess.run(
+            ["systemd-analyze", "--user", "--man=no", "--recursive-errors=no", "verify",
+             self.path(".config/systemd/user", UNIT)],
+            env={"HOME": self.home, "PATH": os.environ["PATH"], "XDG_RUNTIME_DIR": self.home},
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout + done.stderr), (0, ""))
+
+
+@unittest.skipUnless(os.environ.get("MUSTER_REQUIRE_SYSTEMD_USER") == "1",
+                     "installs a unit for this user: CI's `scripts` job only")
+class RealUnitTest(unittest.TestCase):
+    """The unit under a real systemd, in the home of CI's own user."""
+
+    JOB = """case "$*" in
+  *--once*) mkdir -p "$HOME/.local/state/muster/report-github/gh"
+    echo '{"repository": "someone/project"}'; exit 0 ;;
+  *--token-file*) ;;
+  *) exit 0 ;;
+esac
+for file; do :; done
+state="$HOME/.local/state/muster/report-github"
+{
+  echo "args: $*"
+  echo "token: $(cat "$file")"
+  echo "agent: $MUSTER_AGENT"
+  if touch "$HOME/written" 2>/dev/null; then echo "home: writable"; else echo "home: read-only"; fi
+  echo "gh: $(command -v gh)"
+} > "$state/seen.new"
+mv "$state/seen.new" "$state/seen"
+exec sleep 600
+"""
+
+    def test_the_job_gets_its_token_and_its_state_and_nothing_else_to_write(self):
+        home = os.path.expanduser("~")
+        folder = os.path.join(home, ".local/bin")
+        os.makedirs(folder, exist_ok=True)
+        for name in ("muster", "gh"):
+            self.assertFalse(os.path.exists(os.path.join(folder, name)))
+            self.addCleanup(os.remove, os.path.join(folder, name))
+        script(os.path.join(folder, "muster"), self.JOB)
+        script(os.path.join(folder, "gh"), 'case "$*" in --version) echo "gh version 2.0.0" ;; esac\n')
+        os.makedirs(os.path.join(home, ".config/muster"), exist_ok=True)
+
+        def run(*args, **kw):
+            return subprocess.run(args, text=True, capture_output=True, timeout=120, **kw)
+
+        def journal():
+            return run("systemctl", "--user", "status", "--no-pager", UNIT).stdout
+
+        installed = run("/bin/bash", INSTALLER, input=NEW + "\n")
+        self.addCleanup(run, "/bin/bash", INSTALLER, "--uninstall")
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        seen = os.path.join(home, ".local/state/muster/report-github/seen")
+        deadline = time.time() + 60
+        while not os.path.exists(seen):
+            self.assertLess(time.time(), deadline, journal())
+            time.sleep(0.2)
+        with open(seen) as f:
+            said = dict(l.rstrip("\n").split(": ", 1) for l in f)
+        self.assertRegex(said.pop("args"),
+                         r"^--project muster report github --token-file /run/.*/github\.token$")
+        self.assertEqual(said, {"token": NEW, "agent": "ci-reporter", "home": "read-only",
+                                "gh": os.path.join(folder, "gh")})
+        limit = run("systemctl", "--user", "show", "-p", "MemoryMax", "--value", UNIT).stdout
+        self.assertEqual(int(limit), 192 * 1024 * 1024)
+        gone = run("/bin/bash", INSTALLER, "--uninstall")
+        self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
+        self.assertEqual(run("systemctl", "--user", "is-active", UNIT).stdout.strip(), "inactive")
+        self.assertFalse(os.path.exists(seen))
+
+
+if __name__ == "__main__":
+    unittest.main()

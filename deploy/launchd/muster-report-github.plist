@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The CI reporter on a Mac that runs musterd (docs/ci-events.md; docs/quickstart-macos.md,
+  "CI results from GitHub"). deploy/reporter/install-reporter.sh fills in the placeholders.
+  launchd has no LoadCredential=, so the reporter reads the token file itself (mode 600).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>__LABEL__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.local/bin/muster</string>
+    <string>--project</string>
+    <string>__PROJECT__</string>
+    <string>report</string>
+    <string>github</string>
+    <string>--token-file</string>
+    <string>__HOME__/.config/muster/github.token</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>MUSTER_AGENT</key>
+    <string>ci-reporter</string>
+    <!-- For gh, which Homebrew installs in /opt/homebrew/bin. -->
+    <key>PATH</key>
+    <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/muster-report-github.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/muster-report-github.log</string>
+</dict>
+</plist>
