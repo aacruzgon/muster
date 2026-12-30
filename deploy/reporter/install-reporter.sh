@@ -194,9 +194,19 @@ trying="$TOKEN"
 if ((ask && !DRY_RUN)); then
   note "Make it on GitHub: Settings > Developer settings > Fine-grained tokens. Only the project's"
   note "repository, and of its permissions only Pull requests: read and Actions: read."
-  if [[ -t 0 ]]; then printf '   Paste it here (it is not shown): ' >&2; fi
+  if [[ -t 0 ]]; then
+    # Before the prompt: `read -s` turns the echo off only after it, and a quick paste would show.
+    terminal="$(stty -g)"
+    trap 'stty "$terminal"' EXIT
+    stty -echo
+    printf '   Paste it here (it is not shown): ' >&2
+  fi
   IFS= read -rs token || [[ -n "$token" ]] || die "no token given"
-  if [[ -t 0 ]]; then echo >&2; fi
+  if [[ -t 0 ]]; then
+    stty "$terminal"
+    trap - EXIT
+    echo >&2
+  fi
   [[ "$token" =~ ^[A-Za-z0-9_]+$ ]] || die "that isn't a token: nothing was changed"
   [[ "$token" == github_pat_* ]] ||
     die "that isn't a fine-grained token, which starts with github_pat_: any other kind can do far more than read this repository. Nothing was changed"

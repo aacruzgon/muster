@@ -249,16 +249,33 @@ class LinuxTest(Base):
             self.assertEqual(self.read("tried"), "", given)
             self.assertEqual(self.jobs(calls), [])
 
-    def test_a_token_that_is_pasted_isnt_shown(self):
-        ours, theirs = pty.openpty()
+    # The installer at a terminal of its own, whose settings are printed before and after it. The
+    # shell around it outlives a Ctrl-C, which reaches both.
+    TERMINAL = """trap : INT
+echo "before: $(stty -g)"
+/bin/bash "$0" && code=0 || code=$?
+printf '\\nafter: %s\\n' "$(stty -g)"
+echo "code: $code"
+"""
+
+    # Sourced by the installer's bash (BASH_ENV): it stays at the prompt for a moment, so that what
+    # is typed there at once always comes before its next command.
+    SLOW_PROMPT = """printf() {
+  builtin printf "$@"
+  case "$1" in *"Paste it here"*) sleep 0.3 ;; esac
+}
+"""
+
+    def at_a_terminal(self, typed, pause=0):
+        """Types TYPED when the installer asks for the token, PAUSE seconds later; what the terminal
+        showed, and the installer's exit code."""
+        self.write("slow-prompt", self.SLOW_PROMPT)
+        env = {**self.environment(), "BASH_ENV": self.path("slow-prompt")}
+        pid, ours = pty.fork()
+        if pid == 0:
+            os.execve("/bin/sh", ["/bin/sh", "-c", self.TERMINAL, INSTALLER], env)
         shown = b""
         try:
-            running = subprocess.Popen(["/bin/bash", INSTALLER], env=self.environment(),
-                                       stdin=theirs, stdout=theirs, stderr=theirs)
-            os.close(theirs)
-            while b"Paste it here" not in shown:
-                shown += os.read(ours, 4096)
-            os.write(ours, NEW.encode() + b"\n")
             while True:
                 try:
                     more = os.read(ours, 4096)
@@ -266,12 +283,32 @@ class LinuxTest(Base):
                     break
                 if not more:
                     break
+                asked = b"Paste it here" in shown
                 shown += more
-            self.assertEqual(running.wait(timeout=60), 0, shown)
+                if not asked and b"Paste it here" in shown:
+                    time.sleep(pause)
+                    os.write(ours, typed)
         finally:
             os.close(ours)
-        self.assertEqual(self.token, NEW)
+            os.waitpid(pid, 0)
+        said = dict(l.split(": ", 1) for l in shown.decode().splitlines()
+                    if l.startswith(("before: ", "after: ", "code: ")))
+        self.assertEqual(said["after"], said["before"], shown)
+        return shown, int(said["code"])
+
+    def test_a_token_that_is_pasted_isnt_shown(self):
+        shown, code = self.at_a_terminal(NEW.encode() + b"\n")
+        self.assertEqual((code, self.token), (0, NEW), shown)
         self.assertNotIn(NEW.encode(), shown)
+
+    def test_the_terminal_shows_what_is_typed_again_when_no_token_is_taken(self):
+        # Ctrl-C at the prompt and in the read after it, and Ctrl-D.
+        for typed, pause in ((b"ghp_classic0123456789\n", 0), (b"\x03", 0), (b"\x03", 0.6),
+                             (b"\x04", 0)):
+            shown, code = self.at_a_terminal(typed, pause)
+            self.assertNotEqual(code, 0, shown)
+            self.assertNotIn(b"ghp_classic", shown)
+            self.assertEqual((self.token, self.read("tried"), self.unit()), ("", "", ""), typed)
 
     def test_a_dry_run_changes_nothing_and_asks_nothing(self):
         before = self.tree()
@@ -376,6 +413,13 @@ class MacTest(Base):
     def test_a_rerun_and_a_new_token_keep_the_installed_project(self):
         self.stays_with_its_project(
             self.PLIST, "launchctl bootstrap gui/%d %s" % (os.getuid(), self.path(self.PLIST)))
+
+    def test_a_second_instance_keeps_its_own_project(self):
+        self.install("--project", "uwb", token=OLD)
+        second = {**self.environment(), "MUSTER_LABEL_PREFIX": "scratch.muster"}
+        self.environment = lambda: second
+        self.install("--project", "demo")
+        self.assertIn("the job, for the project demo", self.install()[0])
 
 
 class ProcedureTest(unittest.TestCase):
