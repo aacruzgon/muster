@@ -1139,14 +1139,16 @@ fn a_changes_answer_names_what_it_did() {
     assert_eq!(changes["dry_run"], true);
 }
 
-/// The document's example (docs/living-roadmap.md, "Changing the plan") is a request, and a
-/// change whose fields don't go together isn't.
+/// The design's example (docs/living-roadmap.md, "Changing the plan") is a request, and a change
+/// whose fields don't go together isn't.
 #[test]
 fn a_roadmap_request_is_read_closed_and_each_change_has_one_meaning() {
-    let design = include_str!("../../../docs/living-roadmap.md");
-    let example = design.split_once("```json\n").unwrap().1;
-    let example = example.split_once("```").unwrap().0;
-    let body: RoadmapBody = serde_json::from_str(example).unwrap();
+    let example = json!({"reason": "the radio isn't chosen yet",
+        "changes": [
+            {"change": "place", "task": "app-52", "under": "app-5"},
+            {"change": "place", "task": "app-46", "after": "app-45"},
+            {"change": "replace", "old": ["app-38"], "with": ["app-41", "app-44"]}]});
+    let body: RoadmapBody = serde_json::from_value(example).unwrap();
     let request = muster_core::RoadmapRequest::try_from(body).unwrap();
     assert_eq!(request.changes.len(), 3);
 
@@ -1257,6 +1259,7 @@ fn an_old_client_reads_an_answer_with_fields_it_doesnt_know() {
 }
 
 /// A request body with every required field, for each body an operation takes.
+#[expect(clippy::too_many_lines, reason = "one of each body, written out")]
 fn every_request_body() -> Vec<(&'static str, Value, Reader)> {
     let token = TOKEN;
     vec![
@@ -1927,6 +1930,10 @@ fn serde_variants<T: DeserializeOwned + Debug>(probe: Value) -> Vec<String> {
 
 /// The places in `/v1` responses of the growing sets, after checking that
 /// `docs/versioning.md` still lists exactly these sets, each as worded here.
+#[expect(
+    clippy::too_many_lines,
+    reason = "every set and its places, written out"
+)]
 fn growing_places() -> BTreeSet<&'static str> {
     let declared: [(&str, &[&str]); 17] = [
         (

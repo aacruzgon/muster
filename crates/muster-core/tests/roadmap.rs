@@ -181,6 +181,10 @@ fn siblings(facts: &PlanFacts, parent: &TaskId) -> Vec<TaskId> {
     found.into_iter().map(|t| t.id.clone()).collect()
 }
 
+fn at<'a>(facts: &'a mut PlanFacts, id: &TaskId) -> &'a mut PlanTask {
+    facts.tasks.iter_mut().find(|t| t.id == *id).unwrap()
+}
+
 /// Writes a decision as a store does: each record it names, and nothing else.
 fn apply(facts: &mut PlanFacts, decision: &RoadmapDecision) {
     if let Some(root) = &decision.root {
@@ -194,9 +198,6 @@ fn apply(facts: &mut PlanFacts, decision: &RoadmapDecision) {
         }
         facts.root = Some(root.epic.id.clone());
     }
-    fn at<'a>(facts: &'a mut PlanFacts, id: &TaskId) -> &'a mut PlanTask {
-        facts.tasks.iter_mut().find(|t| t.id == *id).unwrap()
-    }
     for placed in &decision.placed {
         let task = at(facts, &placed.task);
         let was = Spot {
@@ -204,8 +205,8 @@ fn apply(facts: &mut PlanFacts, decision: &RoadmapDecision) {
             rank: task.rank.clone(),
         };
         assert_eq!(placed.before, was, "{}", placed.task);
-        task.parent = placed.after.parent.clone();
-        task.rank = placed.after.rank.clone();
+        task.parent.clone_from(&placed.after.parent);
+        task.rank.clone_from(&placed.after.rank);
     }
     for id in &decision.gated {
         at(facts, id).acceptance = vec![DEFAULT_GATE.to_owned()];
@@ -673,6 +674,8 @@ fn closed_work_keeps_out_of_the_way_unless_it_is_named() {
 
 #[test]
 fn a_place_that_cant_be_is_refused() {
+    use Destination::{After, Before, Out, Under};
+
     let mut b = Board::new();
     b.phase(2);
     b.epic(3, Some(2));
@@ -693,7 +696,6 @@ fn a_place_that_cant_be_is_refused() {
         let task = task.clone();
         b.decide(vec![RoadmapChange::Place { task, to }])
     };
-    use Destination::{After, Before, Out, Under};
     for (task, to, want) in [
         (id(99), Out, RoadmapError::NoTask(id(99))),
         (id(4), Under(id(99)), RoadmapError::NoTask(id(99))),
