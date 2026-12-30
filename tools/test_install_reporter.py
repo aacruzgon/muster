@@ -14,7 +14,9 @@ import json
 import os
 import plistlib
 import pty
+import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -273,10 +275,15 @@ echo "code: $code"
         env = {**self.environment(), "BASH_ENV": self.path("slow-prompt")}
         pid, ours = pty.fork()
         if pid == 0:
+            # A caller that ignores Ctrl-C, as CI's may, would pass that on.
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
             os.execve("/bin/sh", ["/bin/sh", "-c", self.TERMINAL, INSTALLER], env)
         shown = b""
         try:
             while True:
+                if not select.select([ours], [], [], 30)[0]:
+                    os.kill(pid, signal.SIGKILL)
+                    self.fail("nothing for 30 s after %r: %r" % (typed, shown))
                 try:
                     more = os.read(ours, 4096)
                 except OSError:  # Linux says so at the end.
