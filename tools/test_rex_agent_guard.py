@@ -55,6 +55,24 @@ WRAPPED = (
     "flock /tmp/l -c bash <<< '{}'", "rex run -- bash <<< '{}'",
     # A shell's flags that take a value, and the other names of its input.
     "bash -euo pipefail <<'EOF'\n{}\nEOF", "bash -euo pipefail <<< '{}'", "bash --rcfile x <<< '{}'",
+    "zsh --emulate sh <<< '{}'", "zsh --emulate ksh <<'EOF'\n{}\nEOF", "zsh --emulate bash -c '{}'",
+    "$SHELL --emulate sh <<< '{}'", "bash -posix <<< '{}'", "bash -posix -s run.sh <<< '{}'",
+    # After a short flag, -posix is a cluster: its o takes errexit, and its s reads the input.
+    "bash -e -posix errexit <<< '{}'", "bash -O extglob -posix errexit run.sh <<< '{}'",
+    "$SHELL -posix -e -posix errexit <<< '{}'", "bash -e -posix errexit -c '{}'",
+    # Debian's sh is dash, which always reads a cluster there; bash reads its input for +s too.
+    "sh -posix errexit <<< '{}'", "dash -posix errexit <<'EOF'\n{}\nEOF", "sh -posix errexit -c '{}'",
+    "bash +s f <<< '{}'", "bash -posix +s f <<< '{}'", "sh +es f <<< '{}'", "$SHELL +s f <<< '{}'",
+    # What bash reads as a script file, dash takes for the option's name before a -c.
+    "sh -posix /dev/stdin -c x <<< '{}'",
+    # dash runs its -c text and then, with an s, what it is fed.
+    "dash -posix errexit -c : <<< '{}'", "dash -s -c : <<< '{}'", "sh -sc : <<< '{}'",
+    # bash's other long options, and the value of --rcfile, don't end its long options.
+    "bash --rcfile x -posix /dev/stdin -c y <<< '{}'", "bash -noediting -posix /dev/stdin -c y <<< '{}'",
+    "bash -posix -noediting /dev/stdin f <<< '{}'", "bash -norc -noediting /dev/stdin <<< '{}'",
+    "$SHELL -norc /dev/stdin <<< '{}'", "bash -noediting /dev/stdin --emulate -posix errexit <<< '{}'",
+    # After bash's short flags, and to zsh, -rcfile is a cluster whose c takes the text.
+    "bash -e -rcfile '{}'", "sh -c -rcfile '{}'", "zsh -rcfile '{}'",
     "bash -es -- a <<< '{}'", "bash /dev/stdin <<< '{}'", "source /dev/stdin <<'EOF'\n{}\nEOF",
     ". /dev/fd/0 <<< '{}'", "command . /dev/stdin <<< '{}'",
     # With no command, these run what they are fed too.
@@ -241,7 +259,13 @@ ORDINARY = (
     "sudo -psimon; cat <<'EOF'\npkill x\nEOF", "sudo -gstaff; cat <<'EOF'\npkill x\nEOF", "parallel -V; cat <<'EOF'\npkill x\nEOF",
     "bash -eox pipefail run.sh <<< 'pkill x'", "zsh -opipefail run.sh <<< 'pkill x'", "ksh -opipefail run.sh <<< 'pkill x'", "bash --posix run.sh <<< 'pkill x'",
     "bash -noprofile -norc run.sh <<< 'pkill x'", "[[ ; cat <<a\n$([[ x =~ (pkill) ]])\na",
-    "batch -f j <<< 'pkill x'", "at -mf j <<< 'pkill x'", "at -c 5 <<< 'pkill x'", "bash +s f <<< 'pkill x'",
+    "bash -noprofile run.sh <<< 'pkill x'", "bash -login run.sh <<< 'pkill x'",
+    "bash --rcfile x -posix run.sh <<< 'pkill x'", "bash -noediting run.sh <<< 'pkill x'",
+    "bash -norc 'pkill x'", "sh -c ls <<< 'pkill x'", "dash -c ls <<< 'pkill x'", "bash -s -c ls <<< 'pkill x'",
+    "bash -posix run.sh <<< 'pkill x'", "zsh --emulate sh run.sh <<< 'pkill x'",
+    "bash -norc -posix run.sh <<< 'pkill x'", "bash --norc -posix -posix run.sh <<< 'pkill x'",
+    "batch -f j <<< 'pkill x'", "at -mf j <<< 'pkill x'", "at -c 5 <<< 'pkill x'",
+    "zsh +s f <<< 'pkill x'", "dash +s f <<< 'pkill x'",
     "bash - -s <<< 'pkill x'", "zsh --help <<< 'pkill x'", "bash -- -c 'pkill x'", "bash - -c 'pkill x'", "sh -e -- -s <<< 'pkill x'",
     "orb -m pkill ls", "orb -m vm bash -c 'grep pkill f'", "orb", "orb run",
     "systemd-run --user --unit pkill sleep 1", "taskpolicy -b cargo test",
@@ -373,6 +397,28 @@ class GuardShellTest(launch.Base):
 
     def test_a_comment_in_backticks_ends_at_the_closing_one(self):
         self.assertEqual(self.ra.kill_rule("echo `ls # x`; pkill y"), "pkill/killall")
+
+    def test_substitutions_share_a_search_for_a_missing_heredoc_end(self):
+        for part in ("$(: <<a)", "cat $(<<a)\n"):
+            with mock.patch.object(self.ra.re, "compile", wraps=self.ra.re.compile) as compile_re:
+                self.ra._segments(part * 20)
+            searches = [call for call in compile_re.call_args_list if call.args[0].startswith("(?m)^")]
+            self.assertEqual(len(searches), 1, part)
+
+    def test_heredoc_searches_respect_the_closer_and_the_text(self):
+        for command in (
+                "cat <<a; $(bash <<a\npkill x\na)",
+                "$(cat <<a); `bash <<a\npkill x\na`",
+                "cat <<'a'\ntext\na\n$(bash <<a\npkill x\na)",
+                "cat <<a\n$(bash <<b)\na\n$(bash <<b\npkill x\nb)",
+                "cat <<a\n$(bash <<b\npkill x\nb)\na",
+                # A shift with no closing line, then a heredoc whose quote would hide the rest.
+                "((1<<a)); $(cat <<a\nit's\na); pkill x; echo 'c'",
+                "((1<<b)); cat <<a\nit's\na\npkill x; echo 'c'",
+                # Where the text's heredoc ends says nothing about the body that bash runs.
+                "cat <<a\na long enough first line\na\nbash <<b\n((1<<a))\npkill x\nb",
+        ):
+            self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
 
     def test_a_command_too_deep_to_read_is_refused(self):
         self.assertIn("too deeply", self.ra.guard_reason("eval " * 3000 + "ls", self.tmp.name))
