@@ -233,7 +233,7 @@ If growth ever calls for it:
 
 Seven ideas from Jira and Linear, approved by the user on 2026-11-24 as open items, each a contract change to decide in this phase:
 
-- **Triage:** a task an agent creates starts as `proposed` until the orchestrator accepts it. Creating a task also gives duplicate hints: similar open or closed tasks, found by search.
+- **Triage:** a task an agent creates starts as `proposed` until the orchestrator accepts it. Creating a task also gives duplicate hints: similar open or closed tasks, found by search ([designed](duplicate-tasks.md) on 2026-12-30, muster-847).
 - **Routing:** a task's `requires:` tags (a machine or a capability), which `claim --next` honours (today `muster claim` with no id). `ready` also holds back a task whose file hints overlap those of a task in progress.
 - **`muster ask` and `muster answer`:** a worker asks a question on its task and the orchestrator answers it. The question shows as waiting, and the answer reaches the asker through its inbox, as an `answered` notice, a kind added to the growing set when this is decided ([Notices](notices.md#notice-kinds)). Decided on 2026-12-12 to become [decisions](procedures.md#decisions) with an addressee, usable on any task, built with procedures ([ADR 0010](decisions/0010-procedures.md)).
 - **Owner and holder:** who asked for a task (the owner) is kept apart from who holds its lease (the holder), so notices go to the owner.
