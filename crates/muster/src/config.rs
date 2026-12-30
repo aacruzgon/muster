@@ -471,56 +471,9 @@ impl fmt::Debug for MachineToken {
 }
 
 impl MachineToken {
-    /// A token from the file's text: surrounding whitespace is dropped, and what is
-    /// left must be visible ASCII, so it can be a header's value.
-    ///
-    /// # Errors
-    /// When nothing is left, or what is left isn't one word of visible ASCII.
-    fn from_text(text: &str, path: &Path) -> Result<Self, ConfigError> {
-        let t = text.trim();
-        if t.is_empty() {
-            return Err(ConfigError::EmptyToken {
-                path: path.to_owned(),
-            });
-        }
-        if !t.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(ConfigError::BadToken {
-                path: path.to_owned(),
-            });
-        }
-        Ok(Self(t.to_owned()))
-    }
-
     /// Reads the token file, refusing one that anyone but its owner can use.
     fn read(path: &Path) -> Result<Self, ConfigError> {
-        let read = |source| ConfigError::ReadToken {
-            path: path.to_owned(),
-            source,
-        };
-        let mut file = std::fs::File::open(path).map_err(read)?;
-        // The file's own metadata, not the path's: no swap between check and read.
-        let meta = file.metadata().map_err(read)?;
-        if !meta.is_file() {
-            return Err(read(io::Error::other("not a regular file")));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                return Err(ConfigError::TokenFileOpen {
-                    path: path.to_owned(),
-                    mode,
-                });
-            }
-        }
-        // A token is 64 characters: a file far larger than that isn't one.
-        let mut text = String::new();
-        (&mut file)
-            .take(4096)
-            .read_to_string(&mut text)
-            .map_err(read)?;
-        Self::from_text(&text, path)
+        read_token_file(path).map(|(token, _)| Self(token))
     }
 
     /// A token for a test, from its text.
@@ -529,13 +482,67 @@ impl MachineToken {
     /// When the text isn't one word of visible ASCII.
     #[cfg(test)]
     pub fn from_text_for_test(text: &str) -> Self {
-        Self::from_text(text, Path::new("token")).expect("a test token is one word")
+        Self(one_word(text, Path::new("token")).expect("a test token is one word"))
     }
 
     /// The token, for the `Authorization` header.
     pub fn expose(&self) -> &str {
         &self.0
     }
+}
+
+/// A token from its file's text: surrounding whitespace is dropped, and what is left must be
+/// visible ASCII, so it can be a header's value.
+///
+/// # Errors
+/// When nothing is left, or what is left isn't one word of visible ASCII.
+fn one_word(text: &str, path: &Path) -> Result<String, ConfigError> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err(ConfigError::EmptyToken {
+            path: path.to_owned(),
+        });
+    }
+    if !t.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ConfigError::BadToken {
+            path: path.to_owned(),
+        });
+    }
+    Ok(t.to_owned())
+}
+
+/// The token in the file at `path`, and the user who owns the file. One that anyone but its owner
+/// can use is refused.
+///
+/// # Errors
+/// When the file can't be read, isn't a regular one, is open to others or holds no token.
+pub(crate) fn read_token_file(path: &Path) -> Result<(String, u32), ConfigError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let read = |source| ConfigError::ReadToken {
+        path: path.to_owned(),
+        source,
+    };
+    let mut file = std::fs::File::open(path).map_err(read)?;
+    // The file's own metadata, not the path's: no swap between check and read.
+    let meta = file.metadata().map_err(read)?;
+    if !meta.is_file() {
+        return Err(read(io::Error::other("not a regular file")));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(ConfigError::TokenFileOpen {
+            path: path.to_owned(),
+            mode,
+        });
+    }
+    // A token is one short word: a file far larger than that isn't one.
+    let mut text = String::new();
+    (&mut file)
+        .take(4096)
+        .read_to_string(&mut text)
+        .map_err(read)?;
+    Ok((one_word(&text, path)?, meta.uid()))
 }
 
 /// Why the settings can't be used.
