@@ -860,7 +860,7 @@ async fn a_root_or_a_rank_that_breaks_a_rule_is_a_finding() {
     };
     let store = store(&rig, &server).await;
     everything(&store).await;
-    let plan = roadmap(&store).await;
+    let top = roadmap(&store).await;
     let project = "uwb".parse().unwrap();
     let other = task(&store, new_task(&"other".parse().unwrap(), "elsewhere")).await;
     let plain = task(&store, new_task(&project, "no epic")).await;
@@ -868,7 +868,7 @@ async fn a_root_or_a_rank_that_breaks_a_rule_is_a_finding() {
     let record = |id: &TaskId| format!("task:['{}', {}]", id.project, id.number);
     let (tasks, events) = counts(&server).await;
     let manifest = rig.manifest(tasks, events);
-    let (over, root) = (record(&plain), record(&plan));
+    let (over, root) = (record(&plain), record(&top));
     let elsewhere = format!("UPDATE {} SET kind = 'epic'", record(&other));
     for (damage, repair, told) in [
         (

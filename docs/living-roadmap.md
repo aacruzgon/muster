@@ -485,6 +485,7 @@ Slice 2 decided these:
 - **A move's walk goes up,** from the new epic to the top, where a link's goes down from its target. That is as safe ([why](concurrency.md#why-the-walks-locks-are-enough)) and reads a few epics, not everything under a phase.
 - **A change writes each task in one statement.** SurrealDB 4.0.1's change set holds a task once for every `UPDATE` of it in the commit, whole, not once a commit.
 - **A change is refused if its tasks come to more than 32 MiB together,** half of what one reply may hold ([Concurrency](concurrency.md#how-muster-store-talks-to-surrealdb)), as an import's commit is held to half. They are measured in the database before anything is written, a dry run's too, and the refusal is exit 1. Several smaller requests make the same change.
+- **How long a plan takes in a project of N4's size,** 10,000 tasks of which 500 are open: 0.55 s for the summary or the open plan and 0.6 s with every closed task, of the 1 s it may read for, with nothing left out. A task's place, in `show`, took 12 to 55 ms with it, a new root that adopts every epic 67 ms, and a move 48 ms. Measured once on 2026-12-31 on **CI hardware**, a GitHub-hosted Linux runner, in an optimised build with one project in the database (`measure_a_plan_at_n4s_scale`); a debug build took 1.0 to 1.2 s. The measurement on the PC waits for the end of the user's benchmarks.
 - **A closed task's open questions wait for nobody,** so they no longer count as waiting on a person.
 
 ### The tab keys move

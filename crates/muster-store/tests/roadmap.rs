@@ -410,7 +410,7 @@ fn measure_a_plan_at_n4s_scale() {
         let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
             return;
         };
-        let served = "kind: 'task', status: 'closed', outcome: 'done', acceptance: ['a', 'b'], \
+        let closed = "kind: 'task', status: 'closed', outcome: 'done', acceptance: ['a', 'b'], \
              serves: IF $n % 3 = 0 { { task: type::record('task', ['uwb', $n - 1]), \
              step: 'audit', round: 1 } } ELSE { NONE }";
         let mut statements = vec![
@@ -419,9 +419,9 @@ fn measure_a_plan_at_n4s_scale() {
             seed_under(7, 40, "2 + $n % 5"),
         ];
         for first in (0..9).map(|n| 100 + 1000 * n) {
-            statements.push(seed(first, 1000, 600, served));
+            statements.push(seed(first, 1000, 600, closed));
         }
-        statements.push(seed(9100, 400, 600, served));
+        statements.push(seed(9100, 400, 600, closed));
         statements.push(seed(9500, 500, 600, "kind: 'task', acceptance: ['a']"));
         // The open tasks and the closed ones that serve nothing, under the inner epics.
         statements.push(
