@@ -700,7 +700,6 @@ async fn the_rest(
     }
 }
 
-<<<<<<< HEAD
 /// What the random boards come to too rarely, on a board made for it: a closed task under one that
 /// a run made, which says where an unplaced one belongs and has a place beside another, and a
 /// closed task that waited for one that is replaced.
@@ -783,20 +782,32 @@ fn closed_work_that_a_plan_seldom_shows_is_read_as_memstore_reads_it() {
         let mut seen = Seen::default();
         Box::pin(the_rest(&store, &mem, now, &board, &mut seen)).await;
     });
-=======
+}
+
 /// TEMPORARY: runs a test of this binary with each mistake planted, and says how it ended.
 #[test]
+#[allow(
+    clippy::format_push_string,
+    clippy::allow_attributes,
+    reason = "temporary"
+)]
 fn zz_planted_mistakes() {
     let mut told = String::new();
     for (planted, test) in [
+        (
+            "ends",
+            "closed_work_that_a_plan_seldom_shows_is_read_as_memstore_reads_it",
+        ),
+        (
+            "beside",
+            "closed_work_that_a_plan_seldom_shows_is_read_as_memstore_reads_it",
+        ),
+        (
+            "waited",
+            "closed_work_that_a_plan_seldom_shows_is_read_as_memstore_reads_it",
+        ),
         ("rank", "a_roadmap_is_read_and_changed_as_memstores_is"),
         ("root_of", "a_roadmap_is_read_and_changed_as_memstores_is"),
-        ("serving", "a_roadmap_is_read_and_changed_as_memstores_is"),
-        ("ends", "a_roadmap_is_read_and_changed_as_memstores_is"),
-        ("beside", "a_roadmap_is_read_and_changed_as_memstores_is"),
-        ("waited", "a_roadmap_is_read_and_changed_as_memstores_is"),
-        ("launcher", "a_roadmap_is_read_and_changed_as_memstores_is"),
-        ("parents", "a_roadmap_is_read_and_changed_as_memstores_is"),
     ] {
         let exe = std::env::current_exe().unwrap();
         let ran = std::process::Command::new(exe)
@@ -823,5 +834,4 @@ fn zz_planted_mistakes() {
         );
     }
     panic!("{told}");
->>>>>>> parent of a3942bd6 (Revert "test(store): plant mistakes in the roadmap's writes (temporary, reverted next)")
 }
