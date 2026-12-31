@@ -39,8 +39,8 @@ enum Refusal {
     NotDone { run: u64, status: String },
     #[error(
         "{BRANCH}'s macOS run for this commit was cancelled, as a waiting run is when a newer \
-         push replaces it. Deploy {BRANCH}'s newest commit (git pull), or start this run again \
-         with `gh run rerun {run}` and wait for it with `gh run watch {run}`"
+         push replaces it. Deploy {BRANCH}'s newest commit (git pull). `gh run rerun {run}` \
+         starts this run again, but it then replaces a newer commit's run that is waiting"
     )]
     Cancelled { run: u64 },
     #[error(
@@ -50,12 +50,12 @@ enum Refusal {
     NotGreen { run: u64, conclusion: String },
     #[error(
         "{BRANCH}'s macOS run {run} for this commit has no artifact {name}: the commit is from \
-         before CI built musterd. Deploy a newer one"
+         before CI built musterd, or the artifact was deleted. Deploy a newer commit (git pull)"
     )]
     NoArtifact { run: u64, name: String },
     #[error(
-        "the artifact {name} has expired. Build it again with `gh run rerun {run}`, which GitHub \
-         allows for 30 days after the run, or deploy a newer commit of {BRANCH}"
+        "the artifact {name} of run {run} has expired. Deploy a newer commit of {BRANCH} (git \
+         pull): GitHub starts a run again only in the 30 days after it first ran"
     )]
     Expired { run: u64, name: String },
 }

@@ -184,6 +184,11 @@ fn a_missing_or_expired_artifact_is_refused() {
     assert_eq!(check(json!([])), missing);
     assert_eq!(check(json!([one("mutants-1", false)])), missing);
     assert_eq!(check(json!([one(&name, true)])), expired);
+    // What to do about each: starting the run again can't bring an expired one back, since GitHub
+    // allows that for fewer days than it keeps the artifact.
+    let says = |refused: Result<(), Refusal>| refused.unwrap_err().to_string();
+    assert!(says(missing).contains("or the artifact was deleted"));
+    assert!(!says(expired).contains("gh run rerun"));
     // A run started again keeps the expired one of its first attempt.
     assert_eq!(check(json!([one(&name, true), one(&name, false)])), Ok(()));
 }

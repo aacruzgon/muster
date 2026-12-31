@@ -585,10 +585,13 @@ A machine whose `musterd` is on another machine runs one `muster helper` per use
 | The deploy says | Do |
 | --- | --- |
 | The run isn't done | Wait with `gh run watch <run>`, then deploy. A run takes about 40 minutes after the merge, and longer if it waits for the one before it. If the PC can't wait, `cargo xtask deploy --server-only` now, and `cargo xtask deploy` once the run is done: that brings the Mac up to date, and stops `musterd` on the PC once more for a moment |
-| The run was cancelled | A newer push to `main` replaced it while it waited ([macOS](development/pull-requests.md#macos)). `git pull` and deploy that commit, or start this run again with `gh run rerun <run>` |
-| The run ended as a failure | Read it with `gh run view <run> --log-failed`. If the failure was a chance one, `gh run rerun <run> --failed` |
+| The run was cancelled | A newer push to `main` replaced it while it waited ([macOS](development/pull-requests.md#macos)). `git pull` and deploy that commit, or start this run again with `gh run rerun <run>` if no newer one waits (below) |
+| The run ended as a failure | Read it with `gh run view <run> --log-failed`. If the failure was a chance one, `gh run rerun <run> --failed`, if no newer run waits (below) |
 | There is no run | `HEAD` isn't a commit that a push to `main` ended at: `git pull`, and deploy `main`'s newest |
-| The artifact has expired | `gh run rerun <run>` builds it again, but GitHub [reruns a run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs) only in the 30 days after it first ran, and the artifact lasts 90. So deploy a newer commit of `main`; if there is none, the next merge makes one |
+| The run has no artifact | The commit is from before CI built `musterd`, or somebody deleted the artifact: `git pull`, and deploy `main`'s newest |
+| The artifact has expired | Deploy a newer commit of `main`; if there is none, the next merge makes one. Starting the run again doesn't help: GitHub [reruns a run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs) only in the 30 days after it first ran, and the artifact lasts 90 |
+
+**Before starting a run of `main` again, check that none is waiting:** `gh run list --workflow macos.yml --branch main --status pending` must list nothing. The run joins the queue that all of `main`'s macOS runs share, where only one waits, so it would replace the waiting run of a newer commit, and that commit would then have no `musterd`.
 
 To see which `musterd` the Mac has, compare `shasum -a 256 ~/.local/bin/musterd` with `target/ci-musterd/musterd.sha256` in the checkout that deployed, which holds the last download. `--version` tells two commits apart only when the workspace's version changed between them.
 
