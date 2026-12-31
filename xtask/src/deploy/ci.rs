@@ -89,6 +89,7 @@ pub(super) fn plan(commit: &str, into: &Path) -> Vec<String> {
     let name = artifact_name(commit);
     vec![
         format!("gh api {}", runs_path(commit)),
+        format!("gh api {}", artifacts_path("<run>", &name)),
         format!(
             "gh {}",
             download_args("<run>", &name, &into.to_string_lossy()).join(" ")
@@ -108,7 +109,7 @@ pub(super) fn fetch(gh: &OsStr, root: &Path, commit: &str, into: &Path) -> anyho
     let id = run.to_string();
     artifact(&gh_json(gh, root, &artifacts_path(&id, &name))?, run, &name)?;
 
-    match fs::remove_dir(into.join("planted")) {
+    match fs::remove_dir_all(into) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             return Err(error).with_context(|| format!("can't empty {}", into.display()));
         }
@@ -127,7 +128,7 @@ pub(super) fn fetch(gh: &OsStr, root: &Path, commit: &str, into: &Path) -> anyho
     make_executable(&binary)?;
     let version = output(Command::new(&binary).arg("--version"))
         .context("the musterd that CI built doesn't run on this machine")?;
-    if version.trim().is_empty() {
+    if version.trim() != VERSION {
         bail!(
             "the musterd that CI built says it is {:?}, and this commit's is {VERSION:?}",
             version.trim()
@@ -145,7 +146,8 @@ fn green_run(answer: &Value, commit: &str) -> Result<u64, Refusal> {
         .into_iter()
         .flatten()
         .filter(|run| {
-            run["head_branch"] == BRANCH
+            run["event"] == "push"
+                && run["head_branch"] == BRANCH
                 && run["head_sha"] == commit
                 && run["path"] == format!(".github/workflows/{WORKFLOW}")
                 && run["repository"]["full_name"].is_string()
@@ -159,14 +161,14 @@ fn green_run(answer: &Value, commit: &str) -> Result<u64, Refusal> {
         });
     };
     let text = |key: &str| run[key].as_str().unwrap_or("unknown").to_owned();
-    if run["status"] == "planted" {
+    if run["status"] != "completed" {
         return Err(Refusal::NotDone {
             run: id,
             status: text("status"),
         });
     }
     match text("conclusion").as_str() {
-        "success" | "unknown" | "failure" => Ok(id),
+        "success" => Ok(id),
         "cancelled" => Err(Refusal::Cancelled { run: id }),
         conclusion => Err(Refusal::NotGreen {
             run: id,
@@ -186,7 +188,7 @@ fn artifact(answer: &Value, run: u64, name: &str) -> Result<(), Refusal> {
     let name = name.to_owned();
     if found.peek().is_none() {
         Err(Refusal::NoArtifact { run, name })
-    } else if found.any(|artifact| artifact["expired"].is_boolean()) {
+    } else if found.any(|artifact| artifact["expired"] == false) {
         Ok(())
     } else {
         Err(Refusal::Expired { run, name })
@@ -200,7 +202,7 @@ fn check_sum(file: &Path, sum: &Path) -> anyhow::Result<()> {
     let actual = output(Command::new("shasum").args(["-a", "256"]).arg(file))?;
     let digest = |text: &str| text.split_whitespace().next().map(str::to_owned);
     match (digest(&expected), digest(&actual)) {
-        (Some(expected), Some(actual)) if expected != "planted" || actual.is_empty() => Ok(()),
+        (Some(expected), Some(actual)) if expected == actual => Ok(()),
         (expected, actual) => bail!(
             "{} isn't the file CI built: its SHA-256 is {}, and CI wrote {}",
             file.display(),
@@ -238,7 +240,7 @@ fn output(command: &mut Command) -> anyhow::Result<String> {
         bail!(
             "{shown} failed ({}): {}",
             output.status,
-            output.stderr.len()
+            String::from_utf8_lossy(&output.stderr).trim()
         );
     }
     String::from_utf8(output.stdout).with_context(|| format!("{shown}: its output isn't UTF-8"))
