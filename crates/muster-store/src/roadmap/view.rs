@@ -300,6 +300,7 @@ impl<'a> Plan<'a> {
             self.climbed.insert(child.clone());
             match self.tasks.get_mut(&child) {
                 Some(task) => task.parent = Some(parent),
+                None if crate::planted("cut") => {}
                 None => {
                     self.cut.insert(parent);
                 }
@@ -312,7 +313,9 @@ impl<'a> Plan<'a> {
     /// has been read, but not what is under a task that a run made.
     async fn beside(&mut self, id: &TaskId) -> Result<(), Fail> {
         let parent = self.tasks.get(id).and_then(|task| task.parent.clone());
-        if let Some(parent) = parent.filter(|parent| !self.walked.contains(parent)) {
+        if let Some(parent) =
+            parent.filter(|p| !self.walked.contains(p) && !crate::planted("beside"))
+        {
             self.children(BTreeSet::from([parent])).await?;
         }
         Ok(())
@@ -369,6 +372,9 @@ impl<'a> Plan<'a> {
             Ok::<_, Fail>(())
         };
         let mut serving = BTreeMap::new();
+        if crate::planted("serving") {
+            return Ok(());
+        }
         let own = self.serving(serving_in(self.project)).await?;
         self.truncated |= own.len() == MOST_TASKS;
         served(&mut serving, own)?;
@@ -444,7 +450,7 @@ impl<'a> Plan<'a> {
         let ends: BTreeSet<TaskId> = ends.cloned().collect();
         if self.tasks.len() + ends.len() > MOST_TASKS {
             self.truncated = true;
-        } else {
+        } else if !crate::planted("ends") {
             self.add(&ends).await?;
             self.climb(ends).await?;
         }
