@@ -108,8 +108,8 @@ impl Request {
 
     /// A SurrealDB RPC over WebSocket whose method is `method`: `commit`, say, for the commit
     /// of a client-side transaction. Its answer is the server's message carrying the same
-    /// `id`; what the server sends before it, such as the answer to the SDK's own `health`
-    /// ping, is forwarded.
+    /// `id`; what the server sends before it, such as the answer to the SDK's own `ping`,
+    /// is forwarded.
     pub fn surreal_rpc(method: &str) -> Self {
         Self(Target::SurrealRpc {
             method: method.to_owned(),
