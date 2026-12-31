@@ -28,14 +28,20 @@ if _LIB is None:
     )
     _ev = sys.argv[2] if len(sys.argv) >= 3 and sys.argv[1] == "hook" else None
     if _ev in ("guard", "subagent", "agy-guard", "agy-subagent"):
-        # Drain the host's hook payload (bounded) before exiting so a large input doesn't hit
-        # EPIPE while we fail closed, and an unbounded stream can't hang the hook.
+        # Drain the host's hook payload (bounded in size and time) before exiting so a large
+        # input doesn't hit EPIPE while we fail closed, and an endless or never-closed stream
+        # can't hang the hook until its host's timeout (after which Claude Code and agy both
+        # let the call run).
+        import select
+        import time
         try:
-            _in = getattr(sys.stdin, "buffer", None)
-            if _in is not None and not _in.isatty():
-                _left = 8 * 1024 * 1024
+            if sys.stdin is not None and not sys.stdin.isatty():
+                _fd, _left, _end = sys.stdin.fileno(), 8 * 1024 * 1024, time.monotonic() + 5
                 while _left > 0:
-                    _chunk = _in.read(min(65536, _left))
+                    _wait = _end - time.monotonic()
+                    if _wait <= 0 or not select.select([_fd], [], [], _wait)[0]:
+                        break
+                    _chunk = os.read(_fd, min(65536, _left))
                     if not _chunk:
                         break
                     _left -= len(_chunk)
