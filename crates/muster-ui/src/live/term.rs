@@ -1264,64 +1264,6 @@ mod tests {
         }
     }
 
-    /// Breaks each input thread with `first`, and types `then` once the view has ended but
-    /// nothing has read its last words: what is left of them after the modes' reset.
-    fn proof_certain(first: &[u8], then: &[u8]) {
-        let mut lost = Vec::new();
-        for thread in ["reader", "parser"] {
-            let mut pane = InAPane::start("view", None, &[(FAULT, thread)]);
-            pane.drawn();
-            pane.stall();
-            pane.keys.write_all(first).expect("typed");
-            let end = Instant::now() + Duration::from_secs(30);
-            while pane.child.try_wait().expect("waited").is_none() {
-                assert!(Instant::now() < end, "the child is still running");
-                thread::sleep(Duration::from_millis(10));
-            }
-            pane.keys.write_all(then).expect("typed");
-            let (status, out, cooked) = pane.end();
-            let said = out.rsplit_once(LEAVE).map(|(_, after)| after);
-            eprintln!("PROOF {thread}: {status:?}, line mode {cooked}, said {said:?}");
-            if !said.is_some_and(|s| s.contains(&format!("the {thread} broke\r"))) {
-                lost.push(format!("{thread}: {said:?}"));
-            }
-        }
-        assert!(lost.is_empty(), "{lost:?}");
-    }
-
-    #[test]
-    fn proof_certain_typed_late() {
-        proof_certain(b"!", b"q\x03");
-    }
-
-    #[test]
-    fn proof_certain_typed_late_without_ctrl_c() {
-        proof_certain(b"!", b"q");
-    }
-
-    #[test]
-    fn proof_certain_typed_together() {
-        proof_certain(b"!q\x03", b"");
-    }
-
-    #[test]
-    fn proof_as_it_was() {
-        for thread in ["reader", "parser"] {
-            let mut pane = InAPane::start("view", None, &[(FAULT, thread)]);
-            pane.drawn();
-            pane.keys.write_all(b"!").expect("typed");
-            thread::sleep(Duration::from_millis(200));
-            pane.keys.write_all(b"q\x03").expect("typed");
-            let (status, out, _) = pane.end();
-            assert_eq!(status.code(), Some(1), "{thread}: {status:?}");
-            let said = out.rsplit_once(LEAVE).map(|(_, after)| after);
-            assert!(
-                said.is_some_and(|s| s.contains(&format!("the {thread} broke\r"))),
-                "{thread}: {said:?}"
-            );
-        }
-    }
-
     #[test]
     fn a_backtrace_is_said_when_it_is_asked_for() {
         for (asked, said) in [("1", true), ("0", false)] {
