@@ -253,9 +253,9 @@ only what you have looked at. Send `step` notices to yourself (`muster watch --p
 
 When one pull request also did the work of other tasks, name them at the merge:
 `tools/merge-pr ID --also-closes OTHER --also-closes OTHER2` (or `OTHER,OTHER2`). Run it with
-`--dry-run` first: it prints what it would do to each. A missing task, `ID` itself or an epic
-stops it before anything is merged. Once `ID`'s run is done, each other task is linked
-`relates_to ID` and closed as `done` with `--force`, the report naming the pull request: one a
+`--dry-run` first: it prints what it would do to each. A missing task, `ID` itself, an epic or
+an empty item in the list stops it before anything is merged. Once `ID`'s run is done, each other
+task is linked `relates_to ID` and closed as `done` with `--force`, the report naming the pull request: one a
 worker holds is taken from it (close that worker's pane), one with a live run has the run
 detached (its pull request stays open on GitHub: close it yourself if it is no longer wanted), and
 for an audit task it prints the `muster step retry` its run needs. Naming a task is the decision,
