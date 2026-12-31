@@ -66,7 +66,8 @@ pub struct PlanTask {
     pub blocked_on: Option<BlockedOn>,
     /// Its live run.
     pub run: Option<PlanRun>,
-    /// How many open decisions it holds that a person must answer.
+    /// How many open decisions it holds that a person must answer; none once it is closed, since
+    /// nothing waits for them then.
     pub asks_person: u32,
 }
 
@@ -77,6 +78,7 @@ impl PlanTask {
         let live = task.procedure.as_deref().filter(|run| run.ended.is_none());
         let asked = task.decisions.iter();
         let asked = asked.filter(|d| d.answer.is_none() && d.to == DecisionAddressee::Person);
+        let asked = asked.filter(|_| task.status() != Status::Closed);
         Self {
             id: task.id.clone(),
             title: task.title.clone(),
@@ -139,9 +141,11 @@ impl PlanTask {
 
 /// A project's plan as a store read it, in one snapshot.
 ///
-/// For [`super::roadmap`], [`super::plan_order`] and [`super::place_of`]: every task of the
-/// project and every task under its root; what each of those is under, up to the top, in
-/// whichever project; and the tasks that serve any of them.
+/// For [`super::roadmap`], [`super::plan_order`] and [`super::place_of`]: every open task of the
+/// project, and every task under its root or under an epic among those; what each of those is
+/// under, or serves if it is under nothing, up to the top, in whichever project; and the tasks
+/// that serve any of them. Their links: each `blocks` link of an open task, and each link of any
+/// kind of an open one that isn't under the root. Any other closed task or link changes no answer.
 ///
 /// For [`super::decide_roadmap`]: the project's root and every task the request names, what each
 /// is under, up to the top, and all that is directly under each of those. All that is anywhere

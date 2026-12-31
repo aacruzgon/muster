@@ -1242,6 +1242,17 @@ fn a_task_with_open_work_under_it_isnt_replaced_though_it_is_no_epic() {
 }
 
 #[test]
+fn a_task_with_only_closed_work_under_it_is_replaced() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.epic(3, Some(2));
+    close(b.task(4, Some(3)), Outcome::Done);
+    b.task(5, Some(2));
+    let decision = b.decide(vec![replace(&[3], &[5])]);
+    assert_eq!(decision.unwrap().closed, ids(&[3]));
+}
+
+#[test]
 fn a_task_is_replaced_once_in_a_request() {
     let mut b = Board::new();
     b.phase(2);
@@ -1651,6 +1662,132 @@ fn as_listed(all: &PlanFacts, request: &RoadmapRequest) -> PlanFacts {
         links: kept.cloned().collect(),
         ..all.clone()
     }
+}
+
+/// What a store reads to show a plan: what [`PlanFacts`] lists for `roadmap`, and no more.
+fn as_shown(all: &PlanFacts) -> PlanFacts {
+    let find = |id: &TaskId| all.tasks.iter().find(|t| t.id == *id).unwrap();
+    let is_open = |t: &&PlanTask| t.outcome.is_none();
+    let within = |tops: BTreeSet<TaskId>| {
+        let mut found = tops;
+        loop {
+            let known = found.len();
+            let is_under = |t: &&PlanTask| t.parent.as_ref().is_some_and(|p| found.contains(p));
+            let under: Vec<TaskId> = all
+                .tasks
+                .iter()
+                .filter(is_under)
+                .map(|t| t.id.clone())
+                .collect();
+            found.extend(under);
+            if found.len() == known {
+                return found;
+            }
+        }
+    };
+    let placed = within(all.root.iter().cloned().collect());
+    let open: BTreeSet<TaskId> = all
+        .tasks
+        .iter()
+        .filter(is_open)
+        .map(|t| t.id.clone())
+        .collect();
+    let epics = open.iter().filter(|id| find(id).kind == TaskKind::Epic);
+    let mut read = within(epics.cloned().collect());
+    read.extend(placed.iter().chain(&open).cloned());
+    loop {
+        let known = read.len();
+        let above = |id: &TaskId| {
+            let task = find(id);
+            task.parent.clone().or_else(|| task.serves.clone())
+        };
+        let up: Vec<TaskId> = read.iter().filter_map(above).collect();
+        read.extend(up);
+        if read.len() == known {
+            break;
+        }
+    }
+    loop {
+        let known = read.len();
+        let serves = |t: &&PlanTask| t.serves.as_ref().is_some_and(|of| read.contains(of));
+        let serving: Vec<TaskId> = all
+            .tasks
+            .iter()
+            .filter(serves)
+            .map(|t| t.id.clone())
+            .collect();
+        read.extend(serving);
+        if read.len() == known {
+            break;
+        }
+    }
+    let is_outside = |id: &TaskId| open.contains(id) && !placed.contains(id);
+    let is_read = |l: &&Link| {
+        let blocks = l.kind() == LinkKind::Blocks;
+        (blocks && open.contains(l.to())) || is_outside(l.from()) || is_outside(l.to())
+    };
+    let tasks = all.tasks.iter().filter(|t| read.contains(&t.id));
+    PlanFacts {
+        tasks: tasks.cloned().collect(),
+        links: all.links.iter().filter(is_read).cloned().collect(),
+        ..all.clone()
+    }
+}
+
+/// [`PlanFacts`] lists everything a plan is shown from: with only that read, every view of it and
+/// every open task's place are as they are with every task and link there is.
+#[test]
+fn what_the_facts_list_is_enough_to_show() {
+    let mut rng = Rng(0x7368_6f77_6661_6374);
+    let mut left_out = 0;
+    for _ in 0..1000 {
+        let mut facts = rng.board();
+        for n in 1..facts.tasks.len() {
+            let above = facts.tasks[rng.below(n)].id.clone();
+            let task = &mut facts.tasks[n];
+            match rng.below(6) {
+                0 | 1 => task.parent = None,
+                2 => task.parent = Some(above.clone()),
+                3 if task.kind != TaskKind::Epic => {
+                    task.parent = None;
+                    task.serves = Some(above.clone());
+                }
+                _ => {}
+            }
+            if rng.chance(40) {
+                (task.holder, task.run) = (None, None);
+                close(task, Outcome::Done);
+            }
+            let kinds = [LinkKind::RelatesTo, LinkKind::Duplicates, LinkKind::Blocks];
+            let link = Link::new(kinds[rng.below(3)], above, task.id.clone()).unwrap();
+            if !facts.links.contains(&link) {
+                facts.links.push(link);
+            }
+        }
+        if rng.chance(10) {
+            facts.root = None;
+        }
+        let read = as_shown(&facts);
+        left_out += facts.tasks.len() - read.tasks.len();
+        let mut views = vec![PlanView::Summary];
+        for closed in [false, true] {
+            views.push(PlanView::Plan {
+                under: None,
+                closed,
+            });
+            let under = Some(rng.pick(&read));
+            views.push(PlanView::Plan { under, closed });
+        }
+        for view in views {
+            let shown = roadmap(&read, &view, now());
+            assert_eq!(shown, roadmap(&facts, &view, now()), "{view:?}");
+        }
+        assert_eq!(plan_order(&read, now()), plan_order(&facts, now()));
+        for task in read.tasks.iter().filter(|t| t.outcome.is_none()) {
+            assert_eq!(place_of(&read, &task.id), place_of(&facts, &task.id));
+        }
+    }
+    assert!(left_out >= 500, "{left_out}");
 }
 
 #[test]

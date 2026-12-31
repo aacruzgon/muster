@@ -284,6 +284,17 @@ pub enum RoadmapError {
     /// A task to replace, an epic or not, has open tasks under it.
     #[error("{0} still has open tasks: move them first")]
     HasOpenTasks(TaskId),
+    /// The tasks that the changes write are too large together: a commit holds each of them
+    /// whole, and the change feed can't be read past one that is too large. Only a store that
+    /// has such a limit finds this.
+    #[error(
+        "the tasks that the changes write hold more than {most} bytes together, which is too much \
+         for one commit: make them in several requests"
+    )]
+    TooLarge {
+        /// The most they may hold.
+        most: u64,
+    },
 }
 
 /// What a task is under, and its rank there.
@@ -318,12 +329,55 @@ impl Placed {
     /// The event's `before` and `after`: the epic and the rank on each side, with the reason
     /// and the tasks this one replaces after. The same from every store.
     pub fn event(&self, reason: &PlanReason) -> (Value, Value) {
-        let mut after = json!(self.after);
-        after["reason"] = json!(reason);
+        let (before, mut after) = spots(&self.before, &self.after, reason.as_str());
         if !self.replaces.is_empty() {
             after["replaces"] = json!(self.replaces);
         }
-        (json!(self.before), after)
+        (before, after)
+    }
+}
+
+/// What a `placed` event says: where the task was, and where it is and why.
+fn spots(before: &Spot, after: &Spot, reason: &str) -> (Value, Value) {
+    let mut to = json!(after);
+    to["reason"] = json!(reason);
+    (json!(before), to)
+}
+
+/// How `create`, `link` and `unlink` change a plan: one task, with a reason of the command's own
+/// (docs/living-roadmap.md, "Create, link and unlink").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentChange<'a> {
+    /// A task created under this one.
+    Created(&'a TaskId),
+    /// One put under this one.
+    Linked(&'a TaskId),
+    /// One taken out from under this one, where it had this rank.
+    Unlinked(&'a TaskId, Option<&'a Rank>),
+}
+
+impl ParentChange<'_> {
+    /// The child's `placed` event's `before` and `after`. The same from every store.
+    pub fn event(self) -> (Value, Value) {
+        let nowhere = Spot::default();
+        let under = |parent: &TaskId, rank: Option<&Rank>| Spot {
+            parent: Some(parent.clone()),
+            rank: rank.cloned(),
+        };
+        match self {
+            Self::Created(parent) => {
+                let reason = format!("created under {parent}");
+                spots(&nowhere, &under(parent, None), &reason)
+            }
+            Self::Linked(parent) => {
+                let reason = format!("linked under {parent}");
+                spots(&nowhere, &under(parent, None), &reason)
+            }
+            Self::Unlinked(parent, rank) => {
+                let reason = format!("unlinked from {parent}");
+                spots(&under(parent, rank), &nowhere, &reason)
+            }
+        }
     }
 }
 
