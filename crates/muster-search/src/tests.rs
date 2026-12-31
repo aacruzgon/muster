@@ -578,3 +578,222 @@ fn a_replaced_document_counts_in_the_scores_until_a_merge() {
     assert_eq!(index.tasks(), 3);
     assert_ne!(score(&index).to_bits(), before.to_bits());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Similar titles (docs/duplicate-tasks.md)
+// ---------------------------------------------------------------------------------------------
+
+fn title(task: &str, title: &str) -> TaskText {
+    text(task, title, "", &[])
+}
+
+fn candidates(index: &SearchIndex, project: &str, title: &str, limit: usize) -> Vec<String> {
+    index
+        .title_candidates(
+            &project.parse().unwrap(),
+            &SearchText::new(title).unwrap(),
+            limit,
+        )
+        .unwrap()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[test]
+fn title_candidates_share_any_word_of_the_title_in_the_project_the_rarest_shared_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build(
+        dir.path(),
+        &[
+            title("lt01-1", "Relay restart"),
+            title("lt01-2", "The relays, restarted: watchdog"),
+            title("lt01-3", "Watchdog"),
+            title("lt01-4", "Relay"),
+            title("lt01-5", "Relay gate"),
+            // The word is in the body or a note only, or in another project's title.
+            text("lt01-6", "Unrelated", "watchdog", &["watchdog"]),
+            title("lt02-1", "Watchdog restart"),
+        ],
+    );
+    // `watchdog` and `restart` are in 3 titles each, `relay` in 4, so they weigh more than it.
+    let query = "Does the watchdog restart a relay?";
+    assert_eq!(
+        candidates(&index, "lt01", query, 50),
+        ["lt01-2", "lt01-1", "lt01-3", "lt01-4", "lt01-5"]
+    );
+    assert_eq!(candidates(&index, "lt01", query, 2), ["lt01-2", "lt01-1"]);
+    assert_eq!(candidates(&index, "lt02", query, 50), ["lt02-1"]);
+    assert_eq!(candidates(&index, "lt01", "zebra", 50), NONE);
+    assert_eq!(candidates(&index, "zz99", query, 50), NONE);
+}
+
+#[test]
+fn a_long_title_or_a_repeated_word_doesnt_change_what_the_shared_words_weigh() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build(
+        dir.path(),
+        &[
+            title("lt01-1", "relay one two three four five six seven eight"),
+            title("lt01-2", "relay relay relay"),
+            title("lt01-3", "relay"),
+        ],
+    );
+    // BM25's own score would rank them apart; the shared weight ties, so the ids order them.
+    assert_eq!(
+        candidates(&index, "lt01", "relay relay", 50),
+        ["lt01-1", "lt01-2", "lt01-3"]
+    );
+    let weighed = index.weigh(&["relay relay", "relay"]).unwrap();
+    assert!((muster_core::similarity(&weighed[0], &weighed[1]) - 1.0).abs() < 1e-9);
+}
+
+/// Two tasks of this project that were the same work, the older first, and how the new title's
+/// words stood when it was written: how many titles there were, and how many of them had each word
+/// of either title, its own older one included (none for a word not listed). The counts are those
+/// of the index's own terms, read from the project's tasks on 2026-12-30.
+struct Pair {
+    old: &'static str,
+    new: &'static str,
+    titles: u32,
+    words: &'static [(&'static str, u32)],
+    score: f64,
+}
+
+const PAIRS: [Pair; 4] = [
+    // muster-339 and muster-564.
+    Pair {
+        old: "rex-agent: closing-marker follow-ups from #597 (GitHub #607)",
+        new: "rex-agent: closing-marker follow-ups from #597's audit (non-UTF-8 names, pid \
+              namespaces)",
+        titles: 563,
+        words: &[
+            ("597", 7),
+            ("607", 1),
+            ("8", 7),
+            ("agent", 85),
+            ("audit", 299),
+            ("closing", 6),
+            ("follow", 26),
+            ("from", 26),
+            ("GitHub", 322),
+            ("marker", 4),
+            ("names", 8),
+            ("namespaces", 1),
+            ("rex", 61),
+            ("s", 86),
+            ("ups", 35),
+        ],
+        score: 0.544,
+    },
+    // muster-352 and muster-567, the pair closest to the threshold.
+    Pair {
+        old: "launchd-run nits from #614 (GitHub #621)",
+        new: "launchd-run: nits from #614's audit (test strength, pre-trap gap, window wording)",
+        titles: 566,
+        words: &[
+            ("614", 4),
+            ("621", 1),
+            ("audit", 300),
+            ("from", 28),
+            ("gap", 5),
+            ("GitHub", 322),
+            ("launchd", 7),
+            ("nits", 29),
+            ("run", 37),
+            ("s", 87),
+            ("test", 62),
+            ("trap", 1),
+            ("window", 4),
+            ("wording", 17),
+        ],
+        score: 0.447,
+    },
+    // muster-62 and muster-565.
+    Pair {
+        old: "Conditional subscribe: add kinds without a race (GitHub #217)",
+        new: "Conditional subscribe: add notice kinds without a read-then-write race",
+        titles: 564,
+        words: &[
+            ("217", 1),
+            ("add", 3),
+            ("conditional", 1),
+            ("GitHub", 322),
+            ("kinds", 4),
+            ("notice", 11),
+            ("race", 14),
+            ("read", 27),
+            ("subscribe", 1),
+            ("without", 5),
+            ("write", 8),
+        ],
+        score: 0.774,
+    },
+    // muster-351 and muster-566, which nobody had linked.
+    Pair {
+        old: "Compact feed follow-ups from #570: prune copies past 30 days, all-bad marker, \
+              decoding unit tests (GitHub #620)",
+        new: "Compact feed follow-ups from #570: prune copies past 30 days, all-bad marker, \
+              decoding unit tests",
+        titles: 565,
+        words: &[
+            ("30", 5),
+            ("570", 5),
+            ("620", 1),
+            ("all", 4),
+            ("bad", 1),
+            ("compact", 6),
+            ("copies", 4),
+            ("days", 1),
+            ("decoding", 1),
+            ("feed", 19),
+            ("follow", 27),
+            ("from", 27),
+            ("GitHub", 322),
+            ("marker", 5),
+            ("past", 2),
+            ("prune", 1),
+            ("tests", 61),
+            ("unit", 2),
+            ("ups", 36),
+        ],
+        score: 0.960,
+    },
+];
+
+/// Every pair of tasks known to be the same work is similar by the index's own analyzer and
+/// weights: each new title is written into an index whose words are as rare as they were then.
+#[test]
+fn the_known_duplicates_are_similar_by_the_indexs_own_terms_and_weights() {
+    for pair in &PAIRS {
+        let own: BTreeSet<String> = crate::terms(pair.old).into_iter().collect();
+        let mut texts = vec![title("lt01-1", pair.old)];
+        for n in 1..pair.titles {
+            let words: Vec<&str> = pair
+                .words
+                .iter()
+                .filter(|(word, with)| {
+                    let term = crate::terms(word);
+                    assert_eq!(term.len(), 1, "{word}");
+                    n <= with - u32::from(own.contains(&term[0]))
+                })
+                .map(|(word, _)| *word)
+                .collect();
+            texts.push(title(&format!("lt02-{n}"), &words.join(" ")));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let index = build(dir.path(), &texts);
+        assert_eq!(index.tasks(), u64::from(pair.titles));
+
+        assert_eq!(candidates(&index, "lt01", pair.new, 50), ["lt01-1"]);
+        let weighed = index.weigh(&[pair.new, pair.old]).unwrap();
+        let score = muster_core::similarity(&weighed[0], &weighed[1]);
+        assert!((score - pair.score).abs() < 0.001, "{}: {score}", pair.old);
+        assert_eq!(
+            muster_core::similar_titles(&weighed[0], &weighed[1]),
+            Some(score),
+            "{}",
+            pair.old
+        );
+    }
+}

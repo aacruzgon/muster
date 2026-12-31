@@ -13,9 +13,12 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use muster_core::{ProjectKey, SearchField, SearchText, TaskId, TaskNumber};
+use muster_core::{ProjectKey, SearchField, SearchText, TaskId, TaskNumber, WeighedTitle};
 use serde::{Deserialize, Serialize};
-use tantivy::query::{BooleanQuery, ConstScoreQuery, EnableScoring, Occur, Query, TermQuery};
+use tantivy::query::{
+    Bm25StatisticsProvider as _, BooleanQuery, ConstScoreQuery, EnableScoring, Occur, Query,
+    TermQuery,
+};
 use tantivy::schema::{
     FAST, Field, IndexRecordOption, STRING, Schema, TextFieldIndexing, TextOptions,
 };
@@ -24,8 +27,8 @@ use tantivy::{
     TantivyDocument, Term,
 };
 
-use crate::analyzer::{TOKENIZER, Words, query_words};
-use crate::collect::{NUMBER, PROJECT, Ranked};
+use crate::analyzer::{TOKENIZER, Words, query_words, terms};
+use crate::collect::{NUMBER, PROJECT, Ranked, RankedDoc};
 use crate::directory::IndexDirectory;
 use muster_core::TaskText;
 
@@ -179,6 +182,31 @@ fn document(fields: Fields, text: &TaskText) -> TantivyDocument {
 /// The term that names a task's document.
 fn id_term(fields: Fields, task: &TaskId) -> Term {
     Term::from_field_text(fields.id, &task.to_string())
+}
+
+/// The task a hit of the collector names.
+fn ranked_task(doc: &RankedDoc) -> Result<TaskId, IndexError> {
+    let project = ProjectKey::new(doc.project.as_str())
+        .map_err(|_| IndexError::BadDocument(doc.project.clone()))?;
+    let number = u32::try_from(doc.number)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or_else(|| IndexError::BadDocument(doc.number.to_string()))?;
+    Ok(TaskId {
+        project,
+        number: TaskNumber::new(number),
+    })
+}
+
+/// BM25's inverse document frequency of a term `with` of `tasks` documents have, as tantivy
+/// weighs it, which keeps its own private.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a weight, and an index holds far fewer tasks than f32 counts closely enough"
+)]
+fn idf(with: u64, tasks: u64) -> f32 {
+    let without = tasks.saturating_sub(with);
+    (1.0 + (without as f32 + 0.5) / (with as f32 + 0.5)).ln()
 }
 
 /// An index of this schema in `dir`, with the analyzer registered.
@@ -421,22 +449,88 @@ impl SearchIndex {
         let matched = self.matched(&searcher, &words, top.iter().map(|d| d.doc))?;
         top.into_iter()
             .map(|doc| {
-                let project = ProjectKey::new(doc.project.as_str())
-                    .map_err(|_| IndexError::BadDocument(doc.project.clone()))?;
-                let number = u32::try_from(doc.number)
-                    .ok()
-                    .and_then(NonZeroU32::new)
-                    .ok_or_else(|| IndexError::BadDocument(doc.number.to_string()))?;
                 Ok(IndexHit {
-                    task: TaskId {
-                        project,
-                        number: TaskNumber::new(number),
-                    },
+                    task: ranked_task(&doc)?,
                     matched: matched.get(&doc.doc).cloned().unwrap_or_default(),
                     score: doc.score,
                 })
             })
             .collect()
+    }
+
+    /// The tasks of `project` whose titles share at least one of `title`'s terms: the best
+    /// `limit` by the weight of the terms they share ([`Self::weigh`]), the highest first, then
+    /// by task id. Unlike [`Self::search`], it reads titles only and wants any of the words.
+    ///
+    /// # Errors
+    /// When tantivy fails to read the index, or a hit names no task.
+    pub fn title_candidates(
+        &self,
+        project: &ProjectKey,
+        title: &SearchText,
+        limit: usize,
+    ) -> Result<Vec<TaskId>, IndexError> {
+        let searcher = self.reader.searcher();
+        let mut any: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for (term, weight) in self.weights(&searcher, title.as_str())? {
+            let term = Term::from_field_text(self.fields.title, &term);
+            let has = TermQuery::new(term, IndexRecordOption::Basic);
+            any.push((
+                Occur::Should,
+                Box::new(ConstScoreQuery::new(Box::new(has), weight)),
+            ));
+        }
+        if any.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, Box::new(BooleanQuery::new(any))),
+            (Occur::Must, self.in_project(project)),
+        ]);
+        let top = searcher.search(&query, &Ranked { limit })?;
+        top.iter().map(ranked_task).collect()
+    }
+
+    /// Each of `titles` with its terms' weights, all from one state of the index: a term's
+    /// weight is BM25's inverse document frequency among every project's titles, so a term no
+    /// title has weighs the most.
+    ///
+    /// # Errors
+    /// When tantivy fails to read the index.
+    pub fn weigh(&self, titles: &[&str]) -> Result<Vec<WeighedTitle>, IndexError> {
+        let searcher = self.reader.searcher();
+        titles
+            .iter()
+            .map(|title| {
+                let weights = self.weights(&searcher, title)?;
+                Ok(WeighedTitle::new(
+                    title,
+                    weights.into_iter().map(|(term, w)| (term, f64::from(w))),
+                ))
+            })
+            .collect()
+    }
+
+    /// `title`'s distinct terms, each with its weight in the index `searcher` reads.
+    fn weights(
+        &self,
+        searcher: &tantivy::Searcher,
+        title: &str,
+    ) -> Result<BTreeMap<String, f32>, IndexError> {
+        let tasks = searcher.total_num_docs()?;
+        let mut weights = BTreeMap::new();
+        for term in terms(title) {
+            let with = searcher.doc_freq(&Term::from_field_text(self.fields.title, &term))?;
+            weights.insert(term, idf(with, tasks));
+        }
+        Ok(weights)
+    }
+
+    /// The tasks of `project`, which adds nothing to a score.
+    fn in_project(&self, project: &ProjectKey) -> Box<dyn Query> {
+        let term = Term::from_field_text(self.fields.project, project.as_str());
+        let tasks = TermQuery::new(term, IndexRecordOption::Basic);
+        Box::new(ConstScoreQuery::new(Box::new(tasks), 0.0))
     }
 
     /// Every word of `words` in some field, each word's terms all in one field; and in
@@ -454,14 +548,7 @@ impl SearchIndex {
             })
             .collect();
         if let Some(project) = project {
-            let term = TermQuery::new(
-                Term::from_field_text(self.fields.project, project.as_str()),
-                IndexRecordOption::Basic,
-            );
-            must.push((
-                Occur::Must,
-                Box::new(ConstScoreQuery::new(Box::new(term), 0.0)),
-            ));
+            must.push((Occur::Must, self.in_project(project)));
         }
         BooleanQuery::new(must)
     }

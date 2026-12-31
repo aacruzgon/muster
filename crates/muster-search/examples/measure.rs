@@ -7,6 +7,8 @@
 //! ```text
 //! measure build ROOT TEXT.jsonl
 //! measure query ROOT [--project P] [--limit N] [--reps R] [--threads T] QUERY...
+//! measure titles ROOT --projects P --tasks T
+//! measure similar ROOT --project P [--reps R] TITLE...
 //! measure write ROOT [--n N]
 //! measure notes ROOT --mib M
 //! ```
@@ -191,6 +193,96 @@ fn query(root: &Path, args: &[String]) {
     }
 }
 
+/// A task's title, as the load seed's titles go: `words` words, most from a small common
+/// vocabulary and one in three from a large one.
+fn seed_title(random: &mut fastrand::Rng, words: usize) -> String {
+    const COMMON: [&str; 24] = [
+        "relay", "outage", "radio", "anchor", "lease", "claim", "parser", "buffer", "watchdog",
+        "sync", "index", "search", "fix", "test", "docs", "store", "server", "retry", "audit",
+        "nits", "follow", "from", "after", "slow",
+    ];
+    let mut title = String::new();
+    for _ in 0..words {
+        if random.u32(..3) == 0 {
+            letters(26 + random.u32(..50_000), &mut title);
+        } else {
+            title.push_str(COMMON[random.usize(..COMMON.len())]);
+        }
+        title.push(' ');
+    }
+    title
+}
+
+/// Builds an index of titles alone (`p1` and on, numbered from 1), for `similar`, whose cost
+/// is in the titles.
+fn titles(root: &Path, args: &[String]) {
+    let arg = |name: &str| -> u32 {
+        let at = args.iter().position(|a| a == name).expect(name);
+        args[at + 1].parse().expect("a number")
+    };
+    let start = Instant::now();
+    let mut random = fastrand::Rng::with_seed(0x856);
+    let mut builder = Builder::start(root).expect("start");
+    for project in 1..=arg("--projects") {
+        for number in 1..=arg("--tasks") {
+            let words = random.usize(4..14);
+            let title = seed_title(&mut random, words);
+            let task = task_id(&format!("p{project}"), u64::from(number));
+            builder.add(&TaskText::new(task, title, "")).expect("add");
+        }
+    }
+    let tasks = builder.added();
+    let index = builder.finish(Some("measure")).expect("finish");
+    println!(
+        "{}",
+        json!({
+            "op": "titles", "tasks": tasks, "s_total": start.elapsed().as_secs_f64(),
+            "bytes": index.disk_bytes().expect("size"),
+        })
+    );
+}
+
+/// What a lookup of similar tasks asks of the index (docs/duplicate-tasks.md): the candidates
+/// for each title, then the weights of 51 titles, which stand in for the candidates' own.
+fn similar(root: &Path, args: &[String]) {
+    let index = open(root);
+    let a = query_args(args);
+    let project = a.project.expect("--project");
+    let mut random = fastrand::Rng::with_seed(0x51);
+    let others: Vec<String> = (0..50).map(|_| seed_title(&mut random, 9)).collect();
+    for q in &a.queries {
+        let title = SearchText::new(q.as_str()).expect("a title");
+        let titles: Vec<&str> = core::iter::once(q.as_str())
+            .chain(others.iter().map(String::as_str))
+            .collect();
+        let (mut find, mut weigh, mut found) = (Vec::new(), Vec::new(), 0);
+        for _ in 0..a.reps {
+            let t = Instant::now();
+            let candidates = index
+                .title_candidates(&project, &title, muster_core::SIMILAR_CANDIDATES)
+                .expect("candidates");
+            find.push(t.elapsed().as_secs_f64() * 1e3);
+            found = candidates.len();
+            let t = Instant::now();
+            let weighed = index.weigh(&titles).expect("weights");
+            weigh.push(t.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(weighed.len(), titles.len());
+        }
+        let first = find[0];
+        find.sort_by(f64::total_cmp);
+        weigh.sort_by(f64::total_cmp);
+        println!(
+            "{}",
+            json!({
+                "op": "similar", "q": q, "tasks": index.tasks(), "candidates": found,
+                "find_ms_first": first, "find_ms_med": find[find.len() / 2],
+                "find_ms_max": find[find.len() - 1], "weigh_ms_med": weigh[weigh.len() / 2],
+                "weigh_ms_max": weigh[weigh.len() - 1],
+            })
+        );
+    }
+}
+
 fn write(root: &Path, args: &[String]) {
     let n: usize = args
         .iter()
@@ -307,8 +399,10 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("build") => build(root(), Path::new(&args[3])),
         Some("query") => query(root(), &args[3..]),
+        Some("titles") => titles(root(), &args[3..]),
+        Some("similar") => similar(root(), &args[3..]),
         Some("write") => write(root(), &args[3..]),
         Some("notes") => notes(root(), &args[3..]),
-        _ => eprintln!("measure build|query|write|notes ROOT ..."),
+        _ => eprintln!("measure build|query|titles|similar|write|notes ROOT ..."),
     }
 }
