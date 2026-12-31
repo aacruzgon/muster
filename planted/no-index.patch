@@ -1,0 +1,13 @@
+diff --git a/crates/musterd/src/admin/verify/history.rs b/crates/musterd/src/admin/verify/history.rs
+index 7e0ae798..dc92d240 100644
+--- a/crates/musterd/src/admin/verify/history.rs
++++ b/crates/musterd/src/admin/verify/history.rs
+@@ -385,7 +385,7 @@ fn newest_query(range: Range<'_>) -> String {
+ /// Each task's parent.
+ fn parents_query(range: Range<'_>) -> String {
+     format!(
+-        "SELECT in AS parent, out AS child FROM parent_of WHERE {}",
++        "SELECT in AS parent, out AS child FROM parent_of WITH NOINDEX WHERE {}",
+         range.holds("out")
+     )
+ }

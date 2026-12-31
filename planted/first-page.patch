@@ -1,0 +1,13 @@
+diff --git a/crates/musterd/src/admin/verify/pages.rs b/crates/musterd/src/admin/verify/pages.rs
+index 6ab3d4d0..f6ab9f30 100644
+--- a/crates/musterd/src/admin/verify/pages.rs
++++ b/crates/musterd/src/admin/verify/pages.rs
+@@ -119,7 +119,7 @@ impl Pages {
+         let mut limit = self.limit;
+         let rows = rows(sql, &mut limit, |limit| self.query(limit)).await?;
+         self.limit = limit;
+-        self.ended = rows.len() < limit;
++        self.ended = true;
+         let Some(last) = rows.last() else {
+             return Ok(None);
+         };

@@ -1,0 +1,13 @@
+diff --git a/crates/musterd/src/admin/verify/history.rs b/crates/musterd/src/admin/verify/history.rs
+index 7e0ae798..cc526e07 100644
+--- a/crates/musterd/src/admin/verify/history.rs
++++ b/crates/musterd/src/admin/verify/history.rs
+@@ -576,7 +576,7 @@ pub(crate) async fn check(sql: &Sql, counted: u64) -> Result<Vec<Finding>, Verif
+         gaps.check(sql, &page, &moved).await?;
+         read += u64::try_from(page.len()).unwrap_or(u64::MAX);
+     }
+-    if read != counted {
++    if read > counted {
+         return Err(VerifyError::Changed { counted, read });
+     }
+     let found = gaps.0.into_iter().filter(|(_, found)| found.count > 0);

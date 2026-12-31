@@ -1,0 +1,13 @@
+diff --git a/crates/musterd/src/admin/verify/pages.rs b/crates/musterd/src/admin/verify/pages.rs
+index 6ab3d4d0..d4e8fbec 100644
+--- a/crates/musterd/src/admin/verify/pages.rs
++++ b/crates/musterd/src/admin/verify/pages.rs
+@@ -208,7 +208,7 @@ pub(super) async fn events_in(
+             skip += tail;
+         } else {
+             last.clone_into(&mut from);
+-            skip = tail;
++            skip = tail + 1;
+         }
+     }
+ }
