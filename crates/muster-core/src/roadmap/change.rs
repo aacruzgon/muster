@@ -396,7 +396,7 @@ impl ParentChange<'_> {
             }
             Self::Unlinked(parent, rank) => {
                 let reason = format!("unlinked from {parent}");
-                spots(&under(parent, rank), &under(parent, None), &reason)
+                spots(&under(parent, rank), &nowhere, &reason)
             }
         }
     }

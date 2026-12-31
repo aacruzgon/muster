@@ -269,7 +269,7 @@ impl Spot {
     fn of(parent: Option<&str>, rank: Option<&Value>) -> Option<Self> {
         let rank = match rank {
             None | Some(Value::Null) => None,
-            Some(rank) => rank.as_str().map(str::to_owned),
+            Some(rank) => Some(rank.as_str()?.to_owned()),
         };
         Some(Self {
             parent: parent.map(str::to_owned),

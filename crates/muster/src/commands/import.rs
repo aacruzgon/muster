@@ -110,7 +110,7 @@ pub(super) fn execute(
                 link.from, link.kind, link.to
             )?;
         }
-        for task in report.skipped_ranks.iter().take(0) {
+        for task in &report.skipped_ranks {
             writeln!(
                 out,
                 "Left out the rank of {task} (the task it is under isn't imported)."
