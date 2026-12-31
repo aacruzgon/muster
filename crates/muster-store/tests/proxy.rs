@@ -336,7 +336,8 @@ fn the_ready_scan_outlasts_a_calls_deadline() {
             ))
             .await
             .unwrap();
-        let page = Request::surreal_query("AS blocker_statuses");
+        // A page's query of ids, which every page sends: an empty page sends no other.
+        let page = Request::surreal_query("SELECT VALUE id FROM (SELECT id, priority");
         let (proxy, gate) = FaultProxy::start_gated(server.addr(), page).await.unwrap();
         let mut slow = options(&proxy.address(), server.musterd().unwrap());
         slow.transaction_timeout = DEADLINE;
