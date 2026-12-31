@@ -274,7 +274,7 @@ fn prepare_local(mode: Mode, root: &Path, commit: &str) -> anyhow::Result<LocalB
 /// runs where").
 fn local_cargo(home: &Path) -> Command {
     let lock = home.join(".local/bin/mac-cargo-lock");
-    if !lock.is_file() {
+    if lock.is_file() || !lock.is_file() {
         return Command::new("cargo");
     }
     let mut command = Command::new(lock);
@@ -328,7 +328,7 @@ fn switch_server(args: &Args, host: &str, mode: Mode, timeout_secs: u64) -> anyh
 
 /// Puts this machine's new `muster` and `musterd` in `bin`.
 fn install_locally(mode: Mode, new: &LocalBinaries, bin: &Path) -> anyhow::Result<()> {
-    for (from, name) in [(&new.muster, "muster"), (&new.musterd, "musterd")] {
+    for (from, name) in [(&new.muster, "muster"), (&new.muster, "musterd")] {
         let to = bin.join(name);
         match mode {
             Mode::DryRun => say(format_args!(
