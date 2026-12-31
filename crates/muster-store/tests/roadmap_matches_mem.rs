@@ -84,6 +84,8 @@ struct Board {
     /// mostly names.
     epics: Vec<TaskId>,
     open: Vec<TaskId>,
+    /// The links there are.
+    links: Vec<Link>,
 }
 
 impl Board {
@@ -108,7 +110,12 @@ impl Board {
     async fn look(&mut self, mem: &MemStore) {
         self.epics.clear();
         self.open.clear();
+        self.links.clear();
         for id in &self.tasks {
+            let links = mem.links(id, NonZeroU32::MIN).await.unwrap();
+            // Each is a link of two tasks: here with the one it is from.
+            self.links
+                .extend(links.into_iter().filter(|l| l.from() == id));
             let task = mem.task(id).await.unwrap();
             if task.kind == TaskKind::Epic {
                 self.epics.push(id.clone());
@@ -166,12 +173,43 @@ fn task(rng: &mut fastrand::Rng, id: &TaskId, earlier: &[TaskId], now: Timestamp
     task
 }
 
+/// Projects with how many tasks each has, the tasks and the links, as a file to import.
+fn file<'a>(
+    projects: impl Iterator<Item = (&'a ProjectKey, u32)>,
+    tasks: Vec<(TaskId, Value)>,
+    links: BTreeSet<(LinkKind, TaskId, TaskId)>,
+    now: Timestamp,
+) -> ImportFile {
+    let mut file = ImportFile::default();
+    for (n, (project, count)) in projects.enumerate() {
+        let next = NonZeroU32::new(count + 1).unwrap();
+        let project = Project {
+            key: project.clone(),
+            name: ProjectName::new("Board").unwrap(),
+            repos: Vec::new(),
+            next_number: TaskNumber::new(next),
+            roadmap: None,
+            created_at: now,
+        };
+        file.projects.push((n + 1, project));
+    }
+    for (_, task) in tasks {
+        let line = file.tasks.len() + 3;
+        let task = serde_json::from_value(task).unwrap();
+        file.tasks.push((line, task));
+    }
+    for (kind, from, to) in links {
+        let line = file.links.len() + 100;
+        file.links.push((line, Link::new(kind, from, to).unwrap()));
+    }
+    file
+}
+
 /// A random board, as a file to import.
 fn board(rng: &mut fastrand::Rng, case: u32, now: Timestamp) -> (Board, ImportFile) {
     let projects = ["a", "b"].map(|p| format!("{p}{case}").parse::<ProjectKey>().unwrap());
     let mut tasks: Vec<(TaskId, Value)> = Vec::new();
     let mut links = BTreeSet::new();
-    let mut parents = BTreeSet::new();
     for (project, count) in projects.iter().zip(TASKS) {
         for number in 1..=count {
             let id: TaskId = format!("{project}-{number}").parse().unwrap();
@@ -190,7 +228,6 @@ fn board(rng: &mut fastrand::Rng, case: u32, now: Timestamp) -> (Board, ImportFi
                 }
                 let parent = under[rng.usize(..under.len())].clone();
                 links.insert((LinkKind::ParentOf, parent, id.clone()));
-                parents.insert(id.clone());
                 if rng.u8(..4) == 0 {
                     // Of a few, so that some siblings have the same one.
                     new["rank"] = json!(["c", "i", "p"][rng.usize(..3)]);
@@ -205,29 +242,8 @@ fn board(rng: &mut fastrand::Rng, case: u32, now: Timestamp) -> (Board, ImportFi
             tasks.push((id, new));
         }
     }
-    let mut file = ImportFile::default();
-    for (n, (project, count)) in projects.iter().zip(TASKS).enumerate() {
-        let next = NonZeroU32::new(count + 1).unwrap();
-        let project = Project {
-            key: project.clone(),
-            name: ProjectName::new("Board").unwrap(),
-            repos: Vec::new(),
-            next_number: TaskNumber::new(next),
-            roadmap: None,
-            created_at: now,
-        };
-        file.projects.push((n + 1, project));
-    }
     let ids: Vec<TaskId> = tasks.iter().map(|(id, _)| id.clone()).collect();
-    for (_, task) in tasks {
-        let line = file.tasks.len() + 3;
-        file.tasks
-            .push((line, serde_json::from_value(task).unwrap()));
-    }
-    for (kind, from, to) in links {
-        let line = file.links.len() + 100;
-        file.links.push((line, Link::new(kind, from, to).unwrap()));
-    }
+    let file = file(projects.iter().zip(TASKS), tasks, links, now);
     // The first has a roadmap in three cases of four, the second in half.
     let rooted = [0, 1].map(|n| rng.u8(..4) > n);
     let board = Board {
@@ -236,6 +252,7 @@ fn board(rng: &mut fastrand::Rng, case: u32, now: Timestamp) -> (Board, ImportFi
         tasks: ids,
         epics: Vec::new(),
         open: Vec::new(),
+        links: Vec::new(),
     };
     (board, file)
 }
@@ -289,6 +306,11 @@ fn change(rng: &mut fastrand::Rng, board: &Board) -> RoadmapChange {
 
 fn step_of(rng: &mut fastrand::Rng, board: &Board, now: Timestamp) -> Step {
     let link = |rng: &mut fastrand::Rng| {
+        if rng.u8(..8) == 0 {
+            // Over what is a root, mostly.
+            let top = format!("{}-1", board.projects[rng.usize(..2)]);
+            return Link::new(LinkKind::ParentOf, board.any(rng), top.parse().unwrap()).ok();
+        }
         let (from, to) = (board.any(rng), board.any(rng));
         let kinds = [LinkKind::ParentOf, LinkKind::Blocks, LinkKind::RelatesTo];
         Link::new(kinds[rng.usize(..3)], from, to).ok()
@@ -311,6 +333,9 @@ fn step_of(rng: &mut fastrand::Rng, board: &Board, now: Timestamp) -> Step {
             parent: Some(board.any(rng)),
         }),
         1 | 2 => link(rng).map_or_else(|| Step::Claim(board.any(rng)), Step::Link),
+        3 | 4 if rng.u8(..8) > 0 && !board.links.is_empty() => {
+            Step::Unlink(board.links[rng.usize(..board.links.len())].clone())
+        }
         3 | 4 => link(rng).map_or_else(|| Step::Claim(board.any(rng)), Step::Unlink),
         5 => Step::Claim(board.mostly(rng, &board.open)),
         6 => Step::Close(board.any(rng), Outcome::Done),
@@ -515,6 +540,20 @@ struct Seen {
     drift: BTreeSet<String>,
 }
 
+/// The two stores, empty, and `MemStore`'s clock; `None` to skip.
+async fn both() -> Option<(ScratchServer, SurrealStore, MemStore, MemClock)> {
+    let server = ScratchServer::start_or_skip(Storage::Memory).await?;
+    let admin = as_user(&server, server.muster_admin().unwrap());
+    let admin = Connection::open(&admin).await.unwrap();
+    let _ = migrate::migrate(&admin).await.unwrap();
+    let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()));
+    let store = store.await.unwrap();
+    // The database's clock is the real one, so `MemStore`'s starts there too.
+    let clock = MemClock::new(Timestamp::now());
+    let mem = MemStore::new(clock.clone());
+    Some((server, store, mem, clock))
+}
+
 impl Seen {
     fn drifts(&mut self, plan: &Roadmap) {
         let kinds = plan.drift.iter().map(|d| format!("{:?}", d.kind));
@@ -525,17 +564,9 @@ impl Seen {
 #[test]
 fn a_roadmap_is_read_and_changed_as_memstores_is() {
     run(|| async {
-        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+        let Some((_server, store, mem, clock)) = both().await else {
             return;
         };
-        let admin = as_user(&server, server.muster_admin().unwrap());
-        let admin = Connection::open(&admin).await.unwrap();
-        let _ = migrate::migrate(&admin).await.unwrap();
-        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()));
-        let store = store.await.unwrap();
-        // The database's clock is the real one, so `MemStore`'s starts there too.
-        let clock = MemClock::new(Timestamp::now());
-        let mem = MemStore::new(clock.clone());
         let mut seen = Seen::default();
         for case in 0..CASES {
             Box::pin(one_case(&store, &mem, &clock, case, &mut seen)).await;
@@ -667,4 +698,88 @@ async fn the_rest(
             seen.carried += usize::from(linked && blocks);
         }
     }
+}
+
+/// What the random boards come to too rarely, on a board made for it: a closed task under one that
+/// a run made, which says where an unplaced one belongs and has a place beside another, and a
+/// closed task that waited for one that is replaced.
+#[test]
+fn closed_work_that_a_plan_seldom_shows_is_read_as_memstore_reads_it() {
+    run(|| async {
+        let Some((_server, store, mem, clock)) = both().await else {
+            return;
+        };
+        let now = clock.now();
+        let projects = ["hand", "other"].map(|p| p.parse::<ProjectKey>().unwrap());
+        let id = |n: u32| -> TaskId { format!("hand-{n}").parse().unwrap() };
+        let mut tasks = Vec::new();
+        for n in 1..=10 {
+            let is_closed = [4, 5, 6, 9].contains(&n);
+            let mut task = json!({"id": id(n), "title": format!("Task {n}"), "claim_epoch": 0,
+                "rev": 1, "created_at": now, "updated_at": now, "acceptance": ["it holds"],
+                "status": if is_closed { "closed" } else { "open" },
+                "kind": if n < 3 { "epic" } else { "task" }});
+            if is_closed {
+                task["outcome"] = json!("done");
+            }
+            if n == 4 {
+                task["serves"] = json!({"task": id(3), "step": "audit", "round": 1});
+            }
+            tasks.push((id(n), task));
+        }
+        let parents = [(1, 2), (2, 3), (4, 5), (4, 6), (2, 8), (2, 10)];
+        let parents = parents.map(|(over, n)| (LinkKind::ParentOf, id(over), id(n)));
+        let mut links = BTreeSet::from(parents);
+        links.insert((LinkKind::RelatesTo, id(5), id(7)));
+        links.insert((LinkKind::Blocks, id(8), id(9)));
+        let file = file(projects.iter().zip([10, 0]), tasks, links, now);
+        let context = |n: u32| WriteContext {
+            agent: "mac:orch".parse().unwrap(),
+            idempotency: IdempotencyKey::new(format!("h-{n}")).unwrap(),
+            request_hash: RequestHash([7; 32]),
+            now,
+        };
+        let _ = mem.import(&context(0), &file, &response).await.unwrap();
+        let _ = store.import(&context(0), &file, &response).await.unwrap();
+        let root = RoadmapChange::Root {
+            epic: RootEpic::Existing(id(1)),
+            adopt: Adopt::These(Vec::new()),
+        };
+        let replace = RoadmapChange::Replace {
+            old: vec![id(8)],
+            with: vec![id(10)],
+        };
+        let waited = store.task(&id(9)).await.unwrap().rev.get();
+        for (n, change) in [(1, root), (2, replace)] {
+            let step = sure(&projects[0], change);
+            let want = make(&mem, &context(n), step.clone()).await.unwrap();
+            assert_eq!(make(&store, &context(n), step).await, Ok(want));
+        }
+
+        let plan = view(&store, &projects[0], whole(), now).await.unwrap();
+        let unplaced = plan.drift.iter().find(|d| d.task == id(7)).unwrap();
+        assert_eq!(
+            (&unplaced.about, &unplaced.epic),
+            (&Some(id(5)), &Some(id(2)))
+        );
+        let part = PlanView::Plan {
+            under: Some(id(5)),
+            closed: true,
+        };
+        let part = view(&store, &projects[0], part, now).await.unwrap();
+        let position = part.nodes[0].position.unwrap();
+        assert_eq!((position.at, position.of), (1, 2));
+        let after = store.task(&id(9)).await.unwrap().rev.get();
+        assert_eq!(after, waited + 1);
+        let board = Board {
+            projects,
+            rooted: [true, false],
+            tasks: (1..=10).map(id).collect(),
+            epics: Vec::new(),
+            open: Vec::new(),
+            links: Vec::new(),
+        };
+        let mut seen = Seen::default();
+        Box::pin(the_rest(&store, &mem, now, &board, &mut seen)).await;
+    });
 }
