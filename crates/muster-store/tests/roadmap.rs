@@ -295,9 +295,9 @@ fn a_change_too_large_for_one_commit_is_refused_and_writes_nothing() {
             seed(3, 6, 100_000, "kind: 'task'"),
         ];
         seeded(&server, &statements).await;
-        // Half of a reply's limit is what a commit may hold: here 500,000 bytes.
+        // A quarter of a reply's limit is what a commit may hold: here 500,000 bytes.
         let options = ConnectOptions {
-            max_reply: 1_000_000,
+            max_reply: 2_000_000,
             ..as_user(&server, server.musterd().unwrap())
         };
         let small = SurrealStore::open(options).await.unwrap();
@@ -371,7 +371,7 @@ fn change_all_five_hundred() -> Vec<RoadmapChange> {
     changes
 }
 
-/// The largest change there can be, 500 tasks that come to just under the 32 MiB a commit may
+/// The largest change there can be, 500 tasks that come to just under the 16 MiB a commit may
 /// hold, is one the feed can be read past: a task is in its change set once, whatever was done to
 /// it. How long the change takes is printed, against the 2 seconds a call has.
 #[test]
@@ -380,8 +380,8 @@ fn the_largest_change_reads_back_from_the_feed() {
         let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
             return;
         };
-        let held = five_hundred_tasks(&server, 65_536).await;
-        assert!((31 << 20..32 << 20).contains(&held), "{held}");
+        let held = five_hundred_tasks(&server, 32_768).await;
+        assert!((15 << 20..16 << 20).contains(&held), "{held}");
         let paging = FeedPaging::new();
         let some = NonZeroU32::new(1000).unwrap();
         let seeds = store.changes_since_paged(Versionstamp::ZERO, some, &paging);
@@ -398,7 +398,7 @@ fn the_largest_change_reads_back_from_the_feed() {
 
         // Room for the tasks once and the events, and not for one task in ten twice.
         let reader = SurrealStore::open(ConnectOptions {
-            max_reply: 34 << 20,
+            max_reply: 17 << 20,
             ..as_user(&server, server.musterd().unwrap())
         });
         let paging = FeedPaging::new();
@@ -563,7 +563,7 @@ fn measure_a_plan_at_n4s_scale() {
 #[ignore = "a measurement, run by hand"]
 fn measure_a_change_of_500_tasks_by_their_size() {
     run(|| async {
-        for body in [600, 16_384, 65_536] {
+        for body in [600, 16_384, 32_768] {
             for _ in 0..3 {
                 let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
                     return;
