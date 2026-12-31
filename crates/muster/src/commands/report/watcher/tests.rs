@@ -85,6 +85,8 @@ struct State {
     /// The reports that were accepted, with the round they were for.
     reports: Vec<(ReportStepBody, u32)>,
     subscribed: usize,
+    /// A step the run reaches just before the subscription takes effect.
+    step_on_subscribe: Option<&'static str>,
     /// How many reads there were.
     reads: usize,
     /// Reads fail with this, each once, the last first.
@@ -206,6 +208,7 @@ impl World {
                 flows: vec![Flow::going(1, "check"), Flow::going(2, "check-macos")],
                 reports: Vec::new(),
                 subscribed: 0,
+                step_on_subscribe: None,
                 reads: 0,
                 failures: Vec::new(),
                 jobs_fail: None,
@@ -432,7 +435,12 @@ impl Muster for World {
     }
 
     fn subscribe(&self) -> Result<(), CliError> {
-        self.state.borrow_mut().subscribed += 1;
+        self.set(|state| {
+            if let Some(step) = state.step_on_subscribe.take() {
+                state.step = step;
+            }
+            state.subscribed += 1;
+        });
         Ok(())
     }
 }
@@ -1225,6 +1233,28 @@ fn the_pauses_grow_while_github_refuses_and_nothing_is_written_meanwhile() {
         assert_eq!(world.state.borrow().subscribed, 0);
         watcher.turn().unwrap();
         assert!(presence.working(clock));
+    });
+}
+
+#[test]
+fn a_run_that_moves_before_the_subscription_is_read_without_a_notice() {
+    watching(Mode::Report, |world, _, _, _, watcher| {
+        let (wakes, _inbox) = std::sync::mpsc::channel();
+        watcher.streams = Some(Streams::new(
+            Box::new(|_| panic!("no stream is needed to find the moved run")),
+            wakes,
+        ));
+        world.set(|state| {
+            state.step = "build";
+            state.step_on_subscribe = Some("ci");
+        });
+        world.all_end(Conclusion::Success);
+
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().subscribed, 1);
+        assert_eq!(world.state.borrow().step, "ci");
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().step, "audit");
     });
 }
 

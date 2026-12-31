@@ -41,9 +41,14 @@ case "$*" in
   "event listen"*)
     if [ -e "$here/refused" ]; then cat "$here/refused" >&2; exit 1; fi
     echo $$ > "$here/listener"
+    while [ ! -e "$here/attached" ]; do sleep 0.02; done
     cat "$here/attached" >&2
     while [ ! -e "$here/end" ]; do
-      if [ -e "$here/event" ]; then cat "$here/event"; rm "$here/event"; fi
+      if [ -e "$here/event" ]; then
+        cat "$here/event"
+        while [ -e "$here/hold-event" ]; do sleep 0.02; done
+        rm "$here/event"
+      fi
       sleep 0.02
     done
     exit 0;;
@@ -927,18 +932,30 @@ fn two_steps_with_checks_dont_send_a_run_round_and_round() {
     r.json(&["--project", "uwb", "create", "Two", "--procedure", "two"]);
     pass_build(&r, &r.claim("w-1", "uwb-1"), H1);
     let hub = Hub::new();
+    hub.remove("attached");
     hub.flows(
         H1,
         &[("check", Some("success")), ("check-macos", Some("failure"))],
     );
     Jumping { rig: &r }.report(&hub, |reporter| {
-        until("the way round", || reporter.logged("reported") >= 3);
-        // The clock stands still, so each wake is an event's or a notice's.
-        let judged = reporter.logged("judged");
+        until("all four initial judgements", || {
+            reporter.logged("judged") >= 4
+        });
+        hub.put("attached", &attached());
+        until("the attachment's judgement", || {
+            reporter.logged("judged") >= 5
+        });
+
+        // Keep the listener between printing the first event and cleaning up its file.
+        // Publish the second event in that interval, after the reporter has judged the first.
+        hub.put("hold-event", "");
         for more in 1..=3 {
             hub.put("event", &github("event-check-suite.jsonl"));
+            if more == 2 {
+                hub.remove("hold-event");
+            }
             until("another judgement", || {
-                reporter.logged("judged") >= judged + more
+                reporter.logged("judged") >= 5 + more
             });
         }
         assert_eq!(reporter.logged("reported"), 3);
