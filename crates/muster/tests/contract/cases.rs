@@ -157,6 +157,13 @@ cases! {
         assert_eq!(all["hits"].as_array().unwrap().len(), 2);
         search("1")
     }
+    search_similar_empty: "search-similar-empty", "search", 0, |_r| {
+        let scratch = tempfile::tempdir().unwrap();
+        let r = Rig::indexed(&scratch.path().join("search"));
+        r.add_project("uwb");
+        r.create("uwb", "Fix the relay");
+        r.run(&["--json", "--project", "uwb", "search", "--similar", "Tune the filter"])
+    }
     create: "create", "create", 0, |r| {
         r.add_project("uwb");
         r.run_with(

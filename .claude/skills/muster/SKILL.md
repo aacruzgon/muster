@@ -89,7 +89,10 @@ the CLI sends `MUSTER_TOKEN` only for the task `MUSTER_TASK` names.
 1. **Read the task:** the brief you were started with, or `muster show "$MUSTER_TASK" --notes`.
 2. **Record as you go**, the text on standard input:
    `muster note "$MUSTER_TASK" --kind progress` (or `finding`, `question`).
-   Before creating a task, run `muster search --similar "TITLE"`. Inspect warnings with `muster show` and close confirmed duplicates with `muster close ID --duplicate-of OTHER`.
+   Before creating a task, run `muster search --similar "TITLE"`, and `muster show` what it finds.
+   If it exits 5 or 6 because the index is busy, building or absent, create the task anyway.
+   `muster create` can still warn if the index is ready by then. Inspect the tasks it names and
+   close a confirmed duplicate with `muster close NEW --duplicate-of OLD`.
 3. **Renew.** Under `rex-agent`, the hooks and the lease keeper renew for you, idle or not,
    and rex-agent answers a `lease_expiring` notice by renewing, so don't spend turns on the
    lease: a finished worker waiting for its audit and merge just stays idle. Under `muster run`,
@@ -164,7 +167,10 @@ you look like a worker of it.
 
 1. **Pick work:** `muster ready [--project P] [--label L]` (ready tasks by priority, then age;
    epics never). `muster show ID --notes` and `muster list --status in_progress` show the rest.
-   Before creating a task, run `muster search --similar "TITLE"`. Inspect warnings with `muster show` and close confirmed duplicates with `muster close ID --duplicate-of OTHER`.
+   Before creating a task, run `muster search --similar "TITLE"`, and `muster show` what it finds.
+   If it exits 5 or 6 because the index is busy, building or absent, create the task anyway.
+   `muster create` can still warn if the index is ready by then. Inspect the tasks it names and
+   close a confirmed duplicate with `muster close NEW --duplicate-of OLD`.
 2. **Put the task's extra detail on the task, before you spawn.** A worker's whole brief is
    `muster show ID --brief`, and `rex-agent spawn --task` builds it from exactly that: the
    title, body, acceptance criteria, file hints, and **the last 5 notes**, oldest first. So
