@@ -413,6 +413,7 @@ DEFINE FIELD IF NOT EXISTS rank ON task TYPE option<string>               -- its
 | Two siblings never get one rank by accident | two moves into one gap | both bump the parent, so one retries and sees the other |
 | A rank has a parent | `unlink` of a ranked task | `unlink` clears the rank in the same write |
 | A replaced task's dependants still wait | a new link to it while it is replaced | the link bumps both ends, and the replace writes the old task |
+| The `blocks` links that a replace carries over close no cycle | a link further on that closes one at the same moment | the replace locks all that the replaced and the new tasks block, however far, as a link's walk does |
 | Nobody works on a replaced task | a claim at the same moment | both write the task |
 | A task with open work under it isn't replaced | work put under it, however deep, at the same moment | the replace locks everything under it, and the link writes the task it goes under, so the replace retries and sees it |
 
@@ -486,6 +487,8 @@ Slice 2 decided these:
 - **A change writes each task in one statement.** SurrealDB 4.0.1's change set holds a task once for every `UPDATE` of it in the commit, whole, not once a commit.
 - **A change is refused if its tasks come to more than 32 MiB together,** half of what one reply may hold ([Concurrency](concurrency.md#how-muster-store-talks-to-surrealdb)), as an import's commit is held to half. They are measured in the database before anything is written, a dry run's too, and the refusal is exit 1. Several smaller requests make the same change.
 - **How long a plan takes in a project of N4's size,** 10,000 tasks of which 500 are open: 0.55 s for the summary or the open plan and 0.6 s with every closed task, of the 1 s it may read for, with nothing left out. A task's place, in `show`, took 12 to 55 ms with it, a new root that adopts every epic 67 ms, and a move 48 ms. Measured once on 2026-12-31 on **CI hardware**, a GitHub-hosted Linux runner, in an optimised build with one project in the database (`measure_a_plan_at_n4s_scale`); a debug build took 1.0 to 1.2 s. The measurement on the PC waits for the end of the user's benchmarks.
+- **A task that a run made takes no other's place.** The task that a replaced one's run waits on is closed with it, and any other such task when its round is void, so what waited would be released. `replace` refuses it (exit 1).
+- **The largest change may not fit the call's 2 seconds on a busy machine.** 500 tasks of 31.4 MiB took 1.4 s, once, on a CI runner in a debug build. A change past the deadline is answered as exit 6: sent again with the same key it is made once at most, and in smaller requests it takes less.
 - **A closed task's open questions wait for nobody,** so they no longer count as waiting on a person.
 
 ### The tab keys move

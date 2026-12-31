@@ -8,6 +8,7 @@ mod runs;
 mod runtime;
 
 use core::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use jiff::Timestamp;
@@ -16,6 +17,7 @@ use muster_core::{
     PlanView, Roadmap, RoadmapChange, RoadmapError, RoadmapRequest, RootEpic, RunEnd, Status,
     TaskId, TaskKind, Title, Versionstamp,
 };
+use muster_store::telemetry::{StoreEvent, with_observer};
 use muster_store::{
     ConnectOptions, FeedPaging, NewTask, ProcedureStart, RoadmapChanged, RoadmapQuery,
     RoadmapWrite, ShowRequest, Store, StoreError, StoreResult, SurrealStore, Written,
@@ -182,6 +184,11 @@ fn replacing_a_task_ends_a_run_that_hasnt_started_and_refuses_one_that_has() {
         let started = store.start_procedure(&by, &old, &start, &response).await;
         let spawned = run_of(&fresh(started.unwrap())).awaits.clone();
         let spawned = spawned.unwrap();
+        let own = change(&store, vec![replace(&[&old], &[&spawned])]).await;
+        assert!(
+            matches!(&own, Err(StoreError::Roadmap(RoadmapError::MadeByARun(id))) if *id == spawned),
+            "{own:?}"
+        );
         let waiting = create(&store, "after").await;
         let blocks = Link::new(LinkKind::Blocks, old.clone(), waiting.clone()).unwrap();
         let _ = store.link(&at(ORCH), blocks, &response).await.unwrap();
@@ -215,6 +222,31 @@ fn replacing_a_task_ends_a_run_that_hasnt_started_and_refuses_one_that_has() {
         assert_eq!(spawned.status(), Status::Closed);
         // What waited is written once, though it is an end of two links and a dependant.
         assert_eq!(store.task(&waiting).await.unwrap().rev.get(), before + 1);
+    });
+}
+
+/// The metrics that `muster doctor` judges hear of both operations, by name.
+#[test]
+fn both_operations_are_timed() {
+    run(|| async {
+        let Some((_server, store)) = setup_on(Storage::Memory).await else {
+            return;
+        };
+        let top = epic(&store, "UWB").await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&calls);
+        let observer = Arc::new(move |event: StoreEvent| {
+            if let StoreEvent::Call { operation, .. } = event {
+                heard.lock().unwrap().push(operation);
+            }
+        });
+        let work = async {
+            let _ = fresh(change(&store, vec![root(&top, &[])]).await.unwrap());
+            read(&store).await
+        };
+        let plan = Box::pin(with_observer(observer, work)).await;
+        assert_eq!(plan.root.unwrap().id, top);
+        assert_eq!(*calls.lock().unwrap(), ["change_roadmap", "roadmap"]);
     });
 }
 

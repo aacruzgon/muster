@@ -1,0 +1,26 @@
+{
+  "hits": [
+    {
+      "matched": [
+        "title"
+      ],
+      "task": {
+        "acceptance": [],
+        "body": "",
+        "claim_epoch": 0,
+        "created_at": "2026-11-24T00:00:00.03Z",
+        "created_by": "mac:human",
+        "files": [],
+        "id": "uwb-2",
+        "kind": "task",
+        "labels": [],
+        "priority": 2,
+        "rev": 1,
+        "schema": "muster.task/1",
+        "status": "open",
+        "title": "Fix the relay timeout",
+        "updated_at": "2026-11-24T00:00:00.03Z"
+      }
+    }
+  ]
+}

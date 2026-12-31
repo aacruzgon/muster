@@ -1,6 +1,11 @@
-//! How a plan's reads get a task and its links. No statement here has an order, a filter or a
-//! condition where it needn't: SurrealDB 4.0.1 then keeps it compiled between calls, and a plan
-//! is put in order in memory anyway.
+//! How a plan's reads get a task and its links.
+//!
+//! SurrealDB 4.0.1 keeps a read compiled between calls only if each variable in it is the whole
+//! source of a `FROM`, so [`TASKS`] and [`Edges::every`] say nothing else: no order, filter or
+//! limit, since a plan is put in order in memory anyway. They are what a change and `show` read.
+//! [`Edges::first`] is compiled at each call. It bounds what a whole plan reads of a project of
+//! any size, by a limit on all the links of its tasks together, which takes a second variable and
+//! a source that is a path. Counting the links first would keep it compiled and read them twice.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,7 +56,7 @@ pub(super) enum Edges {
     Duplicates,
 }
 
-macro_rules! edges {
+macro_rules! first_edges {
     ($path:literal) => {
         concat!(
             "SELECT record::id(in) AS from_key, record::id(out) AS to_key FROM $ids",
@@ -61,18 +66,41 @@ macro_rules! edges {
     };
 }
 
-impl Edges {
-    const fn sql(self) -> &'static str {
-        match self {
-            Self::Above => edges!("<-parent_of"),
-            Self::Under => edges!("->parent_of"),
-            Self::BlockedBy => edges!("<-blocks"),
-            Self::Blocks => edges!("->blocks"),
-            Self::RelatedFrom => edges!("<-relates_to"),
-            Self::RelatedTo => edges!("->relates_to"),
-            Self::DuplicatedBy => edges!("<-duplicates"),
-            Self::Duplicates => edges!("->duplicates"),
+macro_rules! every_edge {
+    ($path:literal) => {
+        concat!(
+            "SELECT VALUE ",
+            $path,
+            ".{ from_key: record::id(in), to_key: record::id(out) } FROM $ids"
+        )
+    };
+}
+
+/// `$statement` for the path of `$edges`.
+macro_rules! of_path {
+    ($edges:expr, $statement:ident) => {
+        match $edges {
+            Edges::Above => $statement!("<-parent_of"),
+            Edges::Under => $statement!("->parent_of"),
+            Edges::BlockedBy => $statement!("<-blocks"),
+            Edges::Blocks => $statement!("->blocks"),
+            Edges::RelatedFrom => $statement!("<-relates_to"),
+            Edges::RelatedTo => $statement!("->relates_to"),
+            Edges::DuplicatedBy => $statement!("<-duplicates"),
+            Edges::Duplicates => $statement!("->duplicates"),
         }
+    };
+}
+
+impl Edges {
+    /// The first `$page` links of `$ids` together, a row each.
+    const fn first(self) -> &'static str {
+        of_path!(self, first_edges)
+    }
+
+    /// Every link of `$ids`: a row for each task, a list of its links.
+    const fn every(self) -> &'static str {
+        of_path!(self, every_edge)
     }
 
     pub(super) const fn kind(self) -> LinkKind {
@@ -105,30 +133,32 @@ pub(super) async fn some_edges(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let stmt = Stmt::new(edges.sql())
+    let stmt = Stmt::new(edges.first())
         .bind(IDS, records(ids))
         .bind(PAGE, page_of(limit));
     let found = rows(&mut tx.run(stmt).await?, 0)?;
-    found
-        .into_iter()
-        .map(|row| {
-            let row: EdgeRow = decode(row)?;
-            Ok((task_id(row.from_key)?, task_id(row.to_key)?))
-        })
-        .collect()
+    found.into_iter().map(|row| ends(decode(row)?)).collect()
 }
 
-/// Every link of `ids`, for a change, which can't be decided on some of them.
+fn ends(row: EdgeRow) -> Result<(TaskId, TaskId), Fail> {
+    Ok((task_id(row.from_key)?, task_id(row.to_key)?))
+}
+
+/// Every link of `ids`: for a change, which can't be decided on some of them, and for what has
+/// few, such as what a task is under.
 pub(super) async fn all_edges(
     tx: &Tx,
     edges: Edges,
     ids: &BTreeSet<TaskId>,
 ) -> Result<Vec<(TaskId, TaskId)>, Fail> {
     let mut found = Vec::new();
-    // The largest `LIMIT` 4.0.1 takes.
-    let every = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
     for some in parts(ids) {
-        found.extend(some_edges(tx, edges, &some, every).await?);
+        let stmt = Stmt::new(edges.every()).bind(IDS, records(&some));
+        for row in rows(&mut tx.run(stmt).await?, 0)? {
+            for edge in decode::<Vec<EdgeRow>>(row)? {
+                found.push(ends(edge)?);
+            }
+        }
     }
     Ok(found)
 }
@@ -262,4 +292,32 @@ pub(super) async fn by_task(tx: &Tx, stmt: Stmt) -> Result<BTreeMap<TaskId, Json
         .into_iter()
         .map(|row| Ok((task_id(decode(row["key"].clone())?)?, row)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What SurrealDB 4.0.1 keeps compiled is a read whose only variable is its whole source.
+    #[test]
+    fn what_a_change_and_show_read_has_nothing_that_stops_it_being_kept() {
+        let every = [
+            Edges::Above,
+            Edges::Under,
+            Edges::BlockedBy,
+            Edges::Blocks,
+            Edges::RelatedFrom,
+            Edges::RelatedTo,
+            Edges::DuplicatedBy,
+            Edges::Duplicates,
+        ]
+        .map(Edges::every);
+        for sql in every.into_iter().chain([TASKS]) {
+            for stops in ["IF ", "(SELECT ", "search::"] {
+                assert!(!sql.contains(stops), "{stops}: {sql}");
+            }
+            assert!(sql.ends_with(" FROM $ids"), "{sql}");
+            assert_eq!(sql.matches('$').count(), 1, "{sql}");
+        }
+    }
 }

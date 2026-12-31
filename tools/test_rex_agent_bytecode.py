@@ -18,10 +18,13 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pty
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -395,20 +398,291 @@ class BytecodeTest(unittest.TestCase):
         for event in ("guard", "subagent", "agy-guard", "agy-subagent"):
             with self.subTest(event=event):
                 p = subprocess.run([sys.executable, lonely, "hook", event],
-                                   capture_output=True, text=True, env=env)
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   env=env, timeout=10)
                 # Claude Code blocks on exit 2; agy only on exit 0 with a deny on stdout.
                 self.assertEqual(p.returncode, 0 if event.startswith("agy-") else 2, p.stderr)
                 self.assertIn("rex_agent.py", p.stderr)
                 self.assertIn("install.sh", p.stderr)
                 self.assertNotIn("Traceback", p.stderr)
                 if event.startswith("agy-"):
-                    out = json.loads(p.stdout)
-                    self.assertEqual(out["decision"], "deny")
+                    self.assertEqual(json.loads(p.stdout),
+                                     {"decision": "deny", "reason": p.stderr.rstrip("\n")})
+                else:
+                    self.assertEqual(p.stdout, "")
+        # A stdin that can't be read (open for writing only) changes nothing.
+        for event in ("guard", "agy-guard"):
+            with self.subTest(event=event, stdin="unreadable"):
+                with open(os.devnull, "wb") as unreadable:
+                    p = subprocess.run([sys.executable, lonely, "hook", event], stdin=unreadable,
+                                       capture_output=True, text=True, env=env, timeout=10)
+                self.assertEqual(p.returncode, 0 if event.startswith("agy-") else 2, p.stderr)
+                self.assertIn("rex_agent.py", p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+                if event.startswith("agy-"):
+                    self.assertEqual(json.loads(p.stdout),
+                                     {"decision": "deny", "reason": p.stderr.rstrip("\n")})
+                else:
+                    self.assertEqual(p.stdout, "")
         # Non-blocking hooks keep exit 1.
         p = subprocess.run([sys.executable, lonely, "hook", "stop"],
-                           capture_output=True, text=True, env=env)
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           env=env, timeout=10)
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertIn("rex_agent.py", p.stderr)
+
+    def test_missing_module_blocking_hooks_drain_large_stdin(self):
+        lonely = os.path.join(self.tmp.name, "lonely-drain", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        run_dir = os.path.join(self.home, "run")
+        os.makedirs(run_dir)
+        env = dict(os.environ, HOME=self.home, REX_AGENT_RUN=run_dir)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        payload = b'{"tool_name":"Bash","tool_input":{"command":"' + b"a" * (1024 * 1024) + b'"}}'
+        for event in ("guard", "subagent", "agy-guard", "agy-subagent"):
+            with self.subTest(event=event):
+                write_err = []
+                with subprocess.Popen([sys.executable, lonely, "hook", event],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, env=env) as p:
+                    def _feed():
+                        try:
+                            p.stdin.write(payload)
+                            p.stdin.flush()
+                            p.stdin.close()
+                        except BaseException as exc:
+                            write_err.append(exc)
+
+                    t = threading.Thread(target=_feed, daemon=True)
+                    t.start()
+                    t.join(timeout=10)
+                    if t.is_alive():
+                        p.kill()
+                        t.join(timeout=2)
+                    try:
+                        rc = p.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        p.kill()  # or Popen's own exit waits for it without a limit
+                        raise
+                    out = p.stdout.read().decode("utf-8", "replace")
+                    err = p.stderr.read().decode("utf-8", "replace")
+                self.assertFalse(t.is_alive(), "writer hung feeding 1 MiB to %s" % event)
+                self.assertEqual(write_err, [], "writer got error for %s: %r" % (event, write_err))
+                self.assertEqual(rc, 0 if event.startswith("agy-") else 2, err)
+                self.assertIn("rex_agent.py", err)
+                self.assertIn("install.sh", err)
+                self.assertNotIn("Traceback", err)
+                if event.startswith("agy-"):
+                    self.assertEqual(json.loads(out),
+                                     {"decision": "deny", "reason": err.rstrip("\n")})
+                else:
+                    self.assertEqual(out, "")
+
+    def test_missing_module_blocking_hook_drain_is_bounded(self):
+        lonely = os.path.join(self.tmp.name, "lonely-cap", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        run_dir = os.path.join(self.home, "run")
+        os.makedirs(run_dir)
+        env = dict(os.environ, HOME=self.home, REX_AGENT_RUN=run_dir)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        chunk = b"a" * 65536
+        limit_offer = 12 * 1024 * 1024
+        for event in ("guard", "agy-guard"):
+            with self.subTest(event=event):
+                state = {"epipe": False, "written": 0, "err": None}
+                with subprocess.Popen([sys.executable, lonely, "hook", event],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, env=env) as p:
+                    def _feed():
+                        try:
+                            while state["written"] < limit_offer:
+                                p.stdin.write(chunk)
+                                state["written"] += len(chunk)
+                            p.stdin.flush()
+                            p.stdin.close()
+                        except BrokenPipeError:
+                            state["epipe"] = True
+                            try:
+                                p.stdin.close()
+                            except OSError:
+                                pass
+                        except BaseException as exc:
+                            state["err"] = exc
+
+                    t = threading.Thread(target=_feed, daemon=True)
+                    t.start()
+                    t.join(timeout=10)
+                    if t.is_alive():
+                        p.kill()
+                        t.join(timeout=2)
+                    try:
+                        rc = p.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        p.kill()  # or Popen's own exit waits for it without a limit
+                        raise
+                    out = p.stdout.read().decode("utf-8", "replace")
+                    err = p.stderr.read().decode("utf-8", "replace")
+                self.assertFalse(t.is_alive(), "writer hung on oversized input to %s" % event)
+                self.assertIsNone(state["err"])
+                self.assertTrue(state["epipe"],
+                                "launcher drained all %d bytes without hitting its cap" % state["written"])
+                self.assertGreaterEqual(state["written"], 8 * 1024 * 1024)
+                self.assertEqual(rc, 0 if event.startswith("agy-") else 2, err)
+                self.assertIn("rex_agent.py", err)
+                if event.startswith("agy-"):
+                    self.assertEqual(json.loads(out),
+                                     {"decision": "deny", "reason": err.rstrip("\n")})
+                else:
+                    self.assertEqual(out, "")
+
+    def test_missing_module_blocking_hooks_refuse_when_stdin_stays_open(self):
+        # A hook that outlives its host's timeout lets the call run, so the drain must end by itself.
+        lonely = os.path.join(self.tmp.name, "lonely-open", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        env = dict(os.environ, HOME=self.home)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        for event in ("guard", "agy-guard"):
+            with self.subTest(event=event):
+                r, w = os.pipe()
+                try:
+                    os.write(w, b"{}")  # and w stays open: no end of file
+                    p = subprocess.run([sys.executable, lonely, "hook", event], stdin=r,
+                                       capture_output=True, text=True, env=env, timeout=20)
+                finally:
+                    os.close(r)
+                    os.close(w)
+                self.assertEqual(p.returncode, 0 if event.startswith("agy-") else 2, p.stderr)
+                self.assertIn("rex_agent.py", p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+                if event.startswith("agy-"):
+                    self.assertEqual(json.loads(p.stdout),
+                                     {"decision": "deny", "reason": p.stderr.rstrip("\n")})
+                else:
+                    self.assertEqual(p.stdout, "")
+
+    def test_missing_module_blocking_hooks_drain_limit_is_overall(self):
+        # A host that trickles bytes without end must still be refused after the 5 s overall
+        # drain limit rather than resetting the timeout on every read.
+        lonely = os.path.join(self.tmp.name, "lonely-trickle", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        env = dict(os.environ, HOME=self.home)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        events = ("guard", "subagent", "agy-guard", "agy-subagent")
+        procs = []
+        done = threading.Event()
+        err = []
+
+        def _feed(w_fd, count):
+            try:
+                while not done.wait(0.3):
+                    os.write(w_fd, b" ")
+                    count[0] += 1
+            except BrokenPipeError:
+                pass
+            except BaseException as exc:
+                err.append(exc)
+
+        try:
+            for event in events:
+                r, w = os.pipe()
+                count = [0]
+                t = threading.Thread(target=_feed, args=(w, count), daemon=True)
+                started = time.monotonic()
+                try:
+                    os.write(w, b"{")  # initial byte; w stays open
+                    p = subprocess.Popen(
+                        [sys.executable, lonely, "hook", event],
+                        stdin=r, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                    )
+                except BaseException:
+                    os.close(r)
+                    os.close(w)
+                    raise
+                os.close(r)
+                t.start()
+                procs.append((event, p, w, t, count, started))
+
+            deadline = time.monotonic() + 20
+            results = []
+            for event, p, _w, _t, count, started in procs:
+                left = max(0.1, deadline - time.monotonic())
+                try:
+                    out_b, err_b = p.communicate(timeout=left)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.communicate(timeout=5)
+                    raise
+                elapsed = time.monotonic() - started
+                results.append((event, p.returncode, out_b, err_b, elapsed, count))
+        finally:
+            done.set()
+            for _event, p, _w, _t, _count, _started in procs:
+                if p.poll() is None:
+                    p.kill()
+                    try:
+                        p.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+            for _event, _p, w, t, _count, _started in procs:
+                t.join(timeout=5)
+                if not t.is_alive():
+                    os.close(w)
+
+        self.assertEqual(err, [], "trickle writer failed: %r" % (err,))
+        for _event, _p, _w, t, _count, _started in procs:
+            self.assertFalse(t.is_alive(), "trickle writer thread hung")
+        for event, rc, out_b, err_b, elapsed, count in results:
+            with self.subTest(event=event):
+                out = out_b.decode("utf-8", "replace")
+                stderr = err_b.decode("utf-8", "replace")
+                self.assertGreaterEqual(count[0], 3,
+                                        "writer sent only %d trickle bytes for %s" % (count[0], event))
+                self.assertGreaterEqual(elapsed, 4.0,
+                                        "hook %s exited in %.2fs (drain limit skipped?)" % (event, elapsed))
+                self.assertEqual(rc, 0 if event.startswith("agy-") else 2, stderr)
+                self.assertIn("rex_agent.py", stderr)
+                self.assertIn("install.sh", stderr)
+                self.assertNotIn("Traceback", stderr)
+                if event.startswith("agy-"):
+                    self.assertEqual(json.loads(out),
+                                     {"decision": "deny", "reason": stderr.rstrip("\n")})
+                else:
+                    self.assertEqual(out, "")
+
+    def test_missing_module_blocking_hooks_skip_tty_stdin_without_waiting(self):
+        # A terminal has no end of file, so blocking hooks must skip draining it rather than
+        # waiting out the 5 s drain timeout.
+        lonely = os.path.join(self.tmp.name, "lonely-tty", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        env = dict(os.environ, HOME=self.home)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        for event in ("guard", "agy-guard"):
+            with self.subTest(event=event):
+                master, slave = pty.openpty()
+                try:
+                    t0 = time.monotonic()
+                    p = subprocess.run([sys.executable, lonely, "hook", event], stdin=slave,
+                                       capture_output=True, text=True, env=env, timeout=10)
+                    elapsed = time.monotonic() - t0
+                finally:
+                    os.close(slave)
+                    os.close(master)
+                self.assertEqual(p.returncode, 0 if event.startswith("agy-") else 2, p.stderr)
+                self.assertIn("rex_agent.py", p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+                if event.startswith("agy-"):
+                    self.assertEqual(json.loads(p.stdout),
+                                     {"decision": "deny", "reason": p.stderr.rstrip("\n")})
+                else:
+                    self.assertEqual(p.stdout, "")
+                self.assertLess(elapsed, 3.0,
+                                "hook %s took %.2fs on a tty stdin (waited for drain timeout?)"
+                                % (event, elapsed))
 
     def test_body_module_has_no_main_entrypoint_and_default_self_is_launcher(self):
         # Running rex_agent.py directly must be a no-op so it can't bypass the rex-agent guard.

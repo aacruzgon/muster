@@ -1,4 +1,4 @@
-//! `muster search`: full-text search, one line per task, best first.
+//! `muster search`: full-text or similar-title search, one line per task, best first.
 //!
 //! The text goes to the server as it is; the store decides the matching
 //! (docs/cli-and-api.md, "Search"). Text with no letter or digit in it (empty, blank or
@@ -15,7 +15,7 @@ use crate::error::CliError;
 /// Runs the command.
 ///
 /// # Errors
-/// Exit 1 for a limit over 500, or what the request fails with.
+/// Exit 1 for a limit over 500 or `--similar` without a project, or what the request fails with.
 pub fn run(ctx: &Context, args: &SearchArgs) -> Result<(), CliError> {
     shared::with_process(ctx, |host| execute(ctx, args, host))
 }
@@ -31,7 +31,13 @@ pub(super) fn execute(
         ("q", args.text.as_str().to_owned()),
         ("limit", args.limit.to_string()),
     ];
-    if let Some(project) = shared::optional_project(ctx, host)? {
+    let project = if args.similar {
+        query.push(("similar", "true".to_owned()));
+        Some(shared::project(ctx, host)?)
+    } else {
+        shared::optional_project(ctx, host)?
+    };
+    if let Some(project) = project {
         query.push(("project", project.to_string()));
     }
     let results: SearchResults = shared::get(ctx, "/search", &query)?;

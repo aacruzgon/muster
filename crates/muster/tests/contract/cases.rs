@@ -86,6 +86,22 @@ fn two_tasks(r: &Rig) {
     r.create("uwb", "Tune the filter");
 }
 
+/// Fix the response so the test only depends on the CLI, even if a busy index would skip
+/// the optional lookup during a real create.
+fn create_with_matches(r: &Rig) -> Stub {
+    let stub = Stub::answering(
+        "201 Created",
+        &[
+            ("Content-Type", "application/json"),
+            ("Muster-API-Version", "1"),
+            ("Muster-Min-CLI-Version", "0.1.0"),
+        ],
+        include_str!("../../../../tests/golden/create-similar.json"),
+    );
+    r.point_at(&stub.url, MACHINE_TOKEN);
+    stub
+}
+
 cases! {
     import: "import", "import", 0, |r| {
         let path = golden::dir().canonicalize().unwrap().join("export.jsonl");
@@ -125,6 +141,29 @@ cases! {
         two_tasks(r);
         r.run(&["--json", "search", "relay"])
     }
+    search_similar: "search-similar", "search", 0, |_r| {
+        let scratch = tempfile::tempdir().unwrap();
+        let r = Rig::indexed(&scratch.path().join("search"));
+        r.add_project("uwb");
+        r.create("uwb", "Fix the relay");
+        r.create("uwb", "Fix the relay timeout");
+        let env = [("MUSTER_PROJECT", "uwb")];
+        let search = |limit| r.run_with(
+            &["--json", "search", "--similar", "Fix the relay timeout", "--limit", limit],
+            "",
+            &env,
+        );
+        let all = search("500").document();
+        assert_eq!(all["hits"].as_array().unwrap().len(), 2);
+        search("1")
+    }
+    search_similar_empty: "search-similar-empty", "search", 0, |_r| {
+        let scratch = tempfile::tempdir().unwrap();
+        let r = Rig::indexed(&scratch.path().join("search"));
+        r.add_project("uwb");
+        r.create("uwb", "Fix the relay");
+        r.run(&["--json", "--project", "uwb", "search", "--similar", "Tune the filter"])
+    }
     create: "create", "create", 0, |r| {
         r.add_project("uwb");
         r.run_with(
@@ -133,6 +172,10 @@ cases! {
             "It drops frames.",
             &[],
         )
+    }
+    create_similar: "create-similar", "create", 0, |r| {
+        let _stub = create_with_matches(r);
+        r.run(&["--json", "--project", "uwb", "create", "Fix the relay"])
     }
     edit: "edit", "edit", 0, |r| {
         two_tasks(r);
@@ -358,6 +401,14 @@ cases! {
         r.add_project("uwb");
         r.run(&["--json", "--project", "uwb", "search", "in the"])
     }
+    error_search_similar_no_project: "errors/1-search-similar-no-project", "problem", 1, |r| {
+        r.add_project("uwb");
+        r.run(&["--json", "search", "--similar", "Fix the relay"])
+    }
+    error_search_similar_no_index: "errors/6-search-similar-no-index", "problem", 6, |r| {
+        two_tasks(r);
+        r.run(&["--json", "--project", "uwb", "search", "--similar", "Fix the relay"])
+    }
     error_bad_input_command_line: "errors/1-command-line", "problem", 1, |r| {
         r.run(&["--json", "show"])
     }
@@ -413,6 +464,28 @@ cases! {
         r.point_at(&stub.url, MACHINE_TOKEN);
         r.run(&["--json", "status"])
     }
+}
+
+#[test]
+fn create_warns_on_stderr_and_keeps_the_created_line() {
+    let r = Rig::new();
+    let _stub = create_with_matches(&r);
+    let run = r.run(&["--project", "uwb", "create", "Fix the relay"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert_eq!(run.stdout, "created uwb-3  p2  open  Fix the relay\n");
+    assert_eq!(
+        run.stderr,
+        concat!(
+            "warning: uwb-3 looks like uwb-1 (open): Fix the relay\n",
+            "  inspect:        muster show uwb-1\n",
+            "  the same work?  muster close uwb-3 --duplicate-of uwb-1\n",
+            "  related work?   muster link uwb-3 relates_to uwb-1\n",
+            "warning: uwb-3 looks like uwb-2 (closed): Fix the relay timeout\n",
+            "  inspect:        muster show uwb-2\n",
+            "  the same work?  muster close uwb-3 --duplicate-of uwb-2\n",
+            "  related work?   muster link uwb-3 relates_to uwb-2\n",
+        ),
+    );
 }
 
 /// `muster schema` is the one command that prints no server data: its golden is the
