@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -395,20 +396,122 @@ class BytecodeTest(unittest.TestCase):
         for event in ("guard", "subagent", "agy-guard", "agy-subagent"):
             with self.subTest(event=event):
                 p = subprocess.run([sys.executable, lonely, "hook", event],
-                                   capture_output=True, text=True, env=env)
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   env=env, timeout=10)
                 # Claude Code blocks on exit 2; agy only on exit 0 with a deny on stdout.
                 self.assertEqual(p.returncode, 0 if event.startswith("agy-") else 2, p.stderr)
                 self.assertIn("rex_agent.py", p.stderr)
                 self.assertIn("install.sh", p.stderr)
                 self.assertNotIn("Traceback", p.stderr)
                 if event.startswith("agy-"):
-                    out = json.loads(p.stdout)
-                    self.assertEqual(out["decision"], "deny")
+                    self.assertEqual(json.loads(p.stdout),
+                                     {"decision": "deny", "reason": p.stderr.rstrip("\n")})
+                else:
+                    self.assertEqual(p.stdout, "")
         # Non-blocking hooks keep exit 1.
         p = subprocess.run([sys.executable, lonely, "hook", "stop"],
-                           capture_output=True, text=True, env=env)
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           env=env, timeout=10)
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertIn("rex_agent.py", p.stderr)
+
+    def test_missing_module_blocking_hooks_drain_large_stdin(self):
+        lonely = os.path.join(self.tmp.name, "lonely-drain", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        run_dir = os.path.join(self.home, "run")
+        os.makedirs(run_dir)
+        env = dict(os.environ, HOME=self.home, REX_AGENT_RUN=run_dir)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        payload = b'{"tool_name":"Bash","tool_input":{"command":"' + b"a" * (1024 * 1024) + b'"}}'
+        for event in ("guard", "subagent", "agy-guard", "agy-subagent"):
+            with self.subTest(event=event):
+                write_err = []
+                with subprocess.Popen([sys.executable, lonely, "hook", event],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, env=env) as p:
+                    def _feed():
+                        try:
+                            p.stdin.write(payload)
+                            p.stdin.flush()
+                            p.stdin.close()
+                        except BaseException as exc:
+                            write_err.append(exc)
+
+                    t = threading.Thread(target=_feed, daemon=True)
+                    t.start()
+                    t.join(timeout=10)
+                    if t.is_alive():
+                        p.kill()
+                        t.join(timeout=2)
+                    rc = p.wait(timeout=10)
+                    out = p.stdout.read().decode("utf-8", "replace")
+                    err = p.stderr.read().decode("utf-8", "replace")
+                self.assertFalse(t.is_alive(), "writer hung feeding 1 MiB to %s" % event)
+                self.assertEqual(write_err, [], "writer got error for %s: %r" % (event, write_err))
+                self.assertEqual(rc, 0 if event.startswith("agy-") else 2, err)
+                self.assertIn("rex_agent.py", err)
+                self.assertIn("install.sh", err)
+                self.assertNotIn("Traceback", err)
+                if event.startswith("agy-"):
+                    self.assertEqual(json.loads(out),
+                                     {"decision": "deny", "reason": err.rstrip("\n")})
+                else:
+                    self.assertEqual(out, "")
+
+    def test_missing_module_blocking_hook_drain_is_bounded(self):
+        lonely = os.path.join(self.tmp.name, "lonely-cap", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        run_dir = os.path.join(self.home, "run")
+        os.makedirs(run_dir)
+        env = dict(os.environ, HOME=self.home, REX_AGENT_RUN=run_dir)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        chunk = b"a" * 65536
+        limit_offer = 12 * 1024 * 1024
+        for event in ("guard", "agy-guard"):
+            with self.subTest(event=event):
+                state = {"epipe": False, "written": 0, "err": None}
+                with subprocess.Popen([sys.executable, lonely, "hook", event],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, env=env) as p:
+                    def _feed():
+                        try:
+                            while state["written"] < limit_offer:
+                                p.stdin.write(chunk)
+                                state["written"] += len(chunk)
+                            p.stdin.flush()
+                            p.stdin.close()
+                        except BrokenPipeError:
+                            state["epipe"] = True
+                            try:
+                                p.stdin.close()
+                            except OSError:
+                                pass
+                        except BaseException as exc:
+                            state["err"] = exc
+
+                    t = threading.Thread(target=_feed, daemon=True)
+                    t.start()
+                    t.join(timeout=10)
+                    if t.is_alive():
+                        p.kill()
+                        t.join(timeout=2)
+                    rc = p.wait(timeout=10)
+                    out = p.stdout.read().decode("utf-8", "replace")
+                    err = p.stderr.read().decode("utf-8", "replace")
+                self.assertFalse(t.is_alive(), "writer hung on oversized input to %s" % event)
+                self.assertIsNone(state["err"])
+                self.assertTrue(state["epipe"],
+                                "launcher drained all %d bytes without hitting its cap" % state["written"])
+                self.assertGreaterEqual(state["written"], 8 * 1024 * 1024)
+                self.assertEqual(rc, 0 if event.startswith("agy-") else 2, err)
+                self.assertIn("rex_agent.py", err)
+                if event.startswith("agy-"):
+                    self.assertEqual(json.loads(out),
+                                     {"decision": "deny", "reason": err.rstrip("\n")})
+                else:
+                    self.assertEqual(out, "")
 
     def test_body_module_has_no_main_entrypoint_and_default_self_is_launcher(self):
         # Running rex_agent.py directly must be a no-op so it can't bypass the rex-agent guard.

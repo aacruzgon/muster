@@ -26,8 +26,22 @@ if _LIB is None:
         "rex-agent: rex_agent.py not found beside %s, in ../lib/rex-agent, or in "
         "~/.local/lib/rex-agent (re-run tools/rex-agent/install.sh)" % os.path.realpath(__file__)
     )
-    sys.stderr.write(_msg + "\n")
     _ev = sys.argv[2] if len(sys.argv) >= 3 and sys.argv[1] == "hook" else None
+    if _ev in ("guard", "subagent", "agy-guard", "agy-subagent"):
+        # Drain the host's hook payload (bounded) before exiting so a large input doesn't hit
+        # EPIPE while we fail closed, and an unbounded stream can't hang the hook.
+        try:
+            _in = getattr(sys.stdin, "buffer", None)
+            if _in is not None and not _in.isatty():
+                _left = 8 * 1024 * 1024
+                while _left > 0:
+                    _chunk = _in.read(min(65536, _left))
+                    if not _chunk:
+                        break
+                    _left -= len(_chunk)
+        except (OSError, ValueError):
+            pass
+    sys.stderr.write(_msg + "\n")
     if _ev in ("agy-guard", "agy-subagent"):
         # agy blocks only on exit 0 with this JSON: any other exit code lets the call run.
         import json
