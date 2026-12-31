@@ -17,14 +17,15 @@
 # ExitTimeOut of 30, this shell sends the command SIGKILL itself.
 # LAUNCHD_RUN_KILL_AFTER changes the 28, in seconds, for the tests (xtask/tests/launchd_run.rs).
 #
-# Signal traps are installed before the shim runs any other program. A stop trapped
-# before the command starts exits 128 + signal (143 TERM, 130 INT, 129 HUP) without
-# starting it. A command stopped less than 2 s after it starts, and still running ~1 s
-# later (before the deadline), is sent SIGTERM once more, in case the first was swallowed
-# between fork and exec while the child still held this shell's trap handler. One stopped
-# 3 s or more after it starts gets only one SIGTERM and the full deadline: musterd ignores
-# a second SIGTERM once shutting down, whereas SurrealDB 4.0.1 aborts graceful shutdown on
-# one. Between 2 and 3 s it depends on where the clock's whole seconds fall.
+# Signal traps are installed before starting the supervised command. A stop before then
+# either terminates the shim directly or makes it exit 128 + signal (143 TERM, 130 INT,
+# 129 HUP) without starting the command. A command stopped less than 2 s after it starts,
+# and still running ~1 s later (before the deadline), is sent SIGTERM once more, in case
+# the first was swallowed between fork and exec while the child held this shell's trap.
+# A command stopped 3 s or more after it starts gets one SIGTERM and the full deadline:
+# musterd ignores a second SIGTERM once shutting down, whereas SurrealDB 4.0.1 aborts
+# graceful shutdown on one. Between 2 and 3 s it depends on where the clock's whole seconds
+# fall.
 #
 # Installed as ~/.local/libexec/muster/launchd-run by deploy/install-mac.sh.
 set -u
@@ -83,15 +84,14 @@ pass_stop() {
   ) </dev/null >/dev/null &
 }
 # Parse the whole supervisor before installing traps. Bash 5.2 can lose a queued
-# signal if it tries to run the trap while parsing a command substitution. A stop
-# before this group starts takes the signal's default action, with no child yet.
+# signal if it tries to run the trap while parsing a command substitution.
 {
+  # Leave the default signal action in effect through the startup substitution.
+  # A stop here can terminate the shim directly because it has no command to stop yet.
+  started=$(date +%s)
   trap 'pass_stop 143' TERM
   trap 'pass_stop 130' INT
   trap 'pass_stop 129' HUP
-  # The early stop's age counts from here: after the traps, so that a stop while date runs
-  # doesn't meet the signal's default action.
-  started=$(date +%s)
 
   # If a stop arrived before the command started, exit without starting it.
   [ -z "$pending_stop" ] || exit "$pending_stop"

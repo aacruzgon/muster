@@ -204,12 +204,12 @@ fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64)
         sleep(Duration::from_millis(delay_ms));
     }
     let stopped_at = Instant::now();
-    let _ = signal("-TERM", &shim.id().to_string());
+    let signalled = signal("-TERM", &shim.id().to_string());
     let status = wait_for_exit(
         &mut shim,
         pidfile,
         Duration::from_secs(90),
-        &format!("under {shell} (delay {delay_ms} ms)"),
+        &format!("under {shell} (delay {delay_ms} ms, SIGTERM sent: {signalled})"),
     );
     let elapsed = stopped_at.elapsed();
 
@@ -335,8 +335,8 @@ fn a_stop_while_bash_parses_the_start_time_uses_the_default_signal_action() {
     assert!(!ran.exists(), "Bash started the command");
 }
 
-/// A stop while the shim is still starting, here while its `date` runs, is trapped rather
-/// than left to kill the shim: it exits `128 + SIGTERM` and never starts the command.
+/// During the startup timestamp's execution the default SIGTERM action still applies.
+/// The shim must terminate without starting the supervised command.
 #[test]
 fn a_stop_while_the_shim_is_still_starting_starts_nothing() {
     for shell in available_shells() {
@@ -346,7 +346,7 @@ fn a_stop_while_the_shim_is_still_starting_starts_nothing() {
         let path = path_with(
             dir.path(),
             "date",
-            "#!/bin/sh\necho $$ > \"$STARTING\"\n/bin/sleep 1\nexec /bin/date \"$@\"\n",
+            "#!/bin/sh\necho $$ > \"$STARTING\"\nexec /bin/sleep 2\n",
         );
         let mut shim = Command::new(shell)
             .arg(deploy("launchd/launchd-run"))
@@ -356,13 +356,12 @@ fn a_stop_while_the_shim_is_still_starting_starts_nothing() {
             .env("STARTING", &starting)
             .spawn()
             .unwrap();
-        assert!(
-            read_pidfile(&starting, Duration::from_secs(10)).is_some(),
-            "under {shell}: the shim never ran date"
-        );
+        let date = read_pidfile(&starting, Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("under {shell}: the shim never ran date"));
         assert!(signal("-TERM", &shim.id().to_string()));
         let status = wait_for_exit(&mut shim, &ran, Duration::from_secs(8), shell);
-        assert_eq!(status.code(), Some(128 + 15), "under {shell}: {status:?}");
+        signal("-TERM", &date);
+        assert_eq!(status.signal(), Some(15), "under {shell}: {status:?}");
         assert!(!ran.exists(), "under {shell}: the command was started");
     }
 }
