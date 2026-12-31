@@ -449,8 +449,9 @@ fn a_roadmap_is_read_and_changed_as_memstores_is() {
         let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
             return;
         };
-        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()));
-        let _ = migrate::migrate(&admin.await.unwrap()).await.unwrap();
+        let admin = as_user(&server, server.muster_admin().unwrap());
+        let admin = Connection::open(&admin).await.unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
         let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()));
         let store = store.await.unwrap();
         // The database's clock is the real one, so `MemStore`'s starts there too.

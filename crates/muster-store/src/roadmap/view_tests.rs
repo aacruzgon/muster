@@ -29,11 +29,12 @@ fn what_runs_made_is_read_from_its_index_and_of_one_project() {
         let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
             return;
         };
-        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()));
-        let _ = migrate::migrate(&admin.await.unwrap()).await.unwrap();
+        let admin = as_user(&server, server.muster_admin().unwrap());
+        let admin = Connection::open(&admin).await.unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
         server.sql(SEED).await.unwrap();
-        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()));
-        let conn = raw_conn(&editor.await.unwrap());
+        let editor = as_user(&server, server.musterd().unwrap());
+        let conn = raw_conn(&Connection::open(&editor).await.unwrap());
         let project: ProjectKey = "a".parse().unwrap();
 
         let plan = conn.explain(serving_in(&project)).await;
