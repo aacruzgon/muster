@@ -1546,7 +1546,7 @@ fn every_method_refuses_a_missing_task_and_a_broken_record() {
             return;
         };
         let n = (event_count(&server).await, note_count(&server).await);
-        for (method, result) in every_method(&store, &t("uwb-404")).await {
+        for (method, result) in Box::pin(every_method(&store, &t("uwb-404"))).await {
             let e = result.unwrap_err();
             assert!(
                 matches!(&e, StoreError::NotFound(Missing::Task(m)) if *m == t("uwb-404")),
@@ -1560,7 +1560,7 @@ fn every_method_refuses_a_missing_task_and_a_broken_record() {
             .await
             .unwrap();
         let broken = t("uwb-77");
-        for (method, result) in every_method(&store, &broken).await {
+        for (method, result) in Box::pin(every_method(&store, &broken)).await {
             let e = result.unwrap_err();
             assert!(
                 matches!(e, StoreError::Invariant(InvariantViolation::StatusAndClaim)),

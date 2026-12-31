@@ -1220,7 +1220,7 @@ async fn granted(store: &SurrealStore, who: &str, id: &TaskId) -> muster_store::
 /// deferred tasks.
 async fn every_change_of_state(store: &SurrealStore, key: &ProjectKey) {
     claims_that_end(store, key).await;
-    live_claims_and_bumps(store, key).await;
+    Box::pin(live_claims_and_bumps(store, key)).await;
 }
 
 /// Takeovers, the reaper's expiries, revivals by a renewal and by a close, a release of a
@@ -1426,7 +1426,7 @@ async fn a_database_with_every_change_of_state_agrees_with_its_status_events() {
     };
     let store = store(&rig, &server).await;
     everything(&store).await;
-    every_change_of_state(&store, &"uwb".parse().unwrap()).await;
+    Box::pin(every_change_of_state(&store, &"uwb".parse().unwrap())).await;
 
     // The store wrote every verb, and `after.status` on exactly the status verbs.
     let verbs = rows(
@@ -1510,7 +1510,7 @@ async fn a_database_with_every_change_of_state_passes_after_the_archive() {
     };
     let store = store(&rig, &server).await;
     everything(&store).await;
-    every_change_of_state(&store, &"uwb".parse().unwrap()).await;
+    Box::pin(every_change_of_state(&store, &"uwb".parse().unwrap())).await;
     let (_, before) = counts(&server).await;
 
     let later = Timestamp::now() + SignedDuration::from_hours(24 * 800);
@@ -1667,7 +1667,7 @@ async fn an_import_of_an_export_reproduces_it_and_passes_verify() {
     };
     let source = store(&source_rig, &source_server).await;
     everything(&source).await;
-    every_change_of_state(&source, &"uwb".parse().unwrap()).await;
+    Box::pin(every_change_of_state(&source, &"uwb".parse().unwrap())).await;
     let page = core::num::NonZeroU32::new(1000).unwrap();
     let mut pages = source.export(page, core::num::NonZeroU64::MAX);
     let mut file = Vec::new();
