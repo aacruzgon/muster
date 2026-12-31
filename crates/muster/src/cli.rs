@@ -119,7 +119,7 @@ pub enum Command {
     Show(ShowArgs),
     /// Filtered task list.
     List(ListArgs),
-    /// Full-text search over titles, bodies and notes.
+    /// Full-text search over titles, bodies and notes, or find similar titles.
     Search(SearchArgs),
     /// What blocks a task and what it blocks, as a tree.
     Graph(GraphArgs),
@@ -279,9 +279,12 @@ pub struct ListArgs {
 /// `muster search`.
 #[derive(Debug, Args)]
 pub struct SearchArgs {
-    /// The words to find; empty or blank text is refused (exit 1).
+    /// The words to find, or a title with --similar; empty or blank text is refused (exit 1).
     pub text: SearchText,
-    /// Return up to this many hits (1 to 500).
+    /// Find similar task titles in one project. The server needs a search index.
+    #[arg(long)]
+    pub similar: bool,
+    /// Return up to this many hits (1 to 500, with at most 50 hits for --similar).
     #[arg(long, default_value = "20")]
     pub limit: NonZeroU32,
 }

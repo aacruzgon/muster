@@ -7,11 +7,13 @@
 //! `--evidence` typed by the procedure's latest version ([`evidence`]): a start the server
 //! refuses creates no task.
 
-use muster_api::{CreateTaskBody, TaskView};
+use std::io::{self, Write};
+
+use muster_api::{CreateTaskBody, CreatedTaskView};
 use muster_core::{Evidence, Priority, TaskKind, Title};
 
-use super::Context;
 use super::shared::{self, CommandError, Host, evidence, format};
+use super::{Context, Output};
 use crate::cli::{CreateArgs, KindArg};
 use crate::error::CliError;
 
@@ -53,8 +55,29 @@ pub(super) fn execute(
         blocks: args.blocks.clone(),
         parent: args.parent.clone(),
     };
-    let task: TaskView = shared::post(ctx, "/tasks", &body)?;
-    host.emit(ctx.output, &task, |out| format::done(out, "created", &task))
+    let created: CreatedTaskView = shared::post(ctx, "/tasks", &body)?;
+    host.emit(ctx.output, &created, |out| {
+        format::done(out, "created", &created.task)
+    })?;
+    if ctx.output == Output::Human {
+        // A warning that can't be written must not make a committed create fail.
+        let _ = warn_similar(host.stderr, &created);
+    }
+    Ok(())
+}
+
+fn warn_similar(out: &mut dyn Write, created: &CreatedTaskView) -> io::Result<()> {
+    let id = &created.task.id;
+    for similar in &created.similar {
+        let other = &similar.id;
+        writeln!(
+            out,
+            "warning: {id} looks like {other} ({}): {}\n  inspect:        muster show {other}\n  the same work?  muster close {id} --duplicate-of {other}\n  related work?   muster link {id} relates_to {other}",
+            similar.status,
+            similar.title.as_str(),
+        )?;
+    }
+    Ok(())
 }
 
 const fn kind(k: KindArg) -> TaskKind {
@@ -180,6 +203,7 @@ mod tests {
     fn prints_the_new_task_as_a_line() {
         let out = rig().run(&["--project", "uwb", "create", "First"]);
         assert_eq!(out.out(), "created uwb-1  p2  open  First\n");
+        assert_eq!(out.stderr, "");
     }
 
     #[test]
