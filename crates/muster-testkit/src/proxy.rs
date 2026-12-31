@@ -627,7 +627,7 @@ impl Upstream {
                     let Some(found) = self.find(target, frames, window, seen) else {
                         return all;
                     };
-                    let kept_back = usize::from(matches!(cut, Cut::AfterBytes(_)));
+                    let kept_back = usize::from(matches!(cut, Cut::ShortOf(_)));
                     arming.armed = None;
                     return Plan {
                         forward: found.through.min(len).saturating_sub(kept_back),
