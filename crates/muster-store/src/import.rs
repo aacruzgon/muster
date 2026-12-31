@@ -404,6 +404,7 @@ impl ImportFile {
                 parts.rank = None;
                 plan.changed.insert(task.id.clone(), Task::new(parts)?);
                 // The file of the parent's project doesn't hold it, so it is lost for good.
+                plan.result.skipped_ranks.push(task.id.clone());
             }
         }
         Ok(())
@@ -724,7 +725,7 @@ pub(crate) async fn apply(
         match write::add_link(tx, &mut commit, link).await {
             Ok(()) => {
                 plan.result.links += 1;
-                if link.kind() == LinkKind::Blocks && plan.placed.contains(link.to()) {
+                if link.kind() == LinkKind::ParentOf && plan.placed.contains(link.to()) {
                     let change = ParentChange::Linked(link.from());
                     commit.placed(tx, link.to(), change).await?;
                 }

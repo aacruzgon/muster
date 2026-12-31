@@ -452,7 +452,6 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
         let at = Spot::of(parents.get(id).copied(), task.get("rank"));
         if let (Some(at), Some(event)) = (at, newest_placed.get(id))
             && at != event.after
-            && event.after.parent.is_none()
         {
             found(HistoryGap::Place, &|| event.sample(id, &at));
         }
