@@ -278,6 +278,17 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
     for ids in [blocked, parented, served] {
         bumped.extend(array(ids)?.iter().filter_map(Value::as_str));
     }
+    // TEMPORARY, a planted mistake: a move excuses its epics, whatever revision it gives.
+    let mut named = HashSet::new();
+    for moved in array(moves)? {
+        for side in ["from_parent", "to_parent"] {
+            let parent = moved.get(side).and_then(Value::as_str);
+            if let Some(id) = parent.and_then(|id| id.parse::<TaskId>().ok()) {
+                named.insert(format!("task:['{}', {}]", id.project, id.number));
+            }
+        }
+    }
+    bumped.extend(named.iter().map(String::as_str));
     let mut newest_status: HashMap<&str, StatusEvent> = HashMap::new();
     for row in array(status_events)? {
         let (Some(task), Some(event)) = (

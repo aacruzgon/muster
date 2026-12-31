@@ -35,6 +35,12 @@ races = { max-threads = 4 }
 
 # The first override that sets a value wins, so the special cases come first.
 
+# TEMPORARY: the measurements, with nothing beside them.
+[[profile.default.overrides]]
+filter = 'package(muster-store) & test(/^measure_/)'
+priority = 100
+threads-required = "num-test-threads"
+
 # One thread busy for minutes, whatever runs beside it: 2,100 commits on the embedded engine's
 # debug build. Started late, they alone would hold up the end of the run.
 [[profile.default.overrides]]

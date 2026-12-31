@@ -143,5 +143,9 @@ allow_attributes_without_reason = "warn"
 # bundle for each binary it caches, and with SurrealDB's debug info a test binary's was about
 # 400 MB, nearly half of `target/` (#460). Without the dependencies' debug info, their frames in a
 # backtrace have no file and line.
+# TEMPORARY: to measure as a release build runs.
+[profile.dev]
+opt-level = 3
+
 [profile.dev.package."*"]
 debug = false

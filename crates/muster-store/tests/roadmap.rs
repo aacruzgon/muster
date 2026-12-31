@@ -472,7 +472,6 @@ fn a_gate_too_long_to_list_is_still_a_gate() {
 /// N4's: 10,000 tasks of which 500 are open, a third of the closed ones audits, all but those
 /// under 46 epics. A measurement, not a check: run it by hand, once.
 #[test]
-#[ignore = "a measurement at N4's scale, run by hand"]
 fn measure_a_plan_at_n4s_scale() {
     run(|| async {
         let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
@@ -554,13 +553,13 @@ fn measure_a_plan_at_n4s_scale() {
         let changes = vec![under(&id(9600), &id(8))];
         let _ = fresh(change(&store, changes).await.unwrap());
         eprintln!("one move: {:?}", begun.elapsed());
+        panic!("TEMPORARY: fails so that its output is shown");
     });
 }
 
 /// How long a change of 500 tasks takes, by how large the tasks are: the largest there can be, and
 /// one as wide of tasks with short texts. A measurement, not a check: run it by hand, once.
 #[test]
-#[ignore = "a measurement, run by hand"]
 fn measure_a_change_of_500_tasks_by_their_size() {
     run(|| async {
         for body in [600, 16_384, 65_536] {
@@ -581,13 +580,13 @@ fn measure_a_change_of_500_tasks_by_their_size() {
                 eprintln!("{held} bytes: dry run {decided:?}, change {took:?}, error: {failed:?}");
             }
         }
+        panic!("TEMPORARY: fails so that its output is shown");
     });
 }
 
 /// How long `show` takes for a task among 10,000 siblings, with 500 of them open and with all. A
 /// measurement, not a check: run it by hand, once.
 #[test]
-#[ignore = "a measurement, run by hand"]
 fn measure_show_among_very_many_siblings() {
     run(|| async {
         for open in [500, 10_000] {
@@ -617,5 +616,6 @@ fn measure_show_among_very_many_siblings() {
                 eprintln!("{open} open of 10,000 siblings: {took:?}, {place:?}");
             }
         }
+        panic!("TEMPORARY: fails so that its output is shown");
     });
 }
