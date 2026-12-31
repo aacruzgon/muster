@@ -380,6 +380,7 @@ async fn close_wontfix(store: &SurrealStore, id: &TaskId) {
         task: id.clone(),
         credential: Credential::NoToken,
         outcome: Outcome::Wontfix,
+        duplicate_of: None,
         report: None,
     };
     let _ = fresh(
@@ -3113,6 +3114,7 @@ fn the_holder_of_a_work_step_is_an_author_of_the_run() {
                         task: id.clone(),
                         outcome: Outcome::Wontfix,
                         credential,
+                        duplicate_of: None,
                         report: None,
                     };
                     store.close(&ctx, request, &response).await.map(drop)

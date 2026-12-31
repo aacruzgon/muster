@@ -238,6 +238,28 @@ async fn refused_rules_are_422_exit_1() {
 }
 
 #[tokio::test]
+async fn duplicate_of_requires_a_duplicate_outcome_even_with_force() {
+    let app = App::new();
+    app.project().await;
+    let (a, b) = (app.task("a").await, app.task("b").await);
+    let path = format!("/tasks/{a}/close");
+    for outcome in ["done", "superseded", "wontfix"] {
+        app.post(
+            &path,
+            &json!({"outcome": outcome, "force": true, "duplicate_of": b}),
+        )
+        .await
+        .expect_problem(ExitCode::BadInput);
+    }
+    app.post(&path, &json!({"duplicate_of": b}))
+        .await
+        .expect_problem(ExitCode::BadInput);
+    app.post(&path, &json!({"outcome": "duplicate", "duplicate_of": b}))
+        .await
+        .expect(StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_force_and_a_token_together_are_refused_by_block_too() {
     let app = App::new();
     app.project().await;
@@ -291,6 +313,13 @@ async fn every_store_error_reaches_the_wire_as_its_documented_problem() {
         StoreError::ForceNotAllowed,
         StoreError::TokenAndForce,
         StoreError::DuplicateWithoutEdge,
+        StoreError::DuplicateOutcome,
+        StoreError::DuplicateTarget {
+            target: id("uwb-1"),
+            original: id("uwb-2"),
+        },
+        StoreError::DuplicateTargetWithoutEdge(id("uwb-1")),
+        StoreError::DuplicateCycle,
         StoreError::DuplicateEdgeKept,
         StoreError::ProjectExists("uwb".parse().unwrap()),
         StoreError::LinkExists,

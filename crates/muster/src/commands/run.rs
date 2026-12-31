@@ -1285,6 +1285,7 @@ impl Record {
         match self {
             Self::Close { report } => {
                 let body = CloseBody {
+                    duplicate_of: None,
                     token: Some(claimed.token.clone()),
                     force: false,
                     outcome: Outcome::Done,

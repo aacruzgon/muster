@@ -1152,23 +1152,17 @@ fn link_json(link: &Link) -> Value {
 }
 
 /// What a holder's action does, apart from who may do it.
-enum HolderOp {
+enum HolderOp<'a> {
     Release,
-    Close {
-        outcome: Outcome,
-        report: Option<String>,
-    },
-    Block {
-        on: BlockedOn,
-        reason: String,
-    },
+    Close(&'a CloseRequest),
+    Block { on: BlockedOn, reason: String },
 }
 
-impl HolderOp {
+impl HolderOp<'_> {
     const fn action(&self) -> HolderAction {
         match self {
             Self::Release => HolderAction::Release,
-            Self::Close { outcome, .. } => HolderAction::Close(*outcome),
+            Self::Close(request) => HolderAction::Close(request.outcome),
             Self::Block { .. } => HolderAction::Block,
         }
     }
@@ -1176,7 +1170,7 @@ impl HolderOp {
     const fn verb(&self) -> EventVerb {
         match self {
             Self::Release => EventVerb::Released,
-            Self::Close { .. } => EventVerb::Closed,
+            Self::Close(_) => EventVerb::Closed,
             Self::Block { .. } => EventVerb::Blocked,
         }
     }
@@ -1185,9 +1179,9 @@ impl HolderOp {
     fn state(&self, to: Status, now: Timestamp) -> StoreResult<TaskState> {
         match (self, to) {
             (Self::Release, Status::Open) => Ok(TaskState::Open),
-            (Self::Close { outcome, report }, Status::Closed) => Ok(TaskState::Closed(Closure {
-                outcome: *outcome,
-                report: report.clone(),
+            (Self::Close(request), Status::Closed) => Ok(TaskState::Closed(Closure {
+                outcome: request.outcome,
+                report: request.report.clone(),
             })),
             (Self::Block { on, reason }, Status::Blocked) => Ok(TaskState::Blocked(Blocked {
                 reason: reason.clone(),
@@ -1205,26 +1199,41 @@ impl HolderOp {
 fn holder_action(
     tx: &mut Tx<'_>,
     id: &TaskId,
-    op: &HolderOp,
+    op: &HolderOp<'_>,
     credential: &Credential,
 ) -> StoreResult<Task> {
     let old = tx.task(id)?.clone();
     let readiness = tx.st.readiness(&old, tx.now);
     let decision = decide_holder_action(op.action(), credential, &old, readiness, tx.now)
         .map_err(StoreError::from)?;
-    if matches!(
-        op,
-        HolderOp::Close {
-            outcome: Outcome::Duplicate,
-            ..
+    if let HolderOp::Close(request) = op {
+        if let Some(link) = request.duplicate_link()? {
+            let target = link.to();
+            let kind = LinkKind::Duplicates;
+            if tx.task(target)?.state().closure().map(|c| c.outcome) == Some(Outcome::Duplicate) {
+                return Err(match tx.st.targets(kind, target).into_iter().min() {
+                    Some(original) => StoreError::DuplicateTarget {
+                        target: target.clone(),
+                        original,
+                    },
+                    None => StoreError::DuplicateTargetWithoutEdge(target.clone()),
+                });
+            }
+            if tx.st.reaches(kind, target, link.from()) {
+                return Err(StoreError::DuplicateCycle);
+            }
+            if !tx.st.links.contains(&link) {
+                tx.add_link(link)?;
+            }
+        } else if request.outcome == Outcome::Duplicate
+            && !tx
+                .st
+                .links
+                .iter()
+                .any(|l| l.kind() == LinkKind::Duplicates && l.from() == id)
+        {
+            return Err(StoreError::DuplicateWithoutEdge);
         }
-    ) && !tx
-        .st
-        .links
-        .iter()
-        .any(|l| l.kind() == LinkKind::Duplicates && l.from() == id)
-    {
-        return Err(StoreError::DuplicateWithoutEdge);
     }
     let verb = op.verb();
     match decision {
@@ -1269,7 +1278,7 @@ fn holder_action(
     }
     match op {
         HolderOp::Release => {}
-        HolderOp::Close { .. } => tx.touch_dependants(id)?,
+        HolderOp::Close(_) => tx.touch_dependants(id)?,
         HolderOp::Block { .. } => {
             tx.touch_dependants(id)?;
             tx.touch_children(id)?;
@@ -2258,10 +2267,7 @@ impl Store for MemStore {
             holder_action(
                 tx,
                 &request.task,
-                &HolderOp::Close {
-                    outcome: request.outcome,
-                    report: request.report.clone(),
-                },
+                &HolderOp::Close(&request),
                 &request.credential,
             )?;
             // The report is kept as a `report` note too, so it outlives a reopen, which

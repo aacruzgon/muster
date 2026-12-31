@@ -1432,6 +1432,7 @@ async fn pair(store: &SurrealStore, change: Change) -> (TaskId, TaskId) {
             task: a.clone(),
             credential: Credential::NoToken,
             outcome: Outcome::Wontfix,
+            duplicate_of: None,
             report: None,
         };
         let _ = fresh(
@@ -1622,7 +1623,7 @@ fn a_claim_racing_a_link_that_blocks_it_never_commits_after_it() {
             return;
         };
         let runs = scale().blockers;
-        let verdicts = claim_against(&server, &store, Change::Link, true, runs).await;
+        let verdicts = Box::pin(claim_against(&server, &store, Change::Link, true, runs)).await;
         assert_never_skewed(&verdicts, runs);
     });
 }
@@ -1637,7 +1638,7 @@ fn a_claim_racing_a_reopen_of_its_blocker_never_commits_after_it() {
             return;
         };
         let runs = scale().blockers;
-        let verdicts = claim_against(&server, &store, Change::Reopen, true, runs).await;
+        let verdicts = Box::pin(claim_against(&server, &store, Change::Reopen, true, runs)).await;
         assert_never_skewed(&verdicts, runs);
     });
 }
@@ -1653,7 +1654,7 @@ fn without_the_bump_on_b_a_claim_and_its_new_blocker_both_commit_and_the_judge_s
         };
         let runs = scale().controls;
         for change in [Change::Link, Change::Reopen] {
-            let mut verdicts = claim_against(&server, &store, change, false, runs).await;
+            let mut verdicts = Box::pin(claim_against(&server, &store, change, false, runs)).await;
             // A claim past its deadline that wrote nothing shows neither order nor skew.
             let unjudged = verdicts.remove(&Verdict::Unjudged).unwrap_or(0);
             assert_eq!(

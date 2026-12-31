@@ -5,12 +5,16 @@
 //! does, with any outcome. The command line has settled which of the two applies.
 
 use muster_api::{CloseBody, TaskView};
-use muster_core::Outcome;
+use muster_core::{ExitCode, Outcome};
 
 use super::Context;
 use super::shared::{self, Host, format};
 use crate::cli::{CloseArgs, OutcomeArg};
 use crate::error::CliError;
+
+#[derive(Debug, thiserror::Error)]
+#[error("--duplicate-of requires --outcome duplicate")]
+struct DuplicateOutcome;
 
 /// Runs the command.
 ///
@@ -35,10 +39,14 @@ pub(super) fn execute(
     args: &CloseArgs,
     host: &mut Host<'_>,
 ) -> Result<(), CliError> {
+    if args.duplicate_of.is_some() && args.outcome != OutcomeArg::Duplicate {
+        return Err(CliError::command(ExitCode::BadInput, DuplicateOutcome));
+    }
     let body = CloseBody {
         token: args.holder.token.clone(),
         force: args.holder.force,
         outcome: outcome(args.outcome),
+        duplicate_of: args.duplicate_of.clone(),
         report: host.text(args.report.as_deref())?,
     };
     let task: TaskView = shared::post(ctx, &shared::task_path(&args.id, "/close"), &body)?;
@@ -97,6 +105,36 @@ mod tests {
         assert_eq!(t.report.as_deref(), Some("all green\n"));
         let out = rig.run(&["--agent", "w-1", "claim", "uwb-2"]);
         assert!(out.out().starts_with("claimed uwb-2"));
+    }
+
+    #[test]
+    fn duplicate_of_accepts_an_explicit_duplicate_but_no_other_outcome() {
+        let rig = rig();
+        for outcome in ["done", "wontfix", "superseded"] {
+            let refused = rig.run(&[
+                "close",
+                "uwb-1",
+                "--duplicate-of",
+                "uwb-2",
+                "--force",
+                "--outcome",
+                outcome,
+            ]);
+            assert_eq!(refused.code(), ExitCode::BadInput);
+            assert!(refused.problem().detail().contains("--duplicate-of"));
+        }
+        let task: TaskView = rig
+            .run(&[
+                "--json",
+                "close",
+                "uwb-1",
+                "--duplicate-of",
+                "uwb-2",
+                "--outcome",
+                "duplicate",
+            ])
+            .json();
+        assert_eq!(task.outcome, Some(Growing::Known(Outcome::Duplicate)));
     }
 
     #[test]

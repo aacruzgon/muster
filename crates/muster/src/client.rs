@@ -2463,6 +2463,7 @@ mod tests {
         let token = || muster_core::ClaimToken::from_hex("c".repeat(64)).unwrap();
         let long = || "word ".repeat(1000);
         let close = |token, force| muster_api::CloseBody {
+            duplicate_of: None,
             token,
             force,
             outcome: muster_core::Outcome::Done,

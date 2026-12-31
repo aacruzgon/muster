@@ -1,6 +1,6 @@
 # Duplicate tasks: a warning at create, and closing what a merge finishes
 
-**Status: partly built** (muster-847, asked for by the user on 2026-12-30; [its decisions](#decisions-taken) were taken that day). [Slice 1](#building-it), `merge-pr --also-closes`, and [slice 3](#building-it), the server's side of the warning at create (muster-856), are built; the CLI doesn't show the warning yet. As each [slice](#building-it) lands, its rules move into [CLI and API](cli-and-api.md), [Lifecycle](lifecycle.md) and [Tools](../tools/README.md#merge-pr).
+**Status: partly built** (muster-847, asked for by the user on 2026-12-30; [its decisions](#decisions-taken) were taken that day). [Slices 1 and 2](#building-it), `merge-pr --also-closes` and `close --duplicate-of`, and [slice 3](#building-it), the server's side of the warning at create (muster-856), are built; the CLI doesn't show the warning yet. As each [slice](#building-it) lands, its rules move into [CLI and API](cli-and-api.md), [Lifecycle](lifecycle.md) and [Tools](../tools/README.md#merge-pr).
 
 Two open tasks, muster-339 and muster-352, were found to be work already done under muster-564 and muster-567. Nothing linked the pairs, so each merge closed one task and left the other open. This design adds:
 
@@ -122,7 +122,7 @@ All are additions to `/v1`, so an older CLI goes on working ([Versioning](versio
 Each slice is one pull request with its tests and docs. Slice 4 needs slices 2 and 3; the others are independent.
 
 1. **`merge-pr --also-closes`:** `tools/merge-pr`, `tools/test_merge_pr.py` (each row of the table, a failed close, a second run), the tools README and the orchestrator's part of the `muster` skill.
-2. **`close --duplicate-of`** (`contract`): the body's field, the store's transaction, the CLI flag, the goldens and [Lifecycle](lifecycle.md).
+2. **`close --duplicate-of`** (`contract`): the body's field, the store's transaction, the CLI flag, the goldens, [Lifecycle](lifecycle.md) and [Concurrency](concurrency.md).
 3. **Similar tasks in the server** (`contract`): the rule in `muster-core`, with the pairs above as tests; the title query in `muster-search`; the store's read; both routes; the metric; and the measurement at N4. **The known pairs must pass with the index's own analyzer**, not only the replay's stemmer: muster-352 and muster-567 score 0.447 to 0.448 in two replays, close to the 0.40 threshold. If one falls below it, the threshold is decided again before the slice merges. Tests also cover a similar task whose `duplicates` edges form a loop, a replay's answer, an index that is building, and the 250 ms limit. **Built** (muster-856).
 4. **Similar tasks in the CLI:** the warning, `search --similar`, the goldens, and a line in the `muster` skill: look before you create, and act on the warning.
 

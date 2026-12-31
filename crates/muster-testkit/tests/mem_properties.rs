@@ -575,6 +575,7 @@ impl Sim {
                 credential: self.credential(r.cred, agent, &task),
                 task,
                 outcome,
+                duplicate_of: None,
                 report: (r.n.is_multiple_of(2)).then(|| "report".to_owned()),
             }),
             25..28 => Req::Block(BlockRequest {

@@ -6,7 +6,7 @@ What you get: SurrealDB 4.0.1 and `musterd` running as LaunchAgents of your user
 
 ## 1. What you need
 
-- **macOS on Apple silicon** (the pinned SurrealDB build is `darwin-arm64`), about 3 GB of disk for the build and a little for the data.
+- **macOS on Apple silicon** (the pinned SurrealDB build is `darwin-arm64`), about 3 GB of disk for the build and a little for the data. To run the server, keep 10 GB free. Every Apple silicon Mac has at least 8 GB of memory; what the server uses was measured on Linux only ([what a server needs](operations.md#what-a-server-needs-at-todays-size), an estimate made on 2026-12-31).
 - **The Command Line Tools**, for `git` and the linker: `xcode-select --install` if `git --version` asks for them.
 - **Rust**, from [rustup](https://rustup.rs): `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`, then open a new terminal. The repository's `rust-toolchain.toml` picks the version, and rustup fetches it on the first build.
 - Optional: [Claude Code](https://code.claude.com), [Codex](https://github.com/openai/codex) or any other agent, and a terminal with the kitty graphics protocol (Rex, kitty, Ghostty, WezTerm) for the live UI.
