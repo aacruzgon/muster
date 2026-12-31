@@ -1,5 +1,7 @@
 //! The write-skew rows of docs/procedures.md, "Concurrency", each raced as P0.5 raced the bumps,
 //! against a real `surreal start` (4.0.1) on SurrealKV, with the store signed in as `musterd`.
+//! Those of docs/living-roadmap.md, "Contract and schema", are raced the same way, in
+//! `procedure_races/roadmap.rs`.
 //!
 //! **A race.** Two writes that a rule forbids to both take effect as if neither saw the other
 //! are each held inside their transaction after they have read, decided and written, until both
@@ -41,6 +43,8 @@
 mod gate;
 #[path = "support/gave_up.rs"]
 mod gave_up;
+#[path = "procedure_races/roadmap.rs"]
+mod roadmap;
 #[path = "support/runs.rs"]
 mod runs;
 #[path = "support/runtime.rs"]
@@ -52,10 +56,11 @@ use std::sync::Arc;
 use gate::{Attempts, Gate};
 use gave_up::{GaveUp, GaveUps};
 use jiff::Timestamp;
-use muster_core::{Credential, DecisionAddressee, Outcome, Run, RunEnd, Status, TaskId};
+use muster_core::{Credential, DecisionAddressee, Link, Outcome, Run, RunEnd, Status, TaskId};
 use muster_store::{
-    ClaimGranted, CloseRequest, DecisionAnswer, DecisionQuestion, ProcedureStart, StepRequest,
-    Store, StoreError, StoreResult, StoredResponse, SurrealStore, WriteContext, Written,
+    ClaimGranted, CloseRequest, DecisionAnswer, DecisionQuestion, ProcedureStart, RoadmapWrite,
+    StepRequest, Store, StoreError, StoreResult, StoredResponse, SurrealStore, WriteContext,
+    Written,
 };
 use muster_testkit::surreal::{DATABASE, NAMESPACE, ScratchServer, Storage};
 use runs::*;
@@ -94,6 +99,13 @@ enum Act {
     Answer(TaskId, u32),
     Define(Value),
     Start(TaskId),
+    /// A change to the plan, and the two older writes that move a task.
+    Change(RoadmapWrite),
+    Link(Link),
+    Unlink(Link),
+    /// A link that runs to its commit while the other write holds: for a write that locks what
+    /// this one writes, and so gives way to it, where this one needn't give way.
+    LinkMeanwhile(Link),
     /// A control's write by hand, as `musterd`'s user: one statement that checks, as the store
     /// does before it writes, and writes only if the check allows (see [`guarded`]).
     Hand(String),
@@ -290,6 +302,27 @@ async fn act(
                 .await
                 .map(|w| taken(w, sending))
         }
+        Act::Change(write) => {
+            let respond = holding(a);
+            store
+                .change_roadmap(&ctx, &write, &respond)
+                .await
+                .map(|w| taken(w, sending))
+        }
+        Act::Link(link) => {
+            let respond = holding(a);
+            store
+                .link(&ctx, link, &respond)
+                .await
+                .map(|w| taken(w, sending))
+        }
+        Act::Unlink(link) => {
+            let respond = holding(a);
+            store
+                .unlink(&ctx, link, &respond)
+                .await
+                .map(|w| taken(w, sending))
+        }
         Act::Expire(_) | Act::ExpireAll => {
             gate.others(1).await;
             let ended = match what {
@@ -307,6 +340,18 @@ async fn act(
                     Seen::Won(1)
                 }
                 Err(e) => Seen::GaveUp(GaveUp::from_error(&e).expect("a give-up"), 1),
+            };
+        }
+        Act::LinkMeanwhile(link) => {
+            gate.others(1).await;
+            let linked = store.link(&ctx, link, &response).await;
+            gate.arrive();
+            return match linked.map(|w| taken(w, sending)) {
+                Ok(()) => Seen::Won(1),
+                Err(e) => match GaveUp::from_error(&e) {
+                    Some(gave_up) => Seen::GaveUp(gave_up, 1),
+                    None => Seen::Refused(1, e.to_string()),
+                },
             };
         }
         Act::Hand(sql) => {

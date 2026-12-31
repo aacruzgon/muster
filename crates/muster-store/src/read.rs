@@ -514,8 +514,13 @@ const GRAPH_TASKS: &str = "SELECT record::id(id) AS key, title, kind, status, \
 /// many it has ([`BLOCKERS`]): without its large fields, a blocked one's reason among them.
 macro_rules! judged {
     ($from:expr) => {
+        crate::read::judged!("", $from)
+    };
+    // With more columns, each with the comma after it.
+    ($more:literal, $from:expr) => {
         concat!(
             "SELECT *, ",
+            $more,
             crate::procedure::procedure_fields!(),
             "record::id(id) AS key, count(<-blocks) AS blockers, \
              <-parent_of<-task.defer_until AS parent_defer OMIT blocked.reason, ",
@@ -525,6 +530,7 @@ macro_rules! judged {
         )
     };
 }
+pub(crate) use judged;
 /// The project's tasks of one status, in `ready`'s order: `task_status` seeks the pair.
 const JUDGED_IN_PROJECT: &str = judged!(
     "task WHERE project = $project AND status = $status \
@@ -619,12 +625,12 @@ impl From<InvariantViolation> for Fail {
     }
 }
 
-fn not_found(missing: Missing) -> Fail {
+pub(crate) fn not_found(missing: Missing) -> Fail {
     Fail::Store(StoreError::NotFound(missing))
 }
 
 /// The record `task:[project, number]`: the number an `int`, as every id is.
-fn task_record(id: &TaskId) -> RecordId {
+pub(crate) fn task_record(id: &TaskId) -> RecordId {
     let key: Array = vec![
         Value::String(id.project.to_string()),
         i64::from(id.number.get()).into_value(),
@@ -633,16 +639,19 @@ fn task_record(id: &TaskId) -> RecordId {
     RecordId::new("task", key)
 }
 
-fn project_record(key: &ProjectKey) -> RecordId {
+pub(crate) fn project_record(key: &ProjectKey) -> RecordId {
     RecordId::new("project", key.as_str())
 }
 
 /// The rows of statement `index` of a result, as JSON.
-fn rows(res: &mut surrealdb::IndexedResults, index: usize) -> Result<Vec<serde_json::Value>, Fail> {
+pub(crate) fn rows(
+    res: &mut surrealdb::IndexedResults,
+    index: usize,
+) -> Result<Vec<serde_json::Value>, Fail> {
     Ok(res.take(index)?)
 }
 
-fn decode<T: for<'de> Deserialize<'de>>(row: serde_json::Value) -> Result<T, Fail> {
+pub(crate) fn decode<T: for<'de> Deserialize<'de>>(row: serde_json::Value) -> Result<T, Fail> {
     serde_json::from_value(row).map_err(|e| BadRecord::Fields(e).into())
 }
 
@@ -707,6 +716,14 @@ impl From<BadRecord> for BadTask {
     }
 }
 
+/// The task a record link names, from the SQL the SDK renders it as in JSON:
+/// `task:['uwb', 17]`.
+pub(crate) fn linked_task(link: &str) -> Option<TaskId> {
+    let key = link.strip_prefix("task:['")?.strip_suffix(']')?;
+    let (project, number) = key.split_once("',")?;
+    task_id((project.to_owned(), number.trim().parse().ok()?)).ok()
+}
+
 /// The store's one task reader, for its reads and its writes alike: a row selected as
 /// `SELECT *, record::id(id) AS key`, decoded into `muster-core`'s flat [`TaskRecord`] (the
 /// key becomes its id; `project`, which the id holds, is dropped), then checked by
@@ -720,20 +737,12 @@ pub(crate) fn stored_task(row: serde_json::Value) -> Result<Task, BadTask> {
     let id = task_id(serde_json::from_value(key).map_err(BadRecord::Fields)?)?;
     fields.remove("project");
     fields.insert("id".to_owned(), serde_json::Value::String(id.to_string()));
-    // The SDK renders a record link as SQL in JSON. A task key contains only a
-    // project slug (which needs no string escapes) and a positive integer.
+    // A task key contains only a project slug (which needs no string escapes) and a positive
+    // integer.
     if let Some(parent) = fields.get_mut("serves").and_then(|v| v.get_mut("task")) {
-        let (project, number) = parent
-            .as_str()
-            .and_then(|id| id.strip_prefix("task:['"))
-            .and_then(|id| id.strip_suffix(']'))
-            .and_then(|id| id.split_once("',"))
-            .ok_or(BadRecord::Key("serves.task"))?;
-        let number = number
-            .trim()
-            .parse()
-            .map_err(|_| BadRecord::Key("serves.task"))?;
-        *parent = serde_json::Value::String(task_id((project.to_owned(), number))?.to_string());
+        let id = parent.as_str().and_then(linked_task);
+        let id = id.ok_or(BadRecord::Key("serves.task"))?;
+        *parent = serde_json::Value::String(id.to_string());
     }
     let record: TaskRecord =
         serde_json::from_value(serde_json::Value::Object(fields)).map_err(BadRecord::Fields)?;
@@ -1295,9 +1304,9 @@ pub(crate) async fn task_page(
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
-struct EdgeRow {
-    from_key: (String, u32),
-    to_key: (String, u32),
+pub(crate) struct EdgeRow {
+    pub(crate) from_key: (String, u32),
+    pub(crate) to_key: (String, u32),
 }
 
 impl EdgeRow {
@@ -1504,92 +1513,103 @@ struct ProjectReads<'a> {
 }
 
 impl ProjectReads<'_> {
-    /// The tasks of `found`, rows of [`judged`], with their display statuses and in the same
-    /// order: those of open tasks that something blocks for as long as there is time, a few
-    /// tasks at once, and none that more blocks than can be read.
+    /// What the graph says of the tasks of `found` ([`judge`]).
     async fn judge_all(
         &self,
         found: Vec<serde_json::Value>,
         until: Instant,
     ) -> Result<crate::JudgedTasks, Fail> {
-        // Each with its place in `found`.
-        let mut tasks = Vec::new();
-        let mut blocked = Vec::new();
-        let mut cut = false;
-        for (place, mut row) in found.into_iter().enumerate() {
-            let blockers = row
-                .as_object_mut()
-                .and_then(|fields| fields.remove("blockers"));
-            let blockers: usize = decode(blockers.unwrap_or_default())?;
-            row["blocker_statuses"] = serde_json::Value::Array(Vec::new());
-            if blockers == 0 || row["status"] != Status::Open.to_string() {
-                tasks.push((place, self.judged(row)?));
-            } else if blockers > BLOCKERS_AT_ONCE {
-                cut = true;
-            } else {
-                let id = task_id(decode(row["key"].clone())?)?;
-                blocked.push(((id, (place, row)), blockers));
-            }
-        }
-        for some in crate::project_graph::parts(blocked, BLOCKED_AT_ONCE, BLOCKERS_AT_ONCE) {
-            if Instant::now() >= until {
-                cut = true;
-                break;
-            }
-            let mut some: BTreeMap<TaskId, (usize, serde_json::Value)> = some.into_iter().collect();
-            let ids: Vec<RecordId> = some.keys().map(task_record).collect();
-            let stmt = Stmt::new(BLOCKERS).bind(IDS, ids);
-            for row in rows(&mut self.tx.run(stmt).await?, 0)? {
-                let row: BlockersRow = decode(row)?;
-                if let Some((_, task)) = some.get_mut(&task_id(row.key)?) {
-                    task["blocker_statuses"] = row.statuses;
-                }
-            }
-            for (place, row) in some.into_values() {
-                tasks.push((place, self.judged(row)?));
-            }
-        }
-        tasks.sort_by_key(|(place, _)| *place);
-        let tasks = tasks.into_iter().map(|(_, task)| task).collect();
+        let (tasks, cut) = judge(self.tx, found, self.now, until).await?;
+        let of = |(task, display): (Task, DisplayStatus)| {
+            let of = crate::DependencyTask {
+                kind: task.kind,
+                status: task.status(),
+                claimed_by: task.claim().map(|c| c.agent.clone()),
+                blocked_on: task.state().blocked().map(|b| b.on),
+                id: task.id,
+                title: task.title,
+            };
+            (of, display)
+        };
+        let tasks = tasks.into_iter().map(of).collect();
         Ok(crate::JudgedTasks { tasks, cut })
-    }
-
-    /// A row of [`judged`], and its display status.
-    fn judged(
-        &self,
-        row: serde_json::Value,
-    ) -> Result<(crate::DependencyTask, DisplayStatus), Fail> {
-        let serde_json::Value::Object(mut fields) = row else {
-            return Err(BadRecord::NotObject.into());
-        };
-        crate::procedure::without_large_fields(&mut fields);
-        if let Some(serde_json::Value::Object(blocked)) = fields.get_mut("blocked") {
-            blocked.insert(
-                "reason".to_owned(),
-                serde_json::Value::String(String::new()),
-            );
-        }
-        let loaded = crate::commit::decode_loaded(serde_json::Value::Object(fields))?;
-        let blocked_on = loaded.task.state().blocked().map(|b| b.on);
-        let display = DisplayStatus::of(&loaded.facts(self.now), blocked_on);
-        let task = loaded.task;
-        let of = crate::DependencyTask {
-            kind: task.kind,
-            status: task.status(),
-            claimed_by: task.claim().map(|c| c.agent.clone()),
-            blocked_on,
-            id: task.id,
-            title: task.title,
-        };
-        Ok((of, display))
     }
 }
 
-fn records(ids: &BTreeSet<TaskId>) -> Vec<RecordId> {
+/// The tasks of `found`, rows of [`judged`], without their large fields and with their display
+/// statuses at `now`, in the same order: those of open tasks that something blocks for as long as
+/// there is time, a few tasks at once, and none that more blocks than can be read. Says whether
+/// some were left out.
+pub(crate) async fn judge(
+    tx: &Tx,
+    found: Vec<serde_json::Value>,
+    now: Timestamp,
+    until: Instant,
+) -> Result<(Vec<(Task, DisplayStatus)>, bool), Fail> {
+    // Each with its place in `found`.
+    let mut tasks = Vec::new();
+    let mut blocked = Vec::new();
+    let mut cut = false;
+    for (place, mut row) in found.into_iter().enumerate() {
+        let blockers = row
+            .as_object_mut()
+            .and_then(|fields| fields.remove("blockers"));
+        let blockers: usize = decode(blockers.unwrap_or_default())?;
+        row["blocker_statuses"] = serde_json::Value::Array(Vec::new());
+        if blockers == 0 || row["status"] != Status::Open.to_string() {
+            tasks.push((place, judged_row(row, now)?));
+        } else if blockers > BLOCKERS_AT_ONCE {
+            cut = true;
+        } else {
+            let id = task_id(decode(row["key"].clone())?)?;
+            blocked.push(((id, (place, row)), blockers));
+        }
+    }
+    for some in crate::project_graph::parts(blocked, BLOCKED_AT_ONCE, BLOCKERS_AT_ONCE) {
+        if Instant::now() >= until {
+            cut = true;
+            break;
+        }
+        let mut some: BTreeMap<TaskId, (usize, serde_json::Value)> = some.into_iter().collect();
+        let ids: Vec<RecordId> = some.keys().map(task_record).collect();
+        let stmt = Stmt::new(BLOCKERS).bind(IDS, ids);
+        for row in rows(&mut tx.run(stmt).await?, 0)? {
+            let row: BlockersRow = decode(row)?;
+            if let Some((_, task)) = some.get_mut(&task_id(row.key)?) {
+                task["blocker_statuses"] = row.statuses;
+            }
+        }
+        for (place, row) in some.into_values() {
+            tasks.push((place, judged_row(row, now)?));
+        }
+    }
+    tasks.sort_by_key(|(place, _)| *place);
+    Ok((tasks.into_iter().map(|(_, task)| task).collect(), cut))
+}
+
+/// A row of [`judged`], and its display status.
+fn judged_row(row: serde_json::Value, now: Timestamp) -> Result<(Task, DisplayStatus), Fail> {
+    let serde_json::Value::Object(mut fields) = row else {
+        return Err(BadRecord::NotObject.into());
+    };
+    crate::procedure::without_large_fields(&mut fields);
+    if let Some(serde_json::Value::Object(blocked)) = fields.get_mut("blocked") {
+        blocked.insert(
+            "reason".to_owned(),
+            serde_json::Value::String(String::new()),
+        );
+    }
+    let loaded = crate::commit::decode_loaded(serde_json::Value::Object(fields))?;
+    let blocked_on = loaded.task.state().blocked().map(|b| b.on);
+    let display = DisplayStatus::of(&loaded.facts(now), blocked_on);
+    Ok((loaded.task, display))
+}
+
+pub(crate) fn records(ids: &BTreeSet<TaskId>) -> Vec<RecordId> {
     ids.iter().map(task_record).collect()
 }
 
-fn page_of(limit: usize) -> i64 {
+pub(crate) fn page_of(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
 }
 
@@ -2009,6 +2029,7 @@ pub(crate) async fn show(
                     }
                     None => (Vec::new(), None),
                 };
+                let place = crate::roadmap::place(&tx, id, &links).await?;
                 Ok(TaskSnapshot {
                     task,
                     links,
@@ -2016,7 +2037,7 @@ pub(crate) async fn show(
                     notes_next,
                     events,
                     events_next,
-                    place: None,
+                    place,
                 })
             }
             .await;

@@ -1,9 +1,22 @@
 //! A project's roadmap as the store reads and changes it. The rules are `muster-core`'s
-//! ([`muster_core::roadmap`], [`muster_core::decide_roadmap`]).
+//! ([`muster_core::roadmap`], [`muster_core::place_of`], [`muster_core::decide_roadmap`]): what
+//! is here reads the facts they need, which [`muster_core::PlanFacts`] lists, and writes what a
+//! change decides.
+//!
+//! - [`view`]: the facts of a whole plan, bounded, and those of one task's place.
+//! - [`change`]: the facts of a request, and its one commit.
+//! - [`rows`]: how both read a task and its links.
+
+mod change;
+mod rows;
+mod view;
 
 use muster_core::{PlanView, ProjectKey, RoadmapDecision, RoadmapRequest};
 
 use crate::{NotImplemented, PendingTask, StoreError, StoreResult};
+
+pub(crate) use change::change_roadmap;
+pub(crate) use view::{place, roadmap};
 
 /// What a roadmap is read for.
 #[derive(Debug, Clone, PartialEq, Eq)]

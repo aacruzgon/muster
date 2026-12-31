@@ -290,8 +290,9 @@ async fn a_replace_closes_the_old_task_with_the_reason_and_what_waited_still_wai
         assert!(of_old.contains(&link), "app-{new}");
     }
     let events = plan.0.events(&id(4)).await.unwrap();
-    let placed = events.iter().find(|e| e.verb == EventVerb::Placed).unwrap();
-    assert_eq!(placed.after.as_ref().unwrap()["replaces"], json!(["app-3"]));
+    let mut placed = events.iter().rev().filter(|e| e.verb == EventVerb::Placed);
+    let newest = placed.next().unwrap().after.as_ref().unwrap();
+    assert_eq!(newest["replaces"], json!(["app-3"]));
 }
 
 #[tokio::test]
@@ -339,8 +340,26 @@ async fn link_and_unlink_keep_a_rank_with_its_parent() {
     let unlinked = plan.0.unlink(&ctx("out"), parent_of(1, 4), &response).await;
     fresh(unlinked.unwrap());
     assert_eq!(plan.task(4).await.rank, None);
+    let placed = |events: Vec<HistoryEntry>| {
+        let last = events.into_iter().next_back().unwrap();
+        assert_eq!(last.verb, EventVerb::Placed);
+        (last.before.unwrap(), last.after.unwrap())
+    };
+    let nowhere = json!({"parent": null, "rank": null});
+    let (before, after) = placed(plan.newest(4).await);
+    assert_eq!(before["parent"], "app-1");
+    assert!(before["rank"].is_string());
+    let reason = json!({"parent": null, "rank": null, "reason": "unlinked from app-1"});
+    assert_eq!(after, reason);
     let linked = plan.0.link(&ctx("in"), parent_of(1, 4), &response).await;
     fresh(linked.unwrap());
+    let reason = |reason: &str| json!({"parent": "app-1", "rank": null, "reason": reason});
+    let told = placed(plan.newest(4).await);
+    assert_eq!(told, (nowhere.clone(), reason("linked under app-1")));
+    let created = plan.0.events(&id(3)).await.unwrap();
+    let created = created.into_iter().filter(|e| e.verb == EventVerb::Placed);
+    let told = placed(created.collect());
+    assert_eq!(told, (nowhere, reason("created under app-1")));
     assert_eq!(plan.order().await, [1, 3, 4, 2, 5]);
     let refused = plan.0.link(&ctx("root"), parent_of(2, 7), &response).await;
     assert!(

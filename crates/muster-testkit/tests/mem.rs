@@ -2227,7 +2227,7 @@ async fn changes_since_includes_its_start_orders_by_stamp_and_limits_commits() {
     let fx = Fx::new().await;
     fx.tasks(&["a", "b", "c", "d"]).await;
     fx.advance(1);
-    // One commit with five events: the create, and each link's event about both ends.
+    // One commit with six events: the create, each link's event about both ends, and the place.
     let mut sub = new_task("with edges");
     sub.blocks = vec![id("pj-1")];
     sub.parent = Some(id("pj-2"));
@@ -2245,7 +2245,8 @@ async fn changes_since_includes_its_start_orders_by_stamp_and_limits_commits() {
             EventVerb::Linked,
             EventVerb::Linked,
             EventVerb::Linked,
-            EventVerb::Linked
+            EventVerb::Linked,
+            EventVerb::Placed
         ]
     );
     let from = all[2].versionstamp;

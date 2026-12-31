@@ -11,9 +11,9 @@ mod tree;
 mod view;
 
 pub use change::{
-    Adopt, DEFAULT_GATE, Destination, NewRoot, Placed, PlanReason, ROADMAP_MAX_CHANGES,
-    ROADMAP_MAX_LINKS, ROADMAP_MAX_WRITES, ReasonError, RoadmapChange, RoadmapDecision,
-    RoadmapError, RoadmapRequest, RootEpic, Spot, decide_roadmap,
+    Adopt, DEFAULT_GATE, Destination, NewRoot, ParentChange, Placed, PlanReason,
+    ROADMAP_MAX_CHANGES, ROADMAP_MAX_LINKS, ROADMAP_MAX_WRITES, ReasonError, RoadmapChange,
+    RoadmapDecision, RoadmapError, RoadmapRequest, RootEpic, Spot, decide_roadmap,
 };
 pub use drift::{Drift, DriftKind, STALE_AFTER};
 pub use facts::{NamedTask, PlanFacts, PlanRun, PlanTask};

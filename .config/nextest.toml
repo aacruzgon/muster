@@ -66,5 +66,5 @@ test-group = "races"
 
 # The other tests of up to a minute or two each: early, so that none is left running alone.
 [[profile.default.overrides]]
-filter = 'package(muster-store) & binary(/^(export|reply_cap|search|meta_matches_mem)$/)'
+filter = 'package(muster-store) & binary(/^(export|reply_cap|search|meta_matches_mem|roadmap_matches_mem)$/)'
 priority = 40

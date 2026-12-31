@@ -414,7 +414,12 @@ fn a_create_adds_its_blocks_and_parent_edges_with_their_events() {
                 (json!("created"), json!(1), json!(0)),
                 (json!("linked"), json!(1), json!(1)),
                 (json!("linked"), json!(1), json!(2)),
+                (json!("placed"), json!(1), json!(3)),
             ]
+        );
+        assert_eq!(
+            history[3]["after"],
+            json!({"parent": "uwb-1", "rank": null, "reason": "created under uwb-1"})
         );
         assert_eq!(
             history[1]["after"],
@@ -667,8 +672,12 @@ fn no_store_query_deletes_or_upserts_a_task() {
     }
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
+    let mut left = vec![src];
+    while let Some(path) = left.pop() {
+        if path.is_dir() {
+            left.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            continue;
+        }
         let text = std::fs::read_to_string(&path).unwrap();
         // Test modules seed and attack the guards on purpose: only the code above them counts.
         let code = text.split("#[cfg(test)]").next().unwrap_or_default();
@@ -965,7 +974,16 @@ fn a_link_relates_bumps_both_ends_and_records_both() {
             let described = json!({"kind": table, "from": "uwb-1", "to": "web-1"});
             for end in [&a.id, &b.id] {
                 assert_eq!(rev(&server, end).await, 1 + n);
-                let history = events(&server, end).await;
+                let mut history = events(&server, end).await;
+                if table == "parent_of" && end == &b.id {
+                    // The child's place comes last.
+                    let placed = history.pop().unwrap();
+                    assert_eq!(
+                        (&placed["verb"], &placed["task_seq"]),
+                        (&json!("placed"), &json!(1))
+                    );
+                    assert_eq!(placed["after"]["reason"], "linked under uwb-1");
+                }
                 let event = history.last().unwrap();
                 assert_eq!(event["verb"], "linked");
                 assert_eq!(event["task_rev"], 1 + n);

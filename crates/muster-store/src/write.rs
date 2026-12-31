@@ -26,8 +26,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use muster_core::{
-    AgentId, EventVerb, Link, LinkKind, Outcome, Revision, Serves, Status, Task, TaskId,
-    TaskNumber, decide_edit,
+    AgentId, EventVerb, Link, LinkKind, Outcome, ParentChange, Rank, Revision, RoadmapError,
+    Serves, Status, Task, TaskId, TaskNumber, decide_edit,
 };
 use serde_json::{Map, Value as Json, json};
 use surrealdb::types::{Array, Datetime, Object, RecordId, SurrealValue, Value};
@@ -77,6 +77,9 @@ const NUMBER_AND_CREATE: &str = "\
         acceptance = $acceptance, files = $files, serves = $serves, \
         created_by = $created_by RETURN NONE; \
     RETURN $n;";
+
+/// The project whose roadmap's root a task is. There are few projects, so it reads them all.
+const ROOT_OF: &str = "SELECT VALUE id FROM project WHERE roadmap = $task LIMIT 1";
 
 /// [`crate::Store::create_task`]: numbers the task from its project, creates it, records a
 /// `created` event, then adds its `blocks` and `parent` edges by [`crate::Store::link`]'s
@@ -128,6 +131,10 @@ pub(crate) async fn link(
             let result = async {
                 let mut commit = Commit::new(ctx)?;
                 add_link(&tx, &mut commit, link).await?;
+                if link.kind() == LinkKind::ParentOf {
+                    let change = ParentChange::Linked(link.from());
+                    commit.placed(&tx, link.to(), change).await?;
+                }
                 Ok(link.clone())
             }
             .await;
@@ -195,6 +202,8 @@ pub(crate) async fn create_with_links<'c>(
         let link =
             Link::new(LinkKind::ParentOf, parent.clone(), id.clone()).map_err(StoreError::from)?;
         add_link(tx, &mut commit, &link).await?;
+        let change = ParentChange::Created(parent);
+        commit.placed(tx, &id, change).await?;
     }
     Ok((id, commit))
 }
@@ -334,7 +343,8 @@ async fn edit(
 }
 
 /// Adds an edge by the rules of [`crate::Store::link`]: both ends exist, the edge doesn't, a
-/// task gets one parent, and a `blocks` or `parent_of` edge closes no cycle. Then it
+/// task gets one parent and a roadmap's root none, and a `blocks` or `parent_of` edge closes no
+/// cycle. Naming a root writes the root's task, as this does, so the two conflict. Then it
 /// relates them, bumps both ends' `rev`, and writes a `linked` event about each end, `from`'s
 /// first.
 pub(crate) async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<(), Fail> {
@@ -344,6 +354,14 @@ pub(crate) async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> R
     exists(tx, link.to()).await?;
     if edge.find(tx, &from, &to).await? {
         return Err(StoreError::LinkExists.into());
+    }
+    // A task that this commit created is no root yet.
+    if link.kind() == LinkKind::ParentOf && !commit.has_created(link.to()) {
+        let mut res = tx.run(Stmt::new(ROOT_OF).bind(TASK, to.clone())).await?;
+        let of: Vec<RecordId> = res.take(0)?;
+        if !of.is_empty() {
+            return Err(StoreError::from(RoadmapError::IsRoot(link.to().clone())).into());
+        }
     }
     if link.kind() == LinkKind::ParentOf {
         let mut res = tx
@@ -498,7 +516,8 @@ pub(crate) async fn relate_all(tx: &Tx, kind: LinkKind, links: &[&Link]) -> Resu
 /// Removes an edge by the rules of [`crate::Store::unlink`]: both ends and the edge exist, and
 /// it isn't the `duplicates` edge of a task closed as `duplicate`. Then it
 /// deletes the edge, bumps both ends' `rev`, and writes an `unlinked` event about each end,
-/// `from`'s first. It can close no cycle, so it needs to conflict with no other link.
+/// `from`'s first. A task taken out from under its parent loses its rank there, and has a
+/// `placed` event. It can close no cycle, so it needs to conflict with no other link.
 async fn remove_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<(), Fail> {
     let edge = Edge::of(link.kind())?;
     let (from, to) = (task_record(link.from()), task_record(link.to()));
@@ -517,9 +536,21 @@ async fn remove_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<()
     tx.run(
         Stmt::new(edge.delete)
             .bind(FROM_TASK, from)
-            .bind(TO_TASK, to),
+            .bind(TO_TASK, to.clone()),
     )
     .await?;
+    let is_child = link.kind() == LinkKind::ParentOf;
+    let rank: Option<Rank> = if is_child {
+        let stmt = Stmt::new("SELECT VALUE rank FROM ONLY $task").bind(TASK, to);
+        let rank: Option<String> = tx.run(stmt).await?.take(0)?;
+        let rank = rank.map(Rank::new).transpose();
+        rank.map_err(|e| StoreError::Unavailable(Box::new(e)))?
+    } else {
+        None
+    };
+    if rank.is_some() {
+        commit.take_rank(tx, link.to()).await?;
+    }
     let described = link_json(link);
     commit
         .event(
@@ -532,7 +563,12 @@ async fn remove_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<()
         .await?;
     commit
         .event(tx, link.to(), EventVerb::Unlinked, Some(described), None)
-        .await
+        .await?;
+    if is_child {
+        let change = ParentChange::Unlinked(link.from(), rank.as_ref());
+        commit.placed(tx, link.to(), change).await?;
+    }
+    Ok(())
 }
 
 /// Whether following edges of one kind (`next`, [`Edge::next`]) from `start` reaches `goal`:
@@ -714,17 +750,36 @@ impl<'c> Commit<'c> {
         })
     }
 
+    /// Whether this commit created `id`.
+    fn has_created(&self, id: &TaskId) -> bool {
+        // Any other task it wrote is past its first revision.
+        !self.imported && self.revs.get(id) == Some(&Revision::FIRST.get())
+    }
+
+    /// Records what `create`, `link` or `unlink` did to a task's place, in the plan's words.
+    async fn placed(&mut self, tx: &Tx, id: &TaskId, change: ParentChange<'_>) -> Result<(), Fail> {
+        let (before, after) = change.event();
+        self.event(tx, id, EventVerb::Placed, Some(before), Some(after))
+            .await
+    }
+
     /// Bumps `id`'s `rev`, once per commit, and returns it.
     async fn touch(&mut self, tx: &Tx, id: &TaskId) -> Result<u32, Fail> {
+        self.bump(tx, id, "UPDATE ONLY $task SET rev += 1 RETURN VALUE rev")
+            .await
+    }
+
+    /// Bumps `id`'s `rev`, which this commit hasn't, and clears its rank in the same statement.
+    async fn take_rank(&mut self, tx: &Tx, id: &TaskId) -> Result<u32, Fail> {
+        let sql = "UPDATE ONLY $task SET rev += 1, rank = NONE RETURN VALUE rev";
+        self.bump(tx, id, sql).await
+    }
+
+    async fn bump(&mut self, tx: &Tx, id: &TaskId, sql: &'static str) -> Result<u32, Fail> {
         if let Some(rev) = self.revs.get(id) {
             return Ok(*rev);
         }
-        let mut res = tx
-            .run(
-                Stmt::new("UPDATE ONLY $task SET rev += 1 RETURN VALUE rev")
-                    .bind(TASK, task_record(id)),
-            )
-            .await?;
+        let mut res = tx.run(Stmt::new(sql).bind(TASK, task_record(id))).await?;
         let rev: Option<u32> = res.take(0)?;
         let rev = rev.ok_or_else(|| not_found(id))?;
         self.revs.insert(id.clone(), rev);

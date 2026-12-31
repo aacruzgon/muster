@@ -591,7 +591,6 @@ pub struct TaskSnapshot {
     /// Where the next page of events starts, when more follow this one.
     pub events_next: Option<HistoryPosition>,
     /// Where the task is in its project's roadmap ([`muster_core::place_of`]), if it is there.
-    /// The SurrealDB store doesn't read it yet (docs/living-roadmap.md, "Building it", slice 2).
     pub place: Option<Place>,
 }
 
@@ -1430,6 +1429,9 @@ pub trait Store: Send + Sync {
     ///   [`Store::link`]'s do, and a replaced task is closed as [`Store::close`] closes one,
     ///   as `superseded` with the reason as its report.
     ///
+    /// The SurrealDB store refuses a change whose tasks are too large together for the change feed
+    /// to be read past its commit ([`RoadmapError::TooLarge`]).
+    ///
     /// A dry run answers the same and writes nothing, its idempotency record included, so the
     /// same key can then make the change. So does a request that the plan already meets, but
     /// for that record.
@@ -1829,7 +1831,7 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<u64>> + Send;
 
     /// Creates a task, numbering it from its project. Its `blocks` and `parent` edges
-    /// follow the rules of [`Store::link`].
+    /// follow the rules of [`Store::link`], and one with a parent has a `placed` event last.
     fn create_task(
         &self,
         ctx: &WriteContext,
@@ -1851,7 +1853,9 @@ pub trait Store: Send + Sync {
     /// both ends, and writes a `linked` event about **each** end,
     /// `from`'s first, then `to`'s, with the edge as its `after`: both tasks' `rev`
     /// moves, and it is `to`'s readiness that changes, so each task's history explains
-    /// its own revision.
+    /// its own revision. A `parent_of` edge moves `to` in the plan, so `to` has a `placed` event
+    /// after those ([`muster_core::ParentChange`]); a roadmap's root is put under nothing
+    /// ([`RoadmapError::IsRoot`]).
     fn link(
         &self,
         ctx: &WriteContext,
@@ -1861,7 +1865,7 @@ pub trait Store: Send + Sync {
     /// Removes an edge, bumping `rev` on both ends, and writes an
     /// `unlinked` event about each end, `from`'s first, with the edge as its `before`,
     /// as [`Store::link`] does; refuses the `duplicates` edge of a task closed as
-    /// `duplicate`.
+    /// `duplicate`. Without its `parent_of` edge, `to` has no rank either, and a `placed` event.
     fn unlink(
         &self,
         ctx: &WriteContext,

@@ -60,17 +60,7 @@ const METHOD_KEYS: [&str; 9] = [
 /// validated over SurrealDB, by `tests/procedures.rs`.
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
-const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 13] = [
-    (
-        "getRoadmap",
-        503,
-        "stub in routes/later.rs (living roadmap, slice 2)",
-    ),
-    (
-        "changeRoadmap",
-        422,
-        "stub in routes/later.rs (living roadmap, slice 2)",
-    ),
+const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 11] = [
     ("listEvents", 503, "stub in routes/later.rs (roadmap R4)"),
     ("defineProcedure", 422, "not in MemStore"),
     ("getProcedure", 503, "not in MemStore"),
@@ -2661,6 +2651,7 @@ async fn exercise_unimplemented_error_paths(
     .await;
     srv.check("graphProject", graph, StatusCode::OK, Some(rec))
         .await;
+    check_roadmap(srv, project, rec).await;
 
     let import = Req::post("/v1/import")
         .key(srv.fresh_key())
@@ -4149,6 +4140,88 @@ async fn set_and_clear_push_return_200_push_view_and_204() {
         Req::delete("/v1/push").key(srv.fresh_key()),
         StatusCode::NO_CONTENT,
         None,
+    )
+    .await;
+}
+
+/// A roadmap read before there is one, started, changed in every way with a dry run first, and
+/// read whole and in part.
+async fn check_roadmap(srv: &LiveServer, project: &str, rec: &mut CoverageRecorder) {
+    let path = format!("/v1/projects/{project}/roadmap");
+    let get = |query: &str| Req::get(format!("{path}{query}"));
+    srv.check(
+        "getRoadmap",
+        get("").no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+    srv.check("getRoadmap", get(""), StatusCode::OK, Some(rec))
+        .await;
+    let change = |body: &Value| Req::post(&path).key(srv.fresh_key()).json(body);
+    let root = json!({"reason": "start", "changes": [
+        {"change": "root", "title": "The plan", "adopt_all": true}
+    ]});
+    srv.check(
+        "changeRoadmap",
+        change(&root).no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+    srv.check("changeRoadmap", change(&root), StatusCode::OK, Some(rec))
+        .await;
+    let mut made = Vec::new();
+    for (title, kind) in [("Phase", "epic"), ("One", "task"), ("Two", "task")] {
+        let body = json!({"project": project, "title": title, "kind": kind});
+        let req = Req::post("/v1/tasks").key(srv.fresh_key()).json(&body);
+        let made_one = srv
+            .check("createTask", req, StatusCode::CREATED, None)
+            .await;
+        made.push(made_one.json()["id"].as_str().unwrap().to_owned());
+    }
+    let read = srv.check("getRoadmap", get(""), StatusCode::OK, Some(rec));
+    let top = read.await.json()["root"]["id"].as_str().unwrap().to_owned();
+    let (phase, one, two) = (&made[0], &made[1], &made[2]);
+    for (dry_run, status) in [(true, StatusCode::OK), (false, StatusCode::OK)] {
+        let body = json!({"reason": "split it", "dry_run": dry_run, "changes": [
+            {"change": "root", "epic": top, "adopt": [phase]},
+            {"change": "place", "task": one, "under": phase},
+            {"change": "replace", "old": [one], "with": [two]}
+        ]});
+        srv.check("changeRoadmap", change(&body), status, Some(rec))
+            .await;
+    }
+    for query in [
+        "?closed=true".to_owned(),
+        "?summary=true".to_owned(),
+        format!("?under={phase}"),
+    ] {
+        srv.check("getRoadmap", get(&query), StatusCode::OK, Some(rec))
+            .await;
+    }
+    let shown = Req::get(format!("/v1/tasks/{two}"));
+    let shown = srv
+        .check("showTask", shown, StatusCode::OK, Some(rec))
+        .await;
+    assert_eq!(shown.json()["place"]["path"][0]["id"], json!(phase));
+    // Another project's plan, a task that isn't there, and a request that asks for nothing.
+    let away = json!({"reason": "out", "changes": [
+        {"change": "place", "task": format!("{project}-99999"), "out": true}
+    ]});
+    srv.check(
+        "changeRoadmap",
+        change(&away),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    let nothing = json!({"reason": "out", "changes": []});
+    srv.check(
+        "changeRoadmap",
+        change(&nothing),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
     )
     .await;
 }
