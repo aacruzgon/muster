@@ -1,6 +1,6 @@
 //! What a roadmap needs of SurrealDB beside the core's rules and `MemStore`'s answers
-//! (`roadmap_matches_mem.rs`): runs, the size of a commit, and how much a plan is
-//! read from. Against a real `surreal start` (4.0.1), as `musterd`.
+//! (`roadmap_matches_mem.rs`): runs, the size of a commit, how much a plan is read
+//! from, and how long that takes at N4's scale. Against a real `surreal start` (4.0.1), as `musterd`.
 
 #[path = "support/runs.rs"]
 mod runs;
@@ -10,10 +10,11 @@ mod runtime;
 use core::num::NonZeroU32;
 use std::time::Instant;
 
+use jiff::Timestamp;
 use muster_core::{
     Adopt, Destination, DisplayStatus, DriftKind, ExitCode, Link, LinkKind, Outcome, PlanReason,
     PlanView, Roadmap, RoadmapChange, RoadmapError, RoadmapRequest, RootEpic, RunEnd, Status,
-    TaskId, TaskKind, Versionstamp,
+    TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::{
     ConnectOptions, FeedPaging, NewTask, ProcedureStart, RoadmapChanged, RoadmapQuery,
@@ -396,5 +397,94 @@ fn a_gate_too_long_to_list_is_still_a_gate() {
         assert_eq!(plan.nodes[0].gate.len(), 3);
         let instead = "the criteria are too long to list: see uwb-3 itself";
         assert_eq!(plan.nodes[1].gate, [instead]);
+    });
+}
+
+/// How long a plan, a task's place and a new root that adopts every epic take in a project of
+/// N4's: 10,000 tasks of which 500 are open, a third of the closed ones audits, all but those
+/// under 46 epics. A measurement, not a check: run it by hand, once.
+#[test]
+#[ignore = "a measurement at N4's scale, run by hand"]
+fn measure_a_plan_at_n4s_scale() {
+    run(|| async {
+        let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
+            return;
+        };
+        let served = "kind: 'task', status: 'closed', outcome: 'done', acceptance: ['a', 'b'], \
+             serves: IF $n % 3 = 0 { { task: type::record('task', ['uwb', $n - 1]), \
+             step: 'audit', round: 1 } } ELSE { NONE }";
+        let mut statements = vec![
+            seed(1, 46, 600, "kind: 'epic', acceptance: ['holds']"),
+            seed_under(2, 5, "1"),
+            seed_under(7, 40, "2 + $n % 5"),
+        ];
+        for first in (0..9).map(|n| 100 + 1000 * n) {
+            statements.push(seed(first, 1000, 600, served));
+        }
+        statements.push(seed(9100, 400, 600, served));
+        statements.push(seed(9500, 500, 600, "kind: 'task', acceptance: ['a']"));
+        // The open tasks and the closed ones that serve nothing, under the inner epics.
+        statements.push(
+            "INSERT RELATION INTO parent_of array::map(array::filter(array::range(100, 10000), \
+             |$n| $n % 3 != 0 OR $n >= 9500), |$n| { \
+             in: type::record('task', ['uwb', 7 + $n % 40]), \
+             out: type::record('task', ['uwb', $n]) }) RETURN NONE;"
+                .to_owned(),
+        );
+        statements.push(
+            "INSERT RELATION INTO blocks array::map(array::range(9501, 9700), |$n| { \
+             in: type::record('task', ['uwb', $n - 1]), \
+             out: type::record('task', ['uwb', $n]) }) RETURN NONE;"
+                .to_owned(),
+        );
+        seeded(&server, &statements).await;
+        let now = Timestamp::now();
+        let begun = Instant::now();
+        let title = Title::new("Everything").unwrap();
+        let init = RoadmapChange::Root {
+            epic: RootEpic::New(title),
+            adopt: Adopt::All,
+        };
+        let _ = fresh(change(&store, vec![init]).await.unwrap());
+        eprintln!("a new root that adopts every epic: {:?}", begun.elapsed());
+        for view in [
+            PlanView::Summary,
+            PlanView::Plan {
+                under: None,
+                closed: false,
+            },
+            PlanView::Plan {
+                under: None,
+                closed: true,
+            },
+        ] {
+            let query = RoadmapQuery {
+                project: "uwb".parse().unwrap(),
+                view,
+            };
+            for _ in 0..3 {
+                let begun = Instant::now();
+                let plan = store.roadmap(&query, now).await.unwrap();
+                let took = begun.elapsed();
+                let nodes = plan.nodes.len();
+                eprintln!("{took:?}, {nodes} nodes, cut: {}", plan.truncated);
+                assert_eq!(plan.open, 500);
+            }
+        }
+        let plain = ShowRequest {
+            notes: None,
+            events: None,
+            ..ShowRequest::WHOLE
+        };
+        for task in [id(9600), id(9601)] {
+            let begun = Instant::now();
+            let shown = store.show(&task, &plain).await.unwrap();
+            let took = begun.elapsed();
+            eprintln!("show: {took:?}, {:?}", shown.place.unwrap().position);
+        }
+        let begun = Instant::now();
+        let changes = vec![under(&id(9600), &id(8))];
+        let _ = fresh(change(&store, changes).await.unwrap());
+        eprintln!("one move: {:?}", begun.elapsed());
     });
 }

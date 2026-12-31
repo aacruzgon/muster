@@ -169,11 +169,11 @@ async fn a_change_that_is_refused_says_why_with_its_exit_code() {
         .expect(StatusCode::OK);
 }
 
-/// An export has the plan, and only an export shows a rank; until slice 2 an import refuses one
-/// rather than lose it. A server from before the roadmap does lose it: an import's lines are
-/// open views, and a field it doesn't know is passed over.
+/// An export has the plan, only an export shows a rank, and an import brings both back. A server
+/// from before the roadmap loses them: an import's lines are open views, and a field it doesn't
+/// know is passed over.
 #[tokio::test]
-async fn an_export_carries_the_plan_and_an_import_refuses_it() {
+async fn an_export_carries_the_plan_and_an_import_brings_it_back() {
     let app = App::new();
     app.project().await;
     for title in ["Phase 1", "Ranging"] {
@@ -229,15 +229,44 @@ async fn an_export_carries_the_plan_and_an_import_refuses_it() {
             .header("content-type", "application/x-ndjson")
     };
     let other = App::new();
-    let mut without_root = lines.clone();
-    without_root[0].as_object_mut().unwrap().remove("roadmap");
-    for (file, line) in [(&lines, "line 1"), (&without_root, "line 2")] {
-        let detail = refused(&other, import(file), ExitCode::BadInput).await;
-        assert!(
-            detail.contains("slice 2") && detail.contains(line),
-            "{detail}"
-        );
+    other.send(import(&lines)).await.expect(StatusCode::OK);
+    let copy = other.get("/export").await.text();
+    let copy: Vec<Value> = copy
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(copy[0]["roadmap"], "uwb-3");
+    assert_eq!(copy[1]["rank"], "i");
+    let shown = other.get("/tasks/uwb-1").await.json();
+    assert_eq!(shown["place"]["position"], json!({"at": 1, "of": 1}));
+
+    // The root has to be an epic of the project in the file, under nothing.
+    let mut task_root = lines.clone();
+    task_root[3]["kind"] = json!("task");
+    let mut no_root = lines.clone();
+    no_root[0]["roadmap"] = json!("uwb-9");
+    let mut under = lines.clone();
+    let over = json!({"record": "link", "kind": "parent_of", "from": "uwb-2", "to": "uwb-3"});
+    under.push(over);
+    for (file, line, told) in [
+        (&task_root, "line 1", "isn't one of the project's epics"),
+        (&no_root, "line 1", "isn't one of the project's epics"),
+        (&under, "line 6", "is a roadmap's root"),
+    ] {
+        let detail = refused(&App::new(), import(file), ExitCode::BadInput).await;
+        assert!(detail.contains(told) && detail.contains(line), "{detail}");
     }
+    // A rank is a place under a parent, so one whose parent isn't in the file goes.
+    let mut loose = lines.clone();
+    loose.retain(|line| line["record"] != "link");
+    let bare = App::new();
+    bare.send(import(&loose)).await.expect(StatusCode::OK);
+    let copy = bare.get("/export").await.text();
+    let first: Value = serde_json::from_str(copy.lines().nth(1).unwrap()).unwrap();
+    assert_eq!((&first["id"], first.get("rank")), (&json!("uwb-1"), None));
+
+    let other = App::new();
+
     // As a server from before it reads the same file: by names it doesn't know.
     let mut unknown = lines;
     for line in &mut unknown {

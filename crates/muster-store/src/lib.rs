@@ -1790,8 +1790,9 @@ pub trait Store: Send + Sync {
     -> ExportPages;
 
     /// Create the file's projects, definitions, tasks (with their runs and decisions), notes
-    /// and links atomically. Recheck on each conflict. Every event carries the importing agent
-    /// and `after.imported = true`.
+    /// and links atomically, then name the projects' roots. Recheck on each conflict. Every event
+    /// carries the importing agent and `after.imported = true`; none is a `placed` one, since the
+    /// file says where a task is and not how it got there.
     fn import(
         &self,
         ctx: &WriteContext,

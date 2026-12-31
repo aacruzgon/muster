@@ -851,6 +851,72 @@ async fn a_run_the_store_cant_read_is_a_finding() {
     );
 }
 
+/// The two rules of a roadmap that no field's definition holds: whatever way a root or a rank
+/// breaks one, `verify` names the project or the task.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_or_a_rank_that_breaks_a_rule_is_a_finding() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    everything(&store).await;
+    let plan = roadmap(&store).await;
+    let project = "uwb".parse().unwrap();
+    let other = task(&store, new_task(&"other".parse().unwrap(), "elsewhere")).await;
+    let plain = task(&store, new_task(&project, "no epic")).await;
+    let loose = task(&store, new_task(&project, "loose")).await;
+    let record = |id: &TaskId| format!("task:['{}', {}]", id.project, id.number);
+    let (tasks, events) = counts(&server).await;
+    let manifest = rig.manifest(tasks, events);
+    let (over, root) = (record(&plain), record(&plan));
+    let elsewhere = format!("UPDATE {} SET kind = 'epic'", record(&other));
+    for (damage, repair, told) in [
+        (
+            format!("UPDATE project:uwb SET roadmap = {over}"),
+            format!("UPDATE project:uwb SET roadmap = {root}"),
+            "project: a roadmap whose root",
+        ),
+        (
+            "UPDATE project:uwb SET roadmap = task:['uwb', 9999]".to_owned(),
+            format!("UPDATE project:uwb SET roadmap = {root}"),
+            "project: a roadmap whose root",
+        ),
+        (
+            format!(
+                "{elsewhere}; UPDATE project:uwb SET roadmap = {}",
+                record(&other)
+            ),
+            format!("UPDATE project:uwb SET roadmap = {root}"),
+            "project: a roadmap whose root",
+        ),
+        (
+            format!("RELATE {over}->parent_of->{root}"),
+            format!("DELETE {root}<-parent_of"),
+            "project: a roadmap whose root",
+        ),
+        (
+            format!("UPDATE {} SET rank = 'i'", record(&loose)),
+            format!("UPDATE {} SET rank = NONE", record(&loose)),
+            "task: a rank with no parent",
+        ),
+    ] {
+        server.sql(&format!("{damage};")).await.unwrap();
+        let ran = rig.run(verify(&manifest)).await;
+        let out = ran.out.clone();
+        let error = ran.err();
+        assert!(
+            matches!(error, AdminError::ChecksFailed { findings: 1 }),
+            "{damage}: {out}"
+        );
+        assert!(
+            out.starts_with(&format!("verify: {told}")),
+            "{damage}: {out}"
+        );
+        server.sql(&format!("{repair};")).await.unwrap();
+        rig.run(verify(&manifest)).await.ok();
+    }
+}
+
 /// A claim, a close and a reopen of the task a run's step spawned each bump the run's task and
 /// record nothing about it (docs/concurrency.md, "Write skew"). So that task is ahead of its
 /// events with nothing torn, even if nobody ever claimed it and nothing blocks it: here its
@@ -1748,6 +1814,7 @@ async fn an_import_of_an_export_reproduces_it_and_passes_verify() {
     };
     let source = store(&source_rig, &source_server).await;
     everything(&source).await;
+    let _ = roadmap(&source).await;
     Box::pin(every_change_of_state(&source, &"uwb".parse().unwrap())).await;
     let page = core::num::NonZeroU32::new(1000).unwrap();
     let mut pages = source.export(page, core::num::NonZeroU64::MAX);
@@ -1785,11 +1852,13 @@ async fn an_import_of_an_export_reproduces_it_and_passes_verify() {
         .filter(|t| t.status() == muster_core::Status::InProgress)
         .count();
     assert!(held > 0, "the file has a held task to import as open");
+    assert!(before.projects.iter().any(|p| p.roadmap.is_some()));
+    assert!(before.tasks.iter().any(|t| t.rank.is_some()));
     let carried = |tasks: &[muster_core::Task]| -> Vec<serde_json::Value> {
         tasks
             .iter()
             .map(|task| {
-                let mut view = serde_json::to_value(muster_api::TaskView::from(task)).unwrap();
+                let mut view = serde_json::to_value(muster_api::TaskView::exported(task)).unwrap();
                 let fields = view.as_object_mut().unwrap();
                 for key in ["claim", "last_claim", "created_at", "updated_at"] {
                     fields.remove(key);
