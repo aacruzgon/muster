@@ -796,6 +796,20 @@ fn ready_rows_are_put_back_in_the_order_of_their_ids() {
     });
 }
 
+/// 4.0.1 answers `FROM $ids` in the ids' order, so no answer of `ready` shows whether
+/// `ready_listed` puts the rows back in it (the test above shows that `in_order_of` does): the
+/// call is checked in the source.
+#[test]
+fn ready_listed_puts_its_rows_back_in_the_order_of_their_ids() {
+    let source = include_str!("read.rs");
+    let (_, listed) = source.split_once("\nasync fn ready_listed(").unwrap();
+    let (body, _) = listed.split_once("\n}").unwrap();
+    assert!(
+        body.contains("Ok(in_order_of(&ids, rows(&mut tx.run(by_id).await?, 0)?))"),
+        "{body}"
+    );
+}
+
 // Tasks of every shape the `IF` blocks of `text_len!` and `procedure_fields!` told apart: no run
 // and no decisions, empty and answered decisions, runs that are running, ended, without their
 // large fields or with odd ones, pinned to a version with steps, with none (`pr` 2), without the
@@ -937,15 +951,19 @@ fn the_fields_without_an_if_block_read_what_the_if_blocks_read() {
     });
 }
 
-/// SurrealDB 4.0.1 keeps a compiled statement only if, among other things, it has no `ORDER BY`
-/// and no `IF` block (muster-871); one that has either is compiled on every call, which is what
-/// `ready`'s two queries are for. Nothing answers differently when it is, so the text is checked.
+/// SurrealDB 4.0.1 keeps a compiled statement only if, among other things, it has no filter,
+/// order, split or index hint, no subquery and no `IF` block, and its variables are its source
+/// (muster-871); any other is compiled on every call, which is what `ready`'s two queries are for.
+/// Nothing answers differently when it is, so the text is checked.
 #[test]
 fn readys_fields_statement_has_nothing_that_stops_it_being_kept() {
-    for stops in ["ORDER BY", "IF ", "WHERE $", "LIMIT"] {
+    for stops in ["IF ", "(SELECT ", "search::"] {
         assert!(!READY_BY_ID.contains(stops), "{stops}: {READY_BY_ID}");
     }
-    assert!(READY_BY_ID.contains("FROM $ids"), "{READY_BY_ID}");
+    // Nothing after the source: no filter, order, split, group or index hint.
+    assert!(READY_BY_ID.ends_with(" FROM $ids"), "{READY_BY_ID}");
+    // And no variable but the source.
+    assert_eq!(READY_BY_ID.matches('$').count(), 1, "{READY_BY_ID}");
 }
 
 async fn select_rows(conn: &Raw, stmt: Stmt) -> Vec<Json> {
