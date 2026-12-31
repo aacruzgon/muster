@@ -12,26 +12,27 @@
 //!   this holds however old the task is. A task that lost its run or its decisions and kept
 //!   the event is caught too.
 //!
-//! What is large (a run's evidence and report, a question's text) isn't read: tasks are read a
-//! page at a time, each with its two events, which SurrealDB seeks through `event_task`. Every
-//! task is named in the query's text for that: 4.0.1 seeks the index for a literal
+//! What is large (a run's evidence and report, a question's text) isn't read. All the tasks are
+//! walked for those with a run, decisions or an event of either ([`super::pages`]), and these are
+//! read [`PAGE`] at a time, each with its two events, which SurrealDB seeks through `event_task`.
+//! Every task is named in the query's text for that: 4.0.1 seeks the index for a literal
 //! `task = task:['uwb', 1]`, and scans the whole of `event` for each row of a subquery that says
 //! `task = $parent.id` (measured: 1 ms against 11 ms at 5,000 events, and growing with them).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 
 use muster_core::{EventVerb, ProcedureDef, TaskId};
 use serde_json::{Value, json};
 
-use super::history::array;
+use super::pages::{Pages, Range, TASKS, array};
 use super::{Failing, Finding, VerifyError, failing, first};
 use crate::admin::sql::Sql;
 
 /// The tables the check reads. It is skipped when one is missing, which is a finding itself.
 pub(super) const TABLES: [&str; 3] = ["task", "event", "procedure"];
 
-/// How many tasks one query reads. Each takes about 700 bytes of the query, three index seeks and
-/// up to 2 KB of the answer.
+/// How many tasks one query reads with their events. Each takes about 700 bytes of the query, three
+/// index seeks and up to 2 KB of the answer.
 const PAGE: usize = 100;
 
 /// How a definition, a run or a task's decisions disagree with the rest.
@@ -111,16 +112,19 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
     let mut awaits = Found::new(ProcedureGap::Awaits);
     let mut runs = Found::new(ProcedureGap::Run);
     let mut decisions = Found::new(ProcedureGap::Decisions);
-    for page in tasks(sql).await?.chunks(PAGE) {
-        let rows = standing(sql, page).await?;
-        check_awaited(sql, &rows, &mut awaits).await?;
-        for row in &rows {
-            let id = text(row, "id").ok_or(VerifyError::Answer)?;
-            if !run_stands(row) {
-                runs.add(|| run_sample(id, row));
-            }
-            if !decisions_stand(row) {
-                decisions.add(|| id.to_owned());
+    let mut pages = Pages::new("task", HELD, TASKS);
+    while let Some(walked) = pages.next(sql).await? {
+        for page in with_either(sql, &walked).await?.chunks(PAGE) {
+            let rows = standing(sql, page).await?;
+            check_awaited(sql, &rows, &mut awaits).await?;
+            for row in &rows {
+                let id = text(row, "id").ok_or(VerifyError::Answer)?;
+                if !run_stands(row) {
+                    runs.add(|| run_sample(id, row));
+                }
+                if !decisions_stand(row) {
+                    decisions.add(|| id.to_owned());
+                }
             }
         }
     }
@@ -128,25 +132,24 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
     Ok(findings.into_iter().flatten().collect())
 }
 
+/// Whether a definition's record is the one it is named for.
+const DEFINITION: &str = "name, definition, type::is_record(project) AND \
+    id = type::record('procedure', [record::id(project), name, version]) AS named";
+
 /// Reads every definition, one to an answer: one may be as large as a request.
 async fn definitions(sql: &Sql) -> Result<Found, VerifyError> {
     let mut found = Found::new(ProcedureGap::Definition);
-    let ids = first(sql, "SELECT VALUE id FROM procedure ORDER BY id").await?;
-    for id in array(&ids)? {
-        let id = id.as_str().ok_or(VerifyError::Answer)?;
-        let query = format!(
-            "SELECT name, definition, type::is_record(project) AND id = type::record('procedure', \
-             [record::id(project), name, version]) AS named FROM {id}"
-        );
-        let rows = first(sql, &query).await?;
-        let sound = array(&rows)?.first().is_some_and(|row| {
-            let read = row.get("definition").cloned().unwrap_or_default();
-            serde_json::from_value::<ProcedureDef>(read).is_ok_and(|definition| {
+    let mut pages = Pages::new("procedure", DEFINITION, 1);
+    while let Some(rows) = pages.next(sql).await? {
+        for row in &rows {
+            let id = text(row, "id").ok_or(VerifyError::Answer)?;
+            let read = field(row, "definition").clone();
+            let sound = serde_json::from_value::<ProcedureDef>(read).is_ok_and(|definition| {
                 definition.validate().is_ok() && Some(&*definition.name) == text(row, "name")
-            }) && row.get("named") == Some(&Value::Bool(true))
-        });
-        if !sound {
-            found.add(|| id.to_owned());
+            }) && row.get("named") == Some(&Value::Bool(true));
+            if !sound {
+                found.add(|| id.to_owned());
+            }
         }
     }
     Ok(found)
@@ -159,21 +162,27 @@ fn verbs(records: impl Fn(EventVerb) -> bool) -> String {
     format!("[{}]", verbs.join(", "))
 }
 
-/// The tasks with a run, with decisions, or with an event of either, in id order as text.
-async fn tasks(sql: &Sql) -> Result<Vec<String>, VerifyError> {
-    let either = verbs(|verb| verb.records_run() || verb.records_decisions());
+/// Whether a task has a run or decisions.
+const HELD: &str = "(type::is_object(procedure) OR type::is_array(decisions)) AS held";
+
+/// Those of a page of tasks that have a run, decisions or an event of either, in its order.
+async fn with_either(sql: &Sql, page: &[Value]) -> Result<Vec<String>, VerifyError> {
     let query = format!(
-        "SELECT VALUE id FROM task WHERE type::is_object(procedure) OR type::is_array(decisions); \
-         SELECT task FROM event WHERE type::is_record(task) AND verb IN {either} GROUP BY task;"
+        "SELECT task FROM event WHERE {} AND verb IN {} GROUP BY task",
+        Range::of(page)?.holds("task"),
+        verbs(|verb| verb.records_run() || verb.records_decisions())
     );
-    let results = sql.query(&query).await?;
-    let [held, recorded] = results.as_slice() else {
-        return Err(VerifyError::Answer);
-    };
-    let held = array(held)?.iter().filter_map(Value::as_str);
-    let recorded = array(recorded)?.iter().filter_map(|row| text(row, "task"));
-    let ids: BTreeSet<&str> = held.chain(recorded).collect();
-    Ok(ids.into_iter().map(str::to_owned).collect())
+    let recorded = first(sql, &query).await?;
+    let recorded: HashSet<&str> = array(&recorded)?
+        .iter()
+        .filter_map(|row| text(row, "task"))
+        .collect();
+    let ids = page.iter().filter_map(|row| {
+        let id = text(row, "id")?;
+        let held = field(row, "held") == &Value::Bool(true);
+        (held || recorded.contains(id)).then(|| id.to_owned())
+    });
+    Ok(ids.collect())
 }
 
 /// Where each of `page` stands, and what its newest event of each set records: the fields that

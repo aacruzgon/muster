@@ -13,8 +13,9 @@ use muster_core::{Run, SpawnExclusion, StepKind};
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::pages::Pages;
 use super::standing::{Found, ProcedureGap};
-use super::{Failing, Finding, VerifyError, first};
+use super::{Failing, Finding, VerifyError};
 use crate::admin::sql::{MAX_ANSWER, Sql};
 
 /// The tables the check reads. It is skipped when one is missing, which is a finding itself.
@@ -30,39 +31,31 @@ pub(crate) const LARGEST_RUN: usize = 500_000;
 pub(crate) const PAGE: usize = MAX_ANSWER / 2 / LARGEST_RUN;
 
 /// The tasks with a run. A `procedure` that isn't an object is the field check's.
-const WITH_RUN: &str = "SELECT VALUE id FROM task WHERE type::is_object(procedure) ORDER BY id";
+const WITH_RUN: &str = "type::is_object(procedure)";
+
+/// What is read of each.
+///
+/// A report can be as large as a request, so only how it reads as JSON is asked, which is how the
+/// store decodes it: as text or as nothing. `record::id` fails the query on a project that isn't a
+/// record, which a damaged import can leave: that run's definition is missing. When the steps are
+/// read and which of their fields are the store's (`muster-store`'s `procedure_fields!`): an
+/// `ended` that is `NULL` reads as a live run, and the store selects no steps for it.
+const RUN: &str = "procedure, procedure.report = NONE OR \
+    string::slice(encoding::json::encode(procedure.report), 0, 1) IN ['\"', 'n'] \
+    AS report_fits, IF type::is_record(project) { record::exists(type::record('procedure', \
+    [record::id(project), procedure.name, procedure.version])) } ELSE { false } \
+    AS defined, IF type::is_record(project) AND procedure.ended = NONE { type::record('procedure', \
+    [record::id(project), procedure.name, procedure.version]).definition.step\
+    .{ name, kind, exclude: task.exclude } } AS steps OMIT procedure.report";
 
 /// The findings for the tasks whose run the store can't read, and for those whose run waits for
 /// a task it doesn't name.
 pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
-    let ids = first(sql, WITH_RUN).await?;
-    let ids: Vec<&str> = ids
-        .as_array()
-        .ok_or(VerifyError::Answer)?
-        .iter()
-        .map(|id| id.as_str().ok_or(VerifyError::Answer))
-        .collect::<Result<_, _>>()?;
     let mut failing = Failing::none();
     let mut unawaited = Found::new(ProcedureGap::Unawaited);
-    for page in ids.chunks(PAGE) {
-        // A report can be as large as a request, so only how it reads as JSON is asked, which is
-        // how the store decodes it: as text or as nothing.
-        // `record::id` fails the query on a project that isn't a record, which a damaged import
-        // can leave: that run's definition is missing. When the steps are read and which of
-        // their fields are the store's (`muster-store`'s `procedure_fields!`): an `ended` that
-        // is `NULL` reads as a live run, and the store selects no steps for it.
-        let query = format!(
-            "SELECT id, procedure, procedure.report = NONE OR \
-             string::slice(encoding::json::encode(procedure.report), 0, 1) IN ['\"', 'n'] \
-             AS report_fits, IF type::is_record(project) {{ record::exists(type::record('procedure', \
-             [record::id(project), procedure.name, procedure.version])) }} ELSE {{ false }} \
-             AS defined, IF type::is_record(project) AND procedure.ended = NONE {{ type::record('procedure', \
-             [record::id(project), procedure.name, procedure.version]).definition.step\
-             .{{ name, kind, exclude: task.exclude }} }} AS steps OMIT procedure.report FROM {};",
-            page.join(", ")
-        );
-        let rows = first(sql, &query).await?;
-        for row in rows.as_array().ok_or(VerifyError::Answer)? {
+    let mut pages = Pages::new("task", RUN, PAGE).with(WITH_RUN);
+    while let Some(rows) = pages.next(sql).await? {
+        for row in &rows {
             let id = row.get("id").and_then(Value::as_str);
             let id = id.ok_or(VerifyError::Answer)?;
             match read(row) {
