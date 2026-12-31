@@ -1423,8 +1423,8 @@ pub trait Store: Send + Sync {
     ///   `placed` event about it ([`muster_core::NewRoot::event`]).
     /// - Each task whose place or rank changed is written, with one `placed` event
     ///   ([`muster_core::Placed::event`]), in the decision's order, and `rev` is bumped on the
-    ///   epic it left and the one it is in. That is what makes two moves under one epic
-    ///   conflict, so that the second is decided on the new order.
+    ///   epic it left and the one it is in, which that event says. That is what makes two moves
+    ///   under one epic conflict, so that the second is decided on the new order.
     /// - A phase that is given a gate has an `edited` event, the links have theirs as
     ///   [`Store::link`]'s do, and a replaced task is closed as [`Store::close`] closes one,
     ///   as `superseded` with the reason as its report.
@@ -1790,8 +1790,10 @@ pub trait Store: Send + Sync {
     -> ExportPages;
 
     /// Create the file's projects, definitions, tasks (with their runs and decisions), notes
-    /// and links atomically. Recheck on each conflict. Every event carries the importing agent
-    /// and `after.imported = true`.
+    /// and links atomically, then name the projects' roots. Recheck on each conflict. Every event
+    /// carries the importing agent and `after.imported = true`. None of the file's tasks gets a
+    /// `placed` one, since the file says where a task is and not how it got there. A task already
+    /// here that a link of the file puts under one of its tasks does, as from [`Store::link`].
     fn import(
         &self,
         ctx: &WriteContext,

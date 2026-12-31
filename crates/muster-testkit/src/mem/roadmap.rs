@@ -177,7 +177,7 @@ impl Tx<'_> {
             self.touch(parent)?;
         }
         self.modify(id, |p| p.rank.clone_from(&placed.after.rank))?;
-        let (before, after) = placed.event(reason);
+        let (before, after) = placed.event(reason, |id| self.rev_of(id).map(Revision::get))?;
         self.event(id, EventVerb::Placed, Some(before), Some(after))
     }
 }
