@@ -76,7 +76,7 @@ async fn create(app: &App, title: &str, kind: &str, parent: Option<&str>) -> Str
     made.json()["id"].as_str().unwrap().to_owned()
 }
 
-fn changing(app: &App, dry_run: bool, changes: Value) -> Req {
+fn changing(app: &App, dry_run: bool, changes: &Value) -> Req {
     let body = json!({"reason": "why", "dry_run": dry_run, "changes": changes});
     Req::write(Method::Post, "/projects/uwb/roadmap", &body).key(&app.fresh_key())
 }
@@ -92,10 +92,10 @@ async fn a_roadmap_is_started_changed_and_read() {
     assert_eq!((none.get("root"), &none["open"]), (None, &json!(1)));
 
     let init = json!([{"change": "root", "title": "UWB", "adopt_all": true}]);
-    let dry = app.send(changing(&app, true, init.clone())).await;
+    let dry = app.send(changing(&app, true, &init)).await;
     dry.expect(StatusCode::OK);
     assert_eq!(app.get(path).await.json().get("root"), None);
-    let done = app.send(changing(&app, false, init)).await;
+    let done = app.send(changing(&app, false, &init)).await;
     done.expect(StatusCode::OK);
     let (dry, done) = (dry.json(), done.json());
     assert_eq!(
@@ -139,7 +139,7 @@ async fn a_change_that_is_refused_says_why_with_its_exit_code() {
         (nowhere, ExitCode::BadInput, "one of under"),
         (json!([]), ExitCode::BadInput, "no change"),
     ] {
-        let detail = refused(&app, changing(&app, false, changes), code).await;
+        let detail = refused(&app, changing(&app, false, &changes), code).await;
         assert!(detail.contains(told), "{told}: {detail}");
     }
     let blank = json!({"reason": " ", "changes": []});
@@ -157,14 +157,14 @@ async fn a_change_that_is_refused_says_why_with_its_exit_code() {
 
     // A worker's, by the launcher it names, a dry run too; the orchestrator's names none.
     for dry_run in [true, false] {
-        let req = changing(&app, dry_run, place.clone());
+        let req = changing(&app, dry_run, &place);
         let req = req.header("muster-agent-launcher", "rex-agent");
         let detail = refused(&app, req, ExitCode::BadInput).await;
         assert!(detail.contains("rex-agent"), "{detail}");
     }
     let rev = app.get(&format!("/tasks/{task}")).await.json()["task"]["rev"].clone();
     assert_eq!(rev, 1);
-    app.send(changing(&app, false, place))
+    app.send(changing(&app, false, &place))
         .await
         .expect(StatusCode::OK);
 }

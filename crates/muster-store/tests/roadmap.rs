@@ -321,11 +321,11 @@ fn the_largest_change_reads_back_from_the_feed() {
         let mut changes = vec![under(&id(599), &id(1))];
         changes.extend((100..199).map(|n| replace(&[&id(n)], &[&id(n + 100)])));
         let begun = Instant::now();
-        let changed = fresh(change(&store, changes).await.unwrap()).decision;
+        let decided = fresh(change(&store, changes).await.unwrap()).decision;
         let took = begun.elapsed();
         eprintln!("the largest change, {held} bytes in 500 tasks, took {took:?}");
-        assert_eq!((changed.placed.len(), changed.closed.len()), (500, 99));
-        assert_eq!(changed.links.len(), 99);
+        assert_eq!((decided.placed.len(), decided.closed.len()), (500, 99));
+        assert_eq!(decided.links.len(), 99);
 
         // Room for the tasks once and the events, and not for one task in ten twice.
         let reader = SurrealStore::open(ConnectOptions {
