@@ -9,7 +9,9 @@ use muster_core::{
     NoteKind, Outcome, Place, Placed, PlanFacts, PlanReason, PlanTask, Priority, ProjectKey,
     Revision, RoadmapDecision, Status, Task, TaskId, TaskKind, TaskParts, TaskState,
 };
-use muster_store::{Missing, RoadmapChanged, RoadmapWrite, StoreError, StoreResult, WriteContext};
+use muster_store::{
+    CloseRequest, Missing, RoadmapChanged, RoadmapWrite, StoreError, StoreResult, WriteContext,
+};
 use serde_json::json;
 
 use super::{HolderOp, Internal, State, Tx, add_note, holder_action};
@@ -112,11 +114,14 @@ impl Tx<'_> {
             self.add_link(link.clone())?;
         }
         for id in &decision.closed {
-            let close = HolderOp::Close {
+            let close = CloseRequest {
+                task: id.clone(),
+                credential: Credential::NoToken,
                 outcome: Outcome::Superseded,
+                duplicate_of: None,
                 report: Some(reason.to_string()),
             };
-            holder_action(self, id, &close, &Credential::NoToken)?;
+            holder_action(self, id, &HolderOp::Close(&close), &close.credential)?;
             add_note(self, id, NoteKind::Report, reason.to_string())?;
         }
         Ok(RoadmapChanged {

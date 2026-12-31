@@ -61,11 +61,11 @@ pub use muster_core::EditGuard;
 use muster_core::{
     Agent, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential,
     DecisionError, EditRefusal, EventId, ExitCode, GateError, HistoryEntry, HistoryPosition,
-    HolderRefusal, IdempotencyKey, InvariantViolation, Lease, LeaseLost, Link, MachineReading,
-    MachineSample, NewNotice, NotReady, Note, NoteKind, Notice, NoticeKind, NoticeNumber,
-    NoticeShape, Outcome, Place, Priority, Project, ProjectKey, ProjectName, PushTarget, RenewMode,
-    Repeat, RepoMatch, RoadmapError, RuleViolation, SearchField, SearchText, Status, Subscription,
-    Task, TaskId, TaskKind, TaskNumber, TaskText, Title, Versionstamp,
+    HolderRefusal, IdempotencyKey, InvariantViolation, Lease, LeaseLost, Link, LinkKind,
+    MachineReading, MachineSample, NewNotice, NotReady, Note, NoteKind, Notice, NoticeKind,
+    NoticeNumber, NoticeShape, Outcome, Place, Priority, Project, ProjectKey, ProjectName,
+    PushTarget, RenewMode, Repeat, RepoMatch, RoadmapError, RuleViolation, SearchField, SearchText,
+    Status, Subscription, Task, TaskId, TaskKind, TaskNumber, TaskText, Title, Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -269,9 +269,32 @@ pub struct CloseRequest {
     pub credential: Credential,
     /// How it ends.
     pub outcome: Outcome,
+    /// With outcome `duplicate`, ensure this edge exists in the close's transaction.
+    pub duplicate_of: Option<TaskId>,
     /// The closing report. It is kept in the task's closure and, in the same commit,
     /// as a [`NoteKind::Report`] note, so it outlives a reopen (docs/lifecycle.md).
     pub report: Option<String>,
+}
+
+impl CloseRequest {
+    /// The edge requested by `--duplicate-of`, checking the outcome and both ends
+    /// before either store looks at the graph.
+    ///
+    /// # Errors
+    /// A different outcome or a link to the task itself.
+    pub fn duplicate_link(&self) -> StoreResult<Option<Link>> {
+        let Some(target) = &self.duplicate_of else {
+            return Ok(None);
+        };
+        if self.outcome != Outcome::Duplicate {
+            return Err(StoreError::DuplicateOutcome);
+        }
+        Ok(Some(Link::new(
+            LinkKind::Duplicates,
+            self.task.clone(),
+            target.clone(),
+        )?))
+    }
 }
 
 /// A block request.
@@ -861,6 +884,23 @@ pub enum StoreError {
     /// Closing as `duplicate` needs a `duplicates` edge from the task.
     #[error("closing as duplicate needs a duplicates edge")]
     DuplicateWithoutEdge,
+    /// A target was supplied for a different outcome.
+    #[error("duplicate_of requires outcome duplicate")]
+    DuplicateOutcome,
+    /// The target is already closed as a duplicate.
+    #[error("{target} is already closed as a duplicate of {original}")]
+    DuplicateTarget {
+        /// The proposed target.
+        target: TaskId,
+        /// A task it points to.
+        original: TaskId,
+    },
+    /// A closed duplicate imported without its edge cannot be the target either.
+    #[error("{0} is already closed as a duplicate")]
+    DuplicateTargetWithoutEdge(TaskId),
+    /// The target's duplicates edges lead back to the task being closed.
+    #[error("the target's duplicates edges lead back to the task being closed")]
+    DuplicateCycle,
     /// Unlinking the `duplicates` edge of a task closed as `duplicate`.
     #[error("a closed duplicate keeps its duplicates edge")]
     DuplicateEdgeKept,
@@ -999,6 +1039,10 @@ impl StoreError {
             | Self::ForceNotAllowed
             | Self::TokenAndForce
             | Self::DuplicateWithoutEdge
+            | Self::DuplicateOutcome
+            | Self::DuplicateTarget { .. }
+            | Self::DuplicateTargetWithoutEdge(_)
+            | Self::DuplicateCycle
             | Self::DuplicateEdgeKept
             | Self::ProjectExists(_)
             | Self::RepoMapped(_)
@@ -1856,6 +1900,9 @@ pub trait Store: Send + Sync {
     /// `last_claim` the decision carries: a claim it ends, or an expired last claim,
     /// becomes released. Bumps `rev` on each direct dependant. A report is also kept
     /// as a [`NoteKind::Report`] note, in the same commit, so it outlives a reopen.
+    /// With `duplicate_of`, the same commit adds the missing `duplicates` edge and
+    /// records its events. Even for an existing edge, the target may not be closed
+    /// as a duplicate or reach the task through `duplicates`.
     ///
     /// A [`muster_core::HolderDecision::Revive`] writes a `revived` event before the
     /// `closed` one. The revived claim ends in the same commit and its lease isn't
@@ -2378,6 +2425,19 @@ mod tests {
             (StoreError::ForceNotAllowed, BadInput),
             (StoreError::TokenAndForce, BadInput),
             (StoreError::DuplicateWithoutEdge, BadInput),
+            (StoreError::DuplicateOutcome, BadInput),
+            (
+                StoreError::DuplicateTarget {
+                    target: "uwb-1".parse().unwrap(),
+                    original: "uwb-2".parse().unwrap(),
+                },
+                BadInput,
+            ),
+            (
+                StoreError::DuplicateTargetWithoutEdge("uwb-1".parse().unwrap()),
+                BadInput,
+            ),
+            (StoreError::DuplicateCycle, BadInput),
             (StoreError::DuplicateEdgeKept, BadInput),
             (StoreError::ProjectExists(key.clone()), BadInput),
             (StoreError::RepoMapped(key), BadInput),

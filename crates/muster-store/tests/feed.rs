@@ -664,6 +664,7 @@ fn random_deferrals_end_as_in_the_in_memory_store() {
                         task: ids[n].clone(),
                         credential: muster_core::Credential::Force,
                         outcome: muster_core::Outcome::Wontfix,
+                        duplicate_of: None,
                         report: None,
                     };
                     let _ = fresh(mem.close(&ctx(), close, &response).await.unwrap());
