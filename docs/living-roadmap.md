@@ -1,6 +1,6 @@
 # The living roadmap
 
-**Status: accepted; slice 1, the contract, is built** ([ADR 0013](decisions/0013-living-roadmap.md), [Building it](#building-it)): the rules, the types and the schema are there, and no server reads or changes a roadmap yet. The user asked for it on 2026-12-30 and answered its nine questions the same day ([Decisions taken](#decisions-taken)). The screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
+**Status: accepted; the contract, the store and the server are built** ([ADR 0013](decisions/0013-living-roadmap.md), [Building it](#building-it)): slice 1, and slice 2 but for import, `verify` and its measurement. `musterd` reads and changes a roadmap, and there is no command or view for it yet. The user asked for it on 2026-12-30 and answered its nine questions the same day ([Decisions taken](#decisions-taken)). The screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
 
 The graph shows what waits on what, and the by-step board shows where each run is. Nothing shows the plan: where the project is, what comes next, and where a task fits. This design adds that, for people and for agents, and it lets the plan change without anyone rewriting a document.
 
@@ -24,6 +24,7 @@ The graph shows what waits on what, and the by-step board shows where each run i
 - [What other tools do](#what-other-tools-do)
 - [Building it](#building-it)
   - [What the contract settled](#what-the-contract-settled)
+  - [What the store settled](#what-the-store-settled)
 - [Decisions taken](#decisions-taken)
 
 ## Why the plan went stale
@@ -408,13 +409,14 @@ DEFINE FIELD IF NOT EXISTS rank ON task TYPE option<string>               -- its
 | Rule | What could break it | How it is made safe |
 | --- | --- | --- |
 | The root is an epic of the project, with no parent | naming it while it is linked under another | both write the root's task |
-| A task has one parent, and no cycle | two moves at once | a move writes the task and bumps both parents, and its walk reads as a [link's](concurrency.md#why-the-walks-locks-are-enough) does |
+| A task has one parent, and no cycle | two moves at once | a move writes the task and bumps both parents, and its walk locks what it reaches as a [link's](concurrency.md#why-the-walks-locks-are-enough) does |
 | Two siblings never get one rank by accident | two moves into one gap | both bump the parent, so one retries and sees the other |
 | A rank has a parent | `unlink` of a ranked task | `unlink` clears the rank in the same write |
 | A replaced task's dependants still wait | a new link to it while it is replaced | the link bumps both ends, and the replace writes the old task |
 | Nobody works on a replaced task | a claim at the same moment | both write the task |
+| No open work is under a replaced task | work put under it, however deep, at the same moment | the replace locks everything under it, and the link writes the task it goes under |
 
-Each row is raced beside a control without the shared write, as [every such rule is](procedures.md#concurrency).
+Each row is raced beside a control without the shared write, as [every such rule is](procedures.md#concurrency) (`crates/muster-store/tests/procedure_races/roadmap.rs`).
 
 **Export, import and restore.** The project line carries `roadmap`, and each task line its `rank`. An import names the root after it has written the tasks, and refuses a file whose root isn't one of its epics. An older server's import leaves both out without a word, since an import's lines are open views ([Versioning](versioning.md#cli-and-server-compatibility)), so a plan is imported by a server that has slice 2. A server with slice 1 alone refuses a file that has either (exit 1). `musterd admin verify` checks that a root is an epic of its project with no parent, and that a task with a rank has a parent. A restore needs no step of its own.
 
@@ -441,7 +443,7 @@ Each slice is one pull request, with its docs and tests. They are in an order th
 | Slice | What | Needs | Lane |
 | --- | --- | --- | --- |
 | 1. Contract (built) | `muster-core`: the tree, its order, a phase's state, drift, `decide_roadmap` for `place` and `replace`, and rank arithmetic, with a fixed-seed property test: no sequence of changes loses a task, gives one two parents or changes the order of tasks it didn't name. The `Store` methods and `MemStore`, the `muster-api` types, `openapi.yaml`, and the migration checked on 4.0.1 with rows. A parameter whose slice isn't built yet is refused (exit 1) | — | `contract` |
-| 2. Store and server | The two operations and `showTask`'s `place`; the `placed` event of `create`, `link` and `unlink`; the raced rows above; the refusal of a launched agent's change, and of one whose tasks are [too large for one commit](#what-the-contract-settled); export, import and `verify`; the read measured at N4's scale | 1 | store, server |
+| 2. Store and server (built but for import, `verify` and the measurement, which are a second pull request) | The two operations and `showTask`'s `place`; the `placed` event of `create`, `link` and `unlink`; the raced rows above; the refusal of a launched agent's change, and of one whose tasks are [too large for one commit](#what-the-contract-settled); export, import and `verify`; the read measured at N4's scale | 1 | store, server |
 | 3. CLI | `muster roadmap` with `init`, `place`, `replace` and `apply`, and `--all` with the first responder's rule in `muster-core`; the run step on each node; the place in `show`; the brief's section; `edit --acceptance`; `--markdown --into`; goldens and `muster schema` | 2 | cli |
 | 4. Picking work | `--by roadmap` in `ready`, `claim`, `muster run`, `rex-agent spawn --next` and `fanout` | 3 | server, cli, rex-agent |
 | 5. Notices | The `plan` kind, one for each write, and `muster watch --notice plan` | 3 | server, cli |
@@ -464,14 +466,26 @@ Slice 1 decided these where the design was silent, or said two things:
 - **A request adds at most 500 links,** beside the 500 tasks it writes. A replace adds a `relates_to` for each pair of old and new, and each new task gets each `blocks` link of each old one, so 250 tasks replaced by 250 would write 62,500 edges. With the limit a transaction writes at most 500 edges and their 1,000 `linked` events, however large the project is, and one task can still be split into 20 with 24 dependants. That is far below [an import's 60,000 events](concurrency.md#how-muster-store-talks-to-surrealdb). Checking for a cycle reads each `blocks` link at most once for each one added.
 - **A place after 500 or more open tasks that have no rank is refused,** since each of them would get one in the same write. The refusal names the first task there: `--before` that one writes only the task that moves.
 - **A link to a task that wasn't read is carried over** by a replace, as one to an open task is. Dropping it could release work that still has to wait.
-- **Neither limit counts bytes.** A commit's change set holds each task it writes whole, and one over 64 MiB [can't be read from the feed](concurrency.md#how-muster-store-talks-to-surrealdb). `muster-core` doesn't see how long a task's text is, so slice 2's store refuses a change whose tasks are too large together, and measures the largest one against the call's 2 seconds.
+- **Neither limit counts bytes.** A commit's change set holds each task it writes whole, and one over 64 MiB [can't be read from the feed](concurrency.md#how-muster-store-talks-to-surrealdb). `muster-core` doesn't see how long a task's text is, so the store refuses a change whose tasks are too large together ([below](#what-the-store-settled)).
 - **Progress leaves out what runs made.** An audit is part of the work on the task it serves, so it is placed, held and fresh where that task is, and isn't one more task done. `held` counts the open tasks that are claimed, or that such a task holds, and is part of `open`.
 - **Priority 0 comes first in plan order wherever it is,** under Later too, if `ready` lists it at all. Among those, the plan's come first.
 - **`unplaced` names every open task and epic** with no path to a root, one under an unplaced epic too, so placing the epic clears them all. An audit of an unplaced task is unplaced with it.
 - **The other kinds of drift are said of open tasks and epics in the roadmap.** Of the root itself nothing is said. `done_but_open` needs everything under the epic closed, epics included, so an inner epic is named before the one around it. `open_under_closed` looks at the direct parent. A task's own audits count for whether it is `stale`, as an epic's do. `ahead` names the task, not its audit. Nothing is `order` between an epic and what is under it.
 - **A reason** is 1 to 1,000 characters.
 - **A request that names a launcher is refused** ([Who may change it](#who-may-change-it)), a dry run too.
-- **What isn't built is refused, not ignored:** `at`, `since`, `by=roadmap`, and a subscription to `plan` are bad input (exit 1) until their slice, and so is an import that has a roadmap or a rank. The two operations answer that they aren't built (exit 6), as `GET /v1/events` does.
+- **What isn't built is refused, not ignored:** `at`, `since`, `by=roadmap`, and a subscription to `plan` are bad input (exit 1) until their slice, and so is an import that has a roadmap or a rank, until the second part of slice 2.
+
+### What the store settled
+
+Slice 2 decided these:
+
+- **A plan is shown from less than every task.** A closed task that is under no epic of the plan and serves nothing in it changes no answer, so it isn't read. `PlanFacts` in `muster-core` says exactly what is, and a property test holds it to be enough.
+- **A plan is read from at most 16,384 tasks,** closed ones included, beside the 2,048 open ones, and in half of the time a call has. What is left out makes the answer `truncated`, and an epic with tasks left out says that its counts aren't whole. The phases' criteria come to at most 4 MiB together: past that a phase's gate is one line that names the phase, so it still has a gate.
+- **A change is decided on all of its facts or not at all.** Its reads have no limit but the call's time.
+- **A move's walk goes up,** from the new epic to the top, where a link's goes down from its target. That is as safe ([why](concurrency.md#why-the-walks-locks-are-enough)) and reads a few epics, not everything under a phase.
+- **A change writes each task in one statement.** SurrealDB 4.0.1's change set holds a task once for every `UPDATE` of it in the commit, whole, not once a commit.
+- **A change is refused if its tasks come to more than 32 MiB together,** half of what one reply may hold ([Concurrency](concurrency.md#how-muster-store-talks-to-surrealdb)), as an import's commit is held to half. They are measured in the database before anything is written, a dry run's too, and the refusal is exit 1. Several smaller requests make the same change.
+- **A closed task's open questions wait for nobody,** so they no longer count as waiting on a person.
 
 ### The tab keys move
 

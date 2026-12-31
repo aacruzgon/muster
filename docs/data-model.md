@@ -346,7 +346,7 @@ Migration `0020_roadmap.surql` adds the two fields of [the living roadmap](livin
 
 It also widens three closed sets, as `0012_procedures.surql` did, with no named migration: `event.verb` takes `placed`, and `notice.kind` and `subscription.notices` take `plan`. The [`append_only`](#database-guards) guard keeps its lists: a `placed` event records no status, run or decision, so the archive may take it once it is 365 days old.
 
-The rows the migration meets keep both fields unset, `option<>` fields needing no `MIGRATE EXISTING ROWS`: a project from before it has no roadmap, and its tasks read in `ready`'s order. Neither field has an index, since a plan is read whole. Nothing writes either until [slice 2](living-roadmap.md#building-it).
+The rows the migration meets keep both fields unset, `option<>` fields needing no `MIGRATE EXISTING ROWS`: a project from before it has no roadmap, and its tasks read in `ready`'s order. Neither field has an index, since a plan is read whole. `changeRoadmap` writes both, and `unlink` clears the rank of a child it takes from its parent.
 
 ## The mirrors by time migration
 
