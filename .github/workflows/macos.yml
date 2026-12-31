@@ -46,69 +46,20 @@ env:
   CARGO_PROFILE_DEV_STRIP: symbols
 
 jobs:
-  scope:
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      rust: ${{ steps.scope.outputs.rust }}
-      backup: ${{ steps.scope.outputs.backup }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2 # the pull request's merge commit, and main's head to compare it with
-          persist-credentials: false
-      - name: Which checks the changed paths need
-        id: scope
-        run: python3 -I -B .github/scripts/ci_scope.py
-
-  # Clippy, for the code only macOS compiles.
-  lint:
-    needs: scope
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.scope.outputs.rust != 'false' }}
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned toolchain
-        run: .github/scripts/retry-network.sh rustup toolchain install # reads rust-toolchain.toml
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: macos-lint
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-
-  # The tests of tools/, which the Macs run (rex-agent), whatever the pull request changes: scope's
-  # `rust` says nothing about tools/, so a pull request that changes only tools/ still runs them.
-  tools:
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: macos-26
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rex
-        run: .github/scripts/install-tools.sh rex
-      - name: Tools tests
-        run: python3 -I -B -m unittest discover -s tools -p 'test_*.py' -v
-
-  test:
-    needs: scope
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.scope.outputs.rust != 'false' }}
+  # TEMPORARY, for muster-918: reverted before the pull request is ready.
+  proof:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
-    runs-on: macos-26
+        include:
+          - { os: macos-26, key: macos-test }
+          - { os: ubuntu-24.04, key: test }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 100
     env:
-      SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-      NEXTEST_TEST_THREADS: "3" # one per CPU
-      MUSTER_REQUIRE_TOKEN_FD: "1"
+      RUN: cargo nextest run --profile ci --workspace --all-features --locked
+      T: live::term::tests
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -117,36 +68,31 @@ jobs:
         run: .github/scripts/retry-network.sh rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: macos-test
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
-      - name: Install SurrealDB, age and cargo-nextest
-        run: .github/scripts/install-tools.sh surreal age nextest
-      - name: Test
-        run: cargo nextest run --profile ci --workspace --all-features --locked --partition "slice:$SHARD"
-      # On macOS these also run the tests of the launchd files and the signed launcher, which Linux
-      # skips. The Test step built musterd.
-      - name: Backup tests
-        if: ${{ !cancelled() && matrix.shard == 1 }}
-        run: |
-          MUSTER_MUSTERD_BIN="$PWD/target/debug/musterd" \
-            python3 -I -B -m unittest discover -s deploy/backup -p 'test_*.py' -v
-          python3 -I -B -m unittest discover -s deploy/backup -p 'p7_test.py' -v
-      - name: Disk
-        if: always()
-        run: df -h / && du -sh target
-
-  # The required check for the jobs above.
-  check-macos:
-    needs: [scope, lint, test, tools]
-    if: ${{ always() && !github.event.pull_request.draft }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-      - name: Every job passed, or had nothing to do
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: python3 -I -B .github/scripts/required_jobs.py lint=rust test=rust
+          shared-key: ${{ matrix.key }}
+          save-if: false
+      - name: Install SurrealDB and cargo-nextest
+        run: .github/scripts/install-tools.sh surreal nextest
+      - name: Build
+        run: $RUN --no-run
+      - name: Certain race, typed late
+        continue-on-error: true
+        run: $RUN --no-capture -E "package(muster-ui) & test(=$T::proof_certain_typed_late)"
+      - name: Certain race, typed late without Ctrl-C
+        continue-on-error: true
+        run: $RUN --no-capture -E "package(muster-ui) & test(=$T::proof_certain_typed_late_without_ctrl_c)"
+      - name: Certain race, typed together
+        run: $RUN --no-capture -E "package(muster-ui) & test(=$T::proof_certain_typed_together)"
+      # The load ends with the runner.
+      - name: Load
+        run: for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do nohup yes > /dev/null 2>&1 & done
+      - name: The fixed tests, 100 times under load
+        if: ${{ !cancelled() }}
+        run: >-
+          $RUN --test-threads 4 --stress-count 100 --status-level fail --final-status-level fail -E "package(muster-ui) & (test(=$T::the_view_ends_after_an_input_thread_panics)
+          | test(=$T::a_panic_on_a_stalled_pane_still_resets_its_modes)
+          | test(=a_stalled_pane_doesnt_keep_a_signal_from_ending_it)
+          | test(=a_style_that_couldnt_be_kept_is_said_on_the_screen))"
+      - name: The test as it was, 200 times under load
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: $RUN --test-threads 4 --stress-count 200 --status-level fail --final-status-level fail -E "package(muster-ui) & test(=$T::proof_as_it_was)"
