@@ -1419,12 +1419,10 @@ fn a_reporter_that_is_away_leaves_its_subscription_until_the_next_good_read() {
         clock.pass(SUBSCRIPTION_LOOK);
         watcher.turn().unwrap();
         assert_eq!(world.state.borrow().looked, 0);
-        assert_eq!(
-            watcher.next_due(),
-            clock.steady() + (SWEEP - SUBSCRIPTION_LOOK)
-        );
+        let sweep = SWEEP.saturating_sub(SUBSCRIPTION_LOOK);
+        assert_eq!(watcher.next_due(), clock.steady() + sweep);
 
-        clock.pass(SWEEP - SUBSCRIPTION_LOOK);
+        clock.pass(sweep);
         watcher.turn().unwrap();
         assert_eq!(world.state.borrow().looked, 1);
         assert_eq!(world.state.borrow().subscribed, 2);
