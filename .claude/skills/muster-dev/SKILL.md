@@ -104,7 +104,8 @@ the orchestrator merges with `tools/merge-pr`, which asks the run's gate first a
 
 From the Mac's main checkout, on a clean, up-to-date `main`, and **only with the user's
 approval for that deploy**, with the PC's SSH name in `MUSTER_DEPLOY_HOST`:
-`cargo xtask deploy --dry-run`, then `cargo xtask deploy`. It
+`cargo xtask deploy --dry-run`, then `cargo xtask deploy`, once `main`'s macOS run for that commit
+is green: the Mac's `musterd` comes from it, and is never built on the Mac. It
 replaces binaries and migrates, never units. A change to a unit needs
 `sudo bash deploy/install-pc.sh` on the PC, which the user types
 ([machines.md](references/machines.md#deploys)).

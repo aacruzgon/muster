@@ -7,7 +7,7 @@ use std::process::Command;
 
 use clap::{Args as _, FromArgMatches as _};
 
-use super::{Args, REMOTE, shell_quote};
+use super::{Args, LocalBinaries, Mode, REMOTE, Shown, install_locally, local_cargo, shell_quote};
 
 /// A home directory with a built `musterd` and `muster` in the build directory, a
 /// `musterd.toml`, and stand-ins on `PATH`.
@@ -117,7 +117,7 @@ fn replace_uid(line: &str) -> String {
 /// that starts a program would copy our write descriptor into its child, and running the
 /// script could then fail with "text file busy". As `muster_testkit::script`, which would
 /// bring the store and `SurrealDB` into `xtask`'s tests.
-fn script(path: &Path, body: &str) {
+pub(super) fn script(path: &Path, body: &str) {
     let status = Command::new("/bin/sh")
         .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
         .arg(path)
@@ -255,4 +255,34 @@ fn without_a_host_nothing_runs_and_the_error_says_how_to_name_one() {
     let error = super::run(&args).unwrap_err().to_string();
     assert!(error.contains("--host"), "{error}");
     assert!(error.contains("MUSTER_DEPLOY_HOST"), "{error}");
+}
+
+#[test]
+fn the_mac_gets_its_own_muster_and_ci_s_musterd() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join(".local/bin");
+    let new = LocalBinaries {
+        muster: home.path().join("built"),
+        musterd: home.path().join("downloaded"),
+    };
+    script(&new.muster, "echo built");
+    script(&new.musterd, "echo downloaded");
+    install_locally(Mode::DryRun, &new, &bin).unwrap();
+    assert!(!bin.exists(), "a dry run installs nothing");
+    install_locally(Mode::Run, &new, &bin).unwrap();
+    for (name, from) in [("muster", &new.muster), ("musterd", &new.musterd)] {
+        let installed = fs::read(bin.join(name)).unwrap();
+        assert_eq!(installed, fs::read(from).unwrap(), "{name}");
+    }
+}
+
+#[test]
+fn the_local_build_takes_a_slot_where_the_mac_has_the_lock() {
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(Shown(&local_cargo(home.path())).to_string(), "cargo");
+    let lock = home.path().join(".local/bin/mac-cargo-lock");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    script(&lock, "exec \"$@\"");
+    let shown = Shown(&local_cargo(home.path())).to_string();
+    assert_eq!(shown, format!("{} cargo", lock.display()));
 }
