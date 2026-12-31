@@ -605,12 +605,13 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         match self.muster.subscribe() {
             Ok(()) => {
                 self.subscribed = true;
+                // A run may have moved after the board read but before notices could reach us.
+                self.board = true;
             }
             Err(e) => self.log.say(json!({
                 "event": "subscribe_failed", "error": e.problem().detail(),
             })),
         }
-        self.board = true;
     }
 
     /// One reading: the board, the runs that are due, their pull requests, and what follows.
