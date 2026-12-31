@@ -507,6 +507,27 @@ fn duplicate_of_abandons_a_run_and_links_to_its_voided_audit() {
     });
 }
 
+/// An audit closes as a duplicate of the task it serves, whose `rev` its close bumps anyway.
+#[test]
+fn duplicate_of_the_served_task_shares_its_one_revision() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let (task, _held, audit) = at_audit(&store, "served").await;
+        let before = rev(&store, &task).await;
+        let mut request = close(&audit, Outcome::Duplicate, Credential::Force);
+        request.duplicate_of = Some(task.clone());
+        let _ = fresh(store.close(&at(ORCH), request, &response).await.unwrap());
+        assert_eq!(rev(&store, &task).await, before + 1);
+        let history = events(&server, &task).await;
+        let last = history.last().unwrap();
+        assert_eq!(last["verb"], "linked");
+        assert_eq!(last["task_rev"], before + 1);
+        assert_eq!(last["task_seq"], 0);
+    });
+}
+
 /// A detached run and a breached one leave the task as it is and void the audit. An ended run
 /// is no longer live, so the task closes as `done`.
 #[test]

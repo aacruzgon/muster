@@ -401,13 +401,10 @@ pub(crate) async fn ensure_duplicate(tx: &Tx, link: Link) -> Result<Option<(Link
     let to = task_record(id);
     if target.state().closure().map(|c| c.outcome) == Some(Outcome::Duplicate) {
         let mut res = tx
-            .run(
-                Stmt::new("SELECT VALUE record::id(out) FROM $task->duplicates LIMIT 1")
-                    .bind(TASK, to),
-            )
+            .run(Stmt::new("SELECT VALUE record::id(out) FROM $task->duplicates").bind(TASK, to))
             .await?;
         let keys: Vec<(String, u32)> = res.take(0)?;
-        let Some(key) = keys.into_iter().next() else {
+        let Some(key) = keys.into_iter().min() else {
             return Err(StoreError::DuplicateTargetWithoutEdge(id.clone()).into());
         };
         return Err(StoreError::DuplicateTarget {

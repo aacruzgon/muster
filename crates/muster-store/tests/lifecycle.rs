@@ -1025,6 +1025,93 @@ fn duplicate_of_locks_the_walk_even_for_an_existing_edge() {
     });
 }
 
+/// The target closes as a duplicate itself while this close, whose edge exists and which writes
+/// nothing to the target, is paused.
+#[test]
+fn duplicate_of_sees_a_target_closed_as_a_duplicate_meanwhile() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let a = create(&store, "a").await;
+        let b = create(&store, "b").await;
+        let c = create(&store, "c").await;
+        link(&store, LinkKind::Duplicates, &a, &b).await;
+        let pause = Pause::new();
+        let writer = pause.writer();
+        let closing_store = store.clone();
+        let request = duplicate_of(&a, &b);
+        let closing = tokio::spawn(async move {
+            closing_store
+                .close(&at(ORCH, t0()), request, &|task: &Task| {
+                    writer.hold();
+                    response(task)
+                })
+                .await
+        });
+        pause.reached().await;
+        let _ = close(&store, ORCH, t0(), duplicate_of(&b, &c))
+            .await
+            .unwrap();
+        pause.release();
+        let error = closing.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&error, StoreError::DuplicateTarget { target, original }
+                if *target == b && *original == c),
+            "{error:?}"
+        );
+        assert_eq!(rev(&server, &a).await, 2);
+        assert_eq!(store.task(&a).await.unwrap().status(), Status::Open);
+    });
+}
+
+/// A closed duplicate with several edges is refused with the first of its targets, by id, as
+/// `MemStore` does, whatever order the edges' random ids give.
+#[test]
+fn duplicate_of_names_the_first_target_of_a_closed_duplicate() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let first = create(&store, "first").await;
+        let second = create(&store, "second").await;
+        let dup = create(&store, "dup").await;
+        for n in 0..8 {
+            let target = create(&store, "target").await;
+            link(&store, LinkKind::Duplicates, &target, &second).await;
+            let _ = close(&store, ORCH, t0(), duplicate_of(&target, &first))
+                .await
+                .unwrap();
+            let error = close(&store, ORCH, t0(), duplicate_of(&dup, &target))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, StoreError::DuplicateTarget { original, .. } if *original == first),
+                "{n}: {error:?}"
+            );
+        }
+    });
+}
+
+/// The path from the target loops, but not through the task being closed: the walk ends.
+#[test]
+fn duplicate_of_walks_a_loop_once() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let a = create(&store, "a").await;
+        let b = create(&store, "b").await;
+        let c = create(&store, "c").await;
+        link(&store, LinkKind::Duplicates, &b, &c).await;
+        link(&store, LinkKind::Duplicates, &c, &b).await;
+        let closed = close(&store, ORCH, t0(), duplicate_of(&a, &b))
+            .await
+            .unwrap();
+        assert_eq!(closed.status(), Status::Closed);
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // block and unblock
 // ---------------------------------------------------------------------------------------------
