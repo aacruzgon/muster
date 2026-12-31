@@ -386,3 +386,42 @@ fn the_ready_scan_outlasts_a_calls_deadline() {
         holding.abort();
     });
 }
+
+/// TEMPORARY: `delay_slows_a_store_call` as it was, with a second between the two delays, so that
+/// what the call before them left behind arrives in between.
+#[test]
+fn temporary_proof_the_old_delay_test_with_its_race_made_certain() {
+    run(|| async {
+        let deadline = Duration::from_secs(60);
+        let Some((_server, proxy, store)) = proxied_within(deadline).await else {
+            return;
+        };
+        proxy.delay(Duration::from_millis(100));
+        store.check_clock().await.unwrap();
+        proxy.delay(deadline * 10);
+        eprintln!("TEMPORARY the long delay is set");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        proxy.delay(Duration::ZERO);
+        eprintln!("TEMPORARY the long delay is removed");
+        store.check_clock().await.unwrap();
+    });
+}
+
+/// TEMPORARY: `a_write_cut_short_is_not_applied` as it is, with the SDK's ping let in between the
+/// arming and the write.
+#[test]
+fn temporary_proof_a_ping_takes_the_cut_meant_for_the_write() {
+    run(|| async {
+        let Some((server, proxy, store)) = proxied().await else {
+            return;
+        };
+        store.check_clock().await.unwrap();
+        old_request(&server, "aaaa").await;
+        eprintln!("TEMPORARY armed");
+        proxy.cut_next_after(8);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        eprintln!("TEMPORARY the write starts, cuts so far: {}", proxy.cuts());
+        let lost = store.purge_requests(cutoff()).await;
+        assert!(lost.is_err(), "the write went through: {lost:?}");
+    });
+}

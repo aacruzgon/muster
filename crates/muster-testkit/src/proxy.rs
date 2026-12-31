@@ -677,6 +677,7 @@ async fn pump_up(
     let mut control = shared.control.subscribe();
     let mut buffer = vec![0_u8; CHUNK];
     let mut upstream = Upstream::new();
+    let mut temporary = Frames::new();
     loop {
         let read = tokio::select! {
             biased;
@@ -698,6 +699,14 @@ async fn pump_up(
             &buffer[..len],
             shared.gate.as_deref(),
         );
+        for frame in temporary.feed(&buffer[..len]) {
+            let delay = shared.control.borrow().delay;
+            let (_, method) = rpc_fields(&frame.payload);
+            eprintln!(
+                "TEMPORARY {method:?} came, delay {delay:?}, cut {}",
+                plan.cut
+            );
+        }
         let gate = shared.gate.as_deref().filter(|_| plan.held);
         if plan.cut {
             // Marked cut before the last bytes go, so the server's quick answer to them is
