@@ -811,9 +811,11 @@ fn a_style_that_couldnt_be_kept_is_said_on_the_screen() {
     // Where `ui.toml` goes there is a directory, which can't be read as a file or written over.
     std::fs::create_dir(view.dir.path().join("muster").join("ui.toml")).expect("made");
     // The Agents tab, the first agent opened, its task, and the whole of it; then `c`.
-    for key in *b"3j\rob" {
-        view.key(key);
-        thread::sleep(Duration::from_millis(300));
+    for (keys, address) in [("3", "@agents"), ("j\r", "@agent/"), ("ob", "@task/")] {
+        for key in keys.bytes() {
+            view.key(key);
+        }
+        view.shows(address, Duration::from_secs(30));
     }
     view.key(b'c');
     view.shows("colour: quiet (not kept: ", Duration::from_secs(20));

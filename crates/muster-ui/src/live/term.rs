@@ -1013,7 +1013,11 @@ mod tests {
                 let _inputs = super::reader(pane.quit(|| {}));
                 mark(marks, "ready");
                 until("never told to go", || marks.join("go").exists());
-                mark(marks, "panicking");
+                let marks = marks.to_owned();
+                thread::spawn(move || {
+                    until("the panic wrote nothing", super::out::writing);
+                    mark(&marks, "writing");
+                });
                 let ended = catch_unwind(AssertUnwindSafe(move || {
                     let _pane = pane;
                     // Far more than a pane that reads nothing has room for.
@@ -1105,6 +1109,8 @@ mod tests {
         out: Arc<Mutex<Vec<u8>>>,
         /// Set while the test reads nothing from the pane.
         stalled: Arc<AtomicBool>,
+        /// Set once what reads the pane has seen `stalled`.
+        parked: Arc<AtomicBool>,
         over: Arc<AtomicBool>,
         /// Returns the terminal's end, which keeps the pane open.
         reading: Option<JoinHandle<File>>,
@@ -1139,13 +1145,13 @@ mod tests {
                 .spawn()
                 .expect("the child starts");
 
-            let (stalled, over) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
+            let [stalled, parked, over] = <[Arc<AtomicBool>; 3]>::default();
             let keys = master.try_clone().expect("cloned");
             let out = Arc::<Mutex<Vec<u8>>>::default();
             let reading = {
                 let mut from = master;
                 let out = Arc::clone(&out);
-                let (stalled, over) = (Arc::clone(&stalled), Arc::clone(&over));
+                let [stalled, parked, over] = [&stalled, &parked, &over].map(Arc::clone);
                 thread::spawn(move || {
                     let mut buf = [0_u8; 4096];
                     let wait = Timespec {
@@ -1154,6 +1160,7 @@ mod tests {
                     };
                     loop {
                         if stalled.load(Ordering::SeqCst) {
+                            parked.store(true, Ordering::SeqCst);
                             thread::sleep(Duration::from_millis(5));
                         } else if poll(&mut [PollFd::new(&from, PollFlags::IN)], Some(&wait))
                             != Ok(0)
@@ -1176,6 +1183,7 @@ mod tests {
                 keys,
                 out,
                 stalled,
+                parked,
                 over,
                 reading: Some(reading),
             }
@@ -1210,6 +1218,14 @@ mod tests {
             });
         }
 
+        /// Reads nothing more from the pane, until its [`InAPane::end`].
+        fn stall(&self) {
+            self.stalled.store(true, Ordering::SeqCst);
+            until("the pane is still read", || {
+                self.parked.load(Ordering::SeqCst)
+            });
+        }
+
         /// What the child saw when the input was let go of, if it was.
         fn let_go(&self) -> Option<String> {
             std::fs::read_to_string(self.marks.path().join("let go")).ok()
@@ -1226,14 +1242,16 @@ mod tests {
 
     /// Nothing reads the keys after the reader or the parser has panicked, so the view
     /// must end by itself: it says why once the pane is back, and ends as a failure.
+    ///
+    /// `q` and Ctrl-C are typed with the `!` that breaks the thread, while the pane is
+    /// certainly raw. After it, line mode may be back already, where Ctrl-C has the terminal
+    /// throw away what nothing has read yet: the message, if it was written just then.
     #[test]
     fn the_view_ends_after_an_input_thread_panics() {
         for thread in ["reader", "parser"] {
             let mut pane = InAPane::start("view", None, &[(FAULT, thread)]);
             pane.drawn();
-            pane.keys.write_all(b"!").expect("typed");
-            thread::sleep(Duration::from_millis(200));
-            pane.keys.write_all(b"q\x03").expect("typed");
+            pane.keys.write_all(b"!q\x03").expect("typed");
             let (status, out, cooked) = pane.end();
             assert_eq!(status.code(), Some(1), "{thread}: {status:?}");
             assert!(cooked, "{thread}: the pane is still raw");
@@ -1387,8 +1405,7 @@ mod tests {
             marks.join("ready").exists()
         });
         // Nothing more is read, and what room is left is filled.
-        pane.stalled.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(200));
+        pane.stall();
         let wait = Timespec {
             tv_sec: 0,
             tv_nsec: 100_000_000,
@@ -1399,11 +1416,10 @@ mod tests {
             }
         }
         mark(&marks, "go");
-        until("the child never panicked", || {
-            marks.join("panicking").exists()
-        });
         // Into the message, which waits for the pane until the view is asked to end.
-        thread::sleep(Duration::from_millis(500));
+        until("the child never wrote its message", || {
+            marks.join("writing").exists()
+        });
         kill_process(Pid::from_child(&pane.child), Signal::TERM).expect("signalled");
         // Read again only once it has ended, so what it wrote is what fitted.
         let end = Instant::now() + Duration::from_secs(30);
