@@ -416,7 +416,9 @@ pub(crate) async fn ensure_duplicate(tx: &Tx, link: Link) -> Result<Option<(Link
         }
         .into());
     }
-    if reaches(tx, next_hop!("duplicates"), &to, &from).await? {
+    // Temporary control for the race test. Keep its two result slots but omit the locks.
+    let unlocked = "LET $unused = NONE; RETURN array::flatten($frontier->duplicates->task);";
+    if reaches(tx, unlocked, &to, &from).await? {
         return Err(StoreError::DuplicateCycle.into());
     }
     let edge = Edge::of(LinkKind::Duplicates)?;
