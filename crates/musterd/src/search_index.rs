@@ -78,6 +78,11 @@ use crate::notifier::{OVERLAP, PAGE};
 /// How often the keeper reads the change feed.
 pub const POLL: Duration = Duration::from_secs(1);
 
+/// How long a create's lookup of similar tasks may take in all, the wait for the index to take in
+/// recent writes included (docs/duplicate-tasks.md). With the store's 2 s for the write itself
+/// that leaves 250 ms of the 2.5 s the CLI gives an attempt.
+pub const LOOKUP: Duration = Duration::from_millis(250);
+
 /// How long the change feed keeps a commit (`CHANGEFEED 30d` on `task` and `event`), less a
 /// day: an index whose position is older is built again, since the feed may no longer hold
 /// every commit since.
@@ -157,6 +162,8 @@ pub struct Indexer {
     state: watch::Sender<IndexState>,
     /// How often the keeper reads the feed: [`POLL`], but for tests.
     poll: Mutex<Duration>,
+    /// How long a create's lookup of similar tasks may take: [`LOOKUP`], but for tests.
+    lookup: Mutex<Duration>,
 }
 
 impl core::fmt::Debug for Ask {
@@ -184,6 +191,7 @@ impl Indexer {
             taken: Mutex::new(Some(taken)),
             state: watch::Sender::new(IndexState::Building),
             poll: Mutex::new(POLL),
+            lookup: Mutex::new(LOOKUP),
         }
     }
 
@@ -266,6 +274,18 @@ impl Indexer {
         *self.poll.lock().unwrap_or_else(PoisonError::into_inner) = poll;
     }
 
+    /// How long a create's lookup of similar tasks may take.
+    pub(crate) fn lookup(&self) -> Duration {
+        *self.lookup.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Gives a create's lookup `limit` instead of [`LOOKUP`]: a test of what it finds sets it
+    /// long, so that a loaded machine doesn't skip it.
+    #[cfg(any(test, feature = "test-env"))]
+    pub fn set_lookup(&self, limit: Duration) {
+        *self.lookup.lock().unwrap_or_else(PoisonError::into_inner) = limit;
+    }
+
     /// The tasks handed over so far, when no keeper took them (the routes' tests); none of
     /// the asks may be a build's.
     #[cfg(test)]
@@ -291,6 +311,13 @@ impl Indexer {
             }
         }
         (tasks, rebuilds)
+    }
+
+    /// Says `index` serves with no keeper to answer for it, so that [`Self::fresh`] never
+    /// returns (the routes' tests of what they do then).
+    #[cfg(test)]
+    pub(crate) fn never_answers(&self, index: SearchIndex) {
+        self.set(IndexState::Ready(Arc::new(index)));
     }
 
     fn set(&self, state: IndexState) {

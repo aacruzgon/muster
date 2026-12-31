@@ -19,7 +19,7 @@ use crate::search_index;
 
 /// An app whose `musterd` keeps an index in a directory of its own; the keeper runs when
 /// `keeper` is set.
-async fn indexed(keeper: bool) -> (App, tempfile::TempDir) {
+pub(super) async fn indexed(keeper: bool) -> (App, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let line = format!(
         "search_index = \"{}\"\n",
@@ -30,6 +30,7 @@ async fn indexed(keeper: bool) -> (App, tempfile::TempDir) {
     if keeper {
         // The keeper never reads the feed: what the index holds comes from the routes alone.
         app.state.search().set_poll(Duration::from_secs(3600));
+        app.state.search().set_lookup(Duration::from_secs(30));
         drop(tokio::spawn(search_index::run(app.state.clone())));
         tokio::time::timeout(
             std::time::Duration::from_secs(30),

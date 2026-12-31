@@ -125,7 +125,7 @@ Three lanes, and a contract change, K14, merged before O2:
 
 ## Phase 3: rex-agent integration
 
-`rex-agent` is one Python file, so this phase runs in **one lane** (no parallel edits to it), while the notifier is built beside it. Its first task is a contract change, K11, which brings the contract up to [ADR 0006](decisions/0006-notices-inbox-and-push-adapters.md) (notices in an inbox, holder notices, push adapters) before R4 builds on it. K15 defines the webhook configuration R4 uses for provider formats, filters and quiet hours. Beside that lane, O3 builds the health timer in the ops lane, five tasks in other lanes take Muster outside this setup ([below](#outside-this-setup)), and two in the `ui` lane start the UI early ([below](#the-ui-early)).
+`rex-agent` is one Python module (`rex_agent.py`, behind a thin launcher), so this phase runs in **one lane** (no parallel edits to it), while the notifier is built beside it. Its first task is a contract change, K11, which brings the contract up to [ADR 0006](decisions/0006-notices-inbox-and-push-adapters.md) (notices in an inbox, holder notices, push adapters) before R4 builds on it. K15 defines the webhook configuration R4 uses for provider formats, filters and quiet hours. Beside that lane, O3 builds the health timer in the ops lane, five tasks in other lanes take Muster outside this setup ([below](#outside-this-setup)), and two in the `ui` lane start the UI early ([below](#the-ui-early)).
 
 | Id | Task | Depends on | Owns | Role |
 | --- | --- | --- | --- | --- |

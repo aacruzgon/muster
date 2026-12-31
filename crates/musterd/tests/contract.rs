@@ -3717,7 +3717,27 @@ fn validator_resolves_refs_and_applies_closed_and_nullable_schemas() {
         CONTRACT
             .doc
             .pointer("/paths/~1v1~1tasks/post/responses/201/content/application~1json/schema/$ref"),
-        Some(&json!("#/components/schemas/TaskView"))
+        Some(&json!("#/components/schemas/CreatedTaskView"))
+    );
+    // The similar tasks it may name have a schema of their own.
+    let created = |similar: Value| {
+        let mut task = sample_valid_task();
+        task["similar"] = similar;
+        CONTRACT.validate_response(
+            "createTask",
+            &synthetic_reply(
+                StatusCode::CREATED,
+                "application/json",
+                serde_json::to_vec(&task).unwrap(),
+            ),
+            true,
+        )
+    };
+    let named = json!({"id": "uwb-9", "title": "Fix it", "status": "closed", "outcome": "done"});
+    created(json!([named])).unwrap();
+    assert_rejected(
+        created(json!([{"id": "uwb-9", "status": "open"}])),
+        "\"title\" is a required property",
     );
     let mut wrong_type = sample_valid_task();
     wrong_type["priority"] = json!("high");

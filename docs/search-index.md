@@ -140,6 +140,33 @@ The store reads a task's text for the index (`Store::task_texts` and `Store::ind
 - **Bounded text.** Search text of more than 64 words, cut as the analyzer cuts terms (`IPv6` is two), or of more than 4,096 bytes is refused (exit 1, `muster_core::SearchText`), by the CLI before it asks and by the route: each word is a term looked up and scored in every task that has it, and a query of 15,176 words (60 KB) took tantivy to 473 MiB in the audit of #456.
 - **With no index kept** (no `search_index`, so no home directory), the store's own full-text search answers, as before the index, one search across every project at a time.
 
+### Similar titles
+
+A create's lookup of similar tasks, and `GET /v1/search?similar=true`, ask the index two things of their own ([Duplicate tasks](duplicate-tasks.md#how-it-is-computed)):
+
+- **The candidates** (`SearchIndex::title_candidates`): the tasks of one project whose titles have *any* of the title's terms, the best 50 by the summed weight of the terms they share, then by task id. A term's weight is BM25's inverse document frequency among every project's titles, without BM25's factors for repeats and length.
+- **The weights** (`SearchIndex::weigh`): the terms of the new title and of the candidates' titles, as the store has them now, each with its weight, all from one state of the index. `muster_core::similar_titles` then applies the rule.
+
+The index's format doesn't change: the `title` field already holds what both need. A replaced document counts in the weights until a merge, as it does in a search's scores.
+
+A create waits for the index as a search does, but takes no turn and has 250 ms for the whole lookup (`search_index::LOOKUP`); past that, or with the index building, busy or absent, the task is created without it.
+
+**Measured** on 2026-12-30 at N4's scale, 50 projects of 10,000 tasks, titles of 4 to 13 words and no bodies, on a GitHub-hosted Linux runner with 4 CPUs and nothing else running: SurrealDB 4.0.1 on `surrealkv:`, and `musterd`'s routes called in process, with its own crates and the main libraries optimized. 300 creates of each kind, taken in turn, and 400 for each of the two with 8 agents:
+
+| A create, in milliseconds | p50 | p95 | p99 | max |
+| --- | --- | --- | --- | --- |
+| Without the lookup | 15.5 | 22.0 | 23.8 | 27.0 |
+| With it, the index up to date | 23.4 | 33.1 | 147.7 | 180.6 |
+| With it, another write just before | 47.3 | 151.4 | 168.6 | 178.4 |
+| 8 agents at once, without it | 54.5 | 72.9 | 81.5 | 91.4 |
+| 8 agents at once, with it | 132.2 | 220.5 | 244.4 | 310.5 |
+
+**Skipped:** 1 lookup of 1,300, as too slow, while 8 agents created at once; none of the 900 before that.
+
+The parts of a lookup with the index up to date, p50 and p95: the candidates 2.7 and 3.9 ms, the store's read of up to 50 tasks 2.3 and 44 ms, the weights 2.2 and 3.6 ms. So, right after another write, **most of what a lookup adds is the wait for the index to take that write in**, which is more than the 13 ms a commit took on the PC ([below](#measured)): the keeper also reads each task again, takes the asks one at a time, and reads the change feed every second. A create with nothing written just before it adds about 8 ms at the median. The test that measured this isn't kept: it is in the history of the pull request that built the lookup ([#1207](https://github.com/aacruzgon/muster/pull/1207)).
+
+The index's part alone, by `measure titles` and `measure similar` (`crates/muster-search/examples/measure.rs`), a release build on a Mac, 500,000 titles: at most 1.2 ms for the candidates and 0.5 ms for the weights of 51 titles, over four titles, 5 times each.
+
 The keeper's state isn't in `muster doctor` or the metrics yet: a check of its own would change the doctor's contract (`muster-api`, `openapi.yaml`, the UI's fixtures), so it is left to a pull request of its own. Its log says when it opens, builds and fails.
 
 ## Measured

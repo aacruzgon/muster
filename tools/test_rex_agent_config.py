@@ -16,6 +16,7 @@ import tempfile
 import unittest
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rex-agent", "rex-agent")
+MODULE = os.path.join(os.path.dirname(SCRIPT), "rex_agent.py")
 EXAMPLE = os.path.join(os.path.dirname(SCRIPT), "config.example.toml")
 ENV_KEYS = ("REX_AGENT_CONFIG", "REX_AGENT_HOME", "REX_AGENT_WORKTREE_ROOT", "REX_AGENT_SHARE")
 
@@ -46,7 +47,7 @@ class ConfigTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def load(self):
-        loader = importlib.machinery.SourceFileLoader("rex_agent_under_test", SCRIPT)
+        loader = importlib.machinery.SourceFileLoader("rex_agent_under_test", MODULE)
         spec = importlib.util.spec_from_loader(loader.name, loader)
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)

@@ -121,6 +121,11 @@ class ConfinedTest(unittest.TestCase):
             self.s.spawn("w")
         self.assertTrue(self.s.claim("w")["token"])
 
+    def test_scratch_agent_runs_with_its_copied_module(self):
+        p = self.s.run(self.s.agent, "--help")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("rex-agent", p.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
