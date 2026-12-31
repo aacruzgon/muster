@@ -627,13 +627,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             return;
         }
         if self.subscription.there {
-            // Planted: whatever Muster answers, the subscription is taken to be there.
-            match self
-                .muster
-                .is_subscribed()
-                .or(Ok::<bool, CliError>(true))
-                .map(|_| true)
-            {
+            match self.muster.is_subscribed() {
                 Ok(true) => {
                     self.subscription.at = steady + SUBSCRIPTION_LOOK;
                     self.subscription.failures = 0;
