@@ -16,13 +16,20 @@ fn deploy(file: &str) -> PathBuf {
         .join(file)
 }
 
-/// The shim running `script` under `sh`, with `env` added to its environment, and the pid
-/// the script prints first, once it has set its traps.
-fn start(script: &str, env: &[(&str, &str)]) -> (Child, String) {
-    start_under("/bin/sh", script, env)
+/// The interpreter on the shim's first line, which is what launchd runs it with.
+fn interpreter() -> String {
+    let text = std::fs::read_to_string(deploy("launchd/launchd-run")).unwrap();
+    let first = text.lines().next().unwrap();
+    first.strip_prefix("#!").unwrap().trim().to_owned()
 }
 
-/// [`start`], with the shim run by `shell` rather than `/bin/sh`.
+/// The shim running `script`, with `env` added to its environment, and the pid the script
+/// prints first, once it has set its traps.
+fn start(script: &str, env: &[(&str, &str)]) -> (Child, String) {
+    start_under(&interpreter(), script, env)
+}
+
+/// [`start`], with the shim run by `shell` rather than its own interpreter.
 fn start_under(shell: &str, script: &str, env: &[(&str, &str)]) -> (Child, String) {
     let mut command = Command::new(shell);
     command
@@ -87,6 +94,9 @@ fn a_command_that_stops_in_time_ends_the_shim_at_once_with_its_status() {
     assert_eq!(status.code(), Some(3));
 }
 
+/// Every shell at hand, for the tests that don't stop the shim just as it starts to wait for its
+/// command. Bash 3.2 and ksh93 can lose a stop there, so the tests that may do so use only the
+/// shim's own [`interpreter`].
 fn available_shells() -> impl Iterator<Item = &'static str> {
     ["/bin/sh", "/bin/dash", "/bin/bash", "/bin/ksh"]
         .into_iter()
@@ -95,21 +105,17 @@ fn available_shells() -> impl Iterator<Item = &'static str> {
 
 /// A command that exits the moment it gets `SIGTERM` can be gone, reaped by the shell, before
 /// the interrupted `wait` returns; the shim still passes on its status, not the 143 of the
-/// interrupted `wait`. Under every `sh` at hand: macOS's is bash, the PC's (and CI's) dash.
-/// ksh93, which gives 1 for the interrupted `wait`, is run too, where there is one.
+/// interrupted `wait`.
 #[test]
-fn a_command_that_exits_at_once_on_the_stop_passes_its_status_on_under_every_sh() {
-    for shell in available_shells() {
-        for _ in 0..3 {
-            // `wait`, unlike a foreground `sleep`, lets the trap run at once.
-            let (mut shim, command) = start_under(
-                shell,
-                "trap 'exit 3' TERM; echo $$; while :; do sleep 1 & wait; done",
-                &[],
-            );
-            let status = stop(&mut shim, &command);
-            assert_eq!(status.code(), Some(3), "under {shell}");
-        }
+fn a_command_that_exits_at_once_on_the_stop_passes_its_status_on() {
+    for _ in 0..3 {
+        // `wait`, unlike a foreground `sleep`, lets the trap run at once.
+        let (mut shim, command) = start(
+            "trap 'exit 3' TERM; echo $$; while :; do sleep 1 & wait; done",
+            &[],
+        );
+        let status = stop(&mut shim, &command);
+        assert_eq!(status.code(), Some(3));
     }
 }
 
@@ -178,7 +184,6 @@ fn wait_for_exit(shim: &mut Child, pidfile: &Path, timeout: Duration, context: &
 fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64) -> bool {
     // Use dash as the child command when present (async-signal-safe trap handler; macOS
     // /bin/sh is bash 3.2, which can occasionally SIGSEGV when SIGTERM hits mid-init).
-    // launchd-run itself is still tested under every `shell`.
     let child_sh = if Path::new("/bin/dash").exists() {
         "/bin/dash"
     } else {
@@ -251,40 +256,34 @@ fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64)
 fn a_stop_right_after_start_never_leaves_the_command_running() {
     let delays_ms = [0, 0, 0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20];
     let dir = tempfile::tempdir().unwrap();
-    for shell in available_shells() {
-        let tag = shell.trim_start_matches('/').replace('/', "_");
-        let mut started = 0usize;
-        for (i, &delay_ms) in delays_ms.iter().enumerate() {
-            let pidfile = dir.path().join(format!("{tag}-{i}.pid"));
-            if assert_immediate_stop_after_spawn(shell, &pidfile, delay_ms) {
-                started += 1;
-            }
-        }
-        for _ in 0..10 {
-            let (mut shim, command) = start_under(
-                shell,
-                "echo $$; trap 'exit 3' TERM; while :; do sleep 1 & wait; done",
-                &[],
-            );
-            let stopped_at = Instant::now();
-            let status = stop(&mut shim, &command);
-            let elapsed = stopped_at.elapsed();
-            let alive = signal("-0", &command);
-            if alive {
-                signal("-KILL", &command);
-            }
-            assert!(
-                matches!(status.code(), Some(3 | 143)),
-                "under {shell}: shim exited with {status:?} after {elapsed:?} (command alive={alive})"
-            );
-            assert!(!alive, "under {shell}: command {command} is still running");
+    let shell = interpreter();
+    let mut started = 0usize;
+    for (i, &delay_ms) in delays_ms.iter().enumerate() {
+        let pidfile = dir.path().join(format!("{i}.pid"));
+        if assert_immediate_stop_after_spawn(&shell, &pidfile, delay_ms) {
             started += 1;
         }
-        assert!(
-            started > 0,
-            "under {shell}: no iteration started the command"
-        );
     }
+    for _ in 0..10 {
+        let (mut shim, command) = start(
+            "echo $$; trap 'exit 3' TERM; while :; do sleep 1 & wait; done",
+            &[],
+        );
+        let stopped_at = Instant::now();
+        let status = stop(&mut shim, &command);
+        let elapsed = stopped_at.elapsed();
+        let alive = signal("-0", &command);
+        if alive {
+            signal("-KILL", &command);
+        }
+        assert!(
+            matches!(status.code(), Some(3 | 143)),
+            "shim exited with {status:?} after {elapsed:?} (command alive={alive})"
+        );
+        assert!(!alive, "command {command} is still running");
+        started += 1;
+    }
+    assert!(started > 0, "no iteration started the command");
 }
 
 /// `text` as an executable `name` in `dir`, and the `PATH` that finds it first.
@@ -404,6 +403,47 @@ fn a_stop_before_the_shim_has_the_command_s_pid_is_delivered_and_resent() {
     }
 }
 
+/// A stop that lands as the shim enters `wait`, after the shell last looked for traps to run, is
+/// still passed on. Bash 3.2, macOS's `/bin/sh`, only records such a signal, then waits until the
+/// command ends by itself. No signal from outside can be timed into that gap, so a copy of the
+/// shim signals itself while the shell expands the argument of its first `wait`.
+#[test]
+fn a_stop_as_the_shim_enters_its_wait_is_passed_on() {
+    let mut text = std::fs::read_to_string(deploy("launchd/launchd-run")).unwrap();
+    let line = "\n    wait \"$child\"\n";
+    assert_eq!(text.matches(line).count(), 1, "launchd-run's {line:?}");
+    text = text.replace(
+        line,
+        "\n    wait \"$([ -e \"$SENT\" ] || { while [ ! -s \"$READY\" ]; do sleep 0.01; done; : > \"$SENT\"; kill -TERM $$; }; echo \"$child\")\"\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("launchd-run");
+    std::fs::write(&copy, text).unwrap();
+    let ready = dir.path().join("ready.pid");
+    let sent = dir.path().join("sent");
+    let shell = interpreter();
+    let mut shim = Command::new(&shell)
+        .arg(&copy)
+        .args([
+            "/bin/sh",
+            "-c",
+            "trap 'exit 3' TERM; echo $$ > \"$READY\"; while :; do sleep 1 & wait; done",
+        ])
+        .env_remove("LAUNCHD_RUN_KILL_AFTER")
+        .env("READY", &ready)
+        .env("SENT", &sent)
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(
+        &mut shim,
+        &ready,
+        Duration::from_secs(10),
+        &format!("under {shell}"),
+    );
+    assert!(sent.exists(), "under {shell}: the stop was never sent");
+    assert_eq!(status.code(), Some(3), "under {shell}: {status:?}");
+}
+
 /// A command stopped after startup (well past the fork-to-exec window) that takes several
 /// seconds to drain must receive only one `SIGTERM` so services such as SurrealDB — which
 /// abort graceful shutdown on a second `SIGTERM` — can finish draining cleanly.
@@ -448,32 +488,18 @@ fn a_late_stop_sends_only_one_term_while_the_command_shuts_down() {
 /// stops cleanly well before the 28 s `SIGKILL`.
 #[test]
 fn an_early_swallowed_stop_is_resent_after_about_a_second() {
-    let shells: Vec<_> = available_shells().collect();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = shells
-            .into_iter()
-            .map(|shell| {
-                scope.spawn(move || {
-                    let (mut shim, command) = start_under(
-                        shell,
-                        "n=0; trap 'n=$((n+1)); [ \"$n\" -ge 2 ] && exit 7' TERM; echo $$; while :; do sleep 1 & wait; done",
-                        &[],
-                    );
-                    let stopped_at = Instant::now();
-                    let status = stop(&mut shim, &command);
-                    let elapsed = stopped_at.elapsed();
-                    assert_eq!(
-                        status.code(),
-                        Some(7),
-                        "under {shell}: expected exit 7 from the 1 s re-sent SIGTERM (137 is the SIGKILL's), got {status:?} after {elapsed:?}"
-                    );
-                })
-            })
-            .collect();
-        for handle in handles {
-            handle.join().unwrap();
-        }
-    });
+    let (mut shim, command) = start(
+        "n=0; trap 'n=$((n+1)); [ \"$n\" -ge 2 ] && exit 7' TERM; echo $$; while :; do sleep 1 & wait; done",
+        &[],
+    );
+    let stopped_at = Instant::now();
+    let status = stop(&mut shim, &command);
+    let elapsed = stopped_at.elapsed();
+    assert_eq!(
+        status.code(),
+        Some(7),
+        "expected exit 7 from the 1 s re-sent SIGTERM (137 is the SIGKILL's), got {status:?} after {elapsed:?}"
+    );
 }
 
 /// The deadline is the clock's, not a count of `sleep 1`s. A job that launchd isn't itself
