@@ -19,7 +19,7 @@ use muster_core::{
 };
 use muster_store::telemetry::{StoreEvent, with_observer};
 use muster_store::{
-    ConnectOptions, FeedPaging, NewTask, ProcedureStart, RoadmapChanged, RoadmapQuery,
+    ConnectOptions, FeedPaging, Missing, NewTask, ProcedureStart, RoadmapChanged, RoadmapQuery,
     RoadmapWrite, ShowRequest, Store, StoreError, StoreResult, SurrealStore, Written,
 };
 use muster_testkit::surreal::{ScratchServer, Storage};
@@ -341,7 +341,7 @@ fn a_change_that_names_no_task_is_refused_as_that() {
         ] {
             let refused = change(&store, changes).await;
             assert!(
-                matches!(&refused, Err(StoreError::Roadmap(RoadmapError::NoTask(t))) if *t == gone),
+                matches!(&refused, Err(StoreError::NotFound(Missing::Task(t))) if *t == gone),
                 "{refused:?}"
             );
         }
