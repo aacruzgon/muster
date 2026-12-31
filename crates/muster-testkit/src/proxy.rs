@@ -19,6 +19,8 @@
 //! - [`FaultProxy::cut_after`]: the connection that sends the [`Request`] is closed as soon as
 //!   the request has been forwarded in full, and nothing it sends after it is: a byte cut keyed
 //!   on the request, so what else the connection sends can't move it.
+//! - [`FaultProxy::cut_short`]: the same, but the request's last byte is kept back, so the
+//!   server never has all of it.
 //! - [`FaultProxy::cut_next_after`]: the next connection to send data is closed after `bytes`
 //!   bytes of what its client sends, counted from the first byte it sends once armed. Those
 //!   bytes reach the server and nothing after them does; the client is closed at once, so a
@@ -69,8 +71,9 @@ const CHUNK: usize = 16 * 1024;
 /// split across two reads is still found. Longer needles are refused.
 const WINDOW: usize = 1024;
 
-/// The request a [`FaultProxy::lose_answer`] or a [`FaultProxy::cut_after`] targets: the first
-/// one a connection sends after the arming that matches.
+/// The request a [`FaultProxy::lose_answer`], a [`FaultProxy::cut_after`] or a
+/// [`FaultProxy::cut_short`] targets: the first one a connection sends after the arming that
+/// matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request(Target);
 
@@ -148,6 +151,8 @@ enum Cut {
     AfterBytes(usize),
     Answer(Target),
     AfterRequest(Target),
+    /// Before the request's last byte.
+    ShortOf(Target),
 }
 
 /// The armed cut, and the serial of the latest arming or disarming: a connection that claimed a
@@ -334,6 +339,13 @@ impl FaultProxy {
     /// answer. Arming again replaces an armed cut that hasn't fired.
     pub fn cut_after(&self, request: Request) {
         self.shared.arm(Some(Cut::AfterRequest(request.0)));
+    }
+
+    /// Arms a cut inside a request: as [`FaultProxy::cut_after`], but the request's last byte
+    /// is never forwarded, so the server is left with a request that isn't whole, whatever else
+    /// the connection sends before it.
+    pub fn cut_short(&self, request: Request) {
+        self.shared.arm(Some(Cut::ShortOf(request.0)));
     }
 
     /// Arms one cut: the next connection to send data (a new one, or one already open) is
@@ -611,13 +623,14 @@ impl Upstream {
                     }
                     found.is_some()
                 }
-                Some(Cut::AfterRequest(target)) => {
+                Some(cut @ (Cut::AfterRequest(target) | Cut::ShortOf(target))) => {
                     let Some(found) = self.find(target, frames, window, seen) else {
                         return all;
                     };
+                    let kept_back = usize::from(matches!(cut, Cut::ShortOf(_)));
                     arming.armed = None;
                     return Plan {
-                        forward: found.through.min(len),
+                        forward: found.through.min(len).saturating_sub(kept_back),
                         cut: true,
                         held: false,
                     };
@@ -1118,6 +1131,27 @@ mod tests {
         assert_eq!(plan(&mut a, &mut up, head), forward(5, false));
         assert_eq!(plan(&mut a, &mut up, tail), forward(query.len() - 5, true));
         assert!(a.armed.is_none(), "claimed");
+    }
+
+    #[test]
+    fn a_cut_short_keeps_back_the_requests_last_byte() {
+        let commit = client_frame(&rpc(2, "commit", ""));
+        // Split anywhere inside the request, its last byte alone in a chunk included.
+        for split in 1..commit.len() {
+            let Request(target) = Request::surreal_rpc("commit");
+            let mut a = armed(Cut::ShortOf(target));
+            let mut up = Upstream::new();
+            let mut before = UPGRADE.to_vec();
+            before.extend(client_frame(&rpc(1, "health", "")));
+            assert_eq!(plan(&mut a, &mut up, &before), forward(before.len(), false));
+            assert!(a.armed.is_some(), "a ping isn't the request");
+            let (head, tail) = commit.split_at(split);
+            assert_eq!(plan(&mut a, &mut up, head), forward(split, false));
+            let mut rest = tail.to_vec();
+            rest.extend(client_frame(&rpc(3, "health", "")));
+            assert_eq!(plan(&mut a, &mut up, &rest), forward(tail.len() - 1, true));
+            assert!(a.armed.is_none(), "claimed");
+        }
     }
 
     #[test]

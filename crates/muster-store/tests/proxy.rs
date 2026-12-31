@@ -300,6 +300,9 @@ fn a_slow_request_whose_answer_is_lost_still_commits_within_the_grace() {
     });
 }
 
+/// The cut is keyed on the commit: a count of bytes would cut whatever the connection sent next,
+/// and a ping of the SDK's could take the cut and leave the write to go through on a new
+/// connection.
 #[test]
 fn a_write_cut_short_is_not_applied() {
     run(|| async {
@@ -308,9 +311,9 @@ fn a_write_cut_short_is_not_applied() {
         };
         store.check_clock().await.unwrap();
         old_request(&server, "aaaa").await;
-        proxy.cut_next_after(8); // a few bytes of the first frame, not all of it
+        proxy.cut_short(Request::surreal_rpc("commit"));
         let lost = store.purge_requests(cutoff()).await;
-        assert!(lost.is_err());
+        assert!(lost.is_err(), "the commit never arrived whole: {lost:?}");
         assert_eq!(proxy.cuts(), 1);
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(requests(&server).await, 1, "half a request writes nothing");
