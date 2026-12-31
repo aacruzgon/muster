@@ -211,7 +211,7 @@ const READY_BY_ID: &str = concat!(
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     OMIT ",
     crate::procedure::large_fields!(),
-    " FROM $ids WHERE status != 'closed'"
+    " FROM $ids"
 );
 // Across every project, a page is read from a cursor ([`LiveCursor`]), the last candidate of the
 // page before, so it costs the same however far in it is (GitHub #353): with `START`, a page read
@@ -885,7 +885,7 @@ async fn ready_listed(
                 return Ok(Vec::new());
             }
             let by_id = Stmt::new(READY_BY_ID).bind(IDS, ids.clone());
-            Ok(in_order_of(&[], rows(&mut tx.run(by_id).await?, 0)?))
+            Ok(in_order_of(&ids, rows(&mut tx.run(by_id).await?, 0)?))
         };
         let page = match until.page_time {
             Some(bound) => tx.within(bound, read).await?,
