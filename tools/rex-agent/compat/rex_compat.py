@@ -261,11 +261,20 @@ class Scratch:
         self.agy_hooks = os.path.join(os.path.realpath("/var/tmp"), "zzz-rex-agent-hooks-%d" % os.getuid(),
                                       self.agy)
         self.pids = []  # what the probes started, killed at the end if a check left it
-        for d in ("run", "bin", "tmp", "home/.config/rex", "home/.local/bin", "home/.gemini/config",
-                  "home/work"):
+        for d in ("run", "bin", "tmp", "home/.config/rex", "home/.local/bin", "home/.local/lib/rex-agent",
+                  "home/.gemini/config", "home/work"):
             os.makedirs(os.path.join(self.root, d), mode=0o700)
         shutil.copy(rex_agent, self.agent)
         os.chmod(self.agent, 0o755)
+        real_agent = os.path.realpath(rex_agent)
+        for mod in (os.path.join(os.path.dirname(real_agent), "rex_agent.py"),
+                    os.path.normpath(os.path.join(os.path.dirname(real_agent), "..", "lib", "rex-agent",
+                                                  "rex_agent.py"))):
+            if os.path.isfile(mod):
+                dst = os.path.join(self.home, ".local", "lib", "rex-agent", "rex_agent.py")
+                shutil.copy(mod, dst)
+                os.chmod(dst, 0o644)
+                break
         for f in LUA:
             shutil.copy(f, self.config)
         for name, text in (("claude", CLAUDE), ("muster", MUSTER), ("agy", AGY)):

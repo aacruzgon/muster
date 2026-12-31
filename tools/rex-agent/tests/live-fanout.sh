@@ -175,7 +175,7 @@ if [ -z "$workers" ]; then
   plain=$(new "An ordinary task" x)
   picks() {  # picks [TASK=NAME]: every task fanout would hand out now, in order; first it gives
     # back TASK if NAME, whose spawn failed, holds it
-    REX_AGENT_HOME=$work/ra python3 -I -B - "$ra" "$key" "$@" 2>> "$work/picks.log" <<'PY'
+    REX_AGENT_HOME=$work/ra python3 -I -B - "$here/../rex_agent.py" "$key" "$@" 2>> "$work/picks.log" <<'PY'
 import importlib.machinery, importlib.util, os, sys
 loader = importlib.machinery.SourceFileLoader("ra", sys.argv[1])
 ra = importlib.util.module_from_spec(importlib.util.spec_from_loader("ra", loader))

@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-_loader = importlib.machinery.SourceFileLoader("rex_agent", os.path.join(HERE, "rex-agent", "rex-agent"))
+_loader = importlib.machinery.SourceFileLoader("rex_agent", os.path.join(HERE, "rex-agent", "rex_agent.py"))
 _spec = importlib.util.spec_from_loader("rex_agent", _loader)
 ra = importlib.util.module_from_spec(_spec)
 _loader.exec_module(ra)

@@ -28,6 +28,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "rex-agent", "rex-agent")
+MODULE = os.path.join(HERE, "rex-agent", "rex_agent.py")
 ENV_KEYS = ("REX_AGENT_CONFIG", "REX_AGENT_HOME", "REX_AGENT_WORKTREE_ROOT", "REX_AGENT_SHARE",
             "REX_AGENT_ACCOUNTS", "HOME")
 POOLS = {"claude+gpt": ["claude-", "gpt-"]}
@@ -49,7 +50,7 @@ class Base(unittest.TestCase):
         with open(os.environ["REX_AGENT_ACCOUNTS"], "w") as f:
             json.dump(accounts, f)
         os.makedirs(os.path.join(self.tmp.name, ".config", "rex-agent"))
-        loader = importlib.machinery.SourceFileLoader("rex_agent_policy_under_test", SCRIPT)
+        loader = importlib.machinery.SourceFileLoader("rex_agent_policy_under_test", MODULE)
         spec = importlib.util.spec_from_loader(loader.name, loader)
         self.ra = importlib.util.module_from_spec(spec)
         loader.exec_module(self.ra)
@@ -592,7 +593,7 @@ class ReservationTest(ReservationBase):
             p = subprocess.Popen([sys.executable, "-c", (
                 "import importlib.machinery as m, importlib.util as u;"
                 "l=m.SourceFileLoader('r',%r);sp=u.spec_from_loader('r',l);r=u.module_from_spec(sp);"
-                "l.exec_module(r)\nwith r.pools_lock(): print('got it')") % SCRIPT],
+                "l.exec_module(r)\nwith r.pools_lock(): print('got it')") % MODULE],
                 stdout=subprocess.PIPE, text=True, env=dict(os.environ))
             time.sleep(0.5)
             self.assertIsNone(p.poll())  # still waiting

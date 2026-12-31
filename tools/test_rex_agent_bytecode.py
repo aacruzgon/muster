@@ -1,0 +1,269 @@
+"""Tests of rex-agent's cached-bytecode launcher and installer layout (muster-873).
+
+Verifies that:
+- tools/rex-agent/rex-agent is a thin launcher importing rex_agent.py (cached as .pyc),
+  and sets rex_agent.SELF to the launcher's real path;
+- install.sh installs rex_agent.py to ~/.local/lib/rex-agent/rex_agent.py, pre-compiles
+  hash-checked bytecode, works in copy and --link modes, upgrades cleanly from the old
+  single-file layout, and leaves no stale bytecode when rex_agent.py is replaced (even in
+  the same second with the same byte size, or with .pyc files from other Python tags);
+- rex-agent runs cleanly when its cache folder is read-only (with valid .pyc, with no .pyc,
+  and with a stale .pyc that must be ignored in favour of newer source);
+- rex_agent.py itself has no __main__ entrypoint and missing rex_agent.py reports a clear error.
+
+Run: python3 -I -B -m unittest discover -s tools -p 'test_rex_agent_bytecode.py' -v
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REX_AGENT_DIR = os.path.join(HERE, "rex-agent")
+LAUNCHER = os.path.join(REX_AGENT_DIR, "rex-agent")
+MODULE = os.path.join(REX_AGENT_DIR, "rex_agent.py")
+INSTALL = os.path.join(REX_AGENT_DIR, "install.sh")
+
+
+def _pyc_path(source, home):
+    """Where sys.executable caches bytecode for SOURCE with HOME=home."""
+    env = dict(os.environ, HOME=home)
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    p = subprocess.run(
+        [sys.executable, "-c",
+         "import importlib.util, os, sys; print(importlib.util.cache_from_source(os.path.realpath(sys.argv[1])))",
+         source],
+        capture_output=True, text=True, env=env, check=True,
+    )
+    return p.stdout.strip()
+
+
+def _chmod_tree(root, mode):
+    for cur, dirs, files in os.walk(root):
+        for name in files:
+            try:
+                os.chmod(os.path.join(cur, name), mode)
+            except OSError:
+                pass
+        for name in dirs:
+            try:
+                os.chmod(os.path.join(cur, name), mode)
+            except OSError:
+                pass
+    try:
+        os.chmod(root, mode)
+    except OSError:
+        pass
+
+
+class BytecodeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = os.path.join(self.tmp.name, "home")
+        os.makedirs(self.home)
+
+    def tearDown(self):
+        _chmod_tree(self.tmp.name, 0o700)
+        self.tmp.cleanup()
+
+    def make_fake_checkout(self, body):
+        """A minimal tools/rex-agent checkout with a tiny rex_agent.py body."""
+        root = os.path.join(self.tmp.name, "repo", "tools", "rex-agent")
+        os.makedirs(root, exist_ok=True)
+        for name in ("rex-agent", "install.sh", "SKILL.md"):
+            shutil.copy2(os.path.join(REX_AGENT_DIR, name), os.path.join(root, name))
+        mod = os.path.join(root, "rex_agent.py")
+        with open(mod, "w") as f:
+            f.write(body)
+        return root, mod
+
+    def run_install(self, script, *args, py=None):
+        env = dict(os.environ, HOME=self.home)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        if py is not None:
+            shim = os.path.join(self.tmp.name, "pybin")
+            os.makedirs(shim, exist_ok=True)
+            link = os.path.join(shim, "python3")
+            if os.path.lexists(link):
+                os.unlink(link)
+            os.symlink(py, link)
+            env["PATH"] = shim + os.pathsep + env.get("PATH", "")
+        return subprocess.run(["sh", script] + list(args), capture_output=True, text=True,
+                              env=env, check=True)
+
+    def run_agent(self, path, *args, flags=()):
+        env = dict(os.environ, HOME=self.home)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        return subprocess.run([sys.executable] + list(flags) + [path] + list(args),
+                              capture_output=True, text=True, env=env)
+
+    def test_real_install_caches_hash_checked_bytecode_and_runs(self):
+        self.run_install(INSTALL, py=sys.executable)
+        bin_path = os.path.join(self.home, ".local", "bin", "rex-agent")
+        mod_path = os.path.join(self.home, ".local", "lib", "rex-agent", "rex_agent.py")
+        self.assertTrue(os.path.isfile(bin_path))
+        self.assertTrue(os.access(bin_path, os.X_OK))
+        self.assertTrue(os.path.isfile(mod_path))
+        self.assertFalse(os.access(mod_path, os.X_OK))
+        # Hash-checked bytecode was pre-compiled by install.sh.
+        pyc = _pyc_path(mod_path, self.home)
+        self.assertTrue(os.path.isfile(pyc), pyc)
+        with open(pyc, "rb") as f:
+            hdr = f.read(16)
+        with open(mod_path, "rb") as f:
+            src_hash = importlib.util.source_hash(f.read())
+        self.assertEqual(hdr[:4], importlib.util.MAGIC_NUMBER)
+        self.assertEqual(int.from_bytes(hdr[4:8], "little"), 3)  # CHECKED_HASH
+        self.assertEqual(hdr[8:16], src_hash)
+        # Installed CLI runs cleanly (including with -I and -B).
+        for flags in ((), ("-I",), ("-I", "-B")):
+            p = self.run_agent(bin_path, "config", flags=flags)
+            self.assertEqual(p.returncode, 0, (flags, p.stderr))
+            out = json.loads(p.stdout)
+            self.assertIn("settings", out)
+
+    def test_upgrade_from_single_file_install_backs_up_old_script_and_runs(self):
+        bin_path = os.path.join(self.home, ".local", "bin", "rex-agent")
+        os.makedirs(os.path.dirname(bin_path), exist_ok=True)
+        old = "#!/usr/bin/env python3\nprint('legacy single file')\n"
+        with open(bin_path, "w") as f:
+            f.write(old)
+        os.chmod(bin_path, 0o755)
+        self.run_install(INSTALL, py=sys.executable)
+        baks = [n for n in os.listdir(os.path.dirname(bin_path)) if n.startswith("rex-agent.bak-")]
+        self.assertEqual(len(baks), 1, baks)
+        with open(os.path.join(os.path.dirname(bin_path), baks[0])) as f:
+            self.assertEqual(f.read(), old)
+        p = self.run_agent(bin_path, "config")
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_replace_leaves_no_stale_bytecode_even_with_same_size_and_mtime(self):
+        body1 = 'SELF = ""\ndef main():\n    print("ver-1", SELF)\n'
+        body2 = 'SELF = ""\ndef main():\n    print("ver-2", SELF)\n'
+        self.assertEqual(len(body1), len(body2))
+        checkout, mod_src = self.make_fake_checkout(body1)
+        install_sh = os.path.join(checkout, "install.sh")
+        self.run_install(install_sh, py=sys.executable)
+        bin_path = os.path.join(self.home, ".local", "bin", "rex-agent")
+        mod_dst = os.path.join(self.home, ".local", "lib", "rex-agent", "rex_agent.py")
+        p = self.run_agent(bin_path)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "ver-1 " + os.path.realpath(bin_path))
+        # Plant a stale .pyc for another Python version in __pycache__.
+        pycache = os.path.join(os.path.dirname(mod_dst), "__pycache__")
+        os.makedirs(pycache, exist_ok=True)
+        other_pyc = os.path.join(pycache, "rex_agent.cpython-399.pyc")
+        with open(other_pyc, "wb") as f:
+            f.write(b"\x00" * 32)
+        # Replace source with identical length and identical mtime, then re-run install.sh.
+        st = os.stat(mod_dst)
+        with open(mod_src, "w") as f:
+            f.write(body2)
+        os.utime(mod_src, (st.st_atime, st.st_mtime))
+        self.run_install(install_sh, py=sys.executable)
+        self.assertFalse(os.path.exists(other_pyc), "stale .pyc from another Python tag survived")
+        p = self.run_agent(bin_path)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "ver-2 " + os.path.realpath(bin_path))
+
+    def test_link_mode_caches_and_refreshes_on_in_place_update(self):
+        body1 = 'SELF = ""\ndef main():\n    print("link-1", SELF)\n'
+        body2 = 'SELF = ""\ndef main():\n    print("link-2", SELF)\n'
+        self.assertEqual(len(body1), len(body2))
+        checkout, mod_src = self.make_fake_checkout(body1)
+        install_sh = os.path.join(checkout, "install.sh")
+        self.run_install(install_sh, "--link", py=sys.executable)
+        bin_path = os.path.join(self.home, ".local", "bin", "rex-agent")
+        self.assertTrue(os.path.islink(bin_path))
+        p = self.run_agent(bin_path)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "link-1 " + os.path.realpath(os.path.join(checkout, "rex-agent")))
+        # Update the linked checkout in place with the exact same mtime and length (git pull).
+        pycache = os.path.join(checkout, "__pycache__")
+        os.makedirs(pycache, exist_ok=True)
+        other_pyc = os.path.join(pycache, "rex_agent.cpython-399.pyc")
+        with open(other_pyc, "wb") as f:
+            f.write(b"\x00" * 32)
+        st = os.stat(mod_src)
+        with open(mod_src, "w") as f:
+            f.write(body2)
+        os.utime(mod_src, (st.st_atime, st.st_mtime))
+        self.run_install(install_sh, "--link", py=sys.executable)
+        self.assertFalse(os.path.exists(other_pyc))
+        p = self.run_agent(bin_path)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "link-2 " + os.path.realpath(os.path.join(checkout, "rex-agent")))
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory read-only bits")
+    def test_read_only_cache_folder_works_with_valid_missing_and_stale_pyc(self):
+        body1 = 'SELF = ""\ndef main():\n    print("ro-1")\n'
+        body2 = 'SELF = ""\ndef main():\n    print("ro-2")\n'
+        checkout, _ = self.make_fake_checkout(body1)
+        self.run_install(os.path.join(checkout, "install.sh"), py=sys.executable)
+        bin_path = os.path.join(self.home, ".local", "bin", "rex-agent")
+        lib_dir = os.path.join(self.home, ".local", "lib", "rex-agent")
+        mod_dst = os.path.join(lib_dir, "rex_agent.py")
+        pyc = _pyc_path(mod_dst, self.home)
+        cache_dir = os.path.dirname(pyc)
+
+        # 1. Valid pre-compiled .pyc in a read-only cache folder: runs cleanly without writing.
+        os.chmod(cache_dir, 0o555)
+        os.chmod(lib_dir, 0o555)
+        p = self.run_agent(bin_path)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "ro-1")
+
+        # 2. Stale .pyc in a read-only cache folder: ignores stale bytecode, runs newer source.
+        os.chmod(lib_dir, 0o755)
+        os.chmod(cache_dir, 0o755)
+        with open(mod_dst, "w") as f:
+            f.write(body2)
+        os.chmod(cache_dir, 0o555)
+        os.chmod(lib_dir, 0o555)
+        p = self.run_agent(bin_path)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "ro-2")
+
+        # 3. Missing .pyc in a read-only folder (no __pycache__): falls back to source cleanly.
+        os.chmod(lib_dir, 0o755)
+        os.chmod(cache_dir, 0o755)
+        os.unlink(pyc)
+        os.chmod(cache_dir, 0o555)
+        os.chmod(lib_dir, 0o555)
+        p = self.run_agent(bin_path)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "ro-2")
+        self.assertFalse(os.path.exists(pyc))
+
+    def test_missing_module_exits_with_clear_error(self):
+        lonely = os.path.join(self.tmp.name, "lonely", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        p = self.run_agent(lonely, "--help")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("rex_agent.py", p.stderr)
+        self.assertIn("install.sh", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+
+    def test_body_module_has_no_main_entrypoint_and_default_self_is_launcher(self):
+        # Running rex_agent.py directly must be a no-op so it can't bypass the rex-agent guard.
+        p = self.run_agent(MODULE, "spawn", "x")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, "")
+        self.assertEqual(p.stderr, "")
+        # Direct SourceFileLoader import resolves SELF to the executable launcher, not rex_agent.py.
+        loader = importlib.machinery.SourceFileLoader("rex_agent_self_check", MODULE)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        self.assertEqual(mod.SELF, os.path.realpath(LAUNCHER))
+
+
+if __name__ == "__main__":
+    unittest.main()
