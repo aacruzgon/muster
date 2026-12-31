@@ -19,14 +19,14 @@
 mod runtime;
 
 use core::num::NonZeroU32;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     Adopt, BlockedOn, Credential, Destination, EventVerb, HistoryEntry, IdempotencyKey, Lease,
     Link, LinkKind, Outcome, PlanReason, PlanView, Priority, Project, ProjectKey, ProjectName,
-    Rank, Roadmap, RoadmapChange, RoadmapRequest, RootEpic, Task, TaskId, TaskKind, TaskNumber,
-    Title,
+    Rank, Roadmap, RoadmapChange, RoadmapRequest, RootEpic, Status, Task, TaskId, TaskKind,
+    TaskNumber, Title,
 };
 use muster_store::{
     BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions, Connection, Credentials,
@@ -38,7 +38,7 @@ use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage
 use runtime::run;
 use serde_json::{Value, json};
 
-const CASES: u32 = 12;
+const CASES: u32 = 10;
 const STEPS: usize = 30;
 /// How many tasks a board has of its first project, and of its second.
 const TASKS: [u32; 2] = [26, 8];
@@ -80,6 +80,10 @@ struct Board {
     /// Which of them have a roadmap from the start, with the first task as its root.
     rooted: [bool; 2],
     tasks: Vec<TaskId>,
+    /// Those that are epics, and the open ones that no run made: what a change that isn't refused
+    /// mostly names.
+    epics: Vec<TaskId>,
+    open: Vec<TaskId>,
 }
 
 impl Board {
@@ -87,8 +91,32 @@ impl Board {
         self.tasks[rng.usize(..self.tasks.len())].clone()
     }
 
-    fn some(&self, rng: &mut fastrand::Rng, most: usize) -> Vec<TaskId> {
-        (0..rng.usize(1..=most)).map(|_| self.any(rng)).collect()
+    /// One of `these` mostly, or any task.
+    fn mostly(&self, rng: &mut fastrand::Rng, these: &[TaskId]) -> TaskId {
+        if rng.u8(..8) == 0 || these.is_empty() {
+            return self.any(rng);
+        }
+        these[rng.usize(..these.len())].clone()
+    }
+
+    fn some(&self, rng: &mut fastrand::Rng, these: &[TaskId]) -> Vec<TaskId> {
+        let count = rng.usize(1..=2);
+        (0..count).map(|_| self.mostly(rng, these)).collect()
+    }
+
+    /// Looks again at which tasks are what.
+    async fn look(&mut self, mem: &MemStore) {
+        self.epics.clear();
+        self.open.clear();
+        for id in &self.tasks {
+            let task = mem.task(id).await.unwrap();
+            if task.kind == TaskKind::Epic {
+                self.epics.push(id.clone());
+            }
+            if task.status() == Status::Open && task.serves.is_none() {
+                self.open.push(id.clone());
+            }
+        }
     }
 }
 
@@ -206,6 +234,8 @@ fn board(rng: &mut fastrand::Rng, case: u32, now: Timestamp) -> (Board, ImportFi
         projects,
         rooted,
         tasks: ids,
+        epics: Vec::new(),
+        open: Vec::new(),
     };
     (board, file)
 }
@@ -233,40 +263,37 @@ fn change(rng: &mut fastrand::Rng, board: &Board) -> RoadmapChange {
             epic: if rng.u8(..3) == 0 {
                 RootEpic::New(Title::new("New root").unwrap())
             } else {
-                RootEpic::Existing(board.any(rng))
+                RootEpic::Existing(board.mostly(rng, &board.epics))
             },
             adopt: if rng.u8(..3) == 0 {
                 Adopt::All
             } else {
-                Adopt::These(board.some(rng, 2))
+                Adopt::These(board.some(rng, &board.epics))
             },
         },
         2..=6 => RoadmapChange::Replace {
-            old: board.some(rng, 2),
-            with: board.some(rng, 2),
+            old: board.some(rng, &board.open),
+            with: board.some(rng, &board.open),
         },
-        _ => {
-            let other = board.any(rng);
-            RoadmapChange::Place {
-                task: board.any(rng),
-                to: match rng.u8(..8) {
-                    0..4 => Destination::Under(other),
-                    4 | 5 => Destination::Before(other),
-                    6 => Destination::After(other),
-                    _ => Destination::Out,
-                },
-            }
-        }
+        _ => RoadmapChange::Place {
+            task: board.any(rng),
+            to: match rng.u8(..8) {
+                0..4 => Destination::Under(board.mostly(rng, &board.epics)),
+                4 | 5 => Destination::Before(board.any(rng)),
+                6 => Destination::After(board.any(rng)),
+                _ => Destination::Out,
+            },
+        },
     }
 }
 
-fn step(rng: &mut fastrand::Rng, board: &Board, now: Timestamp) -> Step {
+fn step_of(rng: &mut fastrand::Rng, board: &Board, now: Timestamp) -> Step {
     let link = |rng: &mut fastrand::Rng| {
         let (from, to) = (board.any(rng), board.any(rng));
         let kinds = [LinkKind::ParentOf, LinkKind::Blocks, LinkKind::RelatesTo];
         Link::new(kinds[rng.usize(..3)], from, to).ok()
     };
-    match rng.u8(..20) {
+    match rng.u8(..24) {
         0 => Step::Create(NewTask {
             project: board.projects[rng.usize(..2)].clone(),
             title: Title::new("New").unwrap(),
@@ -285,7 +312,7 @@ fn step(rng: &mut fastrand::Rng, board: &Board, now: Timestamp) -> Step {
         }),
         1 | 2 => link(rng).map_or_else(|| Step::Claim(board.any(rng)), Step::Link),
         3 | 4 => link(rng).map_or_else(|| Step::Claim(board.any(rng)), Step::Unlink),
-        5 => Step::Claim(board.any(rng)),
+        5 => Step::Claim(board.mostly(rng, &board.open)),
         6 => Step::Close(board.any(rng), Outcome::Done),
         7 => Step::Close(board.any(rng), Outcome::Wontfix),
         8 => Step::Reopen(board.any(rng)),
@@ -298,7 +325,9 @@ fn step(rng: &mut fastrand::Rng, board: &Board, now: Timestamp) -> Step {
             project: board.projects[usize::from(rng.u8(..8) == 0)].clone(),
             request: RoadmapRequest {
                 reason: PlanReason::new("the plan changed").unwrap(),
-                changes: (0..rng.usize(1..=3)).map(|_| change(rng, board)).collect(),
+                changes: (0..[1, 1, 2, 3][rng.usize(..4)])
+                    .map(|_| change(rng, board))
+                    .collect(),
             },
             dry_run: rng.u8(..5) == 0,
             launcher: (rng.u8(..20) == 0).then(|| "rex-agent".to_owned()),
@@ -306,21 +335,64 @@ fn step(rng: &mut fastrand::Rng, board: &Board, now: Timestamp) -> Step {
     }
 }
 
-/// Names a project's first task as its root, and adopts nothing.
-fn name_first(project: &ProjectKey) -> RoadmapWrite {
-    let root = format!("{project}-1").parse().unwrap();
-    RoadmapWrite {
+/// A change of `project` that is made for certain.
+fn sure(project: &ProjectKey, change: RoadmapChange) -> Step {
+    Step::Change(RoadmapWrite {
         project: project.clone(),
         request: RoadmapRequest {
             reason: PlanReason::new("a plan").unwrap(),
-            changes: vec![RoadmapChange::Root {
-                epic: RootEpic::Existing(root),
-                adopt: Adopt::These(Vec::new()),
-            }],
+            changes: vec![change],
         },
         dry_run: false,
         launcher: None,
+    })
+}
+
+/// What a case starts with: the roots. In the first case, also a plan of two phases with a task
+/// each, of which the second's is claimed, so that work is ahead of its phase.
+fn opening(board: &Board, case: u32) -> VecDeque<Step> {
+    let mut steps = VecDeque::new();
+    for (project, _) in board.projects.iter().zip(board.rooted).filter(|(_, r)| *r) {
+        let root = RoadmapChange::Root {
+            epic: RootEpic::Existing(format!("{project}-1").parse().unwrap()),
+            adopt: Adopt::These(Vec::new()),
+        };
+        steps.push_back(sure(project, root));
     }
+    if case == 0 {
+        let project = &board.projects[0];
+        let id = |n: u32| -> TaskId { format!("{project}-{}", TASKS[0] + n).parse().unwrap() };
+        for parent in [None, None, Some(id(1)), Some(id(2))] {
+            let phase = parent.is_none();
+            steps.push_back(Step::Create(NewTask {
+                project: project.clone(),
+                title: Title::new("Planned").unwrap(),
+                body: String::new(),
+                kind: if phase {
+                    TaskKind::Epic
+                } else {
+                    TaskKind::Task
+                },
+                priority: Priority::DEFAULT,
+                labels: BTreeSet::new(),
+                acceptance: if phase {
+                    vec!["it holds".to_owned()]
+                } else {
+                    Vec::new()
+                },
+                files: Vec::new(),
+                blocks: Vec::new(),
+                parent,
+            }));
+        }
+        let root = RoadmapChange::Root {
+            epic: RootEpic::New(Title::new("Two phases").unwrap()),
+            adopt: Adopt::These(vec![id(1), id(2)]),
+        };
+        steps.push_back(sure(project, root));
+        steps.push_back(Step::Claim(id(4)));
+    }
+    steps
 }
 
 /// What `step` answers, in words that are the same from both stores.
@@ -443,6 +515,13 @@ struct Seen {
     drift: BTreeSet<String>,
 }
 
+impl Seen {
+    fn drifts(&mut self, plan: &Roadmap) {
+        let kinds = plan.drift.iter().map(|d| format!("{:?}", d.kind));
+        self.drift.extend(kinds);
+    }
+}
+
 #[test]
 fn a_roadmap_is_read_and_changed_as_memstores_is() {
     run(|| async {
@@ -495,19 +574,13 @@ async fn one_case(
     ] {
         fresh(imported.unwrap_or_else(|e| panic!("case {case}, {name}: {e:?}")));
     }
-    for (project, _) in board.projects.iter().zip(board.rooted).filter(|(_, r)| *r) {
+    let mut opening = opening(&board, case);
+    let certain = opening.len();
+    for n in 0..certain + STEPS {
+        board.look(mem).await;
         let ctx = context();
-        let step = Step::Change(name_first(project));
-        let want = make(mem, &ctx, step.clone()).await.unwrap();
-        assert_eq!(
-            make(store, &ctx, step).await.as_ref(),
-            Ok(&want),
-            "case {case}"
-        );
-    }
-    for n in 0..STEPS {
-        let ctx = context();
-        let step = step(&mut rng, &board, ctx.now);
+        let step = opening.pop_front();
+        let step = step.unwrap_or_else(|| step_of(&mut rng, &board, ctx.now));
         if let Step::Reopen(id) | Step::Claim(id) = &step
             && mem.task(id).await.unwrap().serves.is_some()
         {
@@ -517,6 +590,10 @@ async fn one_case(
         let want = make(mem, &ctx, step.clone()).await;
         let got = make(store, &ctx, step.clone()).await;
         assert_eq!(got, want, "case {case}, step {n}: {step:#?}");
+        assert!(
+            n >= certain || want.is_ok(),
+            "case {case}, step {n}: {want:?}"
+        );
         match (&step, &want) {
             (Step::Change(write), Ok(_)) if write.dry_run => seen.dry += 1,
             (Step::Change(_), Ok(_)) => seen.changed += 1,
@@ -527,6 +604,7 @@ async fn one_case(
             let want = view(mem, project, whole(), ctx.now).await;
             let got = view(store, project, whole(), ctx.now).await;
             assert_eq!(got, want, "case {case}, after step {n}: {step:#?}");
+            seen.drifts(&want.unwrap());
         }
         // What the step may have created.
         for project in &board.projects {
@@ -558,9 +636,7 @@ async fn the_rest(
             for of in [PlanView::Summary, open, whole()] {
                 let want = view(mem, project, of.clone(), at).await;
                 assert_eq!(view(store, project, of, at).await, want, "{project}");
-                let drift = want.unwrap().drift;
-                seen.drift
-                    .extend(drift.iter().map(|d| format!("{:?}", d.kind)));
+                seen.drifts(&want.unwrap());
             }
         }
         for id in &board.tasks {
