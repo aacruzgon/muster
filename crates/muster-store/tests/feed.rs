@@ -209,8 +209,8 @@ fn each_commit_is_one_change_set_with_its_events_in_the_order_written() {
                 .collect()
         };
         assert_eq!(shapes(&feed), shapes(&whole(&mem, 1000).await));
-        // The create with two links wrote five events about three tasks in one commit.
-        assert_eq!(feed[2].entries.len(), 5, "{:#?}", feed[2]);
+        // The create with two links wrote six events about three tasks in one commit.
+        assert_eq!(feed[2].entries.len(), 6, "{:#?}", feed[2]);
 
         // Each entry is the record `events` reads, id, time and all.
         let mut history = BTreeMap::new();

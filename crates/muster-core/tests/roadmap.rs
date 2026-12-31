@@ -1695,18 +1695,16 @@ fn as_shown(all: &PlanFacts) -> PlanFacts {
     let epics = open.iter().filter(|id| find(id).kind == TaskKind::Epic);
     let mut read = within(epics.cloned().collect());
     read.extend(placed.iter().chain(&open).cloned());
-    loop {
-        let known = read.len();
-        let above = |id: &TaskId| {
-            let task = find(id);
-            task.parent.clone().or_else(|| task.serves.clone())
-        };
-        let up: Vec<TaskId> = read.iter().filter_map(above).collect();
-        read.extend(up);
-        if read.len() == known {
-            break;
+    let with_above = |mut found: BTreeSet<TaskId>| {
+        let mut next: Vec<TaskId> = found.iter().cloned().collect();
+        while let Some(id) = next.pop() {
+            let task = find(&id);
+            let up = task.parent.as_ref().or(task.serves.as_ref());
+            next.extend(up.filter(|up| found.insert((*up).clone())).cloned());
         }
-    }
+        found
+    };
+    let mut read = with_above(read);
     loop {
         let known = read.len();
         let serves = |t: &&PlanTask| t.serves.as_ref().is_some_and(|of| read.contains(of));
@@ -1722,10 +1720,12 @@ fn as_shown(all: &PlanFacts) -> PlanFacts {
         }
     }
     let is_outside = |id: &TaskId| open.contains(id) && !placed.contains(id);
-    let is_read = |l: &&Link| {
-        let blocks = l.kind() == LinkKind::Blocks;
-        (blocks && open.contains(l.to())) || is_outside(l.from()) || is_outside(l.to())
-    };
+    let says_where = |l: &Link| is_outside(l.from()) || is_outside(l.to());
+    let is_read =
+        |l: &&Link| (l.kind() == LinkKind::Blocks && open.contains(l.to())) || says_where(l);
+    let ends = all.links.iter().filter(|l| says_where(l));
+    let ends = ends.flat_map(|l| [l.from().clone(), l.to().clone()]);
+    read.extend(with_above(ends.collect()));
     let tasks = all.tasks.iter().filter(|t| read.contains(&t.id));
     PlanFacts {
         tasks: tasks.cloned().collect(),

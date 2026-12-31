@@ -1445,6 +1445,7 @@ async fn a_database_with_every_change_of_state_agrees_with_its_status_events() {
         "expired",
         "linked",
         "note_added",
+        "placed",
         "released",
         "reopened",
         "revived",

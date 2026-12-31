@@ -145,7 +145,8 @@ impl PlanTask {
 /// project, and every task under its root or under an epic among those; what each of those is
 /// under, or serves if it is under nothing, up to the top, in whichever project; and the tasks
 /// that serve any of them. Their links: each `blocks` link of an open task, and each link of any
-/// kind of an open one that isn't under the root. Any other closed task or link changes no answer.
+/// kind of an open one that isn't under the root, with the task at its other end and what that is
+/// under, or serves, up to the top. Any other closed task or link changes no answer.
 ///
 /// For [`super::decide_roadmap`]: the project's root and every task the request names, what each
 /// is under, up to the top, and all that is directly under each of those. All that is anywhere

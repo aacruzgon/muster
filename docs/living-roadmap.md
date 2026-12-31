@@ -414,7 +414,7 @@ DEFINE FIELD IF NOT EXISTS rank ON task TYPE option<string>               -- its
 | A rank has a parent | `unlink` of a ranked task | `unlink` clears the rank in the same write |
 | A replaced task's dependants still wait | a new link to it while it is replaced | the link bumps both ends, and the replace writes the old task |
 | Nobody works on a replaced task | a claim at the same moment | both write the task |
-| No open work is under a replaced task | work put under it, however deep, at the same moment | the replace locks everything under it, and the link writes the task it goes under |
+| A task with open work under it isn't replaced | work put under it, however deep, at the same moment | the replace locks everything under it, and the link writes the task it goes under, so the replace retries and sees it |
 
 Each row is raced beside a control without the shared write, as [every such rule is](procedures.md#concurrency) (`crates/muster-store/tests/procedure_races/roadmap.rs`).
 
@@ -479,7 +479,7 @@ Slice 1 decided these where the design was silent, or said two things:
 
 Slice 2 decided these:
 
-- **A plan is shown from less than every task.** A closed task that is under no epic of the plan and serves nothing in it changes no answer, so it isn't read. `PlanFacts` in `muster-core` says exactly what is, and a property test holds it to be enough.
+- **A plan is shown from less than every task.** A closed task that is under no epic of the plan, serves nothing in it and has no link to unplaced work changes no answer, so it isn't read. `PlanFacts` in `muster-core` says exactly what is, and a property test holds it to be enough.
 - **A plan is read from at most 16,384 tasks,** closed ones included, beside the 2,048 open ones, and in half of the time a call has. What is left out makes the answer `truncated`, and an epic with tasks left out says that its counts aren't whole. The phases' criteria come to at most 4 MiB together: past that a phase's gate is one line that names the phase, so it still has a gate.
 - **A change is decided on all of its facts or not at all.** Its reads have no limit but the call's time.
 - **A move's walk goes up,** from the new epic to the top, where a link's goes down from its target. That is as safe ([why](concurrency.md#why-the-walks-locks-are-enough)) and reads a few epics, not everything under a phase.

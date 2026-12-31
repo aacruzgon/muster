@@ -672,8 +672,12 @@ fn no_store_query_deletes_or_upserts_a_task() {
     }
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
+    let mut left = vec![src];
+    while let Some(path) = left.pop() {
+        if path.is_dir() {
+            left.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            continue;
+        }
         let text = std::fs::read_to_string(&path).unwrap();
         // Test modules seed and attack the guards on purpose: only the code above them counts.
         let code = text.split("#[cfg(test)]").next().unwrap_or_default();

@@ -103,6 +103,9 @@ enum Act {
     Change(RoadmapWrite),
     Link(Link),
     Unlink(Link),
+    /// A link that runs to its commit while the other write holds: for a write that locks what
+    /// this one writes, and so gives way to it, where this one needn't give way.
+    LinkMeanwhile(Link),
     /// A control's write by hand, as `musterd`'s user: one statement that checks, as the store
     /// does before it writes, and writes only if the check allows (see [`guarded`]).
     Hand(String),
@@ -337,6 +340,18 @@ async fn act(
                     Seen::Won(1)
                 }
                 Err(e) => Seen::GaveUp(GaveUp::from_error(&e).expect("a give-up"), 1),
+            };
+        }
+        Act::LinkMeanwhile(link) => {
+            gate.others(1).await;
+            let linked = store.link(&ctx, link, &response).await;
+            gate.arrive();
+            return match linked.map(|w| taken(w, sending)) {
+                Ok(()) => Seen::Won(1),
+                Err(e) => match GaveUp::from_error(&e) {
+                    Some(gave_up) => Seen::GaveUp(gave_up, 1),
+                    None => Seen::Refused(1, e.to_string()),
+                },
             };
         }
         Act::Hand(sql) => {

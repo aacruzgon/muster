@@ -368,8 +368,9 @@ fn a_replaced_task_is_held_by_nobody() {
 }
 
 /// "Refused if an old task still has open tasks under it", however deep: work is put under a
-/// closed task of an epic while the epic is replaced. The two write no task in common, and the
-/// replace locks what is under the epic.
+/// closed task of an epic while the epic is replaced. The two write no task in common, but the
+/// replace locks what is under the epic, so it sees the work and is refused. The link gives way to
+/// nothing: once the epic is closed, it may put work there, and a plan shows that as drift.
 #[test]
 fn a_replaced_epic_closes_over_no_work_put_far_under_it() {
     run(|| async {
@@ -386,7 +387,7 @@ fn a_replaced_epic_closes_over_no_work_put_far_under_it() {
             |[old, done, work, new]| {
                 (
                     replace(old, new),
-                    Act::Link(link(LinkKind::ParentOf, done, work)),
+                    Act::LinkMeanwhile(link(LinkKind::ParentOf, done, work)),
                 )
             },
             |[old, done, work, _]| {
@@ -406,8 +407,7 @@ fn a_replaced_epic_closes_over_no_work_put_far_under_it() {
                 (close, link)
             },
             async |ring, [old, done, work, _], judge| {
-                // Nothing stops the link of a store once the epic is closed: that is drift, and a
-                // plan shows it. That neither missed the other is what the order says.
+                // That the store's replace didn't miss the link is what the order says.
                 let linked = number(ring, &edges("parent_of", done, work)).await == 1;
                 let closed = is_closed(ring, old).await;
                 rule(judge == Judge::Store || !(linked && closed), || {

@@ -166,7 +166,7 @@ fn replacing_a_task_ends_a_run_that_hasnt_started_and_refuses_one_that_has() {
 
         define(
             &store,
-            &json!({"name": "look", "head": "head", "on_new_head": "look", "step": [
+            &json!({"name": "look", "step": [
                 {"name": "look", "kind": "task",
                  "task": {"title": "Look at {title}", "labels": [], "body": "Look at {id}."}}
             ]}),
@@ -380,10 +380,12 @@ fn a_gate_too_long_to_list_is_still_a_gate() {
         let Some((server, store)) = setup_on(Storage::Memory).await else {
             return;
         };
-        let long = "acceptance: array::repeat(string::repeat('g', 1000000), 3), kind: 'epic'";
+        // A function gives at most a mebibyte, so not `array::repeat`.
+        let one = "string::repeat('g', 1000000)";
+        let long = format!("acceptance: [{one}, {one}, {one}], kind: 'epic'");
         let statements = [
             seed(1, 1, 1, "kind: 'epic'"),
-            seed(2, 2, 1, long),
+            seed(2, 2, 1, &long),
             seed_under(2, 2, "1"),
             "UPDATE project:uwb SET roadmap = task:['uwb', 1];".to_owned(),
         ];

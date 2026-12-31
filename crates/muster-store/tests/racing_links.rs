@@ -700,11 +700,11 @@ async fn race_three(
             "run {run}: nobody linked: {answers:?}"
         );
         let added: Vec<&Edge> = stored.iter().filter(|e| !initial.contains(e)).collect();
+        // One about each end of a link, and one about the place of what is under another now.
         let expected: [usize; 4] = core::array::from_fn(|t| {
-            added
-                .iter()
-                .filter(|(_, f, to)| *f == t || *to == t)
-                .count()
+            let ends = added.iter().filter(|(_, f, to)| *f == t || *to == t);
+            let placed = |(kind, _, to): &&&Edge| *kind == LinkKind::ParentOf && *to == t;
+            ends.count() + added.iter().filter(placed).count()
         });
         assert_eq!(
             event_counts(server, &ids).await,

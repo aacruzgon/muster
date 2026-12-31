@@ -748,14 +748,14 @@ fn the_roadmap_migration_adds_two_fields_widens_three_sets_and_keeps_every_row()
         assert_eq!(rank.as_str(), longest);
         let newest = store.events(&work).await.unwrap().pop().unwrap();
         assert_eq!(newest.verb, muster_core::EventVerb::Placed);
-        // Until slice 2, the store says that it has no roadmaps, and writes none.
+        // The store reads the plan that these are.
         let query = RoadmapQuery {
             project: app,
             view: muster_core::PlanView::Summary,
         };
         let read = store.roadmap(&query, "2026-12-30T00:00:00Z".parse().unwrap());
-        let refused = read.await.unwrap_err();
-        assert_eq!(refused.exit_code(), muster_core::ExitCode::Unreachable);
+        let plan = read.await.unwrap();
+        assert_eq!((plan.root.map(|r| r.id), plan.open), (root, 1));
     });
 }
 

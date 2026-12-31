@@ -290,8 +290,9 @@ async fn a_replace_closes_the_old_task_with_the_reason_and_what_waited_still_wai
         assert!(of_old.contains(&link), "app-{new}");
     }
     let events = plan.0.events(&id(4)).await.unwrap();
-    let placed = events.iter().find(|e| e.verb == EventVerb::Placed).unwrap();
-    assert_eq!(placed.after.as_ref().unwrap()["replaces"], json!(["app-3"]));
+    let mut placed = events.iter().rev().filter(|e| e.verb == EventVerb::Placed);
+    let newest = placed.next().unwrap().after.as_ref().unwrap();
+    assert_eq!(newest["replaces"], json!(["app-3"]));
 }
 
 #[tokio::test]

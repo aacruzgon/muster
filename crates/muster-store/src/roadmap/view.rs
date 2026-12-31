@@ -7,7 +7,7 @@
 //! 2. the tree under the root, a level at a time, closed tasks included;
 //! 3. for the open tasks that the tree hasn't, what each is under, and what is under the epics;
 //! 4. the tasks that runs made for any of those;
-//! 5. the links that drift is judged by, and the phases' gates.
+//! 5. the links that drift is judged by, with the tasks they lead to, and the phases' gates.
 //!
 //! **It is bounded** as the project's graph is: at most [`PROJECT_GRAPH_MAX_TASKS`] open tasks,
 //! [`MOST_TASKS`] in all, and half of the call's time for reading more. An epic some of whose
@@ -392,7 +392,8 @@ impl<'a> Plan<'a> {
     }
 
     /// Reads the links that drift is judged by: what blocks the plan's open tasks, and every link
-    /// of `outside`, the open tasks it hasn't, which may say where each belongs.
+    /// of `outside`, the open tasks it hasn't, which may say where each belongs: so with the task
+    /// at its other end, and what that is under.
     async fn links(&mut self, outside: &BTreeSet<TaskId>) -> Result<(), Fail> {
         let open = self.tasks.values().filter(|t| t.outcome.is_none());
         let open: BTreeSet<TaskId> = open.map(|t| t.id.clone()).collect();
@@ -415,13 +416,23 @@ impl<'a> Plan<'a> {
                 }
                 let links = some_edges(self.tx, edges, &some, MOST_LINKS).await?;
                 self.truncated |= links.len() == MOST_LINKS;
-                for (from, to) in links {
-                    if self.tasks.contains_key(&from) && self.tasks.contains_key(&to) {
-                        found.insert((edges.kind(), from, to));
-                    }
-                }
+                found.extend(links.into_iter().map(|(from, to)| (edges.kind(), from, to)));
             }
         }
+        let says_where = found.iter().filter(|(_, from, to)| {
+            // What blocks a task of the plan says nothing about where that belongs.
+            outside.contains(from) || outside.contains(to)
+        });
+        let ends = says_where.flat_map(|(_, from, to)| [from, to]);
+        let ends = ends.filter(|id| !self.tasks.contains_key(*id));
+        let ends: BTreeSet<TaskId> = ends.cloned().collect();
+        if self.tasks.len() + ends.len() > MOST_TASKS {
+            self.truncated = true;
+        } else {
+            self.add(&ends).await?;
+            self.climb(ends).await?;
+        }
+        found.retain(|(_, from, to)| self.tasks.contains_key(from) && self.tasks.contains_key(to));
         let link = |(kind, from, to): (LinkKind, TaskId, TaskId)| Link::new(kind, from, to);
         let links = found.into_iter().map(link).collect::<Result<_, _>>();
         self.links = links.map_err(|_| crate::read::BadRecord::Key("link"))?;
