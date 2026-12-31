@@ -235,6 +235,7 @@ SurrealDB 4.0.1 has no query for its active storage sync mode. On systemd hosts,
 | `muster_lease_expiries_total` | counter | — | Claims ended as `expired` |
 | `muster_notices_total` | counter | `kind` | Notices written into inboxes |
 | `muster_pushes_total` | counter | `target`, `result` | Recipient batch outcomes by target (`rex` or `webhook:<name>`). Attempts count as `ok`, `failed` or `timeout`, with HTTP 429 counted as `failed`. An eligible batch skipped during the resulting pause counts as `paused`. Batches dropped by filters or quiet hours have no outcome in this counter. [Webhook rate limits](notices.md#webhook-rate-limits) |
+| `muster_similar_lookups_total` | counter | `result` | Creates that looked for [similar tasks](duplicate-tasks.md#how-it-is-computed): `found` some or `none`, or skipped the lookup because the index was `building`, `busy` (still taking in recent writes) or `off` (none kept), because it took over 250 ms (`slow`), or because a read `failed` |
 | `muster_notifier_lag_seconds` | histogram | — | From a commit's versionstamp to its notice written in the inbox ([below](#quiet-failures)) |
 | `muster_notifier_cursor_behind_seconds` | gauge | — | How long the oldest commit to `task` or `event` that `musterd` made, and the saved cursor hasn't passed, has waited; 0 when there is none ([below](#quiet-failures)) |
 | `muster_inbox_unread` | gauge | `agent` | Unread notices in each inbox that has some, counted up to 1,000; `agent="other"` at 0 when every inbox is read, and absent when they couldn't be read |
