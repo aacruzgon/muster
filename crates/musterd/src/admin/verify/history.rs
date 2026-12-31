@@ -396,14 +396,13 @@ mod tests {
     #[test]
     fn what_work_was_moved_between_may_be_bumped() {
         let ids = ["blocked", "child", "served", "epic", "parent"].map(|id| json!([id]));
-        let [a, b, c, d, e] = &ids;
         let moves = json!([
             {"from_parent": "app-3", "to_parent": null},
             {"from_parent": null, "to_parent": "app-12"},
             {"from_parent": 7, "to_parent": "no id"},
             {},
         ]);
-        let bumped = bumped_silently([a, b, c, d, e], &moves).unwrap();
+        let bumped = bumped_silently(ids.each_ref(), &moves).unwrap();
         let mut bumped: Vec<&str> = bumped.iter().map(AsRef::as_ref).collect();
         bumped.sort_unstable();
         let want = ["blocked", "child", "epic", "parent", "served"];
