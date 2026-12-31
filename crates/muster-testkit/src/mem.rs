@@ -63,11 +63,12 @@ use muster_core::{
     ClaimToken, Closure, Credential, EventId, EventTask, EventVerb, ExpiryDecision, HistoryEntry,
     HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, Lease,
     LeaseLost, LeasePolicy, Link, LinkKind, Machine, MachineReading, MachineSample, NewNotice,
-    Note, NoteKind, Notice, NoticeKind, NoticeNumber, Outcome, Project, ProjectKey, ProjectName,
-    PushTarget, Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision,
-    SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskKind, TaskParts,
-    TaskRecord, TaskState, Versionstamp, assess, decide_claim, decide_edit, decide_expire_all,
-    decide_expiry, decide_holder_action, decide_renewal, granted_lease, transition,
+    Note, NoteKind, Notice, NoticeKind, NoticeNumber, Outcome, ParentChange, Project, ProjectKey,
+    ProjectName, PushTarget, Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat,
+    RepoMatch, Revision, SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId,
+    TaskKind, TaskParts, TaskRecord, TaskState, Versionstamp, assess, decide_claim, decide_edit,
+    decide_expire_all, decide_expiry, decide_holder_action, decide_renewal, granted_lease,
+    transition,
 };
 use muster_store::{
     AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
@@ -1058,6 +1059,12 @@ impl<'a> Tx<'a> {
         self.event(&to, EventVerb::Linked, None, Some(described))
     }
 
+    /// Records what `create`, `link` or `unlink` did to a task's place.
+    fn placed(&mut self, id: &TaskId, change: ParentChange<'_>) -> StoreResult<()> {
+        let (before, after) = change.event();
+        self.event(id, EventVerb::Placed, Some(before), Some(after))
+    }
+
     /// Bumps `rev` on each direct dependant (`blocks` edges out of `id`).
     fn touch_dependants(&mut self, id: &TaskId) -> StoreResult<()> {
         for t in self.st.targets(LinkKind::Blocks, id) {
@@ -2016,7 +2023,8 @@ impl Store for MemStore {
                 tx.add_link(Link::new(LinkKind::Blocks, id.clone(), to)?)?;
             }
             if let Some(parent) = task.parent {
-                tx.add_link(Link::new(LinkKind::ParentOf, parent, id.clone())?)?;
+                tx.add_link(Link::new(LinkKind::ParentOf, parent.clone(), id.clone())?)?;
+                tx.placed(&id, ParentChange::Created(&parent))?;
             }
             Ok(tx.task(&id)?.clone())
         })
@@ -2095,6 +2103,9 @@ impl Store for MemStore {
     ) -> StoreResult<Written<Link>> {
         self.write(ctx, respond, |tx| {
             tx.add_link(link.clone())?;
+            if link.kind() == LinkKind::ParentOf {
+                tx.placed(link.to(), ParentChange::Linked(link.from()))?;
+            }
             Ok(link)
         })
     }
@@ -2118,7 +2129,9 @@ impl Store for MemStore {
                 return Err(StoreError::DuplicateEdgeKept);
             }
             tx.touch(link.from())?;
-            if link.kind() == LinkKind::ParentOf && tx.task(link.to())?.rank.is_some() {
+            let is_child = link.kind() == LinkKind::ParentOf;
+            let rank = tx.task(link.to())?.rank.clone().filter(|_| is_child);
+            if rank.is_some() {
                 // A rank is a place under a parent, so it goes with it.
                 tx.modify(link.to(), |p| p.rank = None)?;
             }
@@ -2132,7 +2145,12 @@ impl Store for MemStore {
                 Some(described.clone()),
                 None,
             )?;
-            tx.event(link.to(), EventVerb::Unlinked, Some(described), None)
+            tx.event(link.to(), EventVerb::Unlinked, Some(described), None)?;
+            if is_child {
+                let change = ParentChange::Unlinked(link.from(), rank.as_ref());
+                tx.placed(link.to(), change)?;
+            }
+            Ok(())
         })
     }
 

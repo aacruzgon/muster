@@ -414,7 +414,12 @@ fn a_create_adds_its_blocks_and_parent_edges_with_their_events() {
                 (json!("created"), json!(1), json!(0)),
                 (json!("linked"), json!(1), json!(1)),
                 (json!("linked"), json!(1), json!(2)),
+                (json!("placed"), json!(1), json!(3)),
             ]
+        );
+        assert_eq!(
+            history[3]["after"],
+            json!({"parent": "uwb-1", "rank": null, "reason": "created under uwb-1"})
         );
         assert_eq!(
             history[1]["after"],
@@ -965,7 +970,16 @@ fn a_link_relates_bumps_both_ends_and_records_both() {
             let described = json!({"kind": table, "from": "uwb-1", "to": "web-1"});
             for end in [&a.id, &b.id] {
                 assert_eq!(rev(&server, end).await, 1 + n);
-                let history = events(&server, end).await;
+                let mut history = events(&server, end).await;
+                if table == "parent_of" && end == &b.id {
+                    // The child's place comes last.
+                    let placed = history.pop().unwrap();
+                    assert_eq!(
+                        (&placed["verb"], &placed["task_seq"]),
+                        (&json!("placed"), &json!(1))
+                    );
+                    assert_eq!(placed["after"]["reason"], "linked under uwb-1");
+                }
                 let event = history.last().unwrap();
                 assert_eq!(event["verb"], "linked");
                 assert_eq!(event["task_rev"], 1 + n);

@@ -924,9 +924,11 @@ fn event_step(task: &TaskView, e: &HistoryView) -> Option<(String, String, Ink)>
         EventVerb::Unblocked => ("unblocked".to_owned(), String::new(), Ink::Fg),
         EventVerb::Reopened => ("reopened".to_owned(), String::new(), Ink::Fg),
         EventVerb::Deferred => ("deferred".to_owned(), String::new(), Ink::Fg),
-        EventVerb::Edited | EventVerb::Linked | EventVerb::Unlinked | EventVerb::NoteAdded => {
-            return None;
-        }
+        EventVerb::Edited
+        | EventVerb::Linked
+        | EventVerb::Unlinked
+        | EventVerb::Placed
+        | EventVerb::NoteAdded => return None,
         verb if verb.records_run() => return run_step(verb, e),
         EventVerb::DecisionRaised | EventVerb::DecisionAnswered => {
             return decision_step(verb, e);

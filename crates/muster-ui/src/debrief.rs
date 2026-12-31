@@ -299,6 +299,7 @@ fn noise(verb: &Growing<EventVerb>) -> Option<&'static str> {
         }
         Some(EventVerb::Edited) => Some("edits"),
         Some(EventVerb::Linked | EventVerb::Unlinked) => Some("links"),
+        Some(EventVerb::Placed) => Some("moves"),
         Some(EventVerb::Deferred) => Some("deferrals"),
         Some(EventVerb::Unblocked | EventVerb::Reopened) => Some("unblocks and reopens"),
         Some(EventVerb::Blocked) => Some("blocks"),
