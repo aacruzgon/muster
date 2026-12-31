@@ -125,6 +125,7 @@ async fn lookups(app: &Router) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(clippy::too_many_lines, reason = "an experiment")]
 async fn a_create_at_n4_with_and_without_the_lookup() {
     let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
         return;
@@ -219,7 +220,7 @@ async fn a_create_at_n4_with_and_without_the_lookup() {
     let (with, state) = app(format!("search_index = \"{}\"\n", root.display()));
     let started = Instant::now();
     drop(tokio::spawn(musterd::search_index::run(state.clone())));
-    let index = tokio::time::timeout(Duration::from_secs(1200), state.search().wait_ready())
+    let index = tokio::time::timeout(Duration::from_mins(20), state.search().wait_ready())
         .await
         .expect("ready")
         .unwrap();
@@ -234,6 +235,7 @@ async fn a_create_at_n4_with_and_without_the_lookup() {
     let mut random = Rng(0x856);
     let mut times = [Vec::new(), Vec::new(), Vec::new()];
     let mut named = 0;
+    let mut parts = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for n in 0..900 {
         let arm = n % 3;
         let project = format!("p{}", random.below(0, PROJECTS));
@@ -241,6 +243,27 @@ async fn a_create_at_n4_with_and_without_the_lookup() {
         // Arm 1: every write before is in the index. Arm 2: the write just before isn't.
         if arm == 1 {
             let _ = state.search().fresh().await;
+            // The parts of a lookup, each alone.
+            let since = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            let index = state.search().fresh().await.unwrap();
+            parts[0].push(since(t));
+            let new = title(&mut random);
+            let text = muster_core::SearchText::new(new.as_str()).unwrap();
+            let t = Instant::now();
+            let found = index
+                .title_candidates(&project.parse().unwrap(), &text, 50)
+                .unwrap();
+            parts[1].push(since(t));
+            let t = Instant::now();
+            let heads = muster_store::Store::task_heads(&*store, &found)
+                .await
+                .unwrap();
+            parts[2].push(since(t));
+            let titles: Vec<&str> = heads.iter().map(|h| h.title.as_str()).collect();
+            let t = Instant::now();
+            assert_eq!(index.weigh(&titles).unwrap().len(), titles.len());
+            parts[3].push(since(t));
         }
         if arm == 2 {
             let before = json!({"project": project, "title": title(&mut random)});
@@ -258,6 +281,12 @@ async fn a_create_at_n4_with_and_without_the_lookup() {
     figures("no lookup", &mut times[0], &mut out);
     figures("lookup, index up to date", &mut times[1], &mut out);
     figures("lookup, a write just before", &mut times[2], &mut out);
+    for (name, part) in ["fresh", "candidates", "heads", "weigh"]
+        .iter()
+        .zip(&mut parts)
+    {
+        figures(&format!("  part: {name}"), part, &mut out);
+    }
     writeln!(
         out,
         "named in {named} of 600 answers\n{}",
