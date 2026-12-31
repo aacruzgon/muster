@@ -25,7 +25,7 @@ use surrealdb::types::{Array, RecordId, SurrealValue, Value};
 use tokio::time::Instant;
 
 use super::RoadmapQuery;
-use super::rows::{self, Edges, Roots, by_task, some_edges};
+use super::rows::{self, Edges, Roots, all_edges, by_task, some_edges};
 use crate::read::{decode, judge, judged, page_of, project_record, records, task_record};
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx};
 use crate::{StoreError, StoreResult};
@@ -348,8 +348,7 @@ impl<'a> Plan<'a> {
     async fn parents(&mut self, of: &BTreeSet<TaskId>) -> Result<(), Fail> {
         let new = of.difference(&self.climbed).cloned().collect();
         for some in rows::parts(&new) {
-            let found = some_edges(self.tx, Edges::Above, &some, some.len()).await?;
-            for (parent, child) in found {
+            for (parent, child) in all_edges(self.tx, Edges::Above, &some).await? {
                 if let Some(task) = self.tasks.get_mut(&child) {
                     task.parent = Some(parent);
                 }
@@ -572,7 +571,7 @@ pub(crate) async fn place(tx: &Tx, id: &TaskId, links: &[Link]) -> Result<Option
             break;
         }
         let ring = BTreeSet::from([at.clone()]);
-        let above = some_edges(tx, Edges::Above, &ring, 1).await?;
+        let above = all_edges(tx, Edges::Above, &ring).await?;
         let Some((mut task, _)) = rows::tasks(tx, &ring).await?.pop() else {
             return Ok(None);
         };
@@ -588,7 +587,7 @@ pub(crate) async fn place(tx: &Tx, id: &TaskId, links: &[Link]) -> Result<Option
         return Ok(None);
     }
     let of = BTreeSet::from([parent.clone()]);
-    let beside = some_edges(tx, Edges::Under, &of, MOST_TASKS + 1).await?;
+    let beside = all_edges(tx, Edges::Under, &of).await?;
     if beside.len() > MOST_TASKS {
         return Ok(None);
     }
