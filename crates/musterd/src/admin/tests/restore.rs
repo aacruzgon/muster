@@ -7,7 +7,7 @@ use std::time::Duration;
 use muster_core::ExitCode;
 use muster_testkit::surreal::ScratchServer;
 
-use super::verify::{counts, everything};
+use super::verify::{counts, everything, roadmap};
 use super::{Rig, chain, migrated, store};
 use crate::admin::error::AdminError;
 use crate::admin::sql::Endpoint;
@@ -19,7 +19,9 @@ use crate::admin::{Admin, ROOT_USER, sql::Sql};
 async fn exported() -> Option<(ScratchServer, Rig, PathBuf, PathBuf)> {
     let (server, rig) = migrated().await?;
     // Boxed: the seeding holds many tasks, which made every caller's future a large one.
-    Box::pin(everything(&store(&rig, &server).await)).await;
+    let seeded = store(&rig, &server).await;
+    Box::pin(everything(&seeded)).await;
+    let _ = Box::pin(roadmap(&seeded)).await;
     let (export, manifest) = export_of(&server, &rig).await;
     Some((server, rig, export, manifest))
 }

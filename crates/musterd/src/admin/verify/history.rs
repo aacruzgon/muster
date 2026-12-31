@@ -4,13 +4,17 @@
 //!
 //! **Revisions.** A commit that records an event about a task bumps the task's `rev` and
 //! stores it in the event, so no event is ever ahead of its task. The converse doesn't hold:
-//! three writes bump `rev` and record nothing. A renewal that extends a lease does, and only a
+//! four writes bump `rev` and record nothing. A renewal that extends a lease does, and only a
 //! task that has been claimed has one. A close, block, reopen or deferral does it to the tasks
 //! it blocks or parents. A claim, a close or a reopen of a task that serves a procedure run
-//! does it to the task that follows the run. So a task may be ahead of its newest event only if
-//! it was claimed, has a blocker or a parent, or is served; an unlink records an event on both
-//! ends, so one that no longer has a blocker or a parent is level with its events again, while
-//! a task keeps whom it serves for good.
+//! does it to the task that follows the run. A change to a roadmap does it to what it moves work
+//! into or out of: an epic, or any task that has others under it. So a task may be ahead of its
+//! newest event only if it was claimed, has a blocker or a parent, is served, is an epic, or has
+//! or had work under it, which a `placed` event of that work says. That event may be archived
+//! once it is 365 days old, so a task that nothing has written for about as long may be ahead too:
+//! a tear is of a write made during the export, so it is of no such task. An unlink records an
+//! event on both ends, so one that no longer has a blocker or a parent is level with its events
+//! again, while a task keeps whom it serves for good.
 //!
 //! **State.** Every commit that changes a task's `status`, or its `claim_epoch`, records an
 //! event whose `after` holds the new status: one of [`status_verbs`]. The writes that record
@@ -28,10 +32,11 @@
 //! Every task has an event: its creation records one, and the archive keeps each task's
 //! newest event and its newest of [`status_verbs`].
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use muster_core::EventVerb;
+use muster_core::{EventVerb, TaskId};
 use serde_json::Value;
 
 use super::{Failing, Finding, SAMPLE, VerifyError};
@@ -51,7 +56,8 @@ pub(crate) fn status_verbs() -> impl Iterator<Item = &'static str> {
         .map(EventVerb::as_str)
 }
 
-/// Each task's newest revision among its events, then the tasks something else can bump,
+/// Each task's newest revision among its events, then the tasks something else can bump
+/// (those that work was moved into or out of by the ids their events give),
 /// then the tasks, then the events that record a status. `math::max` passes over a
 /// `task_rev` that isn't a number, which is the field check's to report. (4.0.1 returns no
 /// rows for `WHERE type::is_int(task_rev)` here.)
@@ -66,7 +72,12 @@ fn query() -> String {
          SELECT VALUE out FROM blocks; \
          SELECT VALUE out FROM parent_of; \
          SELECT VALUE serves.task FROM task WHERE serves != NONE; \
-         SELECT id, rev, claim_epoch, status FROM task ORDER BY id; \
+         SELECT VALUE id FROM task WHERE kind = 'epic'; \
+         SELECT VALUE in FROM parent_of; \
+         SELECT before.parent AS from_parent, after.parent AS to_parent FROM event \
+         WHERE verb = 'placed'; \
+         SELECT id, rev, claim_epoch, status, type::is_datetime(updated_at) \
+         AND updated_at < time::now() - 364d AS settled FROM task ORDER BY id; \
          SELECT task, task_rev, task_seq, verb, after.status AS status, \
          after.claim.epoch AS after_epoch, before.claim.epoch AS before_epoch, \
          after.claim_epoch AS imported_epoch FROM event \
@@ -106,8 +117,8 @@ impl HistoryGap {
             Self::NoEvent => "no event, though every task keeps at least its newest",
             Self::Behind => "rev behind the newest event's task_rev, as in a torn export",
             Self::Ahead => {
-                "rev ahead of the newest event's task_rev, though never claimed, with no blocker \
-                 or parent and served by no task, as in a torn export"
+                "rev ahead of the newest event's task_rev, though never claimed, no epic, with no \
+                 blocker or parent, nothing under it and served by no task, as in a torn export"
             }
             Self::NoStatusEvent => {
                 "no event that records its status, though every task keeps its newest"
@@ -232,19 +243,39 @@ impl State<'_> {
 /// One finding for each way tasks disagree with their events.
 pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
     let results = sql.query(&query()).await?;
-    let [newest, blocked, parented, served, tasks, status_events] = results.as_slice() else {
+    let [
+        newest,
+        blocked,
+        parented,
+        served,
+        epics,
+        parents,
+        moves,
+        tasks,
+        status_events,
+    ] = results.as_slice()
+    else {
         return Err(VerifyError::Answer);
     };
     let newest: HashMap<&str, u64> = array(newest)?
         .iter()
         .filter_map(|row| Some((row.get("task")?.as_str()?, row.get("newest")?.as_u64()?)))
         .collect();
-    let bumped: HashSet<&str> = array(blocked)?
+    let mut bumped: HashSet<Cow<'_, str>> = array(blocked)?
         .iter()
         .chain(array(parented)?)
         .chain(array(served)?)
-        .filter_map(Value::as_str)
+        .chain(array(epics)?)
+        .chain(array(parents)?)
+        .filter_map(|id| id.as_str().map(Cow::Borrowed))
         .collect();
+    for moved in array(moves)? {
+        let sides = [moved.get("from_parent"), moved.get("to_parent")];
+        let ids = sides.into_iter().flatten().filter_map(Value::as_str);
+        // One that is no id names no task, so it excuses none.
+        let ids = ids.filter_map(|id| id.parse::<TaskId>().ok());
+        bumped.extend(ids.map(|id| Cow::Owned(format!("task:['{}', {}]", id.project, id.number))));
+    }
     let mut newest_status: HashMap<&str, StatusEvent> = HashMap::new();
     for row in array(status_events)? {
         let (Some(task), Some(event)) = (
@@ -287,8 +318,11 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
         let standing = Standing {
             rev: task.get("rev").and_then(Value::as_u64),
             newest: newest.get(id).copied(),
-            // A `claim_epoch` that isn't 0 may have been claimed.
-            bumped_silently: bumped.contains(id) || claim_epoch != Some(0),
+            // A `claim_epoch` that isn't 0 may have been claimed. What says why a settled task was
+            // bumped may be archived.
+            bumped_silently: bumped.contains(id)
+                || claim_epoch != Some(0)
+                || task.get("settled") == Some(&Value::Bool(true)),
         };
         if let Some(gap) = standing.gap() {
             found(gap, &|| match (standing.rev, standing.newest) {
