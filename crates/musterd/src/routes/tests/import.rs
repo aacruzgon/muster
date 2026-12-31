@@ -314,6 +314,35 @@ async fn import_counts_two_history_entries_for_each_link() {
     );
 }
 
+/// A link that puts a task already in the database under one of the file's writes a `placed` event
+/// too, and whether the task is there isn't known yet. The file's own project may come last.
+#[tokio::test]
+async fn import_counts_three_history_entries_for_a_link_over_another_projects_task() {
+    let app = App::new();
+    let project = EXPORT.lines().next().unwrap();
+    let links = |count: usize, from: &str, to: &str| {
+        let link = json!({"record":"link","kind":"parent_of","from":from,"to":to});
+        format!("{link}\n").repeat(count)
+    };
+    let over = |count| links(count, "uwb-1", "web-1");
+    let missing = "missing task uwb-1";
+    for (file, why) in [
+        (format!("{project}\n{}", over(20_001)), "history entries"),
+        (format!("{}{project}", over(20_001)), "history entries"),
+        // At the limit it is refused for the tasks it lacks.
+        (format!("{project}\n{}", over(20_000)), missing),
+        // The file's own task under another project's writes two.
+        (
+            format!("{project}\n{}", links(20_001, "web-1", "uwb-1")),
+            missing,
+        ),
+    ] {
+        let refused = app.send(request(&app, &file)).await;
+        let problem = refused.expect_problem(ExitCode::BadInput);
+        assert!(problem.detail().contains(why), "{why}: {problem:?}");
+    }
+}
+
 // ---- Procedures -----------------------------------------------------------------------------
 
 /// A project whose task 1 follows `pr` and awaits its audit, task 2, which its auditor holds;

@@ -9,6 +9,8 @@ mod entries;
 mod gate;
 mod markdown;
 
+use std::collections::BTreeSet;
+
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -18,7 +20,7 @@ use muster_api::{
     MAX_PLAN_BYTES, ProcedureBody, ProcedureView, RunView, ServesView, TaskView,
 };
 use muster_core::{
-    Blocked, ClaimEpoch, Decision, Link, Note, Project, ProjectKey, Run, Serves, Status,
+    Blocked, ClaimEpoch, Decision, Link, LinkKind, Note, Project, ProjectKey, Run, Serves, Status,
     StepEvidence, Task, TaskRecord,
 };
 use muster_store::{ImportFile, Imported, ProcedureVersion, Store, WriteContext};
@@ -43,7 +45,9 @@ const MAX_TASKS: usize = 10_000;
 /// deadline, holding its room meanwhile. N4 has 50 (docs/requirements.md).
 pub(super) const MAX_PROJECTS: usize = 1_000;
 /// One task or note writes one history entry, a link two, and a task's run and its decisions
-/// one each. Background readers use the
+/// one each. A link that puts a task already in the database under one of the file's writes three,
+/// so any that puts another project's task under one counts as that: only the transaction knows
+/// whether the task is there. A file writes no more than it counts. Background readers use the
 /// compact feed, so a large import's quiet history is read only by an explicit stream.
 const MAX_EVENTS: usize = 60_000;
 /// The most bytes of a `procedure` line: a definition as large as `define` takes ([`MAX_BODY`]),
@@ -111,11 +115,11 @@ pub(super) async fn import<S: Store + 'static>(
         notes,
         procedures: result.procedures,
         skipped_links: result.skipped_links.iter().map(LinkView::from).collect(),
+        skipped_ranks: result.skipped_ranks.clone(),
         left_out: left_out.clone(),
     });
     let written = state.store().import(&ctx, &file, &respond).await?;
     // The search index is built again, so it reads the import's new projects as one: on a
-        skipped_ranks: result.skipped_ranks.clone(),
     // replay too, which can answer before the first request asked (docs/search-index.md).
     state.search().rebuild();
     Ok(reply(written, &respond))
@@ -188,7 +192,7 @@ impl Room {
                 format!(
                     "an import writes at most {MAX_EVENTS} history entries, one for each task \
                      and note, one more for a task's run and for its decisions, and two for \
-                     each link"
+                     each link, or three if it puts another project's task under one of the file's"
                 ),
             ));
         }
@@ -243,6 +247,13 @@ pub(crate) fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
             )));
         }
         push(&mut file, line, raw, record).map_err(refused)?;
+    }
+    // Known only now, since a project's line may come after its links.
+    let projects: BTreeSet<_> = file.projects.iter().map(|(_, p)| &p.key).collect();
+    for (line, link) in &file.links {
+        if link.kind() == LinkKind::ParentOf && !projects.contains(&link.to().project) {
+            room.take(*line, 1)?;
+        }
     }
     Ok((file, Value::String(hex::encode(hash.finalize()))))
 }
