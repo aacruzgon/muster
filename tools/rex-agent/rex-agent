@@ -4440,12 +4440,13 @@ def _zsh_ends_flags(word):
 
 def _short_flags(prog, word, flag):
     """Whether WORD is a cluster of PROG's one-letter flags with FLAG among them. In zsh, digit
-    flags (`-1c`, `-1s`) are valid, a trailing `-` ends options (`-c-`), and an `o` starts the
-    option's name, so letters after it aren't flags (`-ocorrect` has no `-c`). A regex with a run
-    of letters on each side of FLAG takes the square of the word's length."""
+    flags (`-1c`, `-1s`) are valid, a trailing `-` ends options (`-c-`), trailing whitespace is
+    ignored (`'-c '`), and an `o` starts the option's name, so letters after it aren't flags
+    (`-ocorrect` has no `-c`). A regex with a run of letters on each side of FLAG takes the square
+    of the word's length."""
     if prog == "zsh":
         word, has_o, _ = word.partition("o")
-        pat = r"-[a-zA-Z0-9]+" if has_o else r"-[a-zA-Z0-9]+-?"
+        pat = r"-[a-zA-Z0-9]+" if has_o else r"-[a-zA-Z0-9]+(?:-|\s+)?"
     else:
         pat = r"-[a-zA-Z]+"
     return flag in word and bool(re.fullmatch(pat, word))
@@ -4485,20 +4486,24 @@ def _after_flag(prog, words, k, short):
     return end
 
 
-def _shell_script(prog, words):
-    """The TEXT of `sh -c TEXT`, or None, with its flags read as PROG reads them."""
+def _shell_scripts(prog, words):
+    """[the TEXT of `sh -c TEXT`], or [None], with its flags read as PROG reads them."""
     k, asked, short = 1, False, _short_from(prog, words)
     while k < len(words) and words[k][:1] in ("-", "+"):
         word = words[k]
         if word in ("-", "--") or prog == "zsh" and word in ("+", "+-"):  # the end of its flags
             k += 1
             break
+        if prog == "zsh" and asked and re.search(r"\s\S", word):
+            # No flag has a space inside: the TEXT, after `-cb`, and its $0, $1 and so on. Each is
+            # read by itself: joined, a heredoc or a backslash in the TEXT hides the next.
+            return words[k:]
         # `sh +c TEXT` runs too, and bash's long -norc has a c.
         asked = asked or k >= short and _short_flags(prog, word.replace("+", "-", 1), "c")
         k = _after_flag(prog, words, k, short)
         if prog == "zsh" and _zsh_ends_flags(word):
             break
-    return words[k] if asked and k < len(words) else None  # else a script file, or stdin
+    return [words[k] if asked and k < len(words) else None]  # else a script file, or stdin
 
 
 def _python_script(words):
@@ -4600,10 +4605,15 @@ def _unwrap(cmd, wrappers=()):
     prog, scripted = _program(seg[0]), []
     if prog in _SHELL_PROGRAMS:
         kinds = _shell_kinds(prog)
-        scripts = dict.fromkeys(_shell_script(kind, seg) for kind in kinds)
+        scripts = dict.fromkeys(x for kind in kinds for x in _shell_scripts(kind, seg))
         scripted = [c for script in scripts if script is not None for c in _commands(script, seen)]
-        # One without a TEXT may read its input, and dash does after its TEXT: `dash -s -c TEXT`.
-        if None not in scripts and not (
+        # One without a TEXT may read its input, and dash does after its TEXT: `dash -s -c TEXT`. A zsh
+        # with a -b, which may end its flags before the -c (`zsh -sb -c TEXT`), or with a `'-c '` is
+        # read both ways: its TEXT, and as a command with its own words and input.
+        both = "zsh" in kinds and any(
+            _short_flags("zsh", x.replace("+", "-", 1), "b") or re.fullmatch(r"[-+]\S+\s+", x)
+            for x in seg[1:])
+        if None not in scripts and not both and not (
                 "dash" in kinds and _shell_reads_stdin("dash", seg, ("/dev/stdin", "/dev/fd/0"))):
             return scripted
     elif prog == "su":
