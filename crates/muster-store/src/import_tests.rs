@@ -81,6 +81,7 @@ fn a_plan_checks_the_root_and_drops_a_rank_with_no_parent() {
         .collect();
     assert_eq!(ranks, [false, true, false]);
     assert_eq!(plan.result.skipped_links.len(), 1);
+    assert_eq!(plan.result.skipped_ranks, ["a-3".parse().unwrap()]);
 
     for root in ["a-2", "a-9", "b-1"] {
         let file = with_root(root);

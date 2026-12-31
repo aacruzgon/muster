@@ -3747,6 +3747,13 @@ components:
           items:
             $ref: '#/components/schemas/LinkView'
           description: Links left out because a task in another project hasn't been imported yet.
+        skipped_ranks:
+          type: array
+          items:
+            type: string
+            description: A task id, such as uwb-17
+            pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+          description: Task ids, in id order
         tasks:
           type: integer
           description: A count

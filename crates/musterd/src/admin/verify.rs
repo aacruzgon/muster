@@ -10,8 +10,8 @@
 //! - every edge points from a task to a task, both of which exist;
 //! - no archive marker records are committed;
 //! - no task is `in_progress` without a claim;
-//! - every task's `rev`, `status` and `claim_epoch` agree with its events', which a torn
-//!   export's may not ([`history`]);
+//! - every task's `rev`, `status`, `claim_epoch`, parent and rank agree with its events', which a
+//!   torn export's may not ([`history`]);
 //! - every task's run is one the store can read, of a definition that exists ([`runs`]);
 //! - every definition reads as one, every task a run spawned or awaits is there, and every run
 //!   and every decision stands where its task's events say ([`standing`]);

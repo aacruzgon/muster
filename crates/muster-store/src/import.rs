@@ -63,6 +63,9 @@ pub struct Imported {
     pub links: u32,
     /// Links waiting for a task outside the imported projects.
     pub skipped_links: Vec<Link>,
+    /// Tasks written without the rank they have in the file, since no link that is written puts
+    /// them under a task. In id order.
+    pub skipped_ranks: Vec<TaskId>,
 }
 
 /// A line the transaction refused.
@@ -400,6 +403,8 @@ impl ImportFile {
                 let mut parts = Task::clone(plan.task(task)).into_parts();
                 parts.rank = None;
                 plan.changed.insert(task.id.clone(), Task::new(parts)?);
+                // The file of the parent's project doesn't hold it, so it is lost for good.
+                plan.result.skipped_ranks.push(task.id.clone());
             }
         }
         Ok(())
