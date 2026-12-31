@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 
@@ -29,7 +30,7 @@ struct Run {
     /// How many requests the server has had.
     asked: Arc<AtomicUsize>,
     /// Kept open, so that what the program wrote last can still be read once it has ended.
-    _slave: File,
+    slave: File,
     _dir: tempfile::TempDir,
 }
 
@@ -75,7 +76,7 @@ impl Run {
             master,
             out: Arc::default(),
             asked,
-            _slave: slave,
+            slave,
             _dir: dir,
         }
     }
@@ -114,6 +115,21 @@ impl Run {
         let end = Instant::now() + Duration::from_secs(30);
         while !self.sent().ends_with(CLEAR_ALL) {
             assert!(Instant::now() < end, "{:?}", self.sent());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits until the pane, which nothing reads, has had no room for half a second: the
+    /// program is held in a write.
+    fn until_full(&self) {
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut full = Instant::now();
+        while full.elapsed() < Duration::from_millis(500) {
+            let mut room = [PollFd::new(&self.slave, PollFlags::OUT)];
+            if poll(&mut room, Some(&Timespec::default())) != Ok(0) {
+                full = Instant::now();
+            }
+            assert!(Instant::now() < end, "the pane still has room");
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -358,7 +374,7 @@ fn a_stalled_pane_doesnt_keep_a_signal_from_ending_it() {
     // Its first bytes say that it hears signals; then it is left to fill the pane.
     let mut first = [0_u8; 8];
     run.master.read_exact(&mut first).unwrap();
-    thread::sleep(Duration::from_secs(2));
+    run.until_full();
     assert_eq!(run.end(Signal::TERM), Some(Signal::TERM.as_raw()));
     // It was held in the middle of its reports, or this proves nothing.
     let run = run.read();
