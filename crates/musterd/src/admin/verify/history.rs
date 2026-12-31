@@ -401,9 +401,8 @@ mod tests {
         let bumped = bumped_silently(ids.each_ref(), &moves).unwrap();
         let mut bumped: Vec<&str> = bumped.iter().map(AsRef::as_ref).collect();
         bumped.sort_unstable();
-        let moved = ["task:['app', 12]", "task:['app', 3]"];
         assert_eq!(bumped[..3], ["blocked", "child", "served"]);
-        assert_eq!(bumped[3..], moved);
+        assert_eq!(bumped[3..], ["task:['app', 12]", "task:['app', 3]"]);
     }
 
     #[test]

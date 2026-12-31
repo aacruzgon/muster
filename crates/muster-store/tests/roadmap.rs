@@ -243,7 +243,7 @@ fn both_operations_are_timed() {
             let _ = fresh(change(&store, vec![root(&top, &[])]).await.unwrap());
             read(&store).await
         };
-        let plan = with_observer(observer, work).await;
+        let plan = Box::pin(with_observer(observer, work)).await;
         assert_eq!(plan.root.unwrap().id, top);
         assert_eq!(*calls.lock().unwrap(), ["change_roadmap", "roadmap"]);
     });
