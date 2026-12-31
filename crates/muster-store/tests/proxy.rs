@@ -119,10 +119,18 @@ fn delay_slows_a_store_call() {
             "took {:?}",
             started.elapsed()
         );
-        // A delay past the call's deadline, removed before it: the call would fail with it.
+        // A delay past the call's deadline, removed once a request waits in it. Which one doesn't
+        // matter: the SDK sends some of its own, a `detach` after each call and a `health` ping
+        // every 5 seconds, and what waits holds up all that comes after it.
         proxy.delay(deadline * 10);
-        proxy.delay(Duration::ZERO);
-        store.check_clock().await.unwrap();
+        let before = proxy.bytes_from_client();
+        let (called, ()) = tokio::join!(store.check_clock(), async {
+            while proxy.bytes_from_client() == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            proxy.delay(Duration::ZERO);
+        });
+        called.unwrap();
     });
 }
 

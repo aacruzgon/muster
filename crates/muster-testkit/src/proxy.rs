@@ -862,8 +862,57 @@ async fn close_cut(mut from: OwnedReadHalf, to: OwnedWriteHalf, side: Side, shar
 #[cfg(test)]
 mod tests {
     use super::wire::Frame;
-    use super::{Arming, Awaited, Cut, Plan, Request, Target, Upstream, Verdict, judge};
+    use super::{
+        Arming, Awaited, Control, Cut, Plan, Request, Target, Upstream, Verdict, forwarding_delay,
+        judge,
+    };
+    use std::pin::{Pin, pin};
     use std::sync::Mutex;
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// The controls, with an hour's delay set.
+    fn an_hours_delay() -> (watch::Sender<Control>, watch::Receiver<Control>) {
+        watch::channel(Control {
+            delay: HOUR,
+            dropping: false,
+            epoch: 0,
+        })
+    }
+
+    /// Polls a chunk's wait once: whether it is over.
+    fn over(wait: Pin<&mut impl Future<Output = ()>>) -> bool {
+        wait.poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_waits_goes_when_the_delay_is_removed() {
+        let (controls, mut seen) = an_hours_delay();
+        let mut wait = pin!(forwarding_delay(&mut seen));
+        assert!(!over(wait.as_mut()), "it waits");
+        controls.send_modify(|c| c.epoch += 1);
+        assert!(!over(wait.as_mut()), "another control leaves the delay");
+        controls.send_modify(|c| c.delay = Duration::ZERO);
+        assert!(over(wait.as_mut()), "the delay is gone");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_waits_is_held_when_forwarding_stops() {
+        let (controls, mut seen) = an_hours_delay();
+        let mut wait = pin!(forwarding_delay(&mut seen));
+        assert!(!over(wait.as_mut()), "it waits");
+        controls.send_modify(|c| {
+            c.dropping = true;
+            c.delay = Duration::ZERO;
+        });
+        assert!(!over(wait.as_mut()), "forwarding has stopped");
+        controls.send_modify(|c| c.dropping = false);
+        assert!(over(wait.as_mut()), "forwarding goes on");
+    }
 
     fn armed(cut: Cut) -> Arming {
         Arming {
