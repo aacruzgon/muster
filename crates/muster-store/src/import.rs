@@ -162,7 +162,12 @@ pub enum ImportError {
 impl ImportError {
     /// Whether a link was refused by the rules of the graph, so by its line of the file.
     pub fn is_graph(refused: &StoreError) -> bool {
-        matches!(refused, StoreError::Cycle | StoreError::SecondParent)
+        matches!(
+            refused,
+            StoreError::Cycle
+                | StoreError::SecondParent
+                | StoreError::Roadmap(RoadmapError::IsRoot(_))
+        )
     }
 
     /// Attach the source line to a refusal.
