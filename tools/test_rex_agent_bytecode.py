@@ -289,12 +289,58 @@ class BytecodeTest(unittest.TestCase):
         self.assertEqual(guard.returncode, 2, guard.stderr)
         self.assertIn("pkill/killall", guard.stderr)
 
+    def test_upgrade_keeps_mains_resolved_self_guard_blocking_with_exit_2(self):
+        # Workers already running when install.sh upgrades from main's single-file script keep
+        # main's SELF (the resolved path). When ~/.local/bin is a symlink (alone, or with
+        # ~/.local/lib symlinked into a separate tree), main's SELF hook guard must still exit 2.
+        for layout in ("bin-symlinked", "separate-trees"):
+            with self.subTest(layout=layout):
+                home = os.path.join(self.tmp.name, "upg-" + layout)
+                os.makedirs(os.path.join(home, ".local"))
+                tree_a = os.path.join(self.tmp.name, "tree-a-" + layout, "bin")
+                os.makedirs(tree_a)
+                os.symlink(tree_a, os.path.join(home, ".local", "bin"))
+                if layout == "separate-trees":
+                    tree_b = os.path.join(self.tmp.name, "tree-b-" + layout, "lib")
+                    os.makedirs(tree_b)
+                    os.symlink(tree_b, os.path.join(home, ".local", "lib"))
+                # 1. Install a single-file script (main's layout) and record main's resolved SELF.
+                installed = os.path.join(home, ".local", "bin", "rex-agent")
+                with open(installed, "w") as f:
+                    f.write("#!/usr/bin/env python3\nimport os; print(os.path.realpath(__file__))\n")
+                os.chmod(installed, 0o755)
+                main_self = os.path.realpath(installed)
+                self.assertTrue(main_self.startswith(os.path.realpath(tree_a)))
+                # 2. Upgrade to this head via install.sh (copy mode).
+                env = dict(os.environ, HOME=home)
+                env.pop("PYTHONPYCACHEPREFIX", None)
+                shim = os.path.join(self.tmp.name, "pybin-" + layout)
+                os.makedirs(shim, exist_ok=True)
+                os.symlink(sys.executable, os.path.join(shim, "python3"))
+                env["PATH"] = shim + os.pathsep + env.get("PATH", "")
+                subprocess.run(["sh", INSTALL], capture_output=True, text=True, env=env, check=True)
+                # 3. Run main's resolved SELF hook guard with a pattern kill; must exit 2.
+                run_dir = os.path.join(home, "run")
+                os.makedirs(run_dir)
+                payload = json.dumps({"tool_name": "Bash",
+                                      "tool_input": {"command": "pkill -f claude"},
+                                      "cwd": home})
+                guard = subprocess.run(
+                    [sys.executable, main_self, "hook", "guard"],
+                    input=payload, capture_output=True, text=True,
+                    env=dict(env, REX_AGENT_RUN=run_dir),
+                )
+                self.assertEqual(guard.returncode, 2, guard.stderr)
+                self.assertIn("pkill/killall", guard.stderr)
+
     def test_install_imports_nothing_from_the_current_folder(self):
         checkout, _ = self.make_fake_checkout('SELF = ""\ndef main():\n    print("ok")\n')
         cwd = os.path.join(self.tmp.name, "cwd")
         os.makedirs(cwd)
         with open(os.path.join(cwd, "py_compile.py"), "w") as f:
             f.write("open('hijacked', 'w').close()\n")
+        with open(os.path.join(cwd, "tomllib.py"), "w") as f:
+            f.write("open('hijacked-tomllib', 'w').close()\n")
         old = os.getcwd()
         os.chdir(cwd)
         try:
@@ -302,6 +348,7 @@ class BytecodeTest(unittest.TestCase):
         finally:
             os.chdir(old)
         self.assertFalse(os.path.exists(os.path.join(cwd, "hijacked")))
+        self.assertFalse(os.path.exists(os.path.join(cwd, "hijacked-tomllib")))
         mod = os.path.join(self.home, ".local", "lib", "rex-agent", "rex_agent.py")
         self.assertTrue(os.path.isfile(_pyc_path(mod, self.home)))
 

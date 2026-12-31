@@ -151,8 +151,8 @@ PY
 if ! command -v python3 >/dev/null 2>&1; then
   say "install.sh: python3 isn't on PATH; rex-agent needs it" >&2; exit 1
 fi
-PYV=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
-if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+PYV=$(python3 -I -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+if ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
   say "install.sh: python3 is $PYV; rex-agent needs 3.9 or later" >&2; exit 1
 fi
 
@@ -203,7 +203,7 @@ for f in "$HOME/.config/rex-agent/config.toml" "$HOME/.config/rex-agent/config.j
 done
 if [ -n "$CFG" ]; then
   say "Settings: $CFG (rex-agent config shows them)"
-elif python3 -c 'import tomllib' 2>/dev/null; then
+elif python3 -I -c 'import tomllib' 2>/dev/null; then
   say "Settings: none yet, so the defaults apply. To change them:"
   say "  mkdir -p ~/.config/rex-agent && cp \"$HERE/config.example.toml\" ~/.config/rex-agent/config.toml"
 else
