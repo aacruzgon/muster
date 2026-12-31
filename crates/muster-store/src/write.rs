@@ -359,7 +359,7 @@ pub(crate) async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> R
     if link.kind() == LinkKind::ParentOf && !commit.has_created(link.to()) {
         let mut res = tx.run(Stmt::new(ROOT_OF).bind(TASK, to.clone())).await?;
         let of: Vec<RecordId> = res.take(0)?;
-        if !of.is_empty() && !crate::planted("root_of") {
+        if !of.is_empty() {
             return Err(StoreError::from(RoadmapError::IsRoot(link.to().clone())).into());
         }
     }
@@ -548,7 +548,7 @@ async fn remove_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<()
     } else {
         None
     };
-    if rank.is_some() && !crate::planted("rank") {
+    if rank.is_some() {
         commit.take_rank(tx, link.to()).await?;
     }
     let described = link_json(link);
