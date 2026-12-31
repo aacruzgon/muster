@@ -306,7 +306,10 @@ async fn a_search_for_similar_titles_needs_a_project_and_an_index() {
 
     let app = App::new();
     app.project().await;
-    search(&app, OLD, "&project=uwb")
-        .await
-        .expect_problem(ExitCode::Unreachable);
+    let off = search(&app, OLD, "&project=uwb").await;
+    let off = off.expect_problem(ExitCode::Unreachable);
+    // Why, and how to turn the index on.
+    for says in ["keeps none", "set `search_index` in its musterd.toml"] {
+        assert!(off.detail().contains(says), "{}", off.detail());
+    }
 }

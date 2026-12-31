@@ -410,6 +410,12 @@ fn not_ready_error(not_ready: &NotReady) -> ApiError {
             ExitCode::Busy,
             "the search index is still taking in recent writes: try again",
         ),
+        // Only a search for similar titles gets here: the store answers any other.
+        NotReady::Off => ApiError::new(
+            ExitCode::Unreachable,
+            "a search for similar titles needs the search index, and this musterd keeps none: set \
+             `search_index` in its musterd.toml to a directory it can write, and restart it",
+        ),
         other => ApiError::new(ExitCode::Unreachable, other.to_string()),
     }
 }
