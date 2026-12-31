@@ -1,6 +1,6 @@
 # The living roadmap
 
-**Status: accepted; the contract, the store and the server are built** ([ADR 0013](decisions/0013-living-roadmap.md), [Building it](#building-it)): slice 1, and slice 2 but for import, `verify` and its measurement. `musterd` reads and changes a roadmap, and there is no command or view for it yet. The user asked for it on 2026-12-30 and answered its nine questions the same day ([Decisions taken](#decisions-taken)). The screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
+**Status: accepted; the contract, the store and the server are built** ([ADR 0013](decisions/0013-living-roadmap.md), [Building it](#building-it)): slices 1 and 2. `musterd` reads and changes a roadmap, and there is no command or view for it yet. The user asked for it on 2026-12-30 and answered its nine questions the same day ([Decisions taken](#decisions-taken)). The screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
 
 The graph shows what waits on what, and the by-step board shows where each run is. Nothing shows the plan: where the project is, what comes next, and where a task fits. This design adds that, for people and for agents, and it lets the plan change without anyone rewriting a document.
 
@@ -418,7 +418,7 @@ DEFINE FIELD IF NOT EXISTS rank ON task TYPE option<string>               -- its
 
 Each row is raced beside a control without the shared write, as [every such rule is](procedures.md#concurrency) (`crates/muster-store/tests/procedure_races/roadmap.rs`).
 
-**Export, import and restore.** The project line carries `roadmap`, and each task line its `rank`. An import names the root after it has written the tasks, and refuses a file whose root isn't one of its epics. An older server's import leaves both out without a word, since an import's lines are open views ([Versioning](versioning.md#cli-and-server-compatibility)), so a plan is imported by a server that has slice 2. A server with slice 1 alone refuses a file that has either (exit 1). `musterd admin verify` checks that a root is an epic of its project with no parent, and that a task with a rank has a parent. A restore needs no step of its own.
+**Export, import and restore.** The project line carries `roadmap`, and each task line its `rank`. An import names the root after it has written the tasks, and refuses a file whose root isn't one of the project's epics in it, or is under another task. It leaves out the rank of a task whose parent it doesn't write, since a rank is a place under a parent. It writes no `placed` event: the file says where a task is, not how it got there. An older server's import leaves both out without a word, since an import's lines are open views ([Versioning](versioning.md#cli-and-server-compatibility)), so a plan is imported by a server that has slice 2. A server with slice 1 alone refuses a file that has either (exit 1). `musterd admin verify` checks that a root is an epic of its project with no parent, and that a task with a rank has a parent. A restore needs no step of its own.
 
 ## What other tools do
 
@@ -443,7 +443,7 @@ Each slice is one pull request, with its docs and tests. They are in an order th
 | Slice | What | Needs | Lane |
 | --- | --- | --- | --- |
 | 1. Contract (built) | `muster-core`: the tree, its order, a phase's state, drift, `decide_roadmap` for `place` and `replace`, and rank arithmetic, with a fixed-seed property test: no sequence of changes loses a task, gives one two parents or changes the order of tasks it didn't name. The `Store` methods and `MemStore`, the `muster-api` types, `openapi.yaml`, and the migration checked on 4.0.1 with rows. A parameter whose slice isn't built yet is refused (exit 1) | — | `contract` |
-| 2. Store and server (built but for import, `verify` and the measurement, which are a second pull request) | The two operations and `showTask`'s `place`; the `placed` event of `create`, `link` and `unlink`; the raced rows above; the refusal of a launched agent's change, and of one whose tasks are [too large for one commit](#what-the-contract-settled); export, import and `verify`; the read measured at N4's scale | 1 | store, server |
+| 2. Store and server (built) | The two operations and `showTask`'s `place`; the `placed` event of `create`, `link` and `unlink`; the raced rows above; the refusal of a launched agent's change, and of one whose tasks are [too large for one commit](#what-the-contract-settled); export, import and `verify`; the read measured at N4's scale | 1 | store, server |
 | 3. CLI | `muster roadmap` with `init`, `place`, `replace` and `apply`, and `--all` with the first responder's rule in `muster-core`; the run step on each node; the place in `show`; the brief's section; `edit --acceptance`; `--markdown --into`; goldens and `muster schema` | 2 | cli |
 | 4. Picking work | `--by roadmap` in `ready`, `claim`, `muster run`, `rex-agent spawn --next` and `fanout` | 3 | server, cli, rex-agent |
 | 5. Notices | The `plan` kind, one for each write, and `muster watch --notice plan` | 3 | server, cli |
@@ -473,7 +473,7 @@ Slice 1 decided these where the design was silent, or said two things:
 - **The other kinds of drift are said of open tasks and epics in the roadmap.** Of the root itself nothing is said. `done_but_open` needs everything under the epic closed, epics included, so an inner epic is named before the one around it. `open_under_closed` looks at the direct parent. A task's own audits count for whether it is `stale`, as an epic's do. `ahead` names the task, not its audit. Nothing is `order` between an epic and what is under it.
 - **A reason** is 1 to 1,000 characters.
 - **A request that names a launcher is refused** ([Who may change it](#who-may-change-it)), a dry run too.
-- **What isn't built is refused, not ignored:** `at`, `since`, `by=roadmap`, and a subscription to `plan` are bad input (exit 1) until their slice, and so is an import that has a roadmap or a rank, until the second part of slice 2.
+- **What isn't built is refused, not ignored:** `at`, `since`, `by=roadmap`, and a subscription to `plan` are bad input (exit 1) until their slice.
 
 ### What the store settled
 
