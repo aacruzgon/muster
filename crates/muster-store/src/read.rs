@@ -174,10 +174,10 @@ const SIZED_BY_ID: &str = concat!(
 // The tasks of `$ids` without their large fields, and those the `duplicates` edges of `$ids` lead
 // to: what a lookup of similar tasks reads (docs/duplicate-tasks.md).
 const HEADS_BY_ID: &str = "SELECT record::id(id) AS key, title, labels, status, outcome, \
-    (serves != NONE) AS serves FROM $ids";
+    false AS serves FROM $ids";
 const DUPLICATE_TARGETS: &str = "SELECT record::id(in) AS from_key, record::id(out) AS key, \
     out.title AS title, out.labels AS labels, out.status AS status, out.outcome AS outcome, \
-    (out.serves != NONE) AS serves FROM $ids->duplicates ORDER BY id";
+    false AS serves FROM $ids->duplicates ORDER BY id";
 // The candidates of `ready`: what `assess` could call ready, with the facts it needs beside
 // each, so one query reads a task, its blockers' statuses and its parent's deferral together.
 // A task deferred past `$now` is pruned here, since `assess` refuses it anyway, so each page

@@ -869,6 +869,17 @@ fn the_reads_of_similar_tasks_answer_as_memstore_does_and_end_on_a_loop() {
         ids.push(tid("pj-99"));
         ids.push(tid("nope-1"));
         let heads = store.task_heads(&ids).await.unwrap();
+        // Temporary: both reads in one answer.
+        let serving = |heads: Vec<TaskHead>| -> Vec<String> {
+            let audits = heads.into_iter().filter(TaskHead::is_audit);
+            audits.map(|h| h.id.to_string()).collect()
+        };
+        let targets = store.duplicate_targets(&ids).await.unwrap();
+        let both = [
+            serving(heads.clone()),
+            serving(targets.into_iter().map(|(_, to)| to).collect()),
+        ];
+        assert_eq!(both, [["pj-9", "zz-1"], ["pj-9", "zz-1"]]);
         assert_eq!(heads, all.iter().map(TaskHead::of).collect::<Vec<_>>());
         assert_eq!(heads, mem.store.task_heads(&ids).await.unwrap());
         let audits = |heads: &[TaskHead]| -> Vec<String> {
