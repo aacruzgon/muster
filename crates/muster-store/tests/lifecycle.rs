@@ -979,13 +979,8 @@ fn duplicate_of_refusals_leave_no_edge_or_close() {
         assert_eq!(error.exit_code(), ExitCode::AlreadyClaimed);
         assert_eq!(verbs(&events(&server, &a).await), ["created", "claimed"]);
         assert_eq!(rev(&server, &b).await, 1);
-        assert!(
-            store
-                .links(&a, core::num::NonZeroU32::MIN)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let links = store.links(&a, core::num::NonZeroU32::MIN).await.unwrap();
+        assert_eq!(links, Vec::<Link>::new());
         let mut forced = duplicate_of(&a, &b);
         forced.credential = Credential::Force;
         let closed = close(&store, B, t0(), forced).await.unwrap();
@@ -1009,15 +1004,16 @@ fn duplicate_of_locks_the_walk_even_for_an_existing_edge() {
             link(&store, LinkKind::Duplicates, from, to).await;
         }
         let pause = Pause::new();
-        let p = pause.writer();
-        let s = store.clone();
+        let writer = pause.writer();
+        let closing_store = store.clone();
         let request = duplicate_of(&a, &b);
         let closing = tokio::spawn(async move {
-            s.close(&at(ORCH, t0()), request, &|task: &Task| {
-                p.hold();
-                response(task)
-            })
-            .await
+            closing_store
+                .close(&at(ORCH, t0()), request, &|task: &Task| {
+                    writer.hold();
+                    response(task)
+                })
+                .await
         });
         pause.reached().await;
         link(&store, LinkKind::Duplicates, &c, &d).await;
