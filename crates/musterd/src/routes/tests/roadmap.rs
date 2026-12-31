@@ -169,11 +169,9 @@ async fn a_change_that_is_refused_says_why_with_its_exit_code() {
         .expect(StatusCode::OK);
 }
 
-/// An export has the plan, only an export shows a rank, and an import brings both back. A server
-/// from before the roadmap loses them: an import's lines are open views, and a field it doesn't
-/// know is passed over.
-#[tokio::test]
-async fn an_export_carries_the_plan_and_an_import_brings_it_back() {
+/// The lines of an export of a project with a plan: `uwb-3` is the root, over the phase `uwb-1`,
+/// and `uwb-2` is an epic under nothing.
+async fn exported_plan() -> Vec<Value> {
     let app = App::new();
     app.project().await;
     for title in ["Phase 1", "Ranging"] {
@@ -221,15 +219,28 @@ async fn an_export_carries_the_plan_and_an_import_brings_it_back() {
         .collect();
     assert_eq!(lines[0]["roadmap"], "uwb-3");
     assert_eq!(lines[1]["rank"], "i");
-    let import = |lines: &[Value]| {
-        let file: Vec<String> = lines.iter().map(ToString::to_string).collect();
-        Req::new(Method::Post, "/import")
-            .key("\"import\"")
-            .raw(&file.join("\n"))
-            .header("content-type", "application/x-ndjson")
-    };
+    lines
+}
+
+fn import(lines: &[Value], key: &str) -> Req {
+    let file: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    Req::new(Method::Post, "/import")
+        .key(&format!("\"{key}\""))
+        .raw(&file.join("\n"))
+        .header("content-type", "application/x-ndjson")
+}
+
+/// An export has the plan, only an export shows a rank, and an import brings both back. A server
+/// from before the roadmap loses them: an import's lines are open views, and a field it doesn't
+/// know is passed over.
+#[tokio::test]
+async fn an_export_carries_the_plan_and_an_import_brings_it_back() {
+    let lines = exported_plan().await;
     let other = App::new();
-    other.send(import(&lines)).await.expect(StatusCode::OK);
+    other
+        .send(import(&lines, "import"))
+        .await
+        .expect(StatusCode::OK);
     let copy = other.get("/export").await.text();
     let copy: Vec<Value> = copy
         .lines()
@@ -253,19 +264,47 @@ async fn an_export_carries_the_plan_and_an_import_brings_it_back() {
         (&no_root, "line 1", "isn't one of the project's epics"),
         (&under, "line 6", "is a roadmap's root"),
     ] {
-        let detail = refused(&App::new(), import(file), ExitCode::BadInput).await;
+        let detail = refused(&App::new(), import(file, "import"), ExitCode::BadInput).await;
         assert!(detail.contains(told) && detail.contains(line), "{detail}");
     }
     // A rank is a place under a parent, so one whose parent isn't in the file goes.
     let mut loose = lines.clone();
     loose.retain(|line| line["record"] != "link");
     let bare = App::new();
-    bare.send(import(&loose)).await.expect(StatusCode::OK);
+    bare.send(import(&loose, "import"))
+        .await
+        .expect(StatusCode::OK);
     let copy = bare.get("/export").await.text();
     let first: Value = serde_json::from_str(copy.lines().nth(1).unwrap()).unwrap();
     assert_eq!((&first["id"], first.get("rank")), (&json!("uwb-1"), None));
 
-    // Nor does a root that is here already get a parent from another file.
+    let other = App::new();
+
+    // As a server from before it reads the same file: by names it doesn't know.
+    let mut unknown = lines;
+    for line in &mut unknown {
+        let line = line.as_object_mut().unwrap();
+        for field in ["roadmap", "rank"] {
+            if let Some(value) = line.remove(field) {
+                line.insert(format!("{field}_unknown"), value);
+            }
+        }
+    }
+    other
+        .send(import(&unknown, "import"))
+        .await
+        .expect(StatusCode::OK);
+}
+
+/// A task that is here already gets a parent from another file, with an event of its new place,
+/// and a roadmap's root is refused one, at the link's line.
+#[tokio::test]
+async fn an_import_puts_a_task_that_is_here_under_its_own_but_no_root() {
+    let lines = exported_plan().await;
+    let other = App::new();
+    let first = other.send(import(&lines, "import")).await;
+    first.expect(StatusCode::OK);
+    // Its one task goes over a task that is here.
     let into = |child: &str| {
         let mut project = lines[0].clone();
         project["key"] = json!("lib");
@@ -275,11 +314,7 @@ async fn an_export_carries_the_plan_and_an_import_brings_it_back() {
         over["id"] = json!("lib-1");
         over.as_object_mut().unwrap().remove("rank");
         let link = json!({"record": "link", "kind": "parent_of", "from": "lib-1", "to": child});
-        let file = [project, over, link].map(|line| line.to_string());
-        Req::new(Method::Post, "/import")
-            .key(&format!("\"lib-over-{child}\""))
-            .raw(&file.join("\n"))
-            .header("content-type", "application/x-ndjson")
+        import(&[project, over, link], &format!("lib-over-{child}"))
     };
     let detail = refused(&other, into("uwb-3"), ExitCode::BadInput).await;
     assert!(
@@ -294,18 +329,4 @@ async fn an_export_carries_the_plan_and_an_import_brings_it_back() {
     let after = json!({"parent": "lib-1", "rank": null, "reason": "linked under lib-1",
         "imported": true});
     assert_eq!(last["after"], after);
-
-    let other = App::new();
-
-    // As a server from before it reads the same file: by names it doesn't know.
-    let mut unknown = lines;
-    for line in &mut unknown {
-        let line = line.as_object_mut().unwrap();
-        for field in ["roadmap", "rank"] {
-            if let Some(value) = line.remove(field) {
-                line.insert(format!("{field}_unknown"), value);
-            }
-        }
-    }
-    other.send(import(&unknown)).await.expect(StatusCode::OK);
 }
