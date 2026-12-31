@@ -330,3 +330,52 @@ async fn an_import_puts_a_task_that_is_here_under_its_own_but_no_root() {
         "imported": true});
     assert_eq!(last["after"], after);
 }
+
+/// Two linked projects come in one file at a time. If the child's comes first, its rank goes, and
+/// the report names the task: the parent's file adds the link and doesn't hold the rank.
+#[tokio::test]
+async fn an_import_names_the_ranks_it_leaves_out() {
+    let lines = exported_plan().await;
+    let link = json!({"record": "link", "kind": "parent_of", "from": "lib-1", "to": "web-1"});
+    let file = |key: &str, rank: Option<&str>| {
+        let mut project = lines[0].clone();
+        project["key"] = json!(key);
+        project["repos"] = json!([]);
+        project.as_object_mut().unwrap().remove("roadmap");
+        let mut task = lines[1].clone();
+        task["id"] = json!(format!("{key}-1"));
+        task.as_object_mut().unwrap().remove("rank");
+        if let Some(rank) = rank {
+            task["rank"] = json!(rank);
+        }
+        import(&[project, task, link.clone()], key)
+    };
+    let rank_of = async |app: &App| {
+        let export = app.get("/export").await.text();
+        let mut lines = export
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let child = lines.find(|l| l["record"] == "task" && l["id"] == "web-1");
+        child.unwrap().get("rank").cloned()
+    };
+    let (child, parent) = (file("web", Some("i")), file("lib", None));
+
+    let app = App::new();
+    let first = app.send(child.clone()).await;
+    first.expect(StatusCode::OK);
+    assert_eq!(first.json()["skipped_ranks"], json!(["web-1"]));
+    assert_eq!(first.json()["skipped_links"].as_array().unwrap().len(), 1);
+    let second = app.send(parent.clone()).await;
+    second.expect(StatusCode::OK);
+    assert_eq!(second.json().get("skipped_ranks"), None);
+    assert_eq!(second.json()["links"], 1);
+    assert_eq!(rank_of(&app).await, None);
+
+    let app = App::new();
+    for file in [parent, child] {
+        let report = app.send(file).await;
+        report.expect(StatusCode::OK);
+        assert_eq!(report.json().get("skipped_ranks"), None);
+    }
+    assert_eq!(rank_of(&app).await, Some(json!("i")));
+}

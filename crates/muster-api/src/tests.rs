@@ -968,6 +968,7 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
                 notes: 1,
                 procedures: 1,
                 skipped_links: vec![link.clone()],
+                skipped_ranks: vec![link.to.clone()],
                 left_out: vec!["2 memories".into()],
             }),
             reread::<ImportReport>,

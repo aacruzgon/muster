@@ -559,6 +559,12 @@ pub struct ImportReport {
     /// Links left out because a task in another project hasn't been imported yet.
     #[serde(default)]
     pub skipped_links: Vec<LinkView>,
+    /// Tasks whose rank, their place among their siblings, was left out because no task they are
+    /// under was imported or is here. The other project's file doesn't bring it back. Absent when
+    /// there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(schema_with = schema::task_ids, required = false)]
+    pub skipped_ranks: Vec<TaskId>,
     /// What a Beads file or a Markdown plan holds that wasn't imported, in words, each with
     /// its line where it has one. Absent when there is nothing, as for a Muster export.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -115,6 +115,7 @@ pub(super) async fn import<S: Store + 'static>(
     });
     let written = state.store().import(&ctx, &file, &respond).await?;
     // The search index is built again, so it reads the import's new projects as one: on a
+        skipped_ranks: result.skipped_ranks.clone(),
     // replay too, which can answer before the first request asked (docs/search-index.md).
     state.search().rebuild();
     Ok(reply(written, &respond))
