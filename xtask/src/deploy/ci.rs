@@ -55,7 +55,7 @@ enum Refusal {
     NoArtifact { run: u64, name: String },
     #[error(
         "the artifact {name} of run {run} has expired. Deploy a newer commit of {BRANCH} (git \
-         pull): GitHub starts a run again only in the 30 days after it first ran"
+         pull): or build it again with `gh run rerun {run}`"
     )]
     Expired { run: u64, name: String },
 }

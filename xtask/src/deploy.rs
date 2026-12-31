@@ -199,10 +199,10 @@ pub(crate) fn run(args: &Args) -> anyhow::Result<()> {
     };
 
     say(format_args!("deploying {revision} to {host}"));
-    let local = if args.server_only {
+    let local = if args.server_only && args.dry_run {
         None
     } else {
-        Some(prepare_local(mode, &root, &commit)?)
+        prepare_local(mode, &root, &commit).ok()
     };
 
     let mut archive = Command::new("git");
