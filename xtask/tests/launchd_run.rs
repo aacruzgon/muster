@@ -2,8 +2,9 @@
 //! stops it: `SIGTERM` to the shim alone. launchd's own `SIGKILL` at `ExitTimeOut` reaches
 //! only the shim, so the deadline that ends a command is the shim's.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::sleep;
@@ -133,13 +134,19 @@ fn a_command_killed_by_a_signal_is_passed_on_as_128_plus_the_signal() {
 }
 
 fn read_pidfile(path: &Path, wait: Duration) -> Option<String> {
+    read_when(path, wait, |text| {
+        text.ends_with('\n') && !text.trim().is_empty()
+    })
+    .map(|text| text.trim().to_owned())
+}
+
+fn read_when(path: &Path, wait: Duration, ready: impl Fn(&str) -> bool) -> Option<String> {
     let deadline = Instant::now() + wait;
     loop {
         if let Ok(text) = std::fs::read_to_string(path)
-            && text.ends_with('\n')
-            && !text.trim().is_empty()
+            && ready(&text)
         {
-            return Some(text.trim().to_owned());
+            return Some(text);
         }
         if Instant::now() >= deadline {
             return None;
@@ -148,13 +155,7 @@ fn read_pidfile(path: &Path, wait: Duration) -> Option<String> {
     }
 }
 
-fn wait_for_exit(
-    shim: &mut Child,
-    pidfile: &Path,
-    timeout: Duration,
-    shell: &str,
-    delay_ms: u64,
-) -> ExitStatus {
+fn wait_for_exit(shim: &mut Child, pidfile: &Path, timeout: Duration, context: &str) -> ExitStatus {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Some(status) = shim.try_wait().unwrap() {
@@ -169,7 +170,7 @@ fn wait_for_exit(
         signal("-KILL", p);
     }
     panic!(
-        "under {shell} (delay {delay_ms} ms): launchd-run is still running {} s after SIGTERM (pidfile={pid:?})",
+        "{context}: launchd-run is still running {} s after SIGTERM (pidfile={pid:?})",
         timeout.as_secs()
     );
 }
@@ -204,7 +205,12 @@ fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64)
     }
     let stopped_at = Instant::now();
     let _ = signal("-TERM", &shim.id().to_string());
-    let status = wait_for_exit(&mut shim, pidfile, Duration::from_secs(90), shell, delay_ms);
+    let status = wait_for_exit(
+        &mut shim,
+        pidfile,
+        Duration::from_secs(90),
+        &format!("under {shell} (delay {delay_ms} ms)"),
+    );
     let elapsed = stopped_at.elapsed();
 
     if let Some(code) = status.code() {
@@ -289,6 +295,46 @@ fn path_with(dir: &Path, name: &str, text: &str) -> String {
     format!("{}:{}", dir.display(), std::env::var("PATH").unwrap())
 }
 
+/// Bash must be able to die by TERM while reading the shim, before the shim can
+/// start a command. A live trap during parsing can lose the stop in Bash 5.2.
+#[test]
+fn a_stop_while_bash_parses_the_start_time_uses_the_default_signal_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("verbose");
+    let ran = dir.path().join("ran");
+    let text = std::fs::read_to_string(deploy("launchd/launchd-run")).unwrap();
+    let (prefix, _) = text.split_once("started=$(date +%s)").unwrap();
+    let mut shim = Command::new("/bin/bash")
+        .args(["-v", "-s", "--", "/bin/sh", "-c", "echo $$ > \"$1\"", "_"])
+        .arg(&ran)
+        .env_remove("BASH_ENV")
+        .stdin(Stdio::piped())
+        .stderr(std::fs::File::create(&trace).unwrap())
+        .spawn()
+        .unwrap();
+
+    // Bash -v echoes the line it reads. Hold the pipe open without the closing
+    // parenthesis so parsing cannot finish before we send the signal.
+    let mut input = shim.stdin.take().unwrap();
+    writeln!(input, "{prefix}started=$(").unwrap();
+    let reading_substitution = read_when(&trace, Duration::from_secs(10), |text| {
+        text.ends_with("started=$(\n")
+    });
+    if reading_substitution.is_none() || !signal("-TERM", &shim.id().to_string()) {
+        let _ = shim.kill();
+        shim.wait().unwrap();
+        panic!(
+            "could not signal Bash while parsing: {:?}",
+            std::fs::read_to_string(trace)
+        );
+    }
+
+    let status = wait_for_exit(&mut shim, &ran, Duration::from_secs(5), "while parsing");
+    drop(input);
+    assert_eq!(status.signal(), Some(15), "under Bash: {status:?}");
+    assert!(!ran.exists(), "Bash started the command");
+}
+
 /// A stop while the shim is still starting, here while its `date` runs, is trapped rather
 /// than left to kill the shim: it exits `128 + SIGTERM` and never starts the command.
 #[test]
@@ -315,7 +361,7 @@ fn a_stop_while_the_shim_is_still_starting_starts_nothing() {
             "under {shell}: the shim never ran date"
         );
         assert!(signal("-TERM", &shim.id().to_string()));
-        let status = wait_for_exit(&mut shim, &ran, Duration::from_secs(8), shell, 0);
+        let status = wait_for_exit(&mut shim, &ran, Duration::from_secs(8), shell);
         assert_eq!(status.code(), Some(128 + 15), "under {shell}: {status:?}");
         assert!(!ran.exists(), "under {shell}: the command was started");
     }
@@ -354,7 +400,7 @@ fn a_stop_before_the_shim_has_the_command_s_pid_is_delivered_and_resent() {
             .env("READY", &ready)
             .spawn()
             .unwrap();
-        let status = wait_for_exit(&mut shim, &ready, Duration::from_secs(10), shell, 0);
+        let status = wait_for_exit(&mut shim, &ready, Duration::from_secs(10), shell);
         assert_eq!(status.code(), Some(7), "under {shell}: {status:?}");
     }
 }
