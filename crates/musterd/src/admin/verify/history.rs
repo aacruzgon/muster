@@ -372,6 +372,48 @@ async fn moved(sql: &Sql) -> Result<HashMap<String, u64>, VerifyError> {
     Ok(newest)
 }
 
+/// Each task's newest revision among its own events. `math::max` passes over a `task_rev` that isn't
+/// a number, which is the field check's to report. (4.0.1 returns no rows for
+/// `WHERE type::is_int(task_rev)` here.)
+fn newest_query(range: Range<'_>) -> String {
+    format!(
+        "SELECT task, math::max(task_rev) AS newest FROM event WHERE {} GROUP BY task",
+        range.holds("task")
+    )
+}
+
+/// Each task's parent.
+fn parents_query(range: Range<'_>) -> String {
+    format!(
+        "SELECT in AS parent, out AS child FROM parent_of WHERE {}",
+        range.holds("out")
+    )
+}
+
+/// The first task that serves `id`, which `task_serves` is sought for as `event_task` is: by a
+/// literal id ([`super::standing`]).
+fn serving_query(id: &str) -> String {
+    format!("SELECT VALUE id FROM task WHERE serves.task = {id} LIMIT 1")
+}
+
+/// The verbs whose events are read in full: those of [`status_verbs`], and `placed`.
+fn read_verbs() -> Vec<&'static str> {
+    status_verbs().chain([PLACED]).collect()
+}
+
+/// What is read beside `page`, with the index that each statement has to seek.
+#[cfg(test)]
+pub(crate) fn sought(page: &[Value]) -> [(String, &'static str); 4] {
+    let range = Range::of(page).unwrap();
+    let events = super::pages::events_query(range, EVENT, &read_verbs(), 10, 3);
+    [
+        (newest_query(range), "event_task"),
+        (events, "event_task"),
+        (parents_query(range), "one_parent"),
+        (serving_query("task:['uwb', 1]"), "task_serves"),
+    ]
+}
+
 /// What the database holds about one page of tasks, by their record ids.
 #[derive(Debug, Default)]
 struct About {
@@ -388,14 +430,7 @@ struct About {
 impl About {
     async fn read(sql: &Sql, page: &[Value]) -> Result<Self, VerifyError> {
         let range = Range::of(page)?;
-        // `math::max` passes over a `task_rev` that isn't a number, which is the field check's to
-        // report. (4.0.1 returns no rows for `WHERE type::is_int(task_rev)` here.)
-        let query = format!(
-            "SELECT task, math::max(task_rev) AS newest FROM event WHERE {} GROUP BY task; \
-             SELECT in AS parent, out AS child FROM parent_of WHERE {};",
-            range.holds("task"),
-            range.holds("out")
-        );
+        let query = format!("{}; {};", newest_query(range), parents_query(range));
         let results = sql.query(&query).await?;
         let [own, edges] = results.as_slice() else {
             return Err(VerifyError::Answer);
@@ -412,8 +447,7 @@ impl About {
                 .collect(),
             ..Self::default()
         };
-        let verbs: Vec<&str> = status_verbs().chain([PLACED]).collect();
-        events_in(sql, range, EVENT, &verbs, |row| about.add(row)).await?;
+        events_in(sql, range, EVENT, &read_verbs(), |row| about.add(row)).await?;
         Ok(about)
     }
 
@@ -443,13 +477,9 @@ impl About {
 async fn bumped(sql: &Sql, tasks: &[&str]) -> Result<HashSet<String>, VerifyError> {
     let mut bumped = HashSet::new();
     for tasks in tasks.chunks(AHEAD) {
-        // `task_serves` is sought for a literal id, as `event_task` is ([`super::standing`]).
-        let served = tasks.iter().map(|id| {
-            format!(
-                "{{ id: {id}, served: (SELECT VALUE id FROM task WHERE serves.task = {id} \
-                 LIMIT 1) != [] }}"
-            )
-        });
+        let served = tasks
+            .iter()
+            .map(|id| format!("{{ id: {id}, served: ({}) != [] }}", serving_query(id)));
         let query = format!(
             "SELECT VALUE id FROM {} WHERE count(<-blocks) > 0; RETURN [{}];",
             tasks.join(", "),
@@ -608,17 +638,17 @@ mod tests {
         ]);
         // Whatever pages they come in.
         for size in [1, 6] {
-            let mut moved = HashMap::new();
+            let mut left_at = HashMap::new();
             for page in moves.as_array().unwrap().chunks(size) {
-                add_moves(&mut moved, page);
+                add_moves(&mut left_at, page);
             }
             for (project, number, rev) in
                 [("app", 3, 6), ("app", 5, 2), ("app", 12, 9), ("uwb", 1, 1)]
             {
                 let id = id(project, number);
-                assert_eq!(about.newest(&id, &moved), Some(rev), "{id}");
+                assert_eq!(about.newest(&id, &left_at), Some(rev), "{id}");
             }
-            assert_eq!(about.newest(&id("app", 99), &moved), None);
+            assert_eq!(about.newest(&id("app", 99), &left_at), None);
         }
     }
 

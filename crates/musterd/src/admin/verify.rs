@@ -52,7 +52,7 @@ use crate::admin::{DATABASE, NAMESPACE, Setup, write_line};
 pub(crate) use checks::{TableChecks, UnsupportedDefinition, table_checks};
 pub(crate) use history::HistoryGap;
 #[cfg(test)]
-pub(crate) use history::{check as check_history, status_verbs};
+pub(crate) use history::{check as check_history, sought, status_verbs};
 pub(crate) use roadmap::RoadmapGap;
 #[cfg(test)]
 pub(crate) use runs::{LARGEST_RUN, PAGE as RUN_PAGE};

@@ -157,6 +157,22 @@ impl<'a> Range<'a> {
     }
 }
 
+/// A page of the events of the tasks of `range`, in the order of `event_task`.
+pub(super) fn events_query(
+    range: Range<'_>,
+    columns: &str,
+    verbs: &[&str],
+    limit: usize,
+    skip: usize,
+) -> String {
+    format!(
+        "SELECT task, task_rev, task_seq, {columns} FROM event WHERE {} \
+         AND verb IN ['{}'] ORDER BY task, task_rev, task_seq LIMIT {limit} START {skip}",
+        range.holds("task"),
+        verbs.join("', '")
+    )
+}
+
 /// Gives `each` every event of the tasks of `range` whose verb is one of `verbs`: its `task`,
 /// `task_rev` and `task_seq`, and `columns`. They are read in the order of `event_task`, each page
 /// from the last one's last task on, past its rows already read, as the export reads notes. So a
@@ -177,12 +193,7 @@ pub(super) async fn events_in(
             last: range.last,
         };
         let page = rows(sql, &mut limit, |limit| {
-            format!(
-                "SELECT task, task_rev, task_seq, {columns} FROM event WHERE {} \
-                 AND verb IN ['{}'] ORDER BY task, task_rev, task_seq LIMIT {limit} START {skip}",
-                rest.holds("task"),
-                verbs.join("', '")
-            )
+            events_query(rest, columns, verbs, limit, skip)
         })
         .await?;
         page.iter().for_each(&mut each);

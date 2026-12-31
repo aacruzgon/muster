@@ -8,11 +8,12 @@ use futures_util::{TryStreamExt as _, stream};
 use muster_testkit::surreal::{
     DATABASE, NAMESPACE, Provision, ScratchConfig, ScratchServer, Storage,
 };
+use serde_json::json;
 
 use super::verify::counts;
 use super::{Rig, migrated, rows};
 use crate::admin::sql::{Endpoint, Sql, SqlError};
-use crate::admin::verify::{Manifest, VerifyError, check_history, verify};
+use crate::admin::verify::{Manifest, VerifyError, check_history, sought, verify};
 use crate::admin::{Admin, ROOT_USER};
 
 /// How many tasks the crafted database holds: their ids alone are longer than [`ANSWER`].
@@ -242,39 +243,15 @@ async fn a_walk_that_reads_another_number_of_tasks_than_were_counted_fails() {
     );
 }
 
-/// The queries that read a page's events and parents seek their indexes. Without that each page
+/// What the history check reads beside a page, it seeks through an index. Without that each page
 /// would read the whole table.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pages_events_and_parents_are_sought_by_their_indexes() {
     let Some((server, _rig)) = migrated().await else {
         return;
     };
-    let range = |field: &str| format!("{field} >= task:['uwb', 1] AND {field} <= task:['uwb', 9]");
-    for (query, index) in [
-        (
-            format!(
-                "SELECT task, math::max(task_rev) AS newest FROM event WHERE {} GROUP BY task",
-                range("task")
-            ),
-            "event_task",
-        ),
-        (
-            format!(
-                "SELECT task, task_rev, task_seq, verb FROM event WHERE {} AND verb IN ['placed'] \
-                 ORDER BY task, task_rev, task_seq LIMIT 10 START 3",
-                range("task")
-            ),
-            "event_task",
-        ),
-        (
-            format!("SELECT in, out FROM parent_of WHERE {}", range("out")),
-            "one_parent",
-        ),
-        (
-            "SELECT VALUE id FROM task WHERE serves.task = task:['uwb', 1] LIMIT 1".to_owned(),
-            "task_serves",
-        ),
-    ] {
+    let page = [1, 9].map(|number| json!({"id": format!("task:['uwb', {number}]")}));
+    for (query, index) in sought(&page) {
         let plan = rows(&server, &format!("EXPLAIN {query}")).await.to_string();
         assert!(plan.contains(index), "{query}: {plan}");
     }
