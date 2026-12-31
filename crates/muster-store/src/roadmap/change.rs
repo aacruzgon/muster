@@ -433,7 +433,6 @@ impl Reads<'_> {
         let mut seen = BTreeSet::new();
         let mut ring = of.clone();
         while !ring.is_empty() {
-            self.lock(&ring).await?;
             seen.extend(ring.iter().cloned());
             let mut next = BTreeSet::new();
             for (from, to) in all_edges(self.tx, Edges::Blocks, &ring).await? {
