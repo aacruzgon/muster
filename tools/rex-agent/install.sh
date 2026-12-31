@@ -52,8 +52,11 @@ put() {
   run mkdir -p "$(dirname "$dest")"
   if [ "$LINK" = 1 ] && [ "$mode" != copy-only ]; then
     if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then say "unchanged: $dest -> $src"; return; fi
-    if [ -e "$dest" ] || [ -L "$dest" ]; then b=$(bak "$dest"); run mv "$dest" "$b"; say "kept the old one as $b"; fi
-    run ln -s "$src" "$dest"; PUT_CHANGED=1; say "linked: $dest -> $src"; return
+    if [ -e "$dest" ] || [ -L "$dest" ]; then b=$(bak "$dest"); run cp -pP "$dest" "$b"; say "kept the old one as $b"; fi
+    tmp="$dest.tmp.$$"
+    run ln -s "$src" "$tmp"
+    run mv -f "$tmp" "$dest"
+    PUT_CHANGED=1; say "linked: $dest -> $src"; return
   fi
   if [ -f "$dest" ] && [ ! -L "$dest" ] && cmp -s "$src" "$dest"; then say "unchanged: $dest"; return; fi
   if [ -e "$dest" ] || [ -L "$dest" ]; then b=$(bak "$dest"); run cp -pP "$dest" "$b"; say "kept the old one as $b"; fi
@@ -75,7 +78,9 @@ compile_pyc() {
     return
   fi
   if ! python3 - "$target" "$changed" <<'PY'
-import importlib.util, os, py_compile, sys
+import sys
+sys.path[:] = [p for p in sys.path if p]  # `python3 -` puts the current folder first
+import importlib.util, os, py_compile
 
 target = os.path.realpath(sys.argv[1])
 changed = sys.argv[2] == "1"

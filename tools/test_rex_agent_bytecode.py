@@ -241,6 +241,83 @@ class BytecodeTest(unittest.TestCase):
         self.assertEqual(p.stdout.strip(), "ro-2")
         self.assertFalse(os.path.exists(pyc))
 
+    def test_symlinked_bin_folder_sets_a_self_that_runs(self):
+        # Hooks (the guard among them) and child processes run SELF, not the path on PATH.
+        checkout, _ = self.make_fake_checkout('SELF = ""\ndef main():\n    print(SELF)\n')
+        dots = os.path.join(self.tmp.name, "dotfiles", "bin")
+        os.makedirs(dots)
+        os.makedirs(os.path.join(self.home, ".local"))
+        os.symlink(dots, os.path.join(self.home, ".local", "bin"))
+        self.run_install(os.path.join(checkout, "install.sh"), py=sys.executable)
+        p = self.run_agent(os.path.join(self.home, ".local", "bin", "rex-agent"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        again = self.run_agent(p.stdout.strip())
+        self.assertEqual((again.returncode, again.stdout), (0, p.stdout), again.stderr)
+
+    def test_symlinked_bin_folder_guard_hook_refuses_kill_with_exit_2(self):
+        # A real install with ~/.local/bin symlinked must still set SELF so `SELF hook guard`
+        # blocks a pattern kill with exit 2 (exit 1 would let Claude Code run the command).
+        dots = os.path.join(self.tmp.name, "dotfiles", "bin")
+        os.makedirs(dots)
+        os.makedirs(os.path.join(self.home, ".local"))
+        os.symlink(dots, os.path.join(self.home, ".local", "bin"))
+        self.run_install(INSTALL, py=sys.executable)
+        installed = os.path.join(self.home, ".local", "bin", "rex-agent")
+        # Read the exact SELF the installed launcher sets (without calling main()).
+        env = dict(os.environ, HOME=self.home)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        probe = subprocess.run(
+            [sys.executable, "-c",
+             "import importlib.machinery as m, importlib.util as u, sys;"
+             "l=m.SourceFileLoader('ra_launch', sys.argv[1]);"
+             "sp=u.spec_from_loader('ra_launch', l);"
+             "mod=u.module_from_spec(sp); l.exec_module(mod); print(mod.rex_agent.SELF)",
+             installed],
+            capture_output=True, text=True, env=env, check=True,
+        )
+        self_path = probe.stdout.strip()
+        run_dir = os.path.join(self.home, "run")
+        os.makedirs(run_dir)
+        payload = json.dumps({"tool_name": "Bash",
+                              "tool_input": {"command": "pkill -f claude"},
+                              "cwd": self.home})
+        guard = subprocess.run(
+            [sys.executable, self_path, "hook", "guard"],
+            input=payload, capture_output=True, text=True,
+            env=dict(env, REX_AGENT_RUN=run_dir),
+        )
+        self.assertEqual(guard.returncode, 2, guard.stderr)
+        self.assertIn("pkill/killall", guard.stderr)
+
+    def test_install_imports_nothing_from_the_current_folder(self):
+        checkout, _ = self.make_fake_checkout('SELF = ""\ndef main():\n    print("ok")\n')
+        cwd = os.path.join(self.tmp.name, "cwd")
+        os.makedirs(cwd)
+        with open(os.path.join(cwd, "py_compile.py"), "w") as f:
+            f.write("open('hijacked', 'w').close()\n")
+        old = os.getcwd()
+        os.chdir(cwd)
+        try:
+            self.run_install(os.path.join(checkout, "install.sh"), py=sys.executable)
+        finally:
+            os.chdir(old)
+        self.assertFalse(os.path.exists(os.path.join(cwd, "hijacked")))
+        mod = os.path.join(self.home, ".local", "lib", "rex-agent", "rex_agent.py")
+        self.assertTrue(os.path.isfile(_pyc_path(mod, self.home)))
+
+    def test_a_stray_rex_agent_module_is_never_imported(self):
+        checkout, _ = self.make_fake_checkout('SELF = ""\ndef main():\n    print("ours")\n')
+        self.run_install(os.path.join(checkout, "install.sh"), py=sys.executable)
+        stray = os.path.join(self.tmp.name, "stray")
+        os.makedirs(stray)
+        with open(os.path.join(stray, "rex_agent.py"), "w") as f:
+            f.write('def main():\n    print("stray")\n')
+        env = dict(os.environ, HOME=self.home, PYTHONPATH=stray)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        p = subprocess.run([sys.executable, os.path.join(self.home, ".local", "bin", "rex-agent")],
+                           capture_output=True, text=True, env=env, cwd=stray)
+        self.assertEqual((p.returncode, p.stdout), (0, "ours\n"), p.stderr)
+
     def test_missing_module_exits_with_clear_error(self):
         lonely = os.path.join(self.tmp.name, "lonely", "rex-agent")
         os.makedirs(os.path.dirname(lonely))

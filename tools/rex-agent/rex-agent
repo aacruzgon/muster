@@ -4,22 +4,20 @@
 import os
 import sys
 
-_SELF = os.path.realpath(__file__)
-_HERE = os.path.dirname(_SELF)
-_LIB = None
-for _d in (
-    _HERE,
-    os.path.normpath(os.path.join(_HERE, "..", "lib", "rex-agent")),
-    os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib", "rex-agent")),
-):
-    if os.path.isfile(os.path.join(_d, "rex_agent.py")):
-        _LIB = _d
-        break
+# Resolved first (a checkout, --link), then as called: where ~/.local/bin is itself a symlink,
+# only the unresolved path has ../lib beside it. _SELF is the path that found the module, since
+# hooks and child processes run it again.
+_SELF = _LIB = None
+for _path in (os.path.realpath(__file__), os.path.abspath(__file__)):
+    _here = os.path.dirname(_path)
+    for _d in (_here, os.path.normpath(os.path.join(_here, "..", "lib", "rex-agent"))):
+        if _LIB is None and os.path.isfile(os.path.join(_d, "rex_agent.py")):
+            _SELF, _LIB = _path, _d
 
 if _LIB is None:
     sys.stderr.write(
         "rex-agent: rex_agent.py not found beside %s or in ../lib/rex-agent "
-        "(re-run tools/rex-agent/install.sh)\n" % _SELF
+        "(re-run tools/rex-agent/install.sh)\n" % os.path.realpath(__file__)
     )
     sys.exit(1)
 
