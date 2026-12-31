@@ -228,6 +228,12 @@ pub(crate) fn stuck() -> bool {
     PANE.stuck.load(Ordering::SeqCst)
 }
 
+/// Whether a thread is in the middle of writing to the pane.
+#[cfg(test)]
+pub(super) fn writing() -> bool {
+    matches!(PANE.writing.try_lock(), Err(TryLockError::WouldBlock))
+}
+
 /// How long since the view was asked to end or the pane last took bytes, whichever is
 /// later.
 pub(crate) fn still() -> Duration {

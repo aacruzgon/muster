@@ -743,7 +743,7 @@ async fn every_bad_record_an_import_lets_in_is_named_by_the_check_it_fails() {
         crafted.map(|b| b.id.as_str()).collect(),
     );
     expected.insert(
-        "verify: task: rev behind the newest event's task_rev, ".to_owned(),
+        "verify: task: rev behind the newest event that gives it, ".to_owned(),
         vec!["task:['uwb', 1]"],
     );
     for (check, ids) in &expected {
@@ -850,6 +850,78 @@ async fn a_run_the_store_cant_read_is_a_finding() {
         line.ends_with(&format!(" 13 record(s): {ids}, ...")),
         "{line}"
     );
+}
+
+/// The two rules of a roadmap that no field's definition holds: whatever way a root or a rank
+/// breaks one, `verify` names the project or the task.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_or_a_rank_that_breaks_a_rule_is_a_finding() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    everything(&store).await;
+    let top = roadmap(&store).await;
+    let project = "uwb".parse().unwrap();
+    let other = task(&store, new_task(&"other".parse().unwrap(), "elsewhere")).await;
+    let plain = task(&store, new_task(&project, "no epic")).await;
+    let loose = task(&store, new_task(&project, "loose")).await;
+    let record = |id: &TaskId| format!("task:['{}', {}]", id.project, id.number);
+    let (tasks, events) = counts(&server).await;
+    let manifest = rig.manifest(tasks, events);
+    let (over, root) = (record(&plain), record(&top));
+    let elsewhere = format!("UPDATE {} SET kind = 'epic'", record(&other));
+    for (damage, repair, told) in [
+        (
+            format!("UPDATE project:uwb SET roadmap = {over}"),
+            format!("UPDATE project:uwb SET roadmap = {root}"),
+            &["project: a roadmap whose root"][..],
+        ),
+        (
+            "UPDATE project:uwb SET roadmap = task:['uwb', 9999]".to_owned(),
+            format!("UPDATE project:uwb SET roadmap = {root}"),
+            &["project: a roadmap whose root"][..],
+        ),
+        (
+            format!(
+                "{elsewhere}; UPDATE project:uwb SET roadmap = {}",
+                record(&other)
+            ),
+            format!("UPDATE project:uwb SET roadmap = {root}"),
+            &["project: a roadmap whose root"][..],
+        ),
+        (
+            format!("RELATE {over}->parent_of->{root}"),
+            format!("DELETE {root}<-parent_of"),
+            // The event that named the root says that it is under nothing.
+            &[
+                "task: parent or rank other than its newest placed event records",
+                "project: a roadmap whose root",
+            ],
+        ),
+        (
+            format!("UPDATE {} SET rank = 'i'", record(&loose)),
+            format!("UPDATE {} SET rank = NONE", record(&loose)),
+            &["task: a rank with no parent"],
+        ),
+    ] {
+        server.sql(&format!("{damage};")).await.unwrap();
+        let ran = rig.run(verify(&manifest)).await;
+        let out = ran.out.clone();
+        let error = ran.err();
+        assert!(
+            matches!(error, AdminError::ChecksFailed { findings } if findings == told.len()),
+            "{damage}: {out}"
+        );
+        for (line, told) in out.lines().zip(told) {
+            assert!(
+                line.starts_with(&format!("verify: {told}")),
+                "{damage}: {out}"
+            );
+        }
+        server.sql(&format!("{repair};")).await.unwrap();
+        rig.run(verify(&manifest)).await.ok();
+    }
 }
 
 /// A claim, a close and a reopen of the task a run's step spawned each bump the run's task and
@@ -1198,8 +1270,8 @@ async fn what_a_roadmap_moves_work_between_passes() {
     assert_eq!(ahead_of_their_events(&server).await, ahead);
     let (tasks, events) = counts(&server).await;
     rig.run(verify(&rig.manifest(tasks, events))).await.ok();
-    // Only what the events say excuses them: without those they look torn, until they are so old
-    // that the events may be archived.
+    // Only what the events say makes them level: without those they look torn, until they are so
+    // old that the events may be archived.
     server
         .sql("OPTION IMPORT; DELETE event WHERE verb = 'placed';")
         .await
@@ -1207,7 +1279,7 @@ async fn what_a_roadmap_moves_work_between_passes() {
     let (tasks, events) = counts(&server).await;
     let manifest = rig.manifest(tasks, events);
     let ran = rig.run(verify(&manifest)).await;
-    let told = "named by no move of work, as in a torn export, 2 record(s): ";
+    let told = "served by no task, as in a torn export, 2 record(s): ";
     assert!(
         ran.out.contains(told) && ahead.iter().all(|id| ran.out.contains(id)),
         "{}",
@@ -1222,8 +1294,9 @@ async fn what_a_roadmap_moves_work_between_passes() {
     rig.run(verify(&manifest)).await.ok();
 }
 
-/// A move whose tasks are in the export and whose event isn't: the epic it went to is ahead of its
-/// events, and nothing there says why. That it is an epic with work under it is no excuse.
+/// A move whose tasks are in the export and whose event isn't: both epics are ahead of every event
+/// that gives their revision, and the task isn't where its events say. That another move between
+/// them has its event is no excuse.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_torn_from_its_event_is_a_finding() {
     let Some((server, rig)) = migrated().await else {
@@ -1237,29 +1310,142 @@ async fn a_move_torn_from_its_event_is_a_finding() {
     };
     let from = task(&store, epic("from")).await;
     let to = task(&store, epic("to")).await;
-    let mut child = new_task(&key, "a child");
-    child.parent = Some(from);
-    let child = task(&store, child).await;
-    let place = RoadmapChange::Place {
-        task: child,
-        to: Destination::Under(to.clone()),
-    };
-    let _ = plan(&store, place).await;
+    let mut children = Vec::new();
+    for title in ["moved", "moved after it"] {
+        let mut child = new_task(&key, title);
+        child.parent = Some(from.clone());
+        children.push(task(&store, child).await);
+    }
+    for child in &children {
+        let place = RoadmapChange::Place {
+            task: child.clone(),
+            to: Destination::Under(to.clone()),
+        };
+        let _ = plan(&store, place).await;
+    }
     let (tasks, events) = counts(&server).await;
     rig.run(verify(&rig.manifest(tasks, events))).await.ok();
 
-    let torn =
-        format!("OPTION IMPORT; DELETE event WHERE verb = 'placed' AND after.parent = '{to}';");
+    let torn = format!(
+        "OPTION IMPORT; DELETE event WHERE verb = 'placed' AND after.parent = '{to}' \
+         AND task = task:['uwb', {}];",
+        children[1].number
+    );
     server.sql(&torn).await.unwrap();
     assert_eq!(counts(&server).await, (tasks, events - 1));
     let ran = rig.run(verify(&rig.manifest(tasks, events - 1))).await;
     assert_eq!(
         ran.out,
-        "verify: task: rev ahead of the newest event's task_rev, though never claimed, \
-         with no blocker or parent, served by no task and named by no move of work, as in a \
-         torn export, 1 record(s): task:['uwb', 2] (rev 2, newest event 1)\n"
+        "verify: task: rev ahead of the newest event that gives it, though never claimed, with \
+         no blocker or parent and served by no task, as in a torn export, 2 record(s): \
+         task:['uwb', 1] (rev 5, newest event 4), task:['uwb', 2] (rev 3, newest event 2)\n\
+         verify: task: parent or rank other than its newest placed event records, as in a torn \
+         export, 1 record(s): task:['uwb', 4] (under task:['uwb', 2], rank i001; its placed \
+         event at rev 1: under task:['uwb', 1], no rank)\n"
     );
     let _ = ran.err();
+}
+
+/// A move between two phases of a roadmap, whose tasks are in the export and whose event isn't.
+/// Both phases are under the root, which excuses their revisions, so only the place of the task
+/// that moved tells. So it does of a new order in one phase, which changes no parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_torn_between_two_phases_under_a_root_is_a_finding() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let key = project(&store, "uwb").await;
+    let mut phases = Vec::new();
+    for title in ["Phase 1", "Phase 2"] {
+        let epic = NewTask {
+            kind: TaskKind::Epic,
+            ..new_task(&key, title)
+        };
+        phases.push(task(&store, epic).await);
+    }
+    let root = RoadmapChange::Root {
+        epic: RootEpic::New(Title::new("The plan").unwrap()),
+        adopt: Adopt::These(phases.clone()),
+    };
+    let _ = plan(&store, root).await.unwrap();
+    let mut tasks = Vec::new();
+    for title in ["moved", "reordered", "stays"] {
+        let mut child = new_task(&key, title);
+        child.parent = Some(phases[0].clone());
+        tasks.push(task(&store, child).await);
+    }
+    for (task, to) in [
+        (&tasks[0], Destination::Under(phases[1].clone())),
+        (&tasks[1], Destination::After(tasks[2].clone())),
+    ] {
+        let task = task.clone();
+        let _ = plan(&store, RoadmapChange::Place { task, to }).await;
+    }
+    let (count, events) = counts(&server).await;
+    rig.run(verify(&rig.manifest(count, events))).await.ok();
+
+    let torn = [&tasks[0], &tasks[1]].map(|id| format!("task:['uwb', {}]", id.number));
+    server
+        .sql(&format!(
+            "OPTION IMPORT; DELETE event WHERE verb = 'placed' AND after.reason = 'a plan' \
+             AND task IN [{}];",
+            torn.join(", ")
+        ))
+        .await
+        .unwrap();
+    assert_eq!(counts(&server).await, (count, events - 2));
+    let ran = rig.run(verify(&rig.manifest(count, events - 2))).await;
+    let told = "verify: task: parent or rank other than its newest placed event records, as in a \
+                torn export, 2 record(s): ";
+    assert!(ran.out.starts_with(told), "{}", ran.out);
+    let was = "its placed event at rev 1: under task:['uwb', 1], no rank)";
+    for (id, now) in torn.iter().zip([2, 1]) {
+        let now = format!("{id} (under task:['uwb', {now}], rank ");
+        assert!(ran.out.contains(&now), "{now}: {}", ran.out);
+    }
+    assert_eq!(ran.out.matches(was).count(), 2, "{}", ran.out);
+    let error = ran.err();
+    assert!(
+        matches!(error, AdminError::ChecksFailed { findings: 1 }),
+        "{error}"
+    );
+}
+
+/// An import may put a task that is here under one of its own. Its event of that is what keeps the
+/// database sound: before it, the task's newest one says that it was taken out from under another.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_over_a_task_that_is_here_passes() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let key = project(&store, "uwb").await;
+    let over = task(&store, new_task(&key, "a parent")).await;
+    let mut child = new_task(&key, "a child");
+    child.parent = Some(over.clone());
+    let child = task(&store, child).await;
+    let link = Link::new(LinkKind::ParentOf, over, child.clone()).unwrap();
+    fresh(
+        store
+            .unlink(&by("mac:orch"), link, &answered)
+            .await
+            .unwrap(),
+    );
+    let link = json!({"record": "link", "kind": "parent_of", "from": "lib-1", "to": child});
+    let export = include_str!("../../../../../tests/golden/export.jsonl");
+    let file = format!("{}{link}\n", export.replace("uwb", "lib"));
+    let (lines, _) = crate::routes::decode_import(file.as_bytes()).unwrap();
+    let report = store.import(&by("mac:orch"), &lines, &answered).await;
+    let report = fresh(report.unwrap());
+    assert_eq!((report.links, report.skipped_links.len()), (2, 0));
+
+    let (tasks, events) = counts(&server).await;
+    let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+    assert_eq!(
+        out,
+        format!("verify passed: {tasks} tasks, {events} events\n")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1280,11 +1466,10 @@ async fn a_task_that_disagrees_with_its_events_is_a_finding() {
     let ran = rig.run(verify(&rig.manifest(tasks, events))).await;
     assert_eq!(
         ran.out,
-        "verify: task: rev behind the newest event's task_rev, as in a torn export, \
+        "verify: task: rev behind the newest event that gives it, as in a torn export, \
          1 record(s): task:['uwb', 1] (rev 0, newest event 1)\n\
-         verify: task: rev ahead of the newest event's task_rev, though never claimed, \
-         with no blocker or parent, served by no task and named by no move of work, as in a \
-         torn export, \
+         verify: task: rev ahead of the newest event that gives it, though never claimed, with \
+         no blocker or parent and served by no task, as in a torn export, \
          1 record(s): task:['uwb', 2] (rev 2, newest event 1)\n\
          verify: task: no event, though every task keeps at least its newest, \
          1 record(s): task:['uwb', 9]\n"
@@ -1789,6 +1974,7 @@ async fn an_import_of_an_export_reproduces_it_and_passes_verify() {
     };
     let source = store(&source_rig, &source_server).await;
     everything(&source).await;
+    let _ = roadmap(&source).await;
     Box::pin(every_change_of_state(&source, &"uwb".parse().unwrap())).await;
     let page = core::num::NonZeroU32::new(1000).unwrap();
     let mut pages = source.export(page, core::num::NonZeroU64::MAX);
@@ -1826,11 +2012,13 @@ async fn an_import_of_an_export_reproduces_it_and_passes_verify() {
         .filter(|t| t.status() == muster_core::Status::InProgress)
         .count();
     assert!(held > 0, "the file has a held task to import as open");
+    assert!(before.projects.iter().any(|p| p.roadmap.is_some()));
+    assert!(before.tasks.iter().any(|t| t.rank.is_some()));
     let carried = |tasks: &[muster_core::Task]| -> Vec<serde_json::Value> {
         tasks
             .iter()
             .map(|task| {
-                let mut view = serde_json::to_value(muster_api::TaskView::from(task)).unwrap();
+                let mut view = serde_json::to_value(muster_api::TaskView::exported(task)).unwrap();
                 let fields = view.as_object_mut().unwrap();
                 for key in ["claim", "last_claim", "created_at", "updated_at"] {
                     fields.remove(key);

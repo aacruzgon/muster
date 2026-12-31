@@ -169,11 +169,9 @@ async fn a_change_that_is_refused_says_why_with_its_exit_code() {
         .expect(StatusCode::OK);
 }
 
-/// An export has the plan, and only an export shows a rank; until slice 2 an import refuses one
-/// rather than lose it. A server from before the roadmap does lose it: an import's lines are
-/// open views, and a field it doesn't know is passed over.
-#[tokio::test]
-async fn an_export_carries_the_plan_and_an_import_refuses_it() {
+/// The lines of an export of a project with a plan: `uwb-3` is the root, over the phase `uwb-1`,
+/// and `uwb-2` is an epic under nothing.
+async fn exported_plan() -> Vec<Value> {
     let app = App::new();
     app.project().await;
     for title in ["Phase 1", "Ranging"] {
@@ -221,23 +219,67 @@ async fn an_export_carries_the_plan_and_an_import_refuses_it() {
         .collect();
     assert_eq!(lines[0]["roadmap"], "uwb-3");
     assert_eq!(lines[1]["rank"], "i");
-    let import = |lines: &[Value]| {
-        let file: Vec<String> = lines.iter().map(ToString::to_string).collect();
-        Req::new(Method::Post, "/import")
-            .key("\"import\"")
-            .raw(&file.join("\n"))
-            .header("content-type", "application/x-ndjson")
-    };
+    lines
+}
+
+fn import(lines: &[Value], key: &str) -> Req {
+    let file: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    Req::new(Method::Post, "/import")
+        .key(&format!("\"{key}\""))
+        .raw(&file.join("\n"))
+        .header("content-type", "application/x-ndjson")
+}
+
+/// An export has the plan, only an export shows a rank, and an import brings both back. A server
+/// from before the roadmap loses them: an import's lines are open views, and a field it doesn't
+/// know is passed over.
+#[tokio::test]
+async fn an_export_carries_the_plan_and_an_import_brings_it_back() {
+    let lines = exported_plan().await;
     let other = App::new();
-    let mut without_root = lines.clone();
-    without_root[0].as_object_mut().unwrap().remove("roadmap");
-    for (file, line) in [(&lines, "line 1"), (&without_root, "line 2")] {
-        let detail = refused(&other, import(file), ExitCode::BadInput).await;
-        assert!(
-            detail.contains("slice 2") && detail.contains(line),
-            "{detail}"
-        );
+    other
+        .send(import(&lines, "import"))
+        .await
+        .expect(StatusCode::OK);
+    let copy = other.get("/export").await.text();
+    let copy: Vec<Value> = copy
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(copy[0]["roadmap"], "uwb-3");
+    assert_eq!(copy[1]["rank"], "i");
+    let shown = other.get("/tasks/uwb-1").await.json();
+    assert_eq!(shown["place"]["position"], json!({"at": 1, "of": 1}));
+
+    // The root has to be an epic of the project in the file, under nothing.
+    let mut task_root = lines.clone();
+    task_root[3]["kind"] = json!("task");
+    let mut no_root = lines.clone();
+    no_root[0]["roadmap"] = json!("uwb-9");
+    let mut under = lines.clone();
+    let over = json!({"record": "link", "kind": "parent_of", "from": "uwb-2", "to": "uwb-3"});
+    under.push(over);
+    for (file, line, told) in [
+        (&task_root, "line 1", "isn't one of the project's epics"),
+        (&no_root, "line 1", "isn't one of the project's epics"),
+        (&under, "line 6", "is a roadmap's root"),
+    ] {
+        let detail = refused(&App::new(), import(file, "import"), ExitCode::BadInput).await;
+        assert!(detail.contains(told) && detail.contains(line), "{detail}");
     }
+    // A rank is a place under a parent, so one whose parent isn't in the file goes.
+    let mut loose = lines.clone();
+    loose.retain(|line| line["record"] != "link");
+    let bare = App::new();
+    bare.send(import(&loose, "import"))
+        .await
+        .expect(StatusCode::OK);
+    let copy = bare.get("/export").await.text();
+    let first: Value = serde_json::from_str(copy.lines().nth(1).unwrap()).unwrap();
+    assert_eq!((&first["id"], first.get("rank")), (&json!("uwb-1"), None));
+
+    let other = App::new();
+
     // As a server from before it reads the same file: by names it doesn't know.
     let mut unknown = lines;
     for line in &mut unknown {
@@ -248,5 +290,92 @@ async fn an_export_carries_the_plan_and_an_import_refuses_it() {
             }
         }
     }
-    other.send(import(&unknown)).await.expect(StatusCode::OK);
+    other
+        .send(import(&unknown, "import"))
+        .await
+        .expect(StatusCode::OK);
+}
+
+/// A task that is here already gets a parent from another file, with an event of its new place,
+/// and a roadmap's root is refused one, at the link's line.
+#[tokio::test]
+async fn an_import_puts_a_task_that_is_here_under_its_own_but_no_root() {
+    let lines = exported_plan().await;
+    let other = App::new();
+    let first = other.send(import(&lines, "import")).await;
+    first.expect(StatusCode::OK);
+    // Its one task goes over a task that is here.
+    let into = |child: &str| {
+        let mut project = lines[0].clone();
+        project["key"] = json!("lib");
+        project["repos"] = json!([]);
+        project.as_object_mut().unwrap().remove("roadmap");
+        let mut over = lines[1].clone();
+        over["id"] = json!("lib-1");
+        over.as_object_mut().unwrap().remove("rank");
+        let link = json!({"record": "link", "kind": "parent_of", "from": "lib-1", "to": child});
+        import(&[project, over, link], &format!("lib-over-{child}"))
+    };
+    let detail = refused(&other, into("uwb-3"), ExitCode::BadInput).await;
+    assert!(
+        detail.contains("line 3") && detail.contains("is a roadmap's root"),
+        "{detail}"
+    );
+    // Any other task here does, with an event of its new place.
+    other.send(into("uwb-2")).await.expect(StatusCode::OK);
+    let shown = other.get("/tasks/uwb-2?events=true").await.json();
+    let last = shown["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["verb"], "placed");
+    let after = json!({"parent": "lib-1", "rank": null, "reason": "linked under lib-1",
+        "imported": true});
+    assert_eq!(last["after"], after);
+}
+
+/// Two linked projects come in one file at a time. If the child's comes first, its rank goes, and
+/// the report names the task: the parent's file adds the link and doesn't hold the rank.
+#[tokio::test]
+async fn an_import_names_the_ranks_it_leaves_out() {
+    let lines = exported_plan().await;
+    let link = json!({"record": "link", "kind": "parent_of", "from": "lib-1", "to": "web-1"});
+    let file = |key: &str, rank: Option<&str>| {
+        let mut project = lines[0].clone();
+        project["key"] = json!(key);
+        project["repos"] = json!([]);
+        project.as_object_mut().unwrap().remove("roadmap");
+        let mut task = lines[1].clone();
+        task["id"] = json!(format!("{key}-1"));
+        task.as_object_mut().unwrap().remove("rank");
+        if let Some(rank) = rank {
+            task["rank"] = json!(rank);
+        }
+        import(&[project, task, link.clone()], key)
+    };
+    let rank_of = async |app: &App| {
+        let export = app.get("/export").await.text();
+        let mut lines = export
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let child = lines.find(|l| l["record"] == "task" && l["id"] == "web-1");
+        child.unwrap().get("rank").cloned()
+    };
+    let (child, parent) = (file("web", Some("i")), file("lib", None));
+
+    let app = App::new();
+    let first = app.send(child.clone()).await;
+    first.expect(StatusCode::OK);
+    assert_eq!(first.json()["skipped_ranks"], json!(["web-1"]));
+    assert_eq!(first.json()["skipped_links"].as_array().unwrap().len(), 1);
+    let second = app.send(parent.clone()).await;
+    second.expect(StatusCode::OK);
+    assert_eq!(second.json().get("skipped_ranks"), None);
+    assert_eq!(second.json()["links"], 1);
+    assert_eq!(rank_of(&app).await, None);
+
+    let app = App::new();
+    for file in [parent, child] {
+        let report = app.send(file).await;
+        report.expect(StatusCode::OK);
+        assert_eq!(report.json().get("skipped_ranks"), None);
+    }
+    assert_eq!(rank_of(&app).await, Some(json!("i")));
 }

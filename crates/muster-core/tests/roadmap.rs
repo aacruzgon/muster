@@ -648,8 +648,14 @@ fn a_task_moved_twice_has_one_event_from_where_it_was_to_where_it_is() {
         place(4, Destination::Out),
     ]);
     assert_eq!(decision.placed.len(), 1);
-    let (before, after) = decision.placed[0].event(&PlanReason::new("why").unwrap());
-    assert_eq!(before, serde_json::json!({"parent": "app-2", "rank": null}));
+    let rev_of = |id: &TaskId| Ok::<_, ()>(10 + id.number.get());
+    let why = PlanReason::new("why").unwrap();
+    let (before, after) = decision.placed[0].event(&why, rev_of).unwrap();
+    // The epic it left has no event, so this one gives its revision.
+    assert_eq!(
+        before,
+        serde_json::json!({"parent": "app-2", "rank": null, "parent_rev": 12})
+    );
     assert_eq!(
         after,
         serde_json::json!({"parent": null, "rank": null, "reason": "why"})
@@ -911,12 +917,14 @@ fn a_split_and_a_merge_carry_the_links_over_and_take_the_place() {
         .map(|p| (p.task.number.get(), numbers(&p.replaces)))
         .collect();
     assert_eq!(events, [(7, vec![4]), (8, vec![4])]);
-    let (_, after) = decision
-        .placed
-        .last()
-        .unwrap()
-        .event(&request(vec![]).reason);
+    let last = decision.placed.last().unwrap();
+    let rev = |_: &TaskId| Ok::<_, ()>(7);
+    let (_, after) = last.event(&request(vec![]).reason, rev).unwrap();
     assert_eq!(after["replaces"], serde_json::json!(["app-4"]));
+    assert_eq!(after["parent_rev"], 7);
+    // One that can't be read is an error, and never an event without it.
+    let unread = last.event(&request(vec![]).reason, |_| Err("unread"));
+    assert_eq!(unread, Err("unread"));
 
     // Several into one, the links between them aside.
     b.blocks(7, 8);

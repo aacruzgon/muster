@@ -85,6 +85,16 @@ struct State {
     /// The reports that were accepted, with the round they were for.
     reports: Vec<(ReportStepBody, u32)>,
     subscribed: usize,
+    /// Whether Muster has the subscription.
+    subscription: bool,
+    /// Muster refuses as many subscriptions.
+    subscribe_fails: usize,
+    /// How often Muster was asked for the subscription.
+    looked: usize,
+    /// Muster doesn't answer that as many times.
+    look_fails: usize,
+    /// A step the run reaches just before the subscription takes effect.
+    step_on_subscribe: Option<&'static str>,
     /// How many reads there were.
     reads: usize,
     /// Reads fail with this, each once, the last first.
@@ -206,6 +216,11 @@ impl World {
                 flows: vec![Flow::going(1, "check"), Flow::going(2, "check-macos")],
                 reports: Vec::new(),
                 subscribed: 0,
+                subscription: false,
+                subscribe_fails: 0,
+                looked: 0,
+                look_fails: 0,
+                step_on_subscribe: None,
                 reads: 0,
                 failures: Vec::new(),
                 jobs_fail: None,
@@ -325,6 +340,13 @@ fn definition(change: impl FnOnce(&mut serde_json::Value)) -> ProcedureView {
     serde_json::from_value(view).unwrap()
 }
 
+/// Whether a request fails, of which so many are still to.
+fn fails(left: &mut usize) -> bool {
+    let fails = *left > 0;
+    *left = left.saturating_sub(1);
+    fails
+}
+
 fn refusal(why: &str) -> CliError {
     ClientError::Server(Problem::new(ExitCode::BadInput, why).unwrap()).into()
 }
@@ -432,8 +454,26 @@ impl Muster for World {
     }
 
     fn subscribe(&self) -> Result<(), CliError> {
-        self.state.borrow_mut().subscribed += 1;
+        if fails(&mut self.state.borrow_mut().subscribe_fails) {
+            return Err(refusal("not now"));
+        }
+        self.set(|state| {
+            state.subscription = true;
+            if let Some(step) = state.step_on_subscribe.take() {
+                state.step = step;
+            }
+            state.subscribed += 1;
+        });
         Ok(())
+    }
+
+    fn is_subscribed(&self) -> Result<bool, CliError> {
+        let mut state = self.state.borrow_mut();
+        state.looked += 1;
+        if fails(&mut state.look_fails) {
+            return Err(refusal("not now"));
+        }
+        Ok(state.subscription)
     }
 }
 
@@ -1225,6 +1265,167 @@ fn the_pauses_grow_while_github_refuses_and_nothing_is_written_meanwhile() {
         assert_eq!(world.state.borrow().subscribed, 0);
         watcher.turn().unwrap();
         assert!(presence.working(clock));
+    });
+}
+
+#[test]
+fn a_run_that_moves_before_the_subscription_is_read_without_a_notice() {
+    watching(Mode::Report, |world, _, _, _, watcher| {
+        let (wakes, _inbox) = std::sync::mpsc::channel();
+        watcher.streams = Some(Streams::new(
+            Box::new(|_| panic!("no stream is needed to find the moved run")),
+            wakes,
+        ));
+        world.set(|state| {
+            state.step = "build";
+            state.step_on_subscribe = Some("ci");
+        });
+        world.all_end(Conclusion::Success);
+
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().subscribed, 1);
+        assert_eq!(world.state.borrow().step, "ci");
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().step, "audit");
+    });
+}
+
+#[test]
+fn the_board_is_read_again_once_and_only_after_a_subscription() {
+    watching(Mode::Report, |world, clock, written, _, watcher| {
+        let (wakes, _inbox) = std::sync::mpsc::channel();
+        watcher.streams = Some(Streams::new(
+            Box::new(|_| panic!("no run waits for checks")),
+            wakes,
+        ));
+        world.set(|state| {
+            state.step = "build";
+            state.subscribe_fails = 1;
+        });
+        watcher.turn().unwrap();
+        assert_eq!(written.count("subscribe_failed"), 1);
+        assert_eq!(world.state.borrow().subscribed, 0);
+        assert_eq!(watcher.next_due(), clock.steady() + AFTER_FAILURE[0]);
+
+        clock.pass(AFTER_FAILURE[0]);
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().subscribed, 1);
+        assert_eq!(watcher.next_due(), Duration::ZERO);
+        watcher.turn().unwrap();
+        assert!(watcher.next_due() > clock.steady());
+    });
+}
+
+/// Runs `test` with a watcher that has subscribed and read the board again. No run waits for
+/// checks, so nothing but the subscription is due before the sweep.
+fn subscribed(
+    test: impl FnOnce(&World, &Stopped, &Written, &Presence, &mut Watcher<'_, World, World>),
+) {
+    watching(Mode::Report, |world, clock, written, presence, watcher| {
+        let (wakes, _inbox) = std::sync::mpsc::channel();
+        watcher.streams = Some(Streams::new(
+            Box::new(|_| panic!("no stream is needed")),
+            wakes,
+        ));
+        world.set(|state| state.step = "build");
+        watcher.turn().unwrap();
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().subscribed, 1);
+        assert_eq!(watcher.next_due(), clock.steady() + SUBSCRIPTION_LOOK);
+        test(world, clock, written, presence, watcher);
+    });
+}
+
+/// The run moves while nobody would tell the reporter, and no wake comes.
+#[test]
+fn a_subscription_that_was_removed_is_made_again_and_the_board_is_read() {
+    subscribed(|world, clock, written, _, watcher| {
+        clock.pass(SUBSCRIPTION_LOOK);
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().looked, 1);
+        assert_eq!(world.state.borrow().subscribed, 1);
+        assert_eq!(watcher.next_due(), clock.steady() + SUBSCRIPTION_LOOK);
+
+        world.set(|state| {
+            state.subscription = false;
+            state.step_on_subscribe = Some("ci");
+        });
+        world.all_end(Conclusion::Success);
+        clock.pass(SUBSCRIPTION_LOOK);
+        watcher.turn().unwrap();
+        assert_eq!(written.count("subscription_lost"), 1);
+        assert_eq!(world.state.borrow().subscribed, 2);
+        assert_eq!(watcher.next_due(), Duration::ZERO);
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().step, "audit");
+    });
+}
+
+/// Neither its own turns nor a wake has it ask again before the pause is over.
+#[test]
+fn a_subscription_that_is_refused_is_asked_for_after_longer_and_longer_pauses() {
+    subscribed(|world, clock, written, _, watcher| {
+        let pauses = &AFTER_FAILURE[..4];
+        world.set(|state| {
+            state.subscription = false;
+            state.subscribe_fails = pauses.len();
+        });
+        clock.pass(SUBSCRIPTION_LOOK);
+        for (before, pause) in pauses.iter().enumerate() {
+            watcher.turn().unwrap();
+            assert_eq!(written.count("subscribe_failed"), before + 1);
+            assert_eq!(watcher.next_due(), clock.steady() + *pause);
+            watcher.take(&Wake::Notice);
+            watcher.turn().unwrap();
+            assert_eq!(written.count("subscribe_failed"), before + 1);
+            assert_eq!(watcher.next_due(), clock.steady() + *pause);
+            clock.pass(*pause);
+        }
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().subscribed, 2);
+        assert_eq!(watcher.next_due(), Duration::ZERO);
+        // It was lost once, and known to be gone from then on.
+        assert_eq!(written.count("subscription_lost"), 1);
+        assert_eq!(world.state.borrow().looked, 1);
+    });
+}
+
+#[test]
+fn a_subscription_that_cant_be_looked_at_isnt_taken_for_removed() {
+    subscribed(|world, clock, written, _, watcher| {
+        world.set(|state| state.look_fails = 2);
+        clock.pass(SUBSCRIPTION_LOOK);
+        for pause in &AFTER_FAILURE[..2] {
+            watcher.turn().unwrap();
+            assert_eq!(watcher.next_due(), clock.steady() + *pause);
+            clock.pass(*pause);
+        }
+        watcher.turn().unwrap();
+        assert_eq!(watcher.next_due(), clock.steady() + SUBSCRIPTION_LOOK);
+        assert_eq!(written.count("subscription_unread"), 2);
+        assert_eq!(written.count("subscription_lost"), 0);
+        assert_eq!(world.state.borrow().looked, 3);
+        assert_eq!(world.state.borrow().subscribed, 1);
+    });
+}
+
+/// Looking would make it seem to work, and a look that is due but not made would have the loop
+/// spin.
+#[test]
+fn a_reporter_that_is_away_leaves_its_subscription_until_the_next_good_read() {
+    subscribed(|world, clock, _, presence, watcher| {
+        world.set(|state| state.subscription = false);
+        presence.away();
+        clock.pass(SUBSCRIPTION_LOOK);
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().looked, 0);
+        let sweep = SWEEP.saturating_sub(SUBSCRIPTION_LOOK);
+        assert_eq!(watcher.next_due(), clock.steady() + sweep);
+
+        clock.pass(sweep);
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().looked, 1);
+        assert_eq!(world.state.borrow().subscribed, 2);
     });
 }
 

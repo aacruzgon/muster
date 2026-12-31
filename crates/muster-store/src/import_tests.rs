@@ -5,7 +5,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use muster_core::{ProjectName, TaskNumber, Versionstamp};
+use muster_core::{ProjectName, Rank, TaskNumber, Versionstamp};
 use muster_testkit::proxy::{FaultProxy, Request, RequestGate};
 use muster_testkit::surreal::{ScratchServer, Storage};
 
@@ -50,6 +50,68 @@ fn respond(_: &Imported) -> StoredResponse {
 
 fn link(kind: LinkKind, from: &str, to: &str) -> Link {
     Link::new(kind, from.parse().unwrap(), to.parse().unwrap()).unwrap()
+}
+
+/// A file's root is one of its project's epics, under nothing, and a rank goes with the link to
+/// the parent it is under.
+#[test]
+fn a_plan_checks_the_root_and_drops_a_rank_with_no_parent() {
+    let with_root = |root: &str| {
+        let mut file = file("a", 3);
+        for (_, task) in &mut file.tasks {
+            let mut parts = task.clone().into_parts();
+            parts.rank = (parts.id.number.get() > 1).then(|| Rank::new("i").unwrap());
+            if parts.id.number.get() == 1 {
+                parts.kind = TaskKind::Epic;
+            }
+            *task = Task::new(parts).unwrap();
+        }
+        file.projects[0].1.roadmap = Some(root.parse().unwrap());
+        file.links.push((5, link(LinkKind::ParentOf, "a-1", "a-2")));
+        // Its parent is in a project that isn't there, so the link is left out.
+        file.links.push((6, link(LinkKind::ParentOf, "b-1", "a-3")));
+        file
+    };
+    let sound = with_root("a-1");
+    let plan = sound.plan(&Existing::default()).unwrap();
+    let ranks: Vec<bool> = sound
+        .tasks
+        .iter()
+        .map(|(_, task)| plan.task(task).rank.is_some())
+        .collect();
+    assert_eq!(ranks, [false, true, false]);
+    assert_eq!(plan.result.skipped_links.len(), 1);
+    assert_eq!(plan.result.skipped_ranks, ["a-3".parse().unwrap()]);
+
+    for root in ["a-2", "a-9", "b-1"] {
+        let file = with_root(root);
+        let refused = file.plan(&Existing::default()).unwrap_err();
+        assert!(
+            matches!(&refused, StoreError::Import { line: 1, source: ImportError::Root(id) }
+                if id.to_string() == root),
+            "{root}: {refused:?}"
+        );
+    }
+    let mut under = with_root("a-1");
+    let outside = "c-1".parse().unwrap();
+    under
+        .links
+        .push((7, link(LinkKind::ParentOf, "c-1", "a-1")));
+    let existing = Existing {
+        tasks: BTreeSet::from([outside]),
+        ..Existing::default()
+    };
+    let refused = under.plan(&existing).unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            StoreError::Import {
+                line: 7,
+                source: ImportError::Graph(_)
+            }
+        ),
+        "{refused:?}"
+    );
 }
 
 /// The rows of a batch take several times its tasks' memory, so a batch ends at about a
@@ -667,9 +729,23 @@ fn import_crossing_links_bump_both_ends_once_and_refuse_a_second_parent() {
             let id = id.parse().unwrap();
             assert_eq!(store.task(&id).await.unwrap().rev.get(), 5);
             let events = store.events(&id).await.unwrap();
-            let last = events.last().unwrap();
-            assert_eq!(last.verb, EventVerb::Linked);
-            assert_eq!(last.after.as_ref().unwrap()["imported"], true);
+            let mut last = events.iter().rev();
+            // The one that was here before the file has a new place, and says so. The file's own
+            // tasks have no such event: the file says where they are, not how they got there.
+            if id.project.as_str() == "a" {
+                let placed = last.next().unwrap();
+                assert_eq!(placed.verb, EventVerb::Placed);
+                let nowhere = json!({"parent": null, "rank": null});
+                assert_eq!(placed.before, Some(nowhere));
+                let after = json!({"parent": "b-1", "rank": null,
+                    "reason": "linked under b-1", "imported": true});
+                assert_eq!(placed.after, Some(after));
+            }
+            let linked = last.next().unwrap();
+            assert_eq!(linked.verb, EventVerb::Linked);
+            assert_eq!(linked.after.as_ref().unwrap()["imported"], true);
+            let placed = events.iter().filter(|e| e.verb == EventVerb::Placed);
+            assert_eq!(placed.count(), usize::from(id.project.as_str() == "a"));
         }
     });
 }

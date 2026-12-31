@@ -757,7 +757,12 @@ impl<'c> Commit<'c> {
     }
 
     /// Records what `create`, `link` or `unlink` did to a task's place, in the plan's words.
-    async fn placed(&mut self, tx: &Tx, id: &TaskId, change: ParentChange<'_>) -> Result<(), Fail> {
+    pub(crate) async fn placed(
+        &mut self,
+        tx: &Tx,
+        id: &TaskId,
+        change: ParentChange<'_>,
+    ) -> Result<(), Fail> {
         let (before, after) = change.event();
         self.event(tx, id, EventVerb::Placed, Some(before), Some(after))
             .await

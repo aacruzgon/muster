@@ -110,6 +110,12 @@ pub(super) fn execute(
                 link.from, link.kind, link.to
             )?;
         }
+        for task in &report.skipped_ranks {
+            writeln!(
+                out,
+                "Left out the rank of {task} (the task it is under isn't imported)."
+            )?;
+        }
         for what in &report.left_out {
             writeln!(out, "Left out {what}.")?;
         }
@@ -654,6 +660,29 @@ mod tests {
         assert_eq!(
             rig.run(&["import", "tasks.jsonl"]).out(),
             "Imported 2 tasks, 1 links, 1 notes and 0 procedure definitions.\n"
+        );
+    }
+
+    /// Importing the other project's file later adds the link and not the rank, so both are said.
+    #[test]
+    fn a_rank_left_out_is_named_beside_its_link() {
+        let cli = env!("CARGO_PKG_VERSION");
+        let headers = format!("Muster-API-Version: 1\r\nMuster-Min-CLI-Version: {cli}\r\n");
+        let report = r#"{"tasks":2,"links":1,"notes":1,"procedures":0,
+            "skipped_links":[{"kind":"parent_of","from":"web-1","to":"uwb-2"}],
+            "skipped_ranks":["uwb-2"]}"#;
+        let rig = Rig::new();
+        std::fs::write(
+            rig.work().join("tasks.jsonl"),
+            include_bytes!("../../../../tests/golden/export.jsonl"),
+        )
+        .unwrap();
+        rig.point_at(stand_in(answer(200, &headers, report)));
+        assert_eq!(
+            rig.run(&["import", "tasks.jsonl"]).out(),
+            "Imported 2 tasks, 1 links, 1 notes and 0 procedure definitions.\n\
+             Skipped web-1 parent_of uwb-2 (missing task in another project).\n\
+             Left out the rank of uwb-2 (the task it is under isn't imported).\n"
         );
     }
 

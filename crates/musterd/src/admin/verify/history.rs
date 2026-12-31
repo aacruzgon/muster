@@ -7,14 +7,16 @@
 //! four writes bump `rev` and record nothing. A renewal that extends a lease does, and only a
 //! task that has been claimed has one. A close, block, reopen or deferral does it to the tasks
 //! it blocks or parents. A claim, a close or a reopen of a task that serves a procedure run
-//! does it to the task that follows the run. A change to a roadmap does it to what it moves work
-//! into or out of, and the `placed` event of that work names both. So a task may be ahead of its
-//! newest event only if it was claimed, has a blocker or a parent, is served, or is named by such
-//! an event. That event may be archived once it is 365 days old, so a task that nothing has
-//! written for about as long may be ahead too: a tear is of a write made during the export, so it
-//! is of no such task. An unlink records an
-//! event on both ends, so one that no longer has a blocker or a parent is level with its events
-//! again, while a task keeps whom it serves for good.
+//! does it to the task that follows the run. So a task may be ahead of its newest event only if it
+//! was claimed, has a blocker or a parent, or is served. An unlink records an event on both ends,
+//! so one that no longer has a blocker or a parent is level with its events again, while a task
+//! keeps whom it serves for good.
+//!
+//! A change to a roadmap bumps what it moves work into or out of too, and the `placed` event of
+//! that work says which revision it left each at (`parent_rev`). So a task's newest event, here,
+//! is the newest of its own and of those. One of those may be archived once it is 365 days old, so
+//! a task that nothing has written for about as long may be ahead as well: a tear is of a write
+//! made during the export, so it is of no such task.
 //!
 //! **State.** Every commit that changes a task's `status`, or its `claim_epoch`, records an
 //! event whose `after` holds the new status: one of [`status_verbs`]. The writes that record
@@ -29,12 +31,20 @@
 //! whose claim, release, expiry, revival, close, block, unblock or reopen is in the export
 //! without its event.
 //!
+//! **Place.** Every commit that changes the task another is under, or its rank there, records a
+//! `placed` event on it, whose `after` holds both as the commit left them. So the two are what the
+//! task's newest such event says. That catches what the revision check lets off: a move between
+//! two epics that are under others. A task with no `placed` event is passed over: it was imported
+//! where it is, was put there before the event existed, or has had its events archived. So a tear
+//! of the first move of such a task isn't seen. An event that names a roadmap's root says that the
+//! epic is under nothing, which a root always is. The archive takes events by age, so the newest
+//! isn't gone while an older one is left.
+//!
 //! Every task has an event: its creation records one, and the archive keeps each task's
 //! newest event and its newest of [`status_verbs`].
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use muster_core::{EventVerb, TaskId};
 use serde_json::Value;
@@ -56,11 +66,11 @@ pub(crate) fn status_verbs() -> impl Iterator<Item = &'static str> {
         .map(EventVerb::as_str)
 }
 
-/// Each task's newest revision among its events, then the tasks something else can bump
-/// (those that work was moved into or out of by the ids their events give),
-/// then the tasks, then the events that record a status. `math::max` passes over a
-/// `task_rev` that isn't a number, which is the field check's to report. (4.0.1 returns no
-/// rows for `WHERE type::is_int(task_rev)` here.)
+/// Each task's newest revision among its events, then the `placed` events, with the revisions that
+/// a roadmap's moves give the epics they name, then the tasks something else can bump (one with a
+/// parent comes beside it), then the tasks, then the events that record a status. `math::max`
+/// passes over a `task_rev` that isn't a number, which is the field check's to report. (4.0.1
+/// returns no rows for `WHERE type::is_int(task_rev)` here.)
 fn query() -> String {
     let verbs = status_verbs()
         .map(|verb| format!("'{verb}'"))
@@ -69,12 +79,14 @@ fn query() -> String {
     format!(
         "SELECT task, math::max(task_rev) AS newest FROM event \
          WHERE task != NONE GROUP BY task; \
-         SELECT VALUE out FROM blocks; \
-         SELECT VALUE out FROM parent_of; \
-         SELECT VALUE serves.task FROM task WHERE serves != NONE; \
-         SELECT before.parent AS from_parent, after.parent AS to_parent FROM event \
+         SELECT task, task_rev, task_seq, after.rank AS to_rank, \
+         before.parent AS from_parent, before.parent_rev AS from_rev, \
+         after.parent AS to_parent, after.parent_rev AS to_rev FROM event \
          WHERE verb = 'placed'; \
-         SELECT id, rev, claim_epoch, status, type::is_datetime(updated_at) \
+         SELECT VALUE out FROM blocks; \
+         SELECT in AS parent, out AS child FROM parent_of; \
+         SELECT VALUE serves.task FROM task WHERE serves != NONE; \
+         SELECT id, rev, claim_epoch, status, rank, type::is_datetime(updated_at) \
          AND updated_at < time::now() - 364d AS settled FROM task ORDER BY id; \
          SELECT task, task_rev, task_seq, verb, after.status AS status, \
          after.claim.epoch AS after_epoch, before.claim.epoch AS before_epoch, \
@@ -98,13 +110,16 @@ pub(crate) enum HistoryGap {
     /// The task's status or claim epoch isn't the one its newest status event records: the
     /// export caught the task's write and not its event, or the event and not the write.
     State,
+    /// The task's parent or rank isn't the one its newest `placed` event records: torn likewise.
+    Place,
 }
 
 impl HistoryGap {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Behind,
         Self::Ahead,
         Self::State,
+        Self::Place,
         Self::NoStatusEvent,
         Self::NoEvent,
     ];
@@ -113,10 +128,10 @@ impl HistoryGap {
     pub(super) const fn describe(self) -> &'static str {
         match self {
             Self::NoEvent => "no event, though every task keeps at least its newest",
-            Self::Behind => "rev behind the newest event's task_rev, as in a torn export",
+            Self::Behind => "rev behind the newest event that gives it, as in a torn export",
             Self::Ahead => {
-                "rev ahead of the newest event's task_rev, though never claimed, with no blocker \
-                 or parent, served by no task and named by no move of work, as in a torn export"
+                "rev ahead of the newest event that gives it, though never claimed, with no \
+                 blocker or parent and served by no task, as in a torn export"
             }
             Self::NoStatusEvent => {
                 "no event that records its status, though every task keeps its newest"
@@ -124,6 +139,9 @@ impl HistoryGap {
             Self::State => {
                 "status or claim_epoch other than its newest status event records, as in a \
                  torn export"
+            }
+            Self::Place => {
+                "parent or rank other than its newest placed event records, as in a torn export"
             }
         }
     }
@@ -134,7 +152,7 @@ impl HistoryGap {
 struct Standing {
     /// The task's `rev`.
     rev: Option<u64>,
-    /// Its newest event's `task_rev`.
+    /// The newest that an event gives it: its own events' `task_rev`, or a move's `parent_rev`.
     newest: Option<u64>,
     /// Whether a write that records no event about it can bump its `rev`.
     bumped_silently: bool,
@@ -238,62 +256,152 @@ impl State<'_> {
     }
 }
 
-/// The tasks that a write may bump with no event about them: those that `ids` list, and what the
-/// `placed` events of `moves` took work from or put it under.
-fn bumped_silently<'a>(
-    ids: [&'a Value; 3],
-    moves: &Value,
-) -> Result<HashSet<Cow<'a, str>>, VerifyError> {
-    let mut bumped = HashSet::new();
-    for ids in ids {
-        let ids = array(ids)?.iter().filter_map(Value::as_str);
-        bumped.extend(ids.map(Cow::Borrowed));
+/// Where a task is: what it is under, by record id, and its rank there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Spot {
+    parent: Option<String>,
+    rank: Option<String>,
+}
+
+impl Spot {
+    /// Where a task's own row and its `parent_of` edge put it, or `None` if its rank is no text,
+    /// which the field check reports.
+    fn of(parent: Option<&str>, rank: Option<&Value>) -> Option<Self> {
+        let rank = match rank {
+            None | Some(Value::Null) => None,
+            Some(rank) => Some(rank.as_str()?.to_owned()),
+        };
+        Some(Self {
+            parent: parent.map(str::to_owned),
+            rank,
+        })
     }
+}
+
+impl fmt::Display for Spot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.parent {
+            Some(parent) => write!(f, "under {parent}")?,
+            None => f.write_str("under nothing")?,
+        }
+        match &self.rank {
+            Some(rank) => write!(f, ", rank {rank}"),
+            None => f.write_str(", no rank"),
+        }
+    }
+}
+
+/// A task's newest `placed` event, and where it says the task went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlacedEvent {
+    /// Its place in the task's history: `task_rev`, then `task_seq`.
+    place: (u64, u64),
+    /// `after.parent` and `after.rank`. Neither is in the event of a root, which is under nothing.
+    after: Spot,
+}
+
+impl PlacedEvent {
+    /// The event a row of the `placed` events' query describes, or `None` if its place isn't
+    /// numbers, which the field check reports.
+    fn of(row: &Value) -> Option<Self> {
+        let number = |key: &str| row.get(key).and_then(Value::as_u64);
+        let text = |key: &str| row.get(key).and_then(Value::as_str);
+        let parent = text("to_parent").map(|id| {
+            let parsed = id.parse::<TaskId>();
+            parsed.map_or_else(|_| id.to_owned(), |id| record(&id))
+        });
+        Some(Self {
+            place: (number("task_rev")?, number("task_seq")?),
+            after: Spot {
+                parent,
+                rank: text("to_rank").map(str::to_owned),
+            },
+        })
+    }
+
+    /// How a finding names the task: where it is, and where this event says it went.
+    fn sample(&self, id: &str, at: &Spot) -> String {
+        let (rev, after) = (self.place.0, &self.after);
+        format!("{id} ({at}; its placed event at rev {rev}: {after})")
+    }
+}
+
+/// The record id of `id`, as the database writes it in JSON.
+fn record(id: &TaskId) -> String {
+    format!("task:['{}', {}]", id.project, id.number)
+}
+
+/// Each task's newest event among `rows`, as `read` reads one: that with the highest `place`.
+fn newest_events<E>(
+    rows: &Value,
+    read: impl Fn(&Value) -> Option<E>,
+    place: impl Fn(&E) -> (u64, u64),
+) -> Result<HashMap<&str, E>, VerifyError> {
+    let mut newest: HashMap<&str, E> = HashMap::new();
+    for row in array(rows)? {
+        let (Some(task), Some(event)) = (row.get("task").and_then(Value::as_str), read(row)) else {
+            continue;
+        };
+        if newest
+            .get(task)
+            .is_none_or(|known| place(known) < place(&event))
+        {
+            newest.insert(task, event);
+        }
+    }
+    Ok(newest)
+}
+
+/// Each child's parent, by their record ids.
+fn parents(edges: &Value) -> Result<HashMap<&str, &str>, VerifyError> {
+    let edges = array(edges)?.iter();
+    let ends = edges.filter_map(|edge| {
+        let end = |key: &str| edge.get(key).and_then(Value::as_str);
+        Some((end("child")?, end("parent")?))
+    });
+    Ok(ends.collect())
+}
+
+/// The newest revision that an event gives each task: `own` holds each task's among its own
+/// events, and `moves` those that a roadmap's moves left their epics at. A task with no event of
+/// its own has none here, whatever names it.
+fn newest_revs<'a>(own: &'a Value, moves: &Value) -> Result<HashMap<&'a str, u64>, VerifyError> {
+    let own = array(own)?.iter();
+    let mut newest: HashMap<&str, u64> = own
+        .filter_map(|row| Some((row.get("task")?.as_str()?, row.get("newest")?.as_u64()?)))
+        .collect();
     for moved in array(moves)? {
-        let sides = [moved.get("from_parent"), moved.get("to_parent")];
-        let ids = sides.into_iter().flatten().filter_map(Value::as_str);
-        // One that is no id names no task, so it excuses none.
-        let ids = ids.filter_map(|id| id.parse::<TaskId>().ok());
-        bumped.extend(ids.map(|id| Cow::Owned(format!("task:['{}', {}]", id.project, id.number))));
+        for (parent, rev) in [("from_parent", "from_rev"), ("to_parent", "to_rev")] {
+            // A create's, a link's and an unlink's name no revision: the parent has an event of its
+            // own for those. A parent that is no id names no task.
+            let parent = moved.get(parent).and_then(Value::as_str);
+            let parent = parent.and_then(|id| id.parse::<TaskId>().ok());
+            let rev = moved.get(rev).and_then(Value::as_u64);
+            let (Some(id), Some(rev)) = (parent, rev) else {
+                continue;
+            };
+            if let Some(known) = newest.get_mut(record(&id).as_str()) {
+                *known = rev.max(*known);
+            }
+        }
     }
-    Ok(bumped)
+    Ok(newest)
 }
 
 /// One finding for each way tasks disagree with their events.
 pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
     let results = sql.query(&query()).await?;
-    let [
-        newest,
-        blocked,
-        parented,
-        served,
-        moves,
-        tasks,
-        status_events,
-    ] = results.as_slice()
-    else {
+    let [own, moves, blocked, parented, served, tasks, status_events] = results.as_slice() else {
         return Err(VerifyError::Answer);
     };
-    let newest: HashMap<&str, u64> = array(newest)?
-        .iter()
-        .filter_map(|row| Some((row.get("task")?.as_str()?, row.get("newest")?.as_u64()?)))
-        .collect();
-    let bumped = bumped_silently([blocked, parented, served], moves)?;
-    let mut newest_status: HashMap<&str, StatusEvent> = HashMap::new();
-    for row in array(status_events)? {
-        let (Some(task), Some(event)) = (
-            row.get("task").and_then(Value::as_str),
-            StatusEvent::of(row),
-        ) else {
-            continue;
-        };
-        if newest_status
-            .get(task)
-            .is_none_or(|known| known.place < event.place)
-        {
-            newest_status.insert(task, event);
-        }
+    let newest = newest_revs(own, moves)?;
+    let parents = parents(parented)?;
+    let mut bumped: HashSet<&str> = parents.keys().copied().collect();
+    for ids in [blocked, served] {
+        bumped.extend(array(ids)?.iter().filter_map(Value::as_str));
     }
+    let newest_status = newest_events(status_events, StatusEvent::of, |event| event.place)?;
+    let newest_placed = newest_events(moves, PlacedEvent::of, |event| event.place)?;
 
     let mut failing = HistoryGap::ALL.map(|gap| {
         (
@@ -341,6 +449,12 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
         };
         if let Some(gap) = state.gap() {
             found(gap, &|| state.sample(id));
+        }
+        let at = Spot::of(parents.get(id).copied(), task.get("rank"));
+        if let (Some(at), Some(event)) = (at, newest_placed.get(id))
+            && at != event.after
+        {
+            found(HistoryGap::Place, &|| event.sample(id, &at));
         }
     }
     Ok(failing
@@ -390,19 +504,69 @@ mod tests {
     }
 
     #[test]
-    fn what_work_was_moved_between_may_be_bumped() {
-        let ids = ["blocked", "child", "served"].map(|id| json!([id]));
+    fn a_move_gives_the_revision_it_left_each_epic_at() {
+        let own = [("app", 3, 4), ("app", 5, 2), ("app", 12, 9), ("uwb", 1, 1)];
+        let own = own.map(|(project, number, newest)| {
+            json!({"task": format!("task:['{project}', {number}]"), "newest": newest})
+        });
         let moves = json!([
-            {"from_parent": "app-3", "to_parent": null},
-            {"from_parent": null, "to_parent": "app-12"},
-            {"from_parent": 7, "to_parent": "no id"},
+            {"from_parent": "app-3", "from_rev": 6, "to_parent": "app-12", "to_rev": 8},
+            {"from_parent": "app-3", "from_rev": 5, "to_parent": null, "to_rev": null},
+            // With no revision, no id, or no event of its own.
+            {"from_parent": null, "to_parent": "app-5"},
+            {"from_parent": 7, "from_rev": 7, "to_parent": "no id", "to_rev": 7},
+            {"to_parent": "app-99", "to_rev": 7},
             {},
         ]);
-        let bumped = bumped_silently(ids.each_ref(), &moves).unwrap();
-        let mut bumped: Vec<&str> = bumped.iter().map(AsRef::as_ref).collect();
-        bumped.sort_unstable();
-        assert_eq!(bumped[..3], ["blocked", "child", "served"]);
-        assert_eq!(bumped[3..], ["task:['app', 12]", "task:['app', 3]"]);
+        let own = json!(own);
+        let newest = newest_revs(&own, &moves).unwrap();
+        let want = [("app", 3, 6), ("app", 5, 2), ("app", 12, 9), ("uwb", 1, 1)];
+        assert_eq!(newest.len(), want.len());
+        for (project, number, rev) in want {
+            let id = format!("task:['{project}', {number}]");
+            assert_eq!(newest[id.as_str()], rev, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_task_is_where_its_newest_placed_event_says() {
+        let row = |rev: u64, seq: u64, parent: Value, rank: Value| {
+            json!({"task": "task:['app', 7]", "task_rev": rev, "task_seq": seq,
+                   "to_parent": parent, "to_rank": rank})
+        };
+        // By their place in the task's history, in whatever order they come.
+        let moves = json!([
+            row(3, 1, json!("app-2"), json!("i")),
+            row(3, 0, json!("app-1"), Value::Null),
+            row(2, 4, json!("app-9"), json!("a")),
+            {"task": "task:['app', 7]", "task_rev": "4", "task_seq": 0, "to_parent": "app-3"},
+        ]);
+        let newest = newest_events(&moves, PlacedEvent::of, |event| event.place).unwrap();
+        let event = &newest["task:['app', 7]"];
+        let at = |parent, rank: Value| Spot::of(parent, Some(&rank));
+        assert_eq!(
+            at(Some("task:['app', 2]"), json!("i")),
+            Some(event.after.clone())
+        );
+        for (parent, rank) in [
+            (Some("task:['app', 1]"), json!("i")),
+            (Some("task:['app', 2]"), json!("r")),
+            (Some("task:['app', 2]"), Value::Null),
+            (None, Value::Null),
+        ] {
+            assert_ne!(at(parent, rank), Some(event.after.clone()));
+        }
+        // A rank that is no text is the field check's.
+        assert_eq!(at(None, json!(7)), None);
+        let torn = Spot::of(Some("task:['app', 1]"), None).unwrap();
+        assert_eq!(
+            event.sample("task:['app', 7]", &torn),
+            "task:['app', 7] (under task:['app', 1], no rank; its placed event at rev 3: \
+             under task:['app', 2], rank i)"
+        );
+        // A root's event names no parent, and neither does an unlink's.
+        let rooted = PlacedEvent::of(&json!({"task_rev": 1, "task_seq": 1})).unwrap();
+        assert_eq!(Spot::of(None, None), Some(rooted.after));
     }
 
     #[test]

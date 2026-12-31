@@ -7,12 +7,13 @@ use std::num::NonZeroU32;
 use jiff::Timestamp;
 use muster_core::{
     Adopt, DEFAULT_GATE, Destination, EventVerb, ExitCode, HistoryEntry, Lease, Link, LinkKind,
-    NoteKind, Outcome, PlanReason, PlanView, Priority, ProjectName, Roadmap, RoadmapChange,
-    RoadmapError, RoadmapRequest, RootEpic, Status, Task, TaskId, TaskKind, Title,
+    NoteKind, Outcome, PlanReason, PlanView, Priority, Project, ProjectName, Roadmap,
+    RoadmapChange, RoadmapError, RoadmapRequest, RootEpic, Status, Task, TaskId, TaskKind, Title,
 };
 use muster_store::{
-    ClaimRequest, ClaimTarget, NewTask, RequestHash, RoadmapChanged, RoadmapQuery, RoadmapWrite,
-    ShowRequest, Store, StoreError, StoreResult, StoredResponse, WriteContext, Written,
+    ClaimRequest, ClaimTarget, ImportFile, NewTask, RequestHash, RoadmapChanged, RoadmapQuery,
+    RoadmapWrite, ShowRequest, Store, StoreError, StoreResult, StoredResponse, WriteContext,
+    Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use serde_json::json;
@@ -52,6 +53,9 @@ fn fresh<T>(written: Written<T>) -> T {
         Written::Replayed(r) => panic!("replayed: {r:?}"),
     }
 }
+
+/// A task's parent and its rank.
+type Spot = (Option<String>, Option<String>);
 
 /// A project `app` with two epics, `app-1` over `app-3` and `app-4`, `app-2` over `app-5`, and
 /// `app-6` under nothing. No roadmap yet.
@@ -149,6 +153,31 @@ impl Plan {
         self.task(n).await.rev.get()
     }
 
+    /// Where the task is: its parent and its rank.
+    async fn spot(&self, n: u32) -> Spot {
+        let links = self.0.links(&id(n), NonZeroU32::MIN).await.unwrap();
+        let mut over = links.iter().filter(|l| l.kind() == LinkKind::ParentOf);
+        let over = over.find(|l| *l.to() == id(n));
+        let rank = self.task(n).await.rank;
+        (
+            over.map(|l| l.from().to_string()),
+            rank.map(|r| r.as_str().to_owned()),
+        )
+    }
+
+    /// Where each of the task's `placed` events says it went, oldest first.
+    async fn spots(&self, n: u32) -> Vec<Spot> {
+        let events = self.0.events(&id(n)).await.unwrap();
+        let placed = events.iter().filter(|e| e.verb == EventVerb::Placed);
+        let said = |e: &HistoryEntry, key: &str| {
+            let after = e.after.as_ref().unwrap();
+            after[key].as_str().map(str::to_owned)
+        };
+        placed
+            .map(|e| (said(e, "parent"), said(e, "rank")))
+            .collect()
+    }
+
     /// The task's events of its newest commit.
     async fn newest(&self, n: u32) -> Vec<HistoryEntry> {
         let mut events = self.0.events(&id(n)).await.unwrap();
@@ -218,8 +247,10 @@ async fn a_move_writes_the_task_once_and_bumps_both_epics() {
     assert_eq!(now, [revs[0] + 1, revs[1] + 1, revs[2]]);
     let events = plan.newest(3).await;
     assert_eq!(events.len(), 1);
-    let before = json!({"parent": "app-1", "rank": null});
+    // They have no event of their own, so the move's says where it left each.
+    let before = json!({"parent": "app-1", "rank": null, "parent_rev": now[0]});
     assert_eq!(events[0].before, Some(before));
+    assert_eq!(events[0].after.as_ref().unwrap()["parent_rev"], now[1]);
 
     let shown = plan.0.show(&id(3), &ShowRequest::WHOLE).await.unwrap();
     let place_of = shown.place.unwrap();
@@ -293,6 +324,11 @@ async fn a_replace_closes_the_old_task_with_the_reason_and_what_waited_still_wai
     let mut placed = events.iter().rev().filter(|e| e.verb == EventVerb::Placed);
     let newest = placed.next().unwrap().after.as_ref().unwrap();
     assert_eq!(newest["replaces"], json!(["app-3"]));
+    let under = plan.task(1).await.rev.get();
+    assert_eq!(
+        (&newest["parent"], &newest["parent_rev"]),
+        (&json!("app-1"), &json!(under))
+    );
 }
 
 #[tokio::test]
@@ -366,6 +402,55 @@ async fn link_and_unlink_keep_a_rank_with_its_parent() {
         matches!(&refused, Err(StoreError::Roadmap(RoadmapError::IsRoot(root))) if *root == id(7)),
         "{refused:?}"
     );
+}
+
+/// `verify` compares a task's parent and rank with what its newest `placed` event says
+/// (docs/backup-and-recovery.md, "What catches a torn export"). Nothing can tear `MemStore`, so
+/// this holds what the check relies on: every write that changes either says so, an import too.
+#[tokio::test]
+async fn a_tasks_newest_placed_event_says_where_it_is() {
+    let plan = Plan::started().await;
+    for (key, change) in [
+        ("move", place(3, Destination::Under(id(2)))),
+        ("order", place(5, Destination::After(id(3)))),
+        ("in", place(6, Destination::Under(id(1)))),
+    ] {
+        plan.change(key, vec![change]).await.unwrap();
+    }
+    let out = Link::new(LinkKind::ParentOf, id(2), id(5)).unwrap();
+    fresh(plan.0.unlink(&ctx("out"), out, &response).await.unwrap());
+
+    // A file of another project puts it under one of its tasks.
+    let app = plan.0.project(&"app".parse().unwrap()).await.unwrap();
+    let lib = Project {
+        key: "lib".parse().unwrap(),
+        roadmap: None,
+        ..app
+    };
+    let mut parts = plan.task(4).await.into_parts();
+    parts.id = "lib-1".parse().unwrap();
+    parts.rank = None;
+    let over = Task::new(parts).unwrap();
+    let link = Link::new(LinkKind::ParentOf, over.id.clone(), id(5)).unwrap();
+    let file = ImportFile {
+        projects: vec![(1, lib)],
+        tasks: vec![(2, over)],
+        links: vec![(3, link)],
+        ..ImportFile::default()
+    };
+    fresh(plan.0.import(&ctx("lib"), &file, &response).await.unwrap());
+    assert_eq!(plan.spot(5).await, (Some("lib-1".to_owned()), None));
+
+    for n in 1..=7 {
+        let said = plan.spots(n).await;
+        assert_eq!(said.last(), Some(&plan.spot(n).await), "app-{n}");
+    }
+    // Without the newest, as in a torn export, the one before it says something else.
+    for n in [3, 5] {
+        let said = plan.spots(n).await;
+        let before = said.iter().rev().nth(1);
+        assert_ne!(before, Some(&plan.spot(n).await), "app-{n}");
+    }
 }
 
 #[tokio::test]

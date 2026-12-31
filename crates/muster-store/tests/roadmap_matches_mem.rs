@@ -3,7 +3,7 @@
 //!
 //! Each case imports one random board of two projects into both stores: epics in epics, plain
 //! tasks with others under them, ranks on some, every status, deferrals, questions, work that runs
-//! made, all four kinds of link, and a roadmap for one project or both. Then random writes
+//! made, all four kinds of link, and a roadmap for one project or both, or none. Then random writes
 //! run against both, most of them changes to the plan, among the writes that move a task too and
 //! those that change what a plan shows. Every answer is the same, a refusal by its words and a
 //! change by its whole decision, and after each write so is the plan. At the end of a
@@ -77,8 +77,6 @@ fn fresh<T: core::fmt::Debug>(written: Written<T>) -> T {
 /// Two projects and the tasks a random write may name.
 struct Board {
     projects: [ProjectKey; 2],
-    /// Which of them have a roadmap from the start, with the first task as its root.
-    rooted: [bool; 2],
     tasks: Vec<TaskId>,
     /// Those that are epics, and the open ones that no run made: what a change that isn't refused
     /// mostly names.
@@ -243,12 +241,14 @@ fn board(rng: &mut fastrand::Rng, case: u32, now: Timestamp) -> (Board, ImportFi
         }
     }
     let ids: Vec<TaskId> = tasks.iter().map(|(id, _)| id.clone()).collect();
-    let file = file(projects.iter().zip(TASKS), tasks, links, now);
+    let mut file = file(projects.iter().zip(TASKS), tasks, links, now);
     // The first has a roadmap in three cases of four, the second in half.
-    let rooted = [0, 1].map(|n| rng.u8(..4) > n);
+    for (n, (_, project)) in (0..).zip(&mut file.projects) {
+        let root = format!("{}-1", project.key).parse().unwrap();
+        project.roadmap = (rng.u8(..4) > n).then_some(root);
+    }
     let board = Board {
         projects,
-        rooted,
         tasks: ids,
         epics: Vec::new(),
         open: Vec::new(),
@@ -373,17 +373,10 @@ fn sure(project: &ProjectKey, change: RoadmapChange) -> Step {
     })
 }
 
-/// What a case starts with: the roots. In the first case, also a plan of two phases with a task
-/// each, of which the second's is claimed, so that work is ahead of its phase.
+/// What the first case starts with: a plan of two phases with a task each, of which the second's is
+/// claimed, so that work is ahead of its phase.
 fn opening(board: &Board, case: u32) -> VecDeque<Step> {
     let mut steps = VecDeque::new();
-    for (project, _) in board.projects.iter().zip(board.rooted).filter(|(_, r)| *r) {
-        let root = RoadmapChange::Root {
-            epic: RootEpic::Existing(format!("{project}-1").parse().unwrap()),
-            adopt: Adopt::These(Vec::new()),
-        };
-        steps.push_back(sure(project, root));
-    }
     if case == 0 {
         let project = &board.projects[0];
         let id = |n: u32| -> TaskId { format!("{project}-{}", TASKS[0] + n).parse().unwrap() };
@@ -537,6 +530,7 @@ struct Seen {
     roots: u32,
     carried: usize,
     placed: usize,
+    compared: usize,
     drift: BTreeSet<String>,
 }
 
@@ -575,6 +569,7 @@ fn a_roadmap_is_read_and_changed_as_memstores_is() {
         assert!(seen.changed >= 40 && seen.dry >= 5 && seen.refused >= 40);
         assert!(seen.replaced >= 5 && seen.roots >= 3 && seen.carried >= 5);
         assert!(seen.placed >= 60 && seen.drift.len() == 7, "{seen:?}");
+        assert!(seen.compared >= 40, "{seen:?}");
     });
 }
 
@@ -688,6 +683,18 @@ async fn the_rest(
         let told_of = told(want.events.clone());
         assert_eq!(told(got.events), told_of, "{id}");
         seen.placed += usize::from(want.place.is_some());
+        // `verify` holds a task to this. Both stores have it, since their histories are the same.
+        let placed = want.events.iter().filter(|e| e.verb == EventVerb::Placed);
+        let position = |e: &&HistoryEntry| e.task.as_ref().unwrap().position;
+        if let Some(newest) = placed.max_by_key(position) {
+            let after = newest.after.as_ref().unwrap();
+            let mut over = want.links.iter().filter(|l| l.kind() == LinkKind::ParentOf);
+            let over = over.find(|l| l.to() == id).map(|l| l.from().to_string());
+            let rank = want.task.rank.as_ref().map(Rank::as_str);
+            assert_eq!(after["parent"].as_str(), over.as_deref(), "{id}");
+            assert_eq!(after["rank"].as_str(), rank, "{id}");
+            seen.compared += 1;
+        }
         for e in &want.events {
             let after = e.after.as_ref();
             seen.roots += u32::from(after.is_some_and(|a| a.get("root").is_some()));
@@ -773,7 +780,6 @@ fn closed_work_that_a_plan_seldom_shows_is_read_as_memstore_reads_it() {
         assert_eq!(after, waited + 1);
         let board = Board {
             projects,
-            rooted: [true, false],
             tasks: (1..=10).map(id).collect(),
             epics: Vec::new(),
             open: Vec::new(),

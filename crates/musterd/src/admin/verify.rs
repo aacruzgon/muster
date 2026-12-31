@@ -10,11 +10,13 @@
 //! - every edge points from a task to a task, both of which exist;
 //! - no archive marker records are committed;
 //! - no task is `in_progress` without a claim;
-//! - every task's `rev`, `status` and `claim_epoch` agree with its events', which a torn
-//!   export's may not ([`history`]);
+//! - every task's `rev`, `status`, `claim_epoch`, parent and rank agree with its events', which a
+//!   torn export's may not ([`history`]);
 //! - every task's run is one the store can read, of a definition that exists ([`runs`]);
 //! - every definition reads as one, every task a run spawned or awaits is there, and every run
-//!   and every decision stands where its task's events say ([`standing`]).
+//!   and every decision stands where its task's events say ([`standing`]);
+//! - every roadmap's root is one of its project's epics, under nothing, and every task with a
+//!   rank is under another ([`roadmap`]).
 //!
 //! The field checks are written from the definitions this binary's schema version expects
 //! ([`muster_store::schema::EXPECTED`]), not from the database's own, which a damaged export
@@ -25,6 +27,7 @@
 
 mod checks;
 mod history;
+mod roadmap;
 mod runs;
 mod standing;
 
@@ -46,6 +49,7 @@ pub(crate) use checks::{TableChecks, UnsupportedDefinition, table_checks};
 pub(crate) use history::HistoryGap;
 #[cfg(test)]
 pub(crate) use history::status_verbs;
+pub(crate) use roadmap::RoadmapGap;
 #[cfg(test)]
 pub(crate) use runs::{LARGEST_RUN, PAGE as RUN_PAGE};
 pub(crate) use standing::ProcedureGap;
@@ -281,6 +285,13 @@ pub(crate) enum Finding {
         /// The definitions, or the tasks.
         failing: Failing,
     },
+    /// A root or a rank that breaks a rule of the roadmap.
+    Roadmap {
+        /// Which.
+        gap: RoadmapGap,
+        /// The projects, or the tasks.
+        failing: Failing,
+    },
     /// Tasks whose `rev`, `status` or `claim_epoch` doesn't agree with their events'.
     History {
         /// How they disagree.
@@ -342,6 +353,7 @@ impl fmt::Display for Finding {
                  missing, or a live one whose definition doesn't read or lacks its step, {failing}"
             ),
             Self::Procedure { gap, failing } => write!(f, "{}, {failing}", gap.describe()),
+            Self::Roadmap { gap, failing } => write!(f, "{}, {failing}", gap.describe()),
             Self::History { gap, failing } => write!(f, "task: {}, {failing}", gap.describe()),
         }
     }
@@ -498,6 +510,10 @@ pub(crate) async fn verify(sql: &Sql, manifest: &Manifest) -> Result<Report, Ver
 
     if standing::TABLES.into_iter().all(has) {
         findings.extend(standing::check(sql).await?);
+    }
+
+    if roadmap::TABLES.into_iter().all(has) {
+        findings.extend(roadmap::check(sql).await?);
     }
 
     let [tasks, events] = counts;
