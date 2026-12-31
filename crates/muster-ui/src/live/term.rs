@@ -1226,14 +1226,16 @@ mod tests {
 
     /// Nothing reads the keys after the reader or the parser has panicked, so the view
     /// must end by itself: it says why once the pane is back, and ends as a failure.
+    ///
+    /// `q` and Ctrl-C are typed with the `!` that breaks the thread, while the pane is
+    /// certainly raw. After it, line mode may be back already, where Ctrl-C has the terminal
+    /// throw away what nothing has read yet: the message, if it was written just then.
     #[test]
     fn the_view_ends_after_an_input_thread_panics() {
         for thread in ["reader", "parser"] {
             let mut pane = InAPane::start("view", None, &[(FAULT, thread)]);
             pane.drawn();
-            pane.keys.write_all(b"!").expect("typed");
-            thread::sleep(Duration::from_millis(200));
-            pane.keys.write_all(b"q\x03").expect("typed");
+            pane.keys.write_all(b"!q\x03").expect("typed");
             let (status, out, cooked) = pane.end();
             assert_eq!(status.code(), Some(1), "{thread}: {status:?}");
             assert!(cooked, "{thread}: the pane is still raw");
