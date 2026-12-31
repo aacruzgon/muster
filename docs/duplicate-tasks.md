@@ -26,7 +26,7 @@ To go ahead, do nothing. With `--json`, stderr stays empty and the task on stdou
 "similar": [{"id": "muster-352", "title": "launchd-run nits from #614 (GitHub #621)", "status": "open"}]
 ```
 
-A closed task also has its `outcome`. A similar task that was itself closed as a duplicate is replaced, before the three are chosen, by the task its `duplicates` edges lead to (the nearest that isn't a closed duplicate, then the lowest id), named once. It is left out if they lead only to closed duplicates (plain `muster link` can make a loop) or nowhere (an [import](cli-and-api.md#commands) leaves out an edge to a task it doesn't have), so the command in the warning is never one that [`--duplicate-of`](#closing-a-duplicate) refuses.
+A closed task also has its `outcome`. A similar task that was itself closed as a duplicate is replaced, before the three are chosen, by the task its `duplicates` edges lead to (the nearest that isn't a closed duplicate, then the lowest id), named once, even if it is in another project. It is left out if they lead only to closed duplicates (plain `muster link` can make a loop) or nowhere (an [import](cli-and-api.md#commands) leaves out an edge to a task it doesn't have), so the command in the warning is never one that [`--duplicate-of`](#closing-a-duplicate) refuses.
 
 **To look first**, `muster search --similar "TITLE"` lists the similar tasks, up to `--limit` and never more than the 50 the lookup takes, and creates nothing. It needs a project, as `create` does (exit 1 without one). Unlike a create, it waits for the index and answers busy or building as any search does.
 
