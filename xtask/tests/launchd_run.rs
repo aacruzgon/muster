@@ -375,10 +375,10 @@ fn a_stop_while_the_shim_is_still_starting_starts_nothing() {
 fn a_stop_before_the_shim_has_the_command_s_pid_is_delivered_and_resent() {
     let mut text = std::fs::read_to_string(deploy("launchd/launchd-run")).unwrap();
     for (line, with) in [
-        ("\n\"$@\" &\n", "\nkill -TERM $$\n\"$@\" &\n"),
+        ("\n  \"$@\" &\n", "\n  kill -TERM $$\n  \"$@\" &\n"),
         (
-            "\nchild=$!\n",
-            "\nchild=$!\nwhile [ ! -s \"$READY\" ]; do sleep 0.01; done\n",
+            "\n  child=$!\n",
+            "\n  child=$!\n  while [ ! -s \"$READY\" ]; do sleep 0.01; done\n",
         ),
     ] {
         assert_eq!(text.matches(line).count(), 1, "launchd-run's {line:?}");
