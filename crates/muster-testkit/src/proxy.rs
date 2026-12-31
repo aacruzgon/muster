@@ -6,7 +6,8 @@
 //! upstream. The controls take effect during a run, on connections already open as well as new
 //! ones:
 //!
-//! - [`FaultProxy::delay`]: every chunk of traffic, in both directions, waits that long.
+//! - [`FaultProxy::delay`]: every chunk of traffic, in both directions, waits that long, or until
+//!   the delay is removed.
 //! - [`FaultProxy::drop_traffic`]: forwarding stops. What the endpoints send piles up, in the
 //!   proxy and the sockets' buffers, and nothing arrives until [`FaultProxy::forward`]; the
 //!   connections stay open, so both sides see a silent peer, not a closed one.
@@ -56,7 +57,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use wire::{Frame, Frames, rpc_fields};
 
@@ -292,7 +293,8 @@ impl FaultProxy {
         self.addr.to_string()
     }
 
-    /// Delays every chunk, both ways, by `by`. `Duration::ZERO` removes the delay.
+    /// Delays every chunk, both ways, by `by`. `Duration::ZERO` removes the delay. A chunk that
+    /// already waits goes by the new delay, counted from when it came.
     pub fn delay(&self, by: Duration) {
         self.shared.control.send_modify(|c| c.delay = by);
     }
@@ -475,14 +477,34 @@ async fn cut_signalled(cut: &mut watch::Receiver<bool>) {
     cut.wait_for(|c| *c).await.ok();
 }
 
-/// Waits while forwarding is stopped, then for the delay.
+/// Waits while forwarding is stopped, then for the delay, by the controls as they are while it
+/// waits: a delay removed is over at once. A chunk left to wait out a delay that is gone would
+/// hold up everything behind it.
 async fn forwarding_delay(control: &mut watch::Receiver<Control>) {
-    let delay = match control.wait_for(|c| !c.dropping).await {
-        Ok(state) => state.delay,
-        Err(_) => Duration::ZERO,
-    };
-    if !delay.is_zero() {
-        sleep(delay).await;
+    // When the chunk came, or forwarding last went on: what the delay counts from.
+    let mut since = Instant::now();
+    loop {
+        let Control {
+            delay, dropping, ..
+        } = *control.borrow_and_update();
+        // `changed` fails only if the proxy is gone, and then everything is stopping.
+        if dropping {
+            if control.changed().await.is_err() {
+                return;
+            }
+            since = Instant::now();
+        } else {
+            let left = delay.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            tokio::select! {
+                () = sleep(left) => return,
+                changed = control.changed() => if changed.is_err() {
+                    return;
+                },
+            }
+        }
     }
 }
 
