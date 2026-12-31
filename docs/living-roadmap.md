@@ -146,7 +146,7 @@ A request has at most one `root`. Its other changes see the plan as it leaves it
 | Gate changed | `muster edit PHASE --acceptance`, which the API has and the CLI doesn't yet |
 | Gate passed | `muster close PHASE --force --outcome done --report -` |
 
-**`replace` in full.** Each new task gets the old ones' open `blocks` links, both ways, so what waited still waits. Without this, closing the old task would release its dependants, since [a blocker counts as cleared whatever its outcome](data-model.md). A new task with no parent takes the place of the first old one, and one that has a parent stays there. The old tasks are linked to the new ones with `relates_to` and closed as `superseded`. It is refused if somebody holds an old task (exit 3), if an old task has a live run past its first step, if an old epic still has open tasks, or if a link would close a cycle (exit 1).
+**`replace` in full.** Each new task gets the old ones' open `blocks` links, both ways, so what waited still waits. Without this, closing the old task would release its dependants, since [a blocker counts as cleared whatever its outcome](data-model.md). A new task with no parent takes the place of the first old one, and one that has a parent stays there. The old tasks are linked to the new ones with `relates_to` and closed as `superseded`. It is refused if somebody holds an old task (exit 3), if an old task has a live run past its first step, if an old task still has open tasks under it, epic or not, or if a link would close a cycle (exit 1).
 
 It takes tasks that exist, not titles to create. A part needs a brief, acceptance criteria and often a procedure, and a title alone would start a worker on none of them.
 

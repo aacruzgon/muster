@@ -281,7 +281,7 @@ pub enum RoadmapError {
         /// The run's step.
         step: String,
     },
-    /// An epic to replace has open tasks.
+    /// A task to replace, an epic or not, has open tasks under it.
     #[error("{0} still has open tasks: move them first")]
     HasOpenTasks(TaskId),
 }

@@ -1208,6 +1208,50 @@ fn a_task_with_no_rank_gets_one_where_it_is() {
     assert_eq!((&moved.from_phase, &moved.to_phase), (&None, &Some(id(2))));
 }
 
+#[test]
+fn a_place_counts_only_the_siblings_it_ranks() {
+    let mut b = Board::new();
+    b.phase(2);
+    let mut last = None;
+    for n in 3..503 {
+        let rank = Rank::between(last.as_ref(), None).unwrap();
+        b.task(n, Some(2)).rank = Some(rank.clone());
+        last = Some(rank);
+    }
+    for n in 503..1003 {
+        close(b.task(n, Some(2)), Outcome::Done);
+    }
+    b.task(1003, Some(2));
+    b.task(1004, None);
+    let decision = b.decide(vec![place(1004, Destination::Under(id(2)))]);
+    assert_eq!(
+        numbers(decision.unwrap().placed.iter().map(|p| &p.task)),
+        [1003, 1004]
+    );
+}
+
+#[test]
+fn a_task_with_open_work_under_it_isnt_replaced_though_it_is_no_epic() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.task(3, Some(2));
+    b.task(4, Some(3));
+    b.task(5, Some(2));
+    let refused = b.decide(vec![replace(&[3], &[5])]);
+    assert_eq!(refused, Err(RoadmapError::HasOpenTasks(id(3))));
+}
+
+#[test]
+fn a_task_is_replaced_once_in_a_request() {
+    let mut b = Board::new();
+    b.phase(2);
+    for n in 3..6 {
+        b.task(n, Some(2));
+    }
+    let twice = vec![replace(&[3], &[4]), replace(&[3], &[5])];
+    assert_eq!(b.decide(twice), Err(RoadmapError::Closed(id(3))));
+}
+
 /// A fixed-seed xorshift64* generator.
 struct Rng(u64);
 
@@ -1511,4 +1555,184 @@ fn no_sequence_of_changes_loses_a_task_or_reorders_what_it_didnt_name() {
     for (kind, least) in [("root", 20), ("place", 300), ("replace", 30)] {
         assert!(taken.get(kind).is_some_and(|n| *n >= least), "{taken:?}");
     }
+}
+
+/// What a store reads for a request: what [`PlanFacts`] lists for `decide_roadmap`, and no more.
+fn as_listed(all: &PlanFacts, request: &RoadmapRequest) -> PlanFacts {
+    let mut named: BTreeSet<TaskId> = all.root.iter().cloned().collect();
+    let (mut moved, mut old, mut linked) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for change in &request.changes {
+        match change {
+            RoadmapChange::Root { epic, adopt } => {
+                if let RootEpic::Existing(id) = epic {
+                    named.insert(id.clone());
+                }
+                let is_top = |t: &&PlanTask| t.kind == TaskKind::Epic && t.parent.is_none();
+                match adopt {
+                    Adopt::These(ids) => moved.extend(ids.iter().cloned()),
+                    Adopt::All => {
+                        moved.extend(all.tasks.iter().filter(is_top).map(|t| t.id.clone()));
+                    }
+                }
+            }
+            RoadmapChange::Place { task, to } => {
+                moved.insert(task.clone());
+                if let Destination::Under(id) | Destination::Before(id) | Destination::After(id) =
+                    to
+                {
+                    named.insert(id.clone());
+                }
+            }
+            RoadmapChange::Replace { old: these, with } => {
+                old.extend(these.iter().cloned());
+                moved.extend(with.iter().cloned());
+                linked.extend(these.iter().chain(with).cloned());
+            }
+        }
+    }
+    named.extend(moved.iter().chain(&old).cloned());
+    let under = |of: &BTreeSet<TaskId>| -> BTreeSet<TaskId> {
+        let is_under = |t: &&PlanTask| t.parent.as_ref().is_some_and(|p| of.contains(p));
+        let found = all.tasks.iter().filter(is_under);
+        found.map(|t| t.id.clone()).collect()
+    };
+    // What each is under, up to the top, and all directly under each of those and the named.
+    let mut parents = named.clone();
+    loop {
+        let known = parents.len();
+        let tasks = all.tasks.iter().filter(|t| parents.contains(&t.id));
+        let up: Vec<TaskId> = tasks.filter_map(|t| t.parent.clone()).collect();
+        parents.extend(up);
+        if parents.len() == known {
+            break;
+        }
+    }
+    let mut read = parents.clone();
+    read.extend(under(&parents));
+    // All that is anywhere under what is replaced, and under what moves beside a replace.
+    let mut whole = old.clone();
+    if !old.is_empty() {
+        whole.extend(moved);
+    }
+    loop {
+        let known = whole.len();
+        whole.extend(under(&whole));
+        if whole.len() == known {
+            break;
+        }
+    }
+    read.extend(whole);
+    // The links of both sides with their other ends, and each `blocks` link on a way from them.
+    let mut ends: BTreeSet<TaskId> = linked.clone();
+    let mut links = BTreeSet::new();
+    let key = |l: &Link| (l.kind(), l.from().clone(), l.to().clone());
+    for link in &all.links {
+        if linked.contains(link.from()) || linked.contains(link.to()) {
+            links.insert(key(link));
+            read.extend([link.from().clone(), link.to().clone()]);
+        }
+    }
+    loop {
+        let known = (links.len(), ends.len());
+        for link in all.links.iter().filter(|l| l.kind() == LinkKind::Blocks) {
+            if ends.contains(link.from()) {
+                links.insert(key(link));
+                ends.insert(link.to().clone());
+            }
+        }
+        if (links.len(), ends.len()) == known {
+            break;
+        }
+    }
+    let tasks = all.tasks.iter().filter(|t| read.contains(&t.id));
+    let kept = all.links.iter().filter(|l| links.contains(&key(l)));
+    PlanFacts {
+        tasks: tasks.cloned().collect(),
+        links: kept.cloned().collect(),
+        ..all.clone()
+    }
+}
+
+#[test]
+fn open_work_far_under_a_task_that_moves_is_among_the_facts() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.task(3, Some(2));
+    close(b.task(4, None), Outcome::Done);
+    close(b.task(5, Some(4)), Outcome::Done);
+    b.task(6, Some(5));
+    let request = request(vec![
+        place(4, Destination::Under(id(2))),
+        place(3, Destination::Out),
+        replace(&[2], &[3]),
+    ]);
+    let read = as_listed(&b.0, &request);
+    let refused = decide_roadmap(&read, &id(900), &request, None, now());
+    assert_eq!(refused, Err(RoadmapError::HasOpenTasks(id(2))));
+}
+
+/// [`PlanFacts`] lists everything a decision depends on: with only that read, each request is
+/// decided as it is with every task and link there is.
+#[test]
+fn what_the_facts_list_is_enough_to_decide() {
+    let mut rng = Rng(0x7265_6164_6661_6374);
+    let mut taken = 0;
+    for _ in 0..1000 {
+        let mut facts = rng.board();
+        // Deeper, with more closed and more links, for a request to reach further. `link` allows a
+        // parent that isn't an epic.
+        for n in 1..facts.tasks.len() {
+            let above = facts.tasks[rng.below(n)].id.clone();
+            let task = &mut facts.tasks[n];
+            (task.holder, task.run) = (None, None);
+            match rng.below(4) {
+                0 => task.parent = None,
+                1 => {}
+                _ => task.parent = Some(above.clone()),
+            }
+            if rng.chance(50) {
+                close(task, Outcome::Done);
+            }
+            if above != id(1) && rng.chance(60) {
+                let link = Link::new(LinkKind::Blocks, above, task.id.clone()).unwrap();
+                if !facts.links.contains(&link) {
+                    facts.links.push(link);
+                }
+            }
+        }
+        let mut next = 25;
+        for _ in 0..12 {
+            let mut changes = Vec::new();
+            if rng.chance(50) {
+                changes.push(rng.change(&facts));
+            }
+            if changes.is_empty() || rng.chance(70) {
+                let old = rng.pick(&facts);
+                if rng.chance(50) {
+                    changes.push(RoadmapChange::Place {
+                        task: rng.pick(&facts),
+                        to: Destination::Under(old.clone()),
+                    });
+                }
+                changes.push(RoadmapChange::Replace {
+                    old: vec![old],
+                    with: rng.some(&facts, 2),
+                });
+            }
+            let request = request(changes);
+            let decide = |facts| decide_roadmap(facts, &id(next), &request, None, now());
+            let decision = decide(&facts);
+            assert_eq!(
+                decide(&as_listed(&facts, &request)),
+                decision,
+                "{request:?}"
+            );
+            if let Ok(decision) = decision {
+                taken += 1;
+                next += u32::from(decision.root.as_ref().is_some_and(|root| root.created));
+                apply(&mut facts, &decision);
+            }
+        }
+    }
+    assert!(taken >= 500, "{taken}");
 }

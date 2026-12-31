@@ -143,13 +143,14 @@ impl PlanTask {
 /// project and every task under its root; what each of those is under, up to the top, in
 /// whichever project; and the tasks that serve any of them.
 ///
-/// For [`super::decide_roadmap`]: every task the request names, what each is under, up to the
-/// top, all that is directly under each of those parents and under each epic the request names,
-/// all that is anywhere under an epic it replaces, or that it moves in a request that replaces
-/// an epic, and the `blocks` and `relates_to` links of what it replaces and replaces it with,
-/// with the tasks at their other ends and every `blocks` link a cycle through those could take.
-/// A root that adopts all names every epic of the project that has no parent. A task the request
-/// names that isn't here doesn't exist.
+/// For [`super::decide_roadmap`]: the project's root and every task the request names, what each
+/// is under, up to the top, and all that is directly under each of those. All that is anywhere
+/// under a task it replaces, and, in a request that replaces any, under a task it moves: a task
+/// that isn't an epic can have others under it too. The `blocks` and `relates_to` links of what
+/// it replaces and replaces it with, with the tasks at their other ends, and every `blocks` link
+/// on a way from one of those tasks to what it blocks, directly or through others. A root that
+/// adopts all names every epic of the project that has no parent. A task the request names that
+/// isn't here doesn't exist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanFacts {
     /// The project.
@@ -160,7 +161,8 @@ pub struct PlanFacts {
     pub other_roots: BTreeSet<TaskId>,
     /// The tasks, in any order, each once.
     pub tasks: Vec<PlanTask>,
-    /// The links between them, `parent_of` aside: that is each task's `parent`.
+    /// Their links, `parent_of` aside: that is each task's `parent`. One may have an end that isn't
+    /// among the tasks.
     pub links: Vec<Link>,
     /// The tasks some of whose own children were left out, for want of room.
     pub cut: BTreeSet<TaskId>,
