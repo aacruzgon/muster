@@ -1664,8 +1664,39 @@ fn as_listed(all: &PlanFacts, request: &RoadmapRequest) -> PlanFacts {
     }
 }
 
-/// What a store reads to show a plan: what [`PlanFacts`] lists for `roadmap`, and no more.
-fn as_shown(all: &PlanFacts) -> PlanFacts {
+/// `found`, and what each of them is under, or serves, up to the top.
+fn with_above(all: &PlanFacts, mut found: BTreeSet<TaskId>) -> BTreeSet<TaskId> {
+    let mut next: Vec<TaskId> = found.iter().cloned().collect();
+    while let Some(id) = next.pop() {
+        let task = all.tasks.iter().find(|t| t.id == id).unwrap();
+        let up = task.parent.as_ref().or(task.serves.as_ref());
+        next.extend(up.filter(|up| found.insert((*up).clone())).cloned());
+    }
+    found
+}
+
+/// What is directly under the same parent as `id`, itself too.
+fn beside(all: &PlanFacts, id: &TaskId) -> BTreeSet<TaskId> {
+    let task = all.tasks.iter().find(|t| t.id == *id).unwrap();
+    let is_beside = |t: &&PlanTask| t.id == *id || (t.parent.is_some() && t.parent == task.parent);
+    let found = all.tasks.iter().filter(is_beside);
+    found.map(|t| t.id.clone()).collect()
+}
+
+/// What a store reads for a task's place: what [`PlanFacts`] lists for `place_of`, and no more.
+fn as_placed(all: &PlanFacts, id: &TaskId) -> PlanFacts {
+    let read = with_above(all, beside(all, id));
+    let tasks = all.tasks.iter().filter(|t| read.contains(&t.id));
+    PlanFacts {
+        tasks: tasks.cloned().collect(),
+        links: Vec::new(),
+        ..all.clone()
+    }
+}
+
+/// What a store reads to show a plan, or what is `under` a task of it: what [`PlanFacts`] lists
+/// for `roadmap`, and no more.
+fn as_shown(all: &PlanFacts, under: Option<&TaskId>) -> PlanFacts {
     let find = |id: &TaskId| all.tasks.iter().find(|t| t.id == *id).unwrap();
     let is_open = |t: &&PlanTask| t.outcome.is_none();
     let within = |tops: BTreeSet<TaskId>| {
@@ -1695,16 +1726,11 @@ fn as_shown(all: &PlanFacts) -> PlanFacts {
     let epics = open.iter().filter(|id| find(id).kind == TaskKind::Epic);
     let mut read = within(epics.cloned().collect());
     read.extend(placed.iter().chain(&open).cloned());
-    let with_above = |mut found: BTreeSet<TaskId>| {
-        let mut next: Vec<TaskId> = found.iter().cloned().collect();
-        while let Some(id) = next.pop() {
-            let task = find(&id);
-            let up = task.parent.as_ref().or(task.serves.as_ref());
-            next.extend(up.filter(|up| found.insert((*up).clone())).cloned());
-        }
-        found
-    };
-    let mut read = with_above(read);
+    if let Some(id) = under {
+        read.extend(within(BTreeSet::from([id.clone()])));
+        read.extend(beside(all, id));
+    }
+    let mut read = with_above(all, read);
     loop {
         let known = read.len();
         let serves = |t: &&PlanTask| t.serves.as_ref().is_some_and(|of| read.contains(of));
@@ -1725,7 +1751,7 @@ fn as_shown(all: &PlanFacts) -> PlanFacts {
         |l: &&Link| (l.kind() == LinkKind::Blocks && open.contains(l.to())) || says_where(l);
     let ends = all.links.iter().filter(|l| says_where(l));
     let ends = ends.flat_map(|l| [l.from().clone(), l.to().clone()]);
-    read.extend(with_above(ends.collect()));
+    read.extend(with_above(all, ends.collect()));
     let tasks = all.tasks.iter().filter(|t| read.contains(&t.id));
     PlanFacts {
         tasks: tasks.cloned().collect(),
@@ -1735,7 +1761,7 @@ fn as_shown(all: &PlanFacts) -> PlanFacts {
 }
 
 /// [`PlanFacts`] lists everything a plan is shown from: with only that read, every view of it and
-/// every open task's place are as they are with every task and link there is.
+/// every task's place are as they are with every task and link there is.
 #[test]
 fn what_the_facts_list_is_enough_to_show() {
     let mut rng = Rng(0x7368_6f77_6661_6374);
@@ -1767,7 +1793,7 @@ fn what_the_facts_list_is_enough_to_show() {
         if rng.chance(10) {
             facts.root = None;
         }
-        let read = as_shown(&facts);
+        let read = as_shown(&facts, None);
         left_out += facts.tasks.len() - read.tasks.len();
         let mut views = vec![PlanView::Summary];
         for closed in [false, true] {
@@ -1775,16 +1801,21 @@ fn what_the_facts_list_is_enough_to_show() {
                 under: None,
                 closed,
             });
-            let under = Some(rng.pick(&read));
+            let under = Some(rng.pick(&facts));
             views.push(PlanView::Plan { under, closed });
         }
         for view in views {
-            let shown = roadmap(&read, &view, now());
+            let under = match &view {
+                PlanView::Plan { under, .. } => under.as_ref(),
+                PlanView::Summary => None,
+            };
+            let shown = roadmap(&as_shown(&facts, under), &view, now());
             assert_eq!(shown, roadmap(&facts, &view, now()), "{view:?}");
         }
         assert_eq!(plan_order(&read, now()), plan_order(&facts, now()));
-        for task in read.tasks.iter().filter(|t| t.outcome.is_none()) {
-            assert_eq!(place_of(&read, &task.id), place_of(&facts, &task.id));
+        for id in facts.tasks.iter().map(|t| &t.id) {
+            let read = as_placed(&facts, id);
+            assert_eq!(place_of(&read, id), place_of(&facts, id));
         }
     }
     assert!(left_out >= 500, "{left_out}");

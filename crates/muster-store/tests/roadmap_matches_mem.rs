@@ -508,7 +508,7 @@ async fn one_case(
     for n in 0..STEPS {
         let ctx = context();
         let step = step(&mut rng, &board, ctx.now);
-        if let Step::Reopen(id) = &step
+        if let Step::Reopen(id) | Step::Claim(id) = &step
             && mem.task(id).await.unwrap().serves.is_some()
         {
             // `MemStore` keeps no runs, so it can't tell that the round is void.

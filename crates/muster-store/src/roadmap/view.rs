@@ -133,6 +133,12 @@ async fn facts(
         plan.descend(epics).await?;
         plan.add_serving().await?;
         plan.links(&outside).await?;
+        if let PlanView::Plan {
+            under: Some(id), ..
+        } = &query.view
+        {
+            plan.beside(id).await?;
+        }
         plan.gates(root).await?;
     }
     Ok(plan.finish(roots))
@@ -300,6 +306,16 @@ impl<'a> Plan<'a> {
             }
         }
         Ok(children)
+    }
+
+    /// Reads what is under the same parent as `id`, for its position there. All that is in the plan
+    /// has been read, but not what is under a task that a run made.
+    async fn beside(&mut self, id: &TaskId) -> Result<(), Fail> {
+        let parent = self.tasks.get(id).and_then(|task| task.parent.clone());
+        if let Some(parent) = parent.filter(|parent| !self.walked.contains(parent)) {
+            self.children(BTreeSet::from([parent])).await?;
+        }
+        Ok(())
     }
 
     /// Reads what each of `ring` is under, or serves if it is under nothing, up to the top.

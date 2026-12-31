@@ -141,12 +141,17 @@ impl PlanTask {
 
 /// A project's plan as a store read it, in one snapshot.
 ///
-/// For [`super::roadmap`], [`super::plan_order`] and [`super::place_of`]: every open task of the
+/// For [`super::roadmap`] and [`super::plan_order`]: every open task of the
 /// project, and every task under its root or under an epic among those; what each of those is
 /// under, or serves if it is under nothing, up to the top, in whichever project; and the tasks
 /// that serve any of them. Their links: each `blocks` link of an open task, and each link of any
 /// kind of an open one that isn't under the root, with the task at its other end and what that is
-/// under, or serves, up to the top. Any other closed task or link changes no answer.
+/// under, or serves, up to the top. For a view of one task, that task as well, with all that is
+/// under it, and what is directly under the same parent. Any other closed task or link changes no
+/// answer.
+///
+/// For [`super::place_of`]: what the task is under, or serves, up to the top, and all that is
+/// directly under the same parent.
 ///
 /// For [`super::decide_roadmap`]: the project's root and every task the request names, what each
 /// is under, up to the top, and all that is directly under each of those. All that is anywhere
