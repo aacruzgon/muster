@@ -1252,6 +1252,23 @@ fn a_task_with_only_closed_work_under_it_is_replaced() {
     assert_eq!(decision.unwrap().closed, ids(&[3]));
 }
 
+/// The task that a replaced one's run waits on is closed with it, and any other that a run made
+/// with its round.
+#[test]
+fn a_task_that_a_run_made_takes_no_others_place() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.task(3, Some(2));
+    b.task(4, Some(2));
+    b.task(5, None).serves = Some(id(3));
+    for old in [3, 4] {
+        let refused = b.decide(vec![replace(&[old], &[5])]);
+        assert_eq!(refused, Err(RoadmapError::MadeByARun(id(5))));
+    }
+    // One may be replaced itself.
+    assert!(b.decide(vec![replace(&[5], &[4])]).is_ok());
+}
+
 #[test]
 fn a_task_is_replaced_once_in_a_request() {
     let mut b = Board::new();

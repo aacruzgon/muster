@@ -281,6 +281,11 @@ pub enum RoadmapError {
         /// The run's step.
         step: String,
     },
+    /// A task to put in the place of others was made by a run, as an audit is. It is closed when
+    /// its round is void, and one that the replaced task's own run waits on is closed with that
+    /// task, so what waited would be released.
+    #[error("{0} was made by a run, so it can't take the place of another task")]
+    MadeByARun(TaskId),
     /// A task to replace, an epic or not, has open tasks under it.
     #[error("{0} still has open tasks: move them first")]
     HasOpenTasks(TaskId),
@@ -793,6 +798,12 @@ impl<'a> Working<'a> {
             if !self.task(id)?.is_open() {
                 return Err(RoadmapError::Closed(id.clone()));
             }
+        }
+        if let Some(id) = with.iter().find(|id| {
+            let task = self.tasks.get(*id);
+            task.is_some_and(|task| task.serves.is_some())
+        }) {
+            return Err(RoadmapError::MadeByARun(id.clone()));
         }
         for id in old {
             self.may_replace(id)?;
