@@ -62,6 +62,7 @@ async fn request(
                     task: id.clone(),
                     credential: c.clone(),
                     outcome: *o,
+                    duplicate_of: None,
                     report: Some("finished".into()),
                 },
                 &response,

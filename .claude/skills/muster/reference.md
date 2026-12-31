@@ -89,6 +89,7 @@ Everyone else's writes:
 | `muster edit ID [--title T] [--body -] [-p N] [--label +L/-L] [--force]` | Change fields; exit 3 while another agent holds it, unless `--force` |
 | `muster link A blocks\|parent_of\|relates_to\|duplicates B` / `unlink` | Add or remove an edge; cycles are refused |
 | `muster close ID --force [--outcome O] --report -` | Close a task another agent holds or nobody holds |
+| `muster close ID --duplicate-of OTHER [--force]` | Link a task to the one it duplicates and close it as `duplicate`, in one step |
 | `muster block ID --force --on person --reason TEXT` | Take a task back from its holder (then `unblock`) |
 | `muster unblock ID` / `reopen ID --why TEXT` / `defer ID --until DATE` (`--clear`) | Back to open / reopen a closed task / hide an open task from ready until a date |
 | `muster create ... --procedure NAME --evidence K=V` / `muster procedure start ID NAME --evidence K=V` | Create a task that follows a procedure / start a run on one that has none |
@@ -104,7 +105,7 @@ simply isn't ready until A closes. `blocked` is for a person, an outside tracker
 ([Lifecycle](https://github.com/aacruzgon/muster/blob/main/docs/lifecycle.md)).
 
 Closing as `wontfix`, `duplicate` or `superseded` needs no claim; closing as `duplicate`
-needs a `duplicates` edge to the task it duplicates first.
+needs `--duplicate-of OTHER`, or a `duplicates` edge that is already there.
 
 ## Roles
 

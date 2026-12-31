@@ -175,6 +175,10 @@ cases! {
             &[],
         )
     }
+    close_duplicate: "close-duplicate", "close", 0, |r| {
+        two_tasks(r);
+        r.run(&["--json", "close", "uwb-1", "--duplicate-of", "uwb-2"])
+    }
     block: "block", "block", 0, |r| {
         two_tasks(r);
         r.run(&["--json", "block", "uwb-1", "--on", "external", "--reason", "waiting for the vendor"])
@@ -323,6 +327,12 @@ cases! {
         two_tasks(r);
         r.json(&["link", "uwb-1", "blocks", "uwb-2"]);
         r.run(&["--json", "link", "uwb-2", "blocks", "uwb-1"])
+    }
+    error_bad_input_duplicate_target: "errors/1-close-duplicate-target", "problem", 1, |r| {
+        two_tasks(r);
+        r.create("uwb", "Another report");
+        r.json(&["close", "uwb-2", "--duplicate-of", "uwb-1"]);
+        r.run(&["--json", "close", "uwb-3", "--duplicate-of", "uwb-2"])
     }
     error_bad_input_no_project: "errors/1-create-no-project", "problem", 1, |r| {
         r.add_project("uwb");

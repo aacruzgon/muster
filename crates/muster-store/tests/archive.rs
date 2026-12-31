@@ -150,6 +150,7 @@ async fn close_at<S: Store>(store: &S, w: &mut Writer, tid: &TaskId, at: Timesta
                     task: tid.clone(),
                     credential: Credential::Force,
                     outcome: Outcome::Wontfix,
+                    duplicate_of: None,
                     report: None,
                 },
                 &rsp,
