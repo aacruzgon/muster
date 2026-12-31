@@ -139,15 +139,16 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
   [push.webhook.phone]
   format = "ntfy"
   url = "https://ntfy.example.net/replace-with-your-topic"
-  kinds = ["health", "blocked"]
+  kinds = ["health", "blocked", "decision"]
   min_urgency = "urgent"
   quiet = "23:00-08:00"
   quiet_timezone = "America/Toronto"
   quiet_allow_health_fail = true
+  quiet_allow_decision = true
   click = "https://tasks.example.net/inbox"
   ```
 
-  Omit `kinds` for all kinds and `min_urgency` for both urgency levels. Omit `quiet` for continuous delivery. `quiet` takes 24-hour times from `00:00` through `23:59` with distinct start and end times and requires `quiet_timezone`, an IANA name such as `America/Toronto`. Without it, `musterd` refuses to start with a message such as `webhook:phone requires quiet_timezone when quiet is set`. `quiet_allow_health_fail` defaults to `false`. Both quiet-hours options require `quiet` when explicitly set. `click` is an absolute HTTP(S) URL and is accepted only with `ntfy`. Unknown keys, formats, notice kinds, urgency values, time zones and malformed values fail configuration at startup. [Webhook filters and quiet hours](notices.md#webhook-filters-and-quiet-hours).
+  Omit `kinds` for all kinds and `min_urgency` for both urgency levels. Omit `quiet` for continuous delivery. `quiet` takes 24-hour times from `00:00` through `23:59` with distinct start and end times and requires `quiet_timezone`, an IANA name such as `America/Toronto`. Without it, `musterd` refuses to start with a message such as `webhook:phone requires quiet_timezone when quiet is set`. `quiet_allow_health_fail` and `quiet_allow_decision` default to `false`. Every quiet-hours option (`quiet_timezone`, `quiet_allow_health_fail`, `quiet_allow_decision`) requires `quiet` when explicitly set. `click` is an absolute HTTP(S) URL and is accepted only with `ntfy`. Unknown keys, formats, notice kinds, urgency values, time zones and malformed values fail configuration at startup. [Webhook filters and quiet hours](notices.md#webhook-filters-and-quiet-hours).
 
   Only the server operator defines webhooks. An agent selects one by name (`muster push webhook:phone`). Keep `musterd.toml` at mode 600. `musterd` reads it at startup, so changes and credential rotations take a restart (`systemctl --user restart musterd`). When rotating a `muster` signing key, coordinate the change with the receiver. [Webhook destinations](security.md#webhook-destinations).
 
