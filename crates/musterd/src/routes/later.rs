@@ -6,8 +6,8 @@
 //!   the same one as `GET /v1/stream`, so that a commit that becomes visible late is
 //!   repeated rather than skipped; a page read straight from the change feed would skip it.
 //! - The living roadmap's, by the slice that builds each (docs/living-roadmap.md, "Building
-//!   it"): an import's roadmap (2), `by=roadmap` (4) and the `plan` notice (5). Its reads' `at` and `since` (7) are
-//!   refused where the rest of their parameters are read (`roadmap.rs`).
+//!   it"): an import's roadmap (2), `by=roadmap` (4) and the `plan` notice (5). Its reads' `at`
+//!   and `since` (7) are refused where the rest of their parameters are read (`roadmap.rs`).
 
 use std::collections::BTreeSet;
 
