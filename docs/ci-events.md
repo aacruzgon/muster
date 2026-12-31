@@ -72,7 +72,7 @@ It watches a live run if all of these hold:
 
 A run at `build` isn't watched, except for [comments](#finding-them): its worker may still push, and passing `build` names the head. An open pull request with no run isn't either, since there is nowhere to put its evidence. A task that should be told of CI follows a procedure.
 
-Muster tells the reporter when this set changes. It subscribes to its project's `step` notices and long-polls its own inbox (`GET /v1/inbox?wait=60`). After a notice, and at every [sweep](#events-and-the-sweep), it reads the live runs (`GET /v1/runs`) and each one's task, so a missed notice costs at most one sweep. Definitions never change, so it keeps those it has read.
+Muster tells the reporter when this set changes. It subscribes to its project's `step` notices and long-polls its own inbox (`GET /v1/inbox?wait=60`). After subscribing, it reads the live runs again to catch changes made before notices could reach it. After a notice, and at every [sweep](#events-and-the-sweep), it reads the live runs (`GET /v1/runs`) and each one's task, so a missed notice costs at most one sweep. Definitions never change, so it keeps those it has read.
 
 ### The required checks
 
