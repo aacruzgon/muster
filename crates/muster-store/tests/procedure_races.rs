@@ -385,7 +385,7 @@ impl Ring {
         let gate = Gate::new(1);
         gate.arrive();
         let (store, db) = self.sides[side].clone();
-        act(store, db, write, gate, sending).await
+        Box::pin(act(store, db, write, gate, sending)).await
     }
 
     /// The same two writes one after the other, each on its own side: the second sees all the

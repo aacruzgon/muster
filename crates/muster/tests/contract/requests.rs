@@ -399,10 +399,17 @@ const MORE: &[(&str, Case)] = &[
 ];
 
 /// The operations whose CLI commands are still stubs (docs/roadmap.md: `watch`, `inbox`,
-/// `push` and the stream, R4's), and
+/// `push` and the stream, R4's; docs/living-roadmap.md: `roadmap`, slice 3's), and
 /// `listEvents`, which `show --events` doesn't use. When one is built, its requests are
 /// checked here too.
-const NOT_SENT_YET: &[&str] = &["listEvents", "streamEvents", "unsubscribe", "clearPush"];
+const NOT_SENT_YET: &[&str] = &[
+    "listEvents",
+    "streamEvents",
+    "getRoadmap",
+    "changeRoadmap",
+    "unsubscribe",
+    "clearPush",
+];
 
 /// The operations only the procedure commands send.
 const PROCEDURE_OPERATIONS: &[&str] = &[

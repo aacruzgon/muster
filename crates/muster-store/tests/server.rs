@@ -16,7 +16,8 @@ use muster_store::migrate::{self, MigrateError, WrongSchemaVersion};
 use muster_store::schema::{Change, DefinitionKind, MIGRATIONS};
 use muster_store::{
     AgentReport, AgentScope, ConnectOptions, Connection, Credentials, Password, RequestHash,
-    SchemaVersion, Store, StoreError, StoredResponse, SurrealStore, WriteContext, Written,
+    RoadmapQuery, SchemaVersion, Store, StoreError, StoredResponse, SurrealStore, WriteContext,
+    Written,
 };
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage, SurrealError};
 use runtime::run;
@@ -88,11 +89,11 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(
             report.applied,
-            (1..=19).map(SchemaVersion).collect::<Vec<_>>()
+            (1..=20).map(SchemaVersion).collect::<Vec<_>>()
         );
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, []);
-        assert_eq!(report.before, Some(SchemaVersion(19)));
+        assert_eq!(report.before, Some(SchemaVersion(20)));
 
         // The files themselves, a second time, through root, into the STRICT database.
         let initial = server.sql(MIGRATIONS[0].text()).await.unwrap();
@@ -144,7 +145,8 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
                 "0016_claim_lease",
                 "0017_background_by_time",
                 "0018_task_created_by",
-                "0019_agent_orchestrator"
+                "0019_agent_orchestrator",
+                "0020_roadmap"
             ])
         );
 
@@ -188,7 +190,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
         };
         // A newer binary's migration, recorded.
         server
-            .sql("CREATE schema_migration:20 SET name = '0020_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:21 SET name = '0021_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
@@ -196,8 +198,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 e,
                 MigrateError::DatabaseNewer {
-                    database: SchemaVersion(20),
-                    binary: SchemaVersion(19),
+                    database: SchemaVersion(21),
+                    binary: SchemaVersion(20),
                 }
             ),
             "{e:?}"
@@ -214,8 +216,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::Newer {
-                    database: SchemaVersion(20),
-                    binary: SchemaVersion(19)
+                    database: SchemaVersion(21),
+                    binary: SchemaVersion(20)
                 })
             ),
             "{source:?}"
@@ -240,7 +242,7 @@ fn an_unmigrated_database_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::NotMigrated {
-                    binary: SchemaVersion(19)
+                    binary: SchemaVersion(20)
                 })
             ),
             "{source:?}"
@@ -298,7 +300,7 @@ fn a_wrong_schema_version_is_told_from_a_transient_failure() {
         let _ = migrate::migrate(&admin).await.unwrap();
         assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
         server
-            .sql("CREATE schema_migration:20 SET name = '0020_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:21 SET name = '0021_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = SurrealStore::open(as_user(&server, &musterd))
@@ -622,6 +624,8 @@ fn an_agent_from_before_orchestrators_were_recorded_has_none_until_it_reports_on
         }
         assert_eq!(server.sql(rows).await.unwrap()[0], before);
 
+        // The store opens only on the newest schema.
+        let _ = migrate::migrate(&admin).await.unwrap();
         let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
             .await
             .unwrap();
@@ -644,6 +648,114 @@ fn an_agent_from_before_orchestrators_were_recorded_has_none_until_it_reports_on
             .await
             .unwrap();
         assert_eq!(recorded().await.as_deref(), Some("debian:orch"));
+    });
+}
+
+/// `0020_roadmap.surql` over rows of every table it touches: each is unchanged, with no roadmap
+/// and no rank; the store reads both fields once they are there; `placed` and `plan` are taken,
+/// and what isn't in a set or isn't a rank's length is still refused; and the file runs again
+/// cleanly.
+#[test]
+fn the_roadmap_migration_adds_two_fields_widens_three_sets_and_keeps_every_row() {
+    run(|| async {
+        let Some((server, admin)) = server().await else {
+            return;
+        };
+        let _ = migrate::migrate_with(
+            &admin,
+            &MIGRATIONS[..19],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        server
+            .sql(
+                "CREATE project:app SET name = 'App', next_number = 3; \
+                 CREATE task:['app', 1] SET project = project:app, title = 'Plan', kind = 'epic'; \
+                 CREATE task:['app', 2] SET project = project:app, title = 'Work'; \
+                 CREATE event:old SET task = task:['app', 2], task_rev = 1, task_seq = 0, \
+                   actor = 'mac:a', machine = 'mac', verb = 'created', at = time::now(), \
+                   after = { status: 'open' }; \
+                 CREATE subscription:['mac:a', NONE] SET agent = 'mac:a', notices = {'step',}; \
+                 CREATE notice:['mac:a', 1] SET agent = 'mac:a', kind = 'step', \
+                   task = task:['app', 2], source = 'old', detail = 'pr: build', \
+                   created_at = time::now();",
+            )
+            .await
+            .unwrap();
+        let widened = [
+            "CREATE event SET task = task:['app', 2], task_rev = 2, task_seq = 0, \
+               actor = 'mac:a', machine = 'mac', verb = 'placed', at = time::now(), \
+               after = { parent: NULL }",
+            "UPDATE subscription:['mac:a', NONE] SET notices = {'step', 'plan'}",
+            "CREATE notice:['mac:a', 2] SET agent = 'mac:a', kind = 'plan', \
+               task = task:['app', 1], source = 'new', detail = '6 changes', \
+               created_at = time::now()",
+        ];
+        for sql in widened {
+            assert!(server.sql(sql).await.is_err(), "before it: {sql}");
+        }
+        let rows = "SELECT * FROM project, task, event, subscription, notice";
+        let before = server.sql(rows).await.unwrap()[0].clone();
+        assert_eq!(before.as_array().unwrap().len(), 6);
+
+        let report = migrate::migrate_with(
+            &admin,
+            &MIGRATIONS[..20],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.applied, [SchemaVersion(20)]);
+        assert_eq!(server.sql(rows).await.unwrap()[0], before);
+        for text in MIGRATIONS[19].requests() {
+            server.sql(text).await.unwrap();
+        }
+        assert_eq!(server.sql(rows).await.unwrap()[0], before);
+
+        // The store opens only on the newest schema.
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let (app, work) = ("app".parse().unwrap(), "app-2".parse().unwrap());
+        assert_eq!(store.project(&app).await.unwrap().roadmap, None);
+        assert_eq!(store.task(&work).await.unwrap().rank, None);
+        for sql in widened {
+            server.sql(sql).await.unwrap();
+        }
+        let longest = "z".repeat(128);
+        server
+            .sql(&format!(
+                "UPDATE project:app SET roadmap = task:['app', 1]; \
+                 UPDATE task:['app', 2] SET rank = '{longest}'"
+            ))
+            .await
+            .unwrap();
+        for refused in [
+            "UPDATE project:app SET roadmap = 'app-1'".to_owned(),
+            "UPDATE task:['app', 2] SET rank = ''".to_owned(),
+            format!("UPDATE task:['app', 2] SET rank = '{longest}z'"),
+            "UPDATE subscription:['mac:a', NONE] SET notices = {'plans',}".to_owned(),
+            "UPDATE notice:['mac:a', 2] SET kind = 'plans'".to_owned(),
+        ] {
+            assert!(server.sql(&refused).await.is_err(), "{refused}");
+        }
+        let root = Some("app-1".parse().unwrap());
+        assert_eq!(store.project(&app).await.unwrap().roadmap, root);
+        assert_eq!(store.projects().await.unwrap()[0].roadmap, root);
+        let rank = store.task(&work).await.unwrap().rank.unwrap();
+        assert_eq!(rank.as_str(), longest);
+        let newest = store.events(&work).await.unwrap().pop().unwrap();
+        assert_eq!(newest.verb, muster_core::EventVerb::Placed);
+        // Until slice 2, the store says that it has no roadmaps, and writes none.
+        let query = RoadmapQuery {
+            project: app,
+            view: muster_core::PlanView::Summary,
+        };
+        let read = store.roadmap(&query, "2026-12-30T00:00:00Z".parse().unwrap());
+        let refused = read.await.unwrap_err();
+        assert_eq!(refused.exit_code(), muster_core::ExitCode::Unreachable);
     });
 }
 

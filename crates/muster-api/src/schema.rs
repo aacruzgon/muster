@@ -11,9 +11,9 @@ use utoipa::openapi::{KnownFormat, RefOr, SchemaFormat};
 use utoipa::{PartialSchema, ToSchema};
 
 use muster_core::{
-    AgentKind, BlockedOn, ClaimEnd, ClaimMode, DisplayStatus, EventVerb, LinkKind, MemoryLevel,
-    NoteKind, NoticeKind, Outcome, ProjectName, RenewMode, Repeat, SearchField, Status,
-    SystemActor, TaskKind,
+    AgentKind, BlockedOn, ClaimEnd, ClaimMode, DisplayStatus, DriftKind, EventVerb, LinkKind,
+    MemoryLevel, NoteKind, NoticeKind, Outcome, PhaseState, PlanReason, ProjectName, Rank,
+    RenewMode, Repeat, SearchField, Status, SystemActor, TaskKind,
 };
 
 /// The wire names of `values`, in order.
@@ -85,11 +85,11 @@ pub(crate) const NOTE_KINDS: [NoteKind; 4] = [
     NoteKind::Report,
 ];
 /// Every notice kind.
-pub(crate) const NOTICE_KINDS: [NoticeKind; 13] = NoticeKind::ALL;
+pub(crate) const NOTICE_KINDS: [NoticeKind; 14] = NoticeKind::ALL;
 /// The notice kinds a subscription may name.
-pub(crate) const SUBSCRIBER_KINDS: [NoticeKind; 8] = NoticeKind::SUBSCRIBER;
+pub(crate) const SUBSCRIBER_KINDS: [NoticeKind; 9] = NoticeKind::SUBSCRIBER;
 /// Every event verb.
-pub(crate) const EVENT_VERBS: [EventVerb; 24] = EventVerb::ALL;
+pub(crate) const EVENT_VERBS: [EventVerb; 25] = EventVerb::ALL;
 /// Everywhere a search can match, in the order `matched` lists them.
 pub(crate) const SEARCH_FIELDS: [SearchField; 3] =
     [SearchField::Title, SearchField::Body, SearchField::Notes];
@@ -137,6 +137,42 @@ pub(crate) fn frontier_status() -> Object {
         .filter(|status| *status != DisplayStatus::Closed)
         .collect();
     one_of(&open, "An open task's display status")
+}
+pub(crate) fn phase_state() -> Object {
+    one_of(&PhaseState::ALL, "Where a phase stands")
+}
+pub(crate) fn drift_kind() -> Object {
+    one_of(
+        &DriftKind::ALL,
+        "A way the plan and the work disagree (docs/living-roadmap.md)",
+    )
+}
+pub(crate) fn pick_order_or_null() -> Object {
+    or_null(one_of(
+        &[crate::PickOrder::Roadmap],
+        "Pick in this order instead of by priority, then age",
+    ))
+}
+pub(crate) fn plan_reason() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .min_length(Some(1))
+        .max_length(Some(PlanReason::MAX_CHARS))
+        .description(Some(
+            "Why the plan changes, 1 to 1000 characters, not only whitespace",
+        ))
+        .build()
+}
+pub(crate) fn rank() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .pattern(Some("^[0-9a-z]*[1-9a-z]$"))
+        .max_length(Some(Rank::MAX_CHARS))
+        .description(Some(
+            "The task's place among those under the same epic: its siblings come in the order of \
+             these. Only an export's line has it",
+        ))
+        .build()
 }
 pub(crate) fn kind() -> Object {
     one_of(&KINDS, "What sort of work a task is")

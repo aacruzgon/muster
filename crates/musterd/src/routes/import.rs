@@ -265,6 +265,9 @@ fn push(file: &mut ImportFile, line: usize, raw: &[u8], record: ExportLine) -> R
         ExportLine::Procedure(p) => file.procedures.push((line, procedure(*p, raw)?)),
         ExportLine::Project(p) => {
             room_for_project(file)?;
+            if p.roadmap.is_some() {
+                return Err(super::later::NO_ROADMAP_IMPORT.to_owned());
+            }
             file.projects.push((
                 line,
                 Project {
@@ -272,12 +275,16 @@ fn push(file: &mut ImportFile, line: usize, raw: &[u8], record: ExportLine) -> R
                     name: p.name,
                     repos: p.repos.into_iter().map(Into::into).collect(),
                     next_number: p.next_number,
+                    roadmap: None,
                     created_at: p.created_at,
                 },
             ));
         }
         ExportLine::Task(t) => {
             room_for_task(file)?;
+            if t.rank.is_some() {
+                return Err(super::later::NO_ROADMAP_IMPORT.to_owned());
+            }
             file.tasks.push((line, task(*t)?));
         }
         ExportLine::Note(n) => file.notes.push((
@@ -433,6 +440,7 @@ fn task(t: TaskView) -> Result<Task, String> {
         defer_until: t.defer_until,
         outcome: t.outcome.map(known).transpose()?,
         report: t.report,
+        rank: t.rank,
         rev: t.rev,
         created_by: t.created_by,
         created_at: t.created_at,

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, ClaimEpoch, ClaimToken, TaskId};
 use crate::lease::Lease;
+use crate::roadmap::Rank;
 
 /// What sort of work a task is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -410,6 +411,9 @@ pub struct TaskParts {
     pub claim_epoch: ClaimEpoch,
     /// Hidden from `ready` until this time.
     pub defer_until: Option<Timestamp>,
+    /// Its place among the tasks under the same epic, once somebody moved one there
+    /// (docs/living-roadmap.md, "Order"). A task with one has a parent.
+    pub rank: Option<Rank>,
     /// The record's revision.
     pub rev: Revision,
     /// The agent that created it, or whose report made a procedure step create it. None for a
@@ -453,6 +457,9 @@ pub struct Task {
     pub files: Vec<String>,
     /// Hidden from `ready` until this time.
     pub defer_until: Option<Timestamp>,
+    /// Its place among the tasks under the same epic, once somebody moved one there
+    /// (docs/living-roadmap.md, "Order"). A task with one has a parent.
+    pub rank: Option<Rank>,
     /// The record's revision.
     pub rev: Revision,
     /// The agent that created it, or whose report made a procedure step create it. None for a
@@ -535,6 +542,7 @@ impl Task {
             acceptance: parts.acceptance,
             files: parts.files,
             defer_until: parts.defer_until,
+            rank: parts.rank,
             rev: parts.rev,
             created_by: parts.created_by,
             created_at: parts.created_at,
@@ -563,6 +571,7 @@ impl Task {
             last_claim: self.last_claim,
             claim_epoch: self.claim_epoch,
             defer_until: self.defer_until,
+            rank: self.rank,
             rev: self.rev,
             created_by: self.created_by,
             created_at: self.created_at,
@@ -691,6 +700,10 @@ pub struct TaskRecord {
     /// The closing report: only on a `closed` task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
+    /// Its place among the tasks under the same epic, once somebody moved one there
+    /// (docs/living-roadmap.md, "Order"). A task with one has a parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<Rank>,
     /// The record's revision.
     pub rev: Revision,
     /// The agent that created it, or whose report made a procedure step create it. None for a
@@ -746,6 +759,7 @@ impl TryFrom<TaskRecord> for Task {
             last_claim: w.last_claim,
             claim_epoch: w.claim_epoch,
             defer_until: w.defer_until,
+            rank: w.rank,
             rev: w.rev,
             created_by: w.created_by,
             created_at: w.created_at,
@@ -783,6 +797,7 @@ impl From<Task> for TaskRecord {
             defer_until: t.defer_until,
             outcome,
             report,
+            rank: t.rank,
             rev: t.rev,
             created_by: t.created_by,
             created_at: t.created_at,
@@ -814,6 +829,7 @@ mod tests {
             last_claim: None,
             claim_epoch: ClaimEpoch::NEVER,
             defer_until: None,
+            rank: None,
             rev: Revision::FIRST,
             created_by: None,
             created_at: t0,
@@ -939,6 +955,7 @@ mod tests {
             last_claim,
             claim_epoch: epoch(claim_epoch),
             defer_until: None,
+            rank: None,
             rev: Revision::FIRST,
             created_by: None,
             created_at: t0(),

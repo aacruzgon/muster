@@ -34,6 +34,10 @@ pub struct ReadyParams {
     /// At most this many; 20 when absent.
     #[param(value_type = Option<u32>, minimum = 1)]
     pub limit: Option<NonZeroU32>,
+    /// List by this order instead of by priority, then age: `roadmap`, which needs a `project`.
+    /// Not built yet, and refused until it is (exit 1).
+    #[param(value_type = Option<crate::PickOrder>, inline)]
+    pub by: Option<crate::PickOrder>,
 }
 
 /// The most tasks `list` or `search` may return in one answer.
@@ -307,6 +311,10 @@ pub struct TaskDetail {
     /// Only when more events follow this page: send it as `events_after` for the next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events_next: Option<String>,
+    /// Where the task is in its project's roadmap; absent when it isn't in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(required = false)]
+    pub place: Option<crate::PlaceView>,
 }
 
 /// `GET /v1/tasks/{id}/graph`.

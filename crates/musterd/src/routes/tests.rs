@@ -32,6 +32,7 @@ mod import_files;
 mod import_memory;
 mod indexed;
 mod reads;
+mod roadmap;
 mod validation;
 mod versions;
 mod write_memory;
