@@ -235,6 +235,7 @@ async fn seed_transitions<S: Store>(store: &S, clock: &mut SeedClock) {
                     task: tid("aaa-4"),
                     credential: Credential::Force,
                     outcome: Outcome::Wontfix,
+                    duplicate_of: None,
                     report: Some("not needed".to_owned()),
                 },
                 &rsp,

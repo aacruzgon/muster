@@ -123,6 +123,14 @@ enum Step {
         outcome: Outcome,
         report: bool,
     },
+    /// Closes `task` with `duplicate_of`.
+    CloseDuplicate {
+        who: usize,
+        task: u32,
+        cred: Cred,
+        of: u32,
+        report: bool,
+    },
     Block {
         who: usize,
         task: u32,
@@ -169,6 +177,8 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         1 => (who(), task()).prop_map(|(who, task)| Step::Release { who, task }),
         4 => (who(), task(), cred.clone(), outcome, any::<bool>())
             .prop_map(|(who, task, cred, outcome, report)| Step::Close { who, task, cred, outcome, report }),
+        3 => (who(), task(), cred.clone(), task(), any::<bool>())
+            .prop_map(|(who, task, cred, of, report)| Step::CloseDuplicate { who, task, cred, of, report }),
         3 => (who(), task(), cred).prop_map(|(who, task, cred)| Step::Block { who, task, cred }),
         2 => task().prop_map(|task| Step::Unblock { task }),
         3 => task().prop_map(|task| Step::Reopen { task }),
@@ -272,6 +282,20 @@ impl<S: Store> Side<S> {
         )
     }
 
+    async fn close(
+        &self,
+        who: usize,
+        request: CloseRequest,
+        now: Timestamp,
+    ) -> Result<String, String> {
+        let t = self
+            .store
+            .close(&ctx(AGENTS[who], now), request, &response)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(self.task(&fresh(t)))
+    }
+
     async fn step(
         &mut self,
         step: &Step,
@@ -292,14 +316,26 @@ impl<S: Store> Side<S> {
                     task: id(*task),
                     credential: self.credential(*cred, *who, *task),
                     outcome: *outcome,
+                    duplicate_of: None,
                     report: report.then(|| format!("report at {now}")),
                 };
-                let t = self
-                    .store
-                    .close(&ctx(AGENTS[*who], now), request, &response)
-                    .await
-                    .map_err(err)?;
-                Ok(self.task(&fresh(t)))
+                self.close(*who, request, now).await
+            }
+            Step::CloseDuplicate {
+                who,
+                task,
+                cred,
+                of,
+                report,
+            } => {
+                let request = CloseRequest {
+                    task: id(*task),
+                    credential: self.credential(*cred, *who, *task),
+                    outcome: Outcome::Duplicate,
+                    duplicate_of: Some(id(*of)),
+                    report: report.then(|| format!("report at {now}")),
+                };
+                self.close(*who, request, now).await
             }
             Step::Block { who, task, cred } => {
                 let request = BlockRequest {
@@ -603,6 +639,7 @@ fn step_name(step: &Step) -> &'static str {
         Step::Renew { .. } => "renew",
         Step::Release { .. } => "release",
         Step::Close { .. } => "close",
+        Step::CloseDuplicate { .. } => "close-duplicate",
         Step::Block { .. } => "block",
         Step::Unblock { .. } => "unblock",
         Step::Reopen { .. } => "reopen",
@@ -616,7 +653,14 @@ fn step_name(step: &Step) -> &'static str {
 /// Two sequences by hand, run first, for what a random one rarely reaches: a reaped holder
 /// closes, or blocks, with its own token, reviving its claim in passing; then a note, a reopen
 /// and an unblock of the task it left.
-fn by_hand() -> [Vec<Step>; 2] {
+fn by_hand() -> [Vec<Step>; 5] {
+    let duplicate = |task, of| Step::CloseDuplicate {
+        who: 2,
+        task,
+        cred: Cred::Force,
+        of,
+        report: true,
+    };
     let then = |end: Step| {
         vec![
             Step::Claim {
@@ -645,6 +689,40 @@ fn by_hand() -> [Vec<Step>; 2] {
             task: 1,
             cred: Cred::Own,
         }),
+        // The target is a dependant, and the close revives the claim in passing.
+        then(Step::CloseDuplicate {
+            who: 0,
+            task: 1,
+            cred: Cred::Own,
+            of: 4,
+            report: true,
+        }),
+        // A closed duplicate with two edges, a path back, and a closed duplicate reopened.
+        vec![
+            duplicate(5, 4),
+            duplicate(1, 5),
+            duplicate(2, 5),
+            duplicate(4, 5),
+            Step::Reopen { task: 5 },
+            duplicate(4, 5),
+            duplicate(1, 5),
+            duplicate(5, 1),
+            duplicate(5, 2),
+        ],
+        vec![
+            Step::Claim {
+                who: 0,
+                task: 1,
+                lease: 4,
+            },
+            Step::Close {
+                who: 1,
+                task: 1,
+                cred: Cred::None,
+                outcome: Outcome::Wontfix,
+                report: false,
+            },
+        ],
     ]
 }
 
@@ -668,6 +746,8 @@ fn assert_reached(seen: &BTreeSet<String>) {
         "defer:defer isn't allowed",
         "note:{",
         "history:revived in passing",
+        "close-duplicate:closed",
+        "close-duplicate:the target's duplicates edges lead back",
     ] {
         assert!(
             seen.iter().any(|s| s.starts_with(want)),

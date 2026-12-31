@@ -280,6 +280,7 @@ pub fn close(task: &TaskId, outcome: Outcome, credential: Credential) -> CloseRe
         task: task.clone(),
         credential,
         outcome,
+        duplicate_of: None,
         report: None,
     }
 }
@@ -384,7 +385,10 @@ pub async fn every_kind_of_run(store: &SurrealStore) -> Runs {
         .unwrap();
     let (abandoned, _, _) = at_audit(store, "abandoned").await;
     let wontfix = close(&abandoned, Outcome::Wontfix, Credential::Force);
-    let _ = store.close(&at(ORCH), wontfix, &response).await.unwrap();
+    // Keep the close's transaction off the stack of this whole procedure fixture.
+    let _ = Box::pin(store.close(&at(ORCH), wontfix, &response))
+        .await
+        .unwrap();
 
     let (waiting, _, audit) = at_audit(store, "waiting").await;
     let asked = create(store, "asked").await;

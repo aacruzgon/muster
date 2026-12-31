@@ -67,6 +67,7 @@ async fn seed_two_revisions(
                 task: t.clone(),
                 credential: Credential::Force,
                 outcome: Outcome::Wontfix,
+                duplicate_of: None,
                 report: None,
             },
             &rsp,
@@ -478,6 +479,7 @@ async fn over_the_socket_a_large_event_goes_alone() {
         task: tid,
         credential: Credential::Force,
         outcome: Outcome::Wontfix,
+        duplicate_of: None,
         report: None,
     };
     let _ = store.close(&ctx(3, old), close, &rsp).await.unwrap();

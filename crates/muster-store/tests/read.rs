@@ -1018,6 +1018,8 @@ fn notes_and_links_come_back_in_their_order_whatever_the_order_they_were_created
             (LinkKind::RelatesTo, "uwb-1", "uwb-12"),
             (LinkKind::RelatesTo, "uwb-1", "uwb-4"),
             (LinkKind::Duplicates, "uwb-5", "uwb-1"),
+            // The same two tasks as a `blocks` edge above: told apart by kind alone.
+            (LinkKind::RelatesTo, "uwb-3", "uwb-1"),
         ];
         rng.shuffle(&mut edges);
         for (k, f, t) in &edges {
@@ -1027,6 +1029,12 @@ fn notes_and_links_come_back_in_their_order_whatever_the_order_they_were_created
         let want: Vec<_> = edges.iter().map(|(k, f, t)| link(*k, f, t)).collect();
         for _ in 0..4 {
             assert_eq!(store.links(&tid("uwb-1"), limit(1)).await.unwrap(), want);
+            // `show` reads them with a query of its own, which orders them in Rust alone.
+            let shown = store
+                .show(&tid("uwb-1"), &ShowRequest::WHOLE)
+                .await
+                .unwrap();
+            assert_eq!(shown.links, want);
         }
         let position = |from: &str| {
             want.iter()

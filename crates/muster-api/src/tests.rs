@@ -1627,6 +1627,7 @@ fn an_optional_request_field_may_be_null_or_absent() {
         ("NextClaimBody", "by"),
         ("RenewBody", "lease"),
         ("CloseBody", "token"),
+        ("CloseBody", "duplicate_of"),
         ("BlockBody", "token"),
         ("DeferBody", "until"),
         ("CreateTaskBody", "parent"),
@@ -1662,6 +1663,9 @@ fn an_optional_request_field_may_be_null_or_absent() {
         with_null[field] = Value::Null;
         assert_eq!(read(with_null), read(base.clone()), "{body}.{field}");
     }
+    // An ordinary close still sends a body that predates duplicate_of.
+    let close: CloseBody = serde_json::from_value(json!({"outcome": "done"})).unwrap();
+    assert!(v(&close).get("duplicate_of").is_none());
     // `null` clears a deferral, as no `until` does.
     let clear: DeferBody = serde_json::from_value(json!({"until": null})).unwrap();
     assert_eq!(clear.until, None);
