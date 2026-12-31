@@ -530,6 +530,7 @@ struct Seen {
     roots: u32,
     carried: usize,
     placed: usize,
+    compared: usize,
     drift: BTreeSet<String>,
 }
 
@@ -568,6 +569,7 @@ fn a_roadmap_is_read_and_changed_as_memstores_is() {
         assert!(seen.changed >= 40 && seen.dry >= 5 && seen.refused >= 40);
         assert!(seen.replaced >= 5 && seen.roots >= 3 && seen.carried >= 5);
         assert!(seen.placed >= 60 && seen.drift.len() == 7, "{seen:?}");
+        assert!(seen.compared >= 40, "{seen:?}");
     });
 }
 
@@ -681,6 +683,18 @@ async fn the_rest(
         let told_of = told(want.events.clone());
         assert_eq!(told(got.events), told_of, "{id}");
         seen.placed += usize::from(want.place.is_some());
+        // `verify` holds a task to this. Both stores have it, since their histories are the same.
+        let placed = want.events.iter().filter(|e| e.verb == EventVerb::Placed);
+        let position = |e: &&HistoryEntry| e.task.as_ref().unwrap().position;
+        if let Some(newest) = placed.max_by_key(position) {
+            let after = newest.after.as_ref().unwrap();
+            let mut over = want.links.iter().filter(|l| l.kind() == LinkKind::ParentOf);
+            let over = over.find(|l| l.to() == id).map(|l| l.from().to_string());
+            let rank = want.task.rank.as_ref().map(Rank::as_str);
+            assert_eq!(after["parent"].as_str(), over.as_deref(), "{id}");
+            assert_eq!(after["rank"].as_str(), rank, "{id}");
+            seen.compared += 1;
+        }
         for e in &want.events {
             let after = e.after.as_ref();
             seen.roots += u32::from(after.is_some_and(|a| a.get("root").is_some()));
