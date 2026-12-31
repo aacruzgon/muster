@@ -1,5 +1,5 @@
-//! The living roadmap's routes before the slices that build them (docs/living-roadmap.md,
-//! "Building it"): what can be asked is read whole and refused, never quietly left undone.
+//! The living roadmap's routes (docs/living-roadmap.md), and what a later slice builds, which is
+//! refused and never quietly left undone.
 
 use axum::http::StatusCode;
 use muster_api::Method;
@@ -64,27 +64,109 @@ async fn a_parameter_of_a_later_slice_is_bad_input() {
     assert_eq!(subscriptions["subscriptions"], json!([]));
 }
 
+/// Creates a task of `uwb` and gives its id.
+async fn create(app: &App, title: &str, kind: &str, parent: Option<&str>) -> String {
+    let mut body = json!({"project": "uwb", "title": title, "kind": kind});
+    if let Some(parent) = parent {
+        body["parent"] = json!(parent);
+    }
+    let req = Req::write(Method::Post, "/tasks", &body).key(&app.fresh_key());
+    let made = app.send(req).await;
+    made.expect(StatusCode::CREATED);
+    made.json()["id"].as_str().unwrap().to_owned()
+}
+
+fn changing(app: &App, dry_run: bool, changes: Value) -> Req {
+    let body = json!({"reason": "why", "dry_run": dry_run, "changes": changes});
+    Req::write(Method::Post, "/projects/uwb/roadmap", &body).key(&app.fresh_key())
+}
+
 #[tokio::test]
-async fn the_roadmap_operations_read_their_request_and_say_they_arent_built() {
+async fn a_roadmap_is_started_changed_and_read() {
     let app = App::new();
     app.project().await;
     let path = "/projects/uwb/roadmap";
-    let read = Req::get(&format!("{path}?under=uwb-1&closed=true"));
-    let detail = refused(&app, read, ExitCode::Unreachable).await;
-    assert!(detail.contains("isn't built yet"), "{detail}");
-    let change = |change: Value| {
-        let body = json!({"reason": "why", "dry_run": true, "changes": [change]});
-        Req::write(Method::Post, path, &body).key(&app.fresh_key())
-    };
-    let good = json!({"change": "place", "task": "uwb-1", "under": "uwb-2"});
-    refused(&app, change(good), ExitCode::Unreachable).await;
-    let nowhere = json!({"change": "place", "task": "uwb-1"});
-    let detail = refused(&app, change(nowhere), ExitCode::BadInput).await;
-    assert!(detail.contains("one of under"), "{detail}");
+    let phase = create(&app, "Phase 1", "epic", None).await;
+    let task = create(&app, "Ranging", "task", Some(&phase)).await;
+    let none = app.get(path).await.json();
+    assert_eq!((none.get("root"), &none["open"]), (None, &json!(1)));
+
+    let init = json!([{"change": "root", "title": "UWB", "adopt_all": true}]);
+    let dry = app.send(changing(&app, true, init.clone())).await;
+    dry.expect(StatusCode::OK);
+    assert_eq!(app.get(path).await.json().get("root"), None);
+    let done = app.send(changing(&app, false, init)).await;
+    done.expect(StatusCode::OK);
+    let (dry, done) = (dry.json(), done.json());
+    assert_eq!(
+        (&dry["dry_run"], &done["dry_run"]),
+        (&json!(true), &json!(false))
+    );
+    for field in ["root", "moved", "gated", "standing", "links", "closed"] {
+        assert_eq!(dry[field], done[field], "{field}");
+    }
+    assert_eq!(done["root"]["id"], "uwb-3");
+    assert_eq!(done["gated"][0]["id"], json!(phase));
+
+    let plan = app.get(path).await.json();
+    assert_eq!(plan["root"], json!({"id": "uwb-3", "title": "UWB"}));
+    assert_eq!(plan["current"]["id"], json!(phase));
+    let nodes = plan["nodes"].as_array().unwrap().iter();
+    let ids: Vec<&Value> = nodes.map(|n| &n["id"]).collect();
+    assert_eq!(ids, [&json!(phase), &json!(task)]);
+    let part = app.get(&format!("{path}?under={task}")).await.json();
+    assert_eq!(part["nodes"].as_array().unwrap().len(), 1);
+    let summary = app.get(&format!("{path}?summary=true")).await.json();
+    assert_eq!((summary.get("nodes"), &summary["gates"]), (None, &json!(1)));
+    let shown = app.get(&format!("/tasks/{task}")).await.json();
+    assert_eq!(shown["place"]["path"][0]["id"], json!(phase));
+}
+
+/// Each refusal has the exit code the rest of `/v1` gives it, and writes nothing.
+#[tokio::test]
+async fn a_change_that_is_refused_says_why_with_its_exit_code() {
+    let app = App::new();
+    app.project().await;
+    let epic = create(&app, "Phase 1", "epic", None).await;
+    let task = create(&app, "Ranging", "task", None).await;
+    let place = json!([{"change": "place", "task": task, "under": epic}]);
+    let missing = json!([{"change": "place", "task": "uwb-99", "under": epic}]);
+    let under_itself = json!([{"change": "place", "task": epic, "under": epic}]);
+    let nowhere = json!([{"change": "place", "task": task}]);
+    for (changes, code, told) in [
+        (missing, ExitCode::NotFound, "uwb-99"),
+        (under_itself, ExitCode::BadInput, "cycle"),
+        (nowhere, ExitCode::BadInput, "one of under"),
+        (json!([]), ExitCode::BadInput, "no change"),
+    ] {
+        let detail = refused(&app, changing(&app, false, changes), code).await;
+        assert!(detail.contains(told), "{told}: {detail}");
+    }
     let blank = json!({"reason": " ", "changes": []});
-    let blank = Req::write(Method::Post, path, &blank).key(&app.fresh_key());
-    let detail = refused(&app, blank, ExitCode::BadInput).await;
+    let blank = Req::write(Method::Post, "/projects/uwb/roadmap", &blank);
+    let detail = refused(&app, blank.key(&app.fresh_key()), ExitCode::BadInput).await;
     assert!(detail.contains("reason"), "{detail}");
+    let nobodys = Req::get("/projects/nope/roadmap");
+    refused(&app, nobodys, ExitCode::NotFound).await;
+    let unplaced = format!("/projects/uwb/roadmap?under={task}");
+    let detail = refused(&app, Req::get(&unplaced), ExitCode::BadInput).await;
+    assert!(
+        detail.contains("isn't in the project's roadmap"),
+        "{detail}"
+    );
+
+    // A worker's, by the launcher it names, a dry run too; the orchestrator's names none.
+    for dry_run in [true, false] {
+        let req = changing(&app, dry_run, place.clone());
+        let req = req.header("muster-agent-launcher", "rex-agent");
+        let detail = refused(&app, req, ExitCode::BadInput).await;
+        assert!(detail.contains("rex-agent"), "{detail}");
+    }
+    let rev = app.get(&format!("/tasks/{task}")).await.json()["task"]["rev"].clone();
+    assert_eq!(rev, 1);
+    app.send(changing(&app, false, place))
+        .await
+        .expect(StatusCode::OK);
 }
 
 /// An export has the plan, and only an export shows a rank; until slice 2 an import refuses one

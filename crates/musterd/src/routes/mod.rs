@@ -57,6 +57,7 @@ mod meta;
 mod notices;
 mod procedures;
 mod projects;
+mod roadmap;
 mod support;
 mod tasks;
 
@@ -113,8 +114,8 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "deferTask" => bind(op.method, claims::defer::<S>),
         "addNote" => bind(op.method, claims::add_note::<S>),
         "listEvents" => bind(op.method, later::events),
-        "getRoadmap" => bind(op.method, later::roadmap),
-        "changeRoadmap" => bind(op.method, later::change_roadmap),
+        "getRoadmap" => bind(op.method, roadmap::read::<S>),
+        "changeRoadmap" => bind(op.method, roadmap::change::<S>),
         "listProjects" => bind(op.method, projects::list::<S>),
         "graphProject" => bind(op.method, projects::graph::<S>),
         "addProject" => bind(op.method, projects::add::<S>),
