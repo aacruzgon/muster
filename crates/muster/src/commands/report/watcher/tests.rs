@@ -85,6 +85,8 @@ struct State {
     /// The reports that were accepted, with the round they were for.
     reports: Vec<(ReportStepBody, u32)>,
     subscribed: usize,
+    /// Muster refuses the next subscription.
+    subscribe_fails: bool,
     /// A step the run reaches just before the subscription takes effect.
     step_on_subscribe: Option<&'static str>,
     /// How many reads there were.
@@ -208,6 +210,7 @@ impl World {
                 flows: vec![Flow::going(1, "check"), Flow::going(2, "check-macos")],
                 reports: Vec::new(),
                 subscribed: 0,
+                subscribe_fails: false,
                 step_on_subscribe: None,
                 reads: 0,
                 failures: Vec::new(),
@@ -435,6 +438,9 @@ impl Muster for World {
     }
 
     fn subscribe(&self) -> Result<(), CliError> {
+        if std::mem::take(&mut self.state.borrow_mut().subscribe_fails) {
+            return Err(refusal("not now"));
+        }
         self.set(|state| {
             if let Some(step) = state.step_on_subscribe.take() {
                 state.step = step;
@@ -1255,6 +1261,32 @@ fn a_run_that_moves_before_the_subscription_is_read_without_a_notice() {
         assert_eq!(world.state.borrow().step, "ci");
         watcher.turn().unwrap();
         assert_eq!(world.state.borrow().step, "audit");
+    });
+}
+
+#[test]
+fn the_board_is_read_again_once_and_only_after_a_subscription() {
+    watching(Mode::Report, |world, clock, written, _, watcher| {
+        let (wakes, _inbox) = std::sync::mpsc::channel();
+        watcher.streams = Some(Streams::new(
+            Box::new(|_| panic!("no run waits for checks")),
+            wakes,
+        ));
+        world.set(|state| {
+            state.step = "build";
+            state.subscribe_fails = true;
+        });
+        watcher.turn().unwrap();
+        assert_eq!(written.count("subscribe_failed"), 1);
+        assert_eq!(world.state.borrow().subscribed, 0);
+        assert!(watcher.next_due() > clock.steady());
+
+        watcher.take(&Wake::Notice);
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().subscribed, 1);
+        assert_eq!(watcher.next_due(), Duration::ZERO);
+        watcher.turn().unwrap();
+        assert!(watcher.next_due() > clock.steady());
     });
 }
 
