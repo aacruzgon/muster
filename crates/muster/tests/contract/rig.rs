@@ -123,6 +123,15 @@ impl Drop for Rig {
 impl Rig {
     /// A server on a free loopback port, and a home whose `config.toml` points at it.
     pub(crate) fn new() -> Self {
+        Self::mem(None)
+    }
+
+    /// A loopback server with a search index in the test's scratch directory.
+    pub(crate) fn indexed(index: &Path) -> Self {
+        Self::mem(Some(index))
+    }
+
+    fn mem(index: Option<&Path>) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -130,7 +139,7 @@ impl Rig {
             .unwrap();
         let clock = MemClock::new("2026-11-24T00:00:00Z".parse().unwrap());
         let store = Arc::new(MemStore::new(clock.clone()));
-        let addr = serve_on_loopback(&runtime, &clock, Arc::clone(&store));
+        let addr = serve_on_loopback(&runtime, &clock, Arc::clone(&store), index);
         Self::serving(runtime, clock, addr, Backend::Mem(store))
     }
 
@@ -170,7 +179,7 @@ impl Rig {
                 .unwrap()
         });
         let store = Arc::new(store);
-        let addr = serve_on_loopback(&runtime, &clock, Arc::clone(&store));
+        let addr = serve_on_loopback(&runtime, &clock, Arc::clone(&store), None);
         let server = Box::new(server);
         Some(Self::serving(
             runtime,
@@ -479,8 +488,9 @@ fn serve_on_loopback<S: Store + 'static>(
     runtime: &tokio::runtime::Runtime,
     clock: &MemClock,
     store: Arc<S>,
+    index: Option<&Path>,
 ) -> SocketAddr {
-    let config = Config::parse(
+    let mut config = Config::parse(
         r#"
 bind = "100.64.0.1:7070"
 allowed_peers = ["host-b", "host-a"]
@@ -492,6 +502,7 @@ database_user = "musterd"
         None,
     )
     .unwrap();
+    config.search_index = index.map(Path::to_path_buf);
     let auth = Arc::new(Auth::for_config(
         FixedPeers::new()
             .with(IpAddr::V4(PC), "host-a", Some(OWNER))
@@ -504,6 +515,15 @@ database_user = "musterd"
     ));
     let shared = clock.clone();
     let state = AppState::new(store, config).with_clock(Arc::new(move || shared.now()));
+    if index.is_some() {
+        drop(runtime.spawn(musterd::search_index::run(state.clone())));
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), state.search().wait_ready())
+                .await
+                .expect("the index is ready in time")
+                .unwrap();
+        });
+    }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();

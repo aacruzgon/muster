@@ -1,6 +1,6 @@
 # Duplicate tasks: a warning at create, and closing what a merge finishes
 
-**Status: partly built** (muster-847, asked for by the user on 2026-12-30; [its decisions](#decisions-taken) were taken that day). [Slices 1 and 2](#building-it), `merge-pr --also-closes` and `close --duplicate-of`, and [slice 3](#building-it), the server's side of the warning at create (muster-856), are built; the CLI doesn't show the warning yet. As each [slice](#building-it) lands, its rules move into [CLI and API](cli-and-api.md), [Lifecycle](lifecycle.md) and [Tools](../tools/README.md#merge-pr).
+**Status: built** (muster-847, asked for by the user on 2026-12-30; [its decisions](#decisions-taken) were taken that day). The commands are in [CLI and API](cli-and-api.md), [Lifecycle](lifecycle.md) and [Tools](../tools/README.md#merge-pr).
 
 Two open tasks, muster-339 and muster-352, were found to be work already done under muster-564 and muster-567. Nothing linked the pairs, so each merge closed one task and left the other open. This design adds:
 
@@ -16,6 +16,7 @@ It needs no migration, no new table and no new exit code, and it refuses nothing
 
 ```text
 warning: muster-567 looks like muster-352 (open): launchd-run nits from #614 (GitHub #621)
+  inspect:        muster show muster-352
   the same work?  muster close muster-567 --duplicate-of muster-352
   related work?   muster link muster-567 relates_to muster-352
 ```

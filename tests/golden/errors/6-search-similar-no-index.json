@@ -1,0 +1,7 @@
+{
+  "code": 6,
+  "detail": "a search for similar titles needs the search index, and this musterd keeps none: set `search_index` in its musterd.toml to a directory it can write, and restart it",
+  "status": 503,
+  "title": "Database unreachable",
+  "type": "https://muster.local/errors/unreachable"
+}
