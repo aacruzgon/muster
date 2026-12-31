@@ -219,7 +219,7 @@ pub const OPERATIONS: &[Operation] = &[
         "/tasks",
         "create",
         Some("CreateTaskBody"),
-        Some("TaskView"),
+        Some("CreatedTaskView"),
     ),
     op(
         "editTask",

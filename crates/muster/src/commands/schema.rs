@@ -39,7 +39,7 @@ const NAMES: &[(&str, &str)] = &[
     ("search", "SearchResults"),
     ("show", "TaskDetail"),
     ("graph", "Graph"),
-    ("create", "TaskView"),
+    ("create", "CreatedTaskView"),
     ("edit", "TaskView"),
     ("link", "LinkView"),
     ("unlink", "LinkView"),

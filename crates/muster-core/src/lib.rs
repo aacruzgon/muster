@@ -22,6 +22,7 @@ mod remote;
 mod roadmap;
 mod run_notice;
 mod search;
+mod similar;
 mod subscription;
 mod task;
 mod task_text;
@@ -82,6 +83,10 @@ pub use run_notice::{
 pub use search::{
     INDEXED_CHARS, MAX_SEARCH_BYTES, MAX_SEARCH_WORDS, STOPWORDS, SearchField, SearchText,
     SearchTextError, indexed_part, is_stopword,
+};
+pub use similar::{
+    AUDIT_LABEL, SIMILAR_CANDIDATES, SIMILAR_NAMED, SIMILAR_SCORE, SIMILAR_TERMS, WeighedTitle,
+    is_audit, is_closed_duplicate, similar_titles, similarity,
 };
 pub use subscription::Subscription;
 pub use task::{

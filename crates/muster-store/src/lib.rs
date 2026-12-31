@@ -8,6 +8,7 @@ mod commit;
 mod export;
 mod feed;
 mod graph;
+mod heads;
 mod import;
 mod index_text;
 mod lifecycle;
@@ -38,6 +39,7 @@ mod test_runtime;
 pub use archive::{ARCHIVE_DELETE_TIMEOUT, ARCHIVE_SELECT_TIMEOUT};
 pub use feed::FeedPaging;
 pub use graph::{DependencyGraph, DependencyTask, GraphWalk, Walked};
+pub use heads::{TaskHead, survivors};
 pub use import::{
     Existing, ImportError, ImportFile, ImportPlan, Imported, ProcedureKey, standing_events,
 };
@@ -1557,6 +1559,45 @@ pub trait Store: Send + Sync {
                 lens.push(self.task(id).await?.text_len());
             }
             Ok(lens)
+        }
+    }
+    /// Each of `ids` that exists without its large fields ([`TaskHead`]), in id order: what a
+    /// lookup of similar tasks judges its candidates by (docs/duplicate-tasks.md).
+    fn task_heads(
+        &self,
+        ids: &[TaskId],
+    ) -> impl Future<Output = StoreResult<Vec<TaskHead>>> + Send {
+        async move {
+            let mut heads = Vec::with_capacity(ids.len());
+            for id in ids {
+                match self.task(id).await {
+                    Ok(task) => heads.push(TaskHead::of(&task)),
+                    Err(StoreError::NotFound(Missing::Task(_))) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            heads.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok(heads)
+        }
+    }
+    /// The `duplicates` edges that leave `ids`: each one's `from`, and the task it leads to, in
+    /// order of `from`, then `to`. One hop of [`survivors`].
+    fn duplicate_targets(
+        &self,
+        ids: &[TaskId],
+    ) -> impl Future<Output = StoreResult<Vec<(TaskId, TaskHead)>>> + Send {
+        async move {
+            let mut targets = Vec::new();
+            for id in ids {
+                for link in self.links(id, NonZeroU32::MIN).await? {
+                    if link.kind() == LinkKind::Duplicates && link.from() == id {
+                        let to = self.task(link.to()).await?;
+                        targets.push((id.clone(), TaskHead::of(&to)));
+                    }
+                }
+            }
+            targets.sort_by(|a, b| (&a.0, &a.1.id).cmp(&(&b.0, &b.1.id)));
+            Ok(targets)
         }
     }
     /// Each task's text as the search index holds it ([`TaskText`], docs/search-index.md): its

@@ -58,6 +58,7 @@ mod notices;
 mod procedures;
 mod projects;
 mod roadmap;
+mod similar;
 mod support;
 mod tasks;
 

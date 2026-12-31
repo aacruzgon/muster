@@ -222,6 +222,37 @@ fn search_hits_list_where_they_matched_in_rank_order() {
     assert_eq!(search.response, Some("SearchResults"));
 }
 
+/// `createTask`'s answer is the task and one more field: every property of `TaskView` as it is
+/// there, `similar` optional, and nothing else, so an older CLI goes on reading the task.
+#[test]
+fn a_created_task_is_the_task_and_the_similar_ones() {
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let schemas = &doc["components"]["schemas"];
+    let (task, mut created) = (&schemas["TaskView"], schemas["CreatedTaskView"].clone());
+    assert_eq!(created["required"], task["required"]);
+    let similar = created["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("similar")
+        .unwrap();
+    assert_eq!(created["properties"], task["properties"]);
+    assert_eq!(
+        similar["items"]["$ref"],
+        "#/components/schemas/SimilarTaskView"
+    );
+
+    let view = TaskView::from(&held_task());
+    let plain = CreatedTaskView {
+        task: view.clone(),
+        similar: Vec::new(),
+    };
+    // With none to name, the answer is byte for byte what it was.
+    assert_eq!(
+        serde_json::to_string(&plain).unwrap(),
+        serde_json::to_string(&view).unwrap()
+    );
+}
+
 #[test]
 fn a_release_note_is_progress_unless_the_body_names_its_kind() {
     let plain: ReleaseBody = serde_json::from_str(&format!(
@@ -579,6 +610,15 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
         on: muster_core::BlockedOn::External.into(),
         since: t0(),
     });
+    let created = CreatedTaskView {
+        task: held.clone(),
+        similar: vec![SimilarTaskView {
+            id: "uwb-9".parse().unwrap(),
+            title: Title::new("Fix the decoder's drops").unwrap(),
+            status: muster_core::Status::Closed.into(),
+            outcome: Some(muster_core::Outcome::Done.into()),
+        }],
+    };
     let link = LinkView {
         kind: muster_core::LinkKind::Blocks.into(),
         from: "uwb-17".parse().unwrap(),
@@ -767,6 +807,8 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
         ("TaskView", v(&held), reread::<TaskView>),
         ("TaskView", v(&closed), reread::<TaskView>),
         ("TaskView", v(&blocked), reread::<TaskView>),
+        ("CreatedTaskView", v(&created), reread::<CreatedTaskView>),
+        ("CreatedTaskView", v(&held), reread::<CreatedTaskView>),
         (
             "TaskList",
             v(&TaskList {
@@ -1732,6 +1774,9 @@ fn query_parameters_keep_the_core_types_constraints() {
         (json!("string"), json!(1))
     );
     assert!(required);
+    let (similar, required) = param::<SearchParams>("similar");
+    assert_eq!(similar["type"], "boolean", "{similar}");
+    assert!(!required);
     // A parameter given a core type's schema is not nullable: a query has no `null`.
     assert!(param::<ReadyParams>("project").0["type"].is_string());
 }
@@ -1946,6 +1991,11 @@ fn growing_places() -> BTreeSet<&'static str> {
                 "TaskView/properties/status",
                 "TaskView/properties/kind",
                 "TaskView/properties/outcome",
+                "CreatedTaskView/properties/status",
+                "CreatedTaskView/properties/kind",
+                "CreatedTaskView/properties/outcome",
+                "SimilarTaskView/properties/status",
+                "SimilarTaskView/properties/outcome",
                 "GraphTask/properties/status",
                 "GraphTask/properties/kind",
                 "ProjectGraphTask/properties/status",

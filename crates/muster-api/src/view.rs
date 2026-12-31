@@ -13,10 +13,10 @@ use muster_core::{
     TaskNumber, Title,
 };
 use serde::{Deserialize, Serialize};
-use utoipa::openapi::RefOr;
 use utoipa::openapi::schema::{
-    AdditionalProperties, Object, ObjectBuilder, OneOfBuilder, Schema, Type,
+    AdditionalProperties, ArrayBuilder, Object, ObjectBuilder, OneOfBuilder, Schema, Type,
 };
+use utoipa::openapi::{Ref, RefOr};
 use utoipa::{PartialSchema, ToSchema};
 
 use crate::response::{CheckLevel, DoctorCheck};
@@ -208,6 +208,69 @@ impl From<&Task> for TaskView {
             created_at: t.created_at,
             updated_at: t.updated_at,
         }
+    }
+}
+
+/// A task that looks like the one just created, as `createTask`'s answer names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SimilarTaskView {
+    /// The id.
+    #[schema(schema_with = schema::task_id)]
+    pub id: TaskId,
+    /// The title.
+    #[schema(schema_with = schema::title)]
+    pub title: Title,
+    /// The status.
+    #[schema(schema_with = schema::status)]
+    pub status: Growing<Status>,
+    /// How it was closed; present exactly when the status is `closed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::outcome, required = false)]
+    pub outcome: Option<Growing<Outcome>>,
+}
+
+/// `POST /v1/tasks`'s answer: the task's own fields, as [`TaskView`] has them, and the tasks it
+/// looks like. The create went through whatever they are (docs/duplicate-tasks.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedTaskView {
+    /// The task.
+    #[serde(flatten)]
+    pub task: TaskView,
+    /// Up to three tasks of the project with a similar title, the most similar first. Absent
+    /// when there is none, or the lookup was skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub similar: Vec<SimilarTaskView>,
+}
+
+impl PartialSchema for CreatedTaskView {
+    /// [`TaskView`]'s schema with one more property, and not an `allOf` of the two: a check of
+    /// what `/v1` promises then sees that every field `createTask` answered is still there.
+    fn schema() -> RefOr<Schema> {
+        let mut schema = TaskView::schema();
+        if let RefOr::T(Schema::Object(task)) = &mut schema {
+            task.description = Some(
+                "`POST /v1/tasks`'s answer: the task as `TaskView` shows it, and the tasks it \
+                 looks like. The create went through whatever they are."
+                    .to_owned(),
+            );
+            let similar = ArrayBuilder::new()
+                .items(Ref::from_schema_name("SimilarTaskView"))
+                .description(Some(
+                    "Up to three tasks of the project with a similar title, the most similar \
+                     first. Absent when there is none, or the lookup was skipped.",
+                ))
+                .build();
+            task.properties
+                .insert("similar".to_owned(), Schema::Array(similar).into());
+        }
+        schema
+    }
+}
+
+impl ToSchema for CreatedTaskView {
+    fn schemas(schemas: &mut Vec<(String, RefOr<Schema>)>) {
+        <TaskView as ToSchema>::schemas(schemas);
+        schemas.push(("SimilarTaskView".to_owned(), SimilarTaskView::schema()));
     }
 }
 
