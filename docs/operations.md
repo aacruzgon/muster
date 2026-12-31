@@ -300,6 +300,22 @@ N9 gives each unit a share, its `MemoryMax=` ([above](#services-on-the-pc)), and
 - **On Linux,** both come from cgroup v2. `musterd` finds its own cgroup in `/proc/self/cgroup`, and reads SurrealDB's at `/sys/fs/cgroup/system.slice/muster-surreal.service/`, this deployment's, which `musterd.toml`'s `[health] surreal_cgroup` changes. The working set is `memory.current` less `memory.stat`'s `inactive_file`, as Kubernetes' kubelet counts it, so the page cache the kernel would reclaim first doesn't count; the limit is `memory.max`. The three files are readable by any user (checked on the PC, systemd 257: `-r--r--r--`, and `-rw-r--r--` for `memory.max`), and `ProtectSystem=strict` leaves `/sys` readable. The working set never goes below zero, as in cAdvisor, from which kubelet takes it. A cgroup with no limit (`memory.max` is `max`) has no share to compare with: the working set is exported, the limit isn't, and the check isn't run for that process. Where `musterd` isn't in a cgroup of its own, it exports its resident size from `/proc/self/status` (`VmRSS`). Where the `surreal_cgroup` path doesn't exist (SurrealDB isn't that systemd unit), SurrealDB's memory isn't measured, since `musterd` doesn't know its process id; that doesn't stop `musterd` starting.
 - **On macOS** there are no cgroups, and launchd gives neither process a limit like `MemoryMax=`. `musterd` exports its own physical footprint (`proc_pid_rusage`'s `ri_phys_footprint`, the figure Activity Monitor shows), with no limit, so the check isn't run there. SurrealDB's footprint could be read the same way, since both run as the same user, but `musterd` doesn't know its process id, so it isn't measured; `ps -o rss= -p <pid>` gives it by hand. In this deployment the Mac is only the fallback host.
 
+##### What a server needs at today's size
+
+An **estimate**, made on 2026-12-31 from live measurements of this deployment on the PC, at about 1,000 tasks (muster-868). No low-spec machine was tried.
+
+| Part | Memory | Source |
+| --- | --- | --- |
+| SurrealDB | 350 to 610 MiB | measured live |
+| `musterd` | 60 to 75 MiB | measured live |
+| Each `rex` push under way, in `musterd`'s cgroup | about 50 MiB | measured live |
+| The hourly backup with its restore test, for about 8 s | 390 to 590 MiB | measured live |
+| The operating system | 200 MiB | assumed |
+
+- **Minimum:** 2 GB of RAM plus 1 to 2 GB of swap, 2 cores and an SSD with 10 GB free. 1 GB is too little while the restore test runs on the same machine. SurrealDB averaged 4% of one of the PC's cores and `musterd` 1.6%.
+- **Comfortable:** 4 GB of RAM and 4 cores.
+- **At N4's scale** (500,000 tasks) this was not measured: plan 8 GB, or run the restore test elsewhere. The two units alone are given 1,904 MiB, and the restore test, which loads the export into an in-memory SurrealDB, would need several GB more.
+
 ##### SurrealDB at N4's scale
 
 Measured for O1 on 2026-12-09 ([issue #106](https://github.com/aacruzgon/muster/issues/106)), with SurrealDB 4.0.1 started as the unit starts it (the wrapper, the flags, the 128 MiB cache and 64 MiB memtable on the data path) in a transient user unit on the PC, under `MemoryMax=768M` and, as the control, with no limit; `musterd` ran under a copy of `musterd.service` with only its paths changed. The data was N4's: 502,954 tasks in 78 projects (`latency.py seed`, topped up after two seeds stopped on store deadlines, below), 4.6 GB on disk. The PC was running CI throughout (load 4 to 29). Memory is the cgroup's: `anon` (what can't be reclaimed), the working set as [above](#memory), and swap.
