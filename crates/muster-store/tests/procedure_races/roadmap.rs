@@ -325,6 +325,52 @@ fn what_starts_to_wait_for_a_replaced_task_waits_for_the_new_one() {
     });
 }
 
+/// "No cycle", of `blocks`: a replace gives `new` the link from `old` to `x`, while a link closes
+/// the way from `x` back to `new` further on, between two tasks that the replace doesn't write. It
+/// locks those it reaches, so it sees the link and is refused.
+#[test]
+fn a_replace_and_a_link_never_close_a_ring_of_blocks() {
+    run(|| async {
+        race(
+            "a replace and a link of blocks",
+            async |store, _| {
+                let old = create(store, "old").await;
+                let new = create(store, "new").await;
+                let x = create(store, "x").await;
+                let z = create(store, "z").await;
+                let y = create(store, "y").await;
+                for (from, to) in [(&old, &x), (&x, &z), (&y, &new)] {
+                    let blocks = link(LinkKind::Blocks, from, to);
+                    let _ = fresh(store.link(&at(ORCH), blocks, &response).await.unwrap());
+                }
+                [old, new, x, z, y]
+            },
+            |[old, new, _, z, y]| {
+                let closes = link(LinkKind::Blocks, z, y);
+                (replace(old, new), Act::LinkMeanwhile(closes))
+            },
+            // Each looks for the other's link before it writes its own.
+            |[_, new, x, z, y]| {
+                let alone = |from: &TaskId, to: &TaskId, other: (&TaskId, &TaskId)| {
+                    let write = format!("RELATE {}->blocks->{};", record(from), record(to));
+                    let closes = format!("{} > 0", edges("blocks", other.0, other.1));
+                    guarded(&closes, "a cycle", &write)
+                };
+                (alone(new, x, (z, y)), alone(z, y, (new, x)))
+            },
+            async |ring, [_, new, x, z, y], _| {
+                let carried = number(ring, &edges("blocks", new, x)).await;
+                let closed = number(ring, &edges("blocks", z, y)).await;
+                rule(carried + closed < 2, || {
+                    format!("{new}, {x}, {z}, {y}, {new}")
+                })
+            },
+            Serial::BOTH,
+        )
+        .await;
+    });
+}
+
 /// "Nobody works on a replaced task": a task is claimed while it is replaced. The second is
 /// refused, as held or as closed.
 #[test]
