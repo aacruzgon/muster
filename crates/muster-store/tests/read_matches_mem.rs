@@ -25,7 +25,8 @@ use muster_core::{
 };
 use muster_store::{
     BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, NewNote, NewTask, ProjectGraphQuery,
-    ReadyQuery, RequestHash, ShowRequest, Store, StoredResponse, TaskFilter, WriteContext, Written,
+    ReadyQuery, RequestHash, ShowRequest, Store, StoredResponse, TaskFilter, TaskHead,
+    WriteContext, Written, survivors,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use runtime::run;
@@ -740,5 +741,117 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
             .await
             .unwrap();
         assert!((3..all.len()).contains(&ready.len()), "{}", ready.len());
+    });
+}
+
+/// What a lookup of similar tasks reads (docs/duplicate-tasks.md): each task without its large
+/// fields, the edges a hop of `duplicates` follows, and the task a closed duplicate leads to, the
+/// same from both stores, whatever shape the edges make.
+#[test]
+fn the_reads_of_similar_tasks_answer_as_memstore_does_and_end_on_a_loop() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        let clock = MemClock::new("2026-11-24T00:00:00Z".parse().unwrap());
+        let mut mem = Mem {
+            store: MemStore::new(clock.clone()),
+            clock,
+            n: 0,
+        };
+        let ctx = mem.ctx("mac:setup");
+        let name = ProjectName::new("Project").unwrap();
+        let _ = fresh(
+            mem.store
+                .create_project(&ctx, key("pj"), name, &rsp)
+                .await
+                .unwrap(),
+        );
+        project(&server, "pj").await;
+        for n in 1..=10 {
+            mem.create("pj", &format!("task {n}"), |t| {
+                if n == 9 {
+                    t.labels = ["audit", "ci"].map(str::to_owned).into();
+                }
+            })
+            .await;
+        }
+        // 1 -> 2 -> 3 -> 1 is a loop with no way out; 4 -> 5 -> 6 -> 4 leads out from 6 to 10 and
+        // to 9; 7 -> 8, which is open, and 7 -> 1.
+        for (from, to) in [
+            (1, 2),
+            (2, 3),
+            (3, 1),
+            (4, 5),
+            (5, 6),
+            (6, 4),
+            (6, 10),
+            (6, 9),
+            (7, 8),
+            (7, 1),
+        ] {
+            mem.link(
+                LinkKind::Duplicates,
+                &format!("pj-{from}"),
+                &format!("pj-{to}"),
+            )
+            .await;
+        }
+        for (n, outcome) in (1..=7)
+            .map(|n| (n, Outcome::Duplicate))
+            .chain([(10, Outcome::Wontfix)])
+        {
+            let ctx = mem.ctx("mac:orch");
+            let request = CloseRequest {
+                task: tid(&format!("pj-{n}")),
+                credential: Credential::NoToken,
+                outcome,
+                report: None,
+            };
+            let _ = fresh(mem.store.close(&ctx, request, &rsp).await.unwrap());
+        }
+        let all = mem.store.tasks(&TaskFilter::default()).await.unwrap();
+        for t in &all {
+            let _ = put(&server, t).await;
+        }
+        for t in &all {
+            for l in mem.store.links(&t.id, NonZeroU32::MIN).await.unwrap() {
+                if l.from() == &t.id {
+                    let (from, to) = (l.from().to_string(), l.to().to_string());
+                    seed::relate(&server, l.kind(), &from, &to).await;
+                }
+            }
+        }
+
+        // A task that doesn't exist is left out, and the answer is in id order.
+        let mut ids: Vec<TaskId> = all.iter().rev().map(|t| t.id.clone()).collect();
+        ids.push(tid("pj-99"));
+        ids.push(tid("nope-1"));
+        let heads = store.task_heads(&ids).await.unwrap();
+        assert_eq!(heads, all.iter().map(TaskHead::of).collect::<Vec<_>>());
+        assert_eq!(heads, mem.store.task_heads(&ids).await.unwrap());
+        assert_eq!(heads.iter().filter(|h| h.is_audit()).count(), 1);
+        assert_eq!(heads.iter().filter(|h| h.is_closed_duplicate()).count(), 7);
+
+        let ids: Vec<TaskId> = all.iter().map(|t| t.id.clone()).collect();
+        let targets = store.duplicate_targets(&ids).await.unwrap();
+        assert_eq!(targets.len(), 10);
+        assert_eq!(targets, mem.store.duplicate_targets(&ids).await.unwrap());
+        assert_eq!(store.duplicate_targets(&[]).await.unwrap(), []);
+
+        let duplicates = &ids[..7];
+        let found = survivors(&store, duplicates).await.unwrap();
+        assert_eq!(found, survivors(&mem.store, duplicates).await.unwrap());
+        let named: Vec<(String, String)> = found
+            .iter()
+            .map(|(from, to)| (from.to_string(), to.id.to_string()))
+            .collect();
+        let want = [
+            ("pj-4", "pj-9"),
+            ("pj-5", "pj-9"),
+            ("pj-6", "pj-9"),
+            ("pj-7", "pj-8"),
+        ];
+        assert_eq!(named, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
     });
 }
