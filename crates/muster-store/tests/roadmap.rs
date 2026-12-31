@@ -348,6 +348,29 @@ fn a_change_that_names_no_task_is_refused_as_that() {
     });
 }
 
+/// An epic with 499 tasks that have no rank, and one more outside it, each with a body of `body`
+/// bytes. Returns how many bytes the tasks come to.
+async fn five_hundred_tasks(server: &ScratchServer, body: usize) -> u64 {
+    let mut statements = vec![seed(1, 1, 1, "kind: 'epic'")];
+    for first in [100, 200, 300, 400, 500] {
+        statements.push(seed(first, 100, body, "kind: 'task'"));
+    }
+    statements.push(seed_under(100, 499, "1"));
+    seeded(server, &statements).await;
+    let sizes = "RETURN math::sum((SELECT VALUE bytes::len(encoding::cbor::encode($this)) \
+                 FROM task));";
+    server.sql(sizes).await.unwrap()[0].as_u64().unwrap()
+}
+
+/// Writes all of [`five_hundred_tasks`]: the one outside goes last, so all before it get a rank.
+/// 99 of them then replace 99 others, so 198 are written for a link too, and half of those are
+/// closed.
+fn change_all_five_hundred() -> Vec<RoadmapChange> {
+    let mut changes = vec![under(&id(599), &id(1))];
+    changes.extend((100..199).map(|n| replace(&[&id(n)], &[&id(n + 100)])));
+    changes
+}
+
 /// The largest change there can be, 500 tasks that come to just under the 32 MiB a commit may
 /// hold, is one the feed can be read past: a task is in its change set once, whatever was done to
 /// it. How long the change takes is printed, against the 2 seconds a call has.
@@ -357,16 +380,7 @@ fn the_largest_change_reads_back_from_the_feed() {
         let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
             return;
         };
-        // An epic with 499 tasks that have no rank, and one more outside it.
-        let mut statements = vec![seed(1, 1, 1, "kind: 'epic'")];
-        for first in [100, 200, 300, 400, 500] {
-            statements.push(seed(first, 100, 65_536, "kind: 'task'"));
-        }
-        statements.push(seed_under(100, 499, "1"));
-        seeded(&server, &statements).await;
-        let sizes = "RETURN math::sum((SELECT VALUE bytes::len(encoding::cbor::encode($this)) \
-                     FROM task));";
-        let held = server.sql(sizes).await.unwrap()[0].as_u64().unwrap();
+        let held = five_hundred_tasks(&server, 65_536).await;
         assert!((31 << 20..32 << 20).contains(&held), "{held}");
         let paging = FeedPaging::new();
         let some = NonZeroU32::new(1000).unwrap();
@@ -374,12 +388,9 @@ fn the_largest_change_reads_back_from_the_feed() {
         let seeds = seeds.await.unwrap();
         let last = seeds.last().map_or(Versionstamp::ZERO, |c| c.versionstamp);
 
-        // The one outside goes last, so all before it get a rank: 500 tasks. 99 of them then
-        // replace 99 others, so 198 are written for a link too, and half of those are closed.
-        let mut changes = vec![under(&id(599), &id(1))];
-        changes.extend((100..199).map(|n| replace(&[&id(n)], &[&id(n + 100)])));
         let begun = Instant::now();
-        let decided = fresh(change(&store, changes).await.unwrap()).decision;
+        let changed = change(&store, change_all_five_hundred()).await;
+        let decided = fresh(changed.unwrap()).decision;
         let took = begun.elapsed();
         eprintln!("the largest change, {held} bytes in 500 tasks, took {took:?}");
         assert_eq!((decided.placed.len(), decided.closed.len()), (500, 99));
@@ -543,5 +554,68 @@ fn measure_a_plan_at_n4s_scale() {
         let changes = vec![under(&id(9600), &id(8))];
         let _ = fresh(change(&store, changes).await.unwrap());
         eprintln!("one move: {:?}", begun.elapsed());
+    });
+}
+
+/// How long a change of 500 tasks takes, by how large the tasks are: the largest there can be, and
+/// one as wide of tasks with short texts. A measurement, not a check: run it by hand, once.
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn measure_a_change_of_500_tasks_by_their_size() {
+    run(|| async {
+        for body in [600, 16_384, 65_536] {
+            for _ in 0..3 {
+                let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
+                    return;
+                };
+                let held = five_hundred_tasks(&server, body).await;
+                let write = write(change_all_five_hundred(), true);
+                let begun = Instant::now();
+                let dry = store.change_roadmap(&at(ORCH), &write, &response).await;
+                let decided = begun.elapsed();
+                let _ = dry.unwrap();
+                let begun = Instant::now();
+                let made = change(&store, change_all_five_hundred()).await;
+                let took = begun.elapsed();
+                let failed = made.err();
+                eprintln!("{held} bytes: dry run {decided:?}, change {took:?}, error: {failed:?}");
+            }
+        }
+    });
+}
+
+/// How long `show` takes for a task among 10,000 siblings, with 500 of them open and with all. A
+/// measurement, not a check: run it by hand, once.
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn measure_show_among_very_many_siblings() {
+    run(|| async {
+        for open in [500, 10_000] {
+            let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
+                return;
+            };
+            let mut statements = vec![
+                seed(1, 2, 600, "kind: 'epic', acceptance: ['holds']"),
+                seed_under(2, 1, "1"),
+            ];
+            for first in (0..20).map(|n| 100 + 500 * n) {
+                let fields = if first < 100 + open {
+                    "kind: 'task'"
+                } else {
+                    "kind: 'task', status: 'closed', outcome: 'done'"
+                };
+                statements.push(seed(first, 500, 600, fields));
+                statements.push(seed_under(first, 500, "2"));
+            }
+            statements.push("UPDATE project:uwb SET roadmap = task:['uwb', 1];".to_owned());
+            seeded(&server, &statements).await;
+            for task in [id(100), id(350), id(599)] {
+                let begun = Instant::now();
+                let shown = store.show(&task, &ShowRequest::WHOLE).await;
+                let took = begun.elapsed();
+                let place = shown.unwrap().place.map(|place| place.position);
+                eprintln!("{open} open of 10,000 siblings: {took:?}, {place:?}");
+            }
+        }
     });
 }
