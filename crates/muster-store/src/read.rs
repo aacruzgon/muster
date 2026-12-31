@@ -79,21 +79,21 @@ const READY_PAGE: i64 = 200;
 /// `text_len` does. `labels` is a set, which `array::join` takes only as an array.
 /// `encoding::json::encode` writes the compact JSON `text_len` counts of a run, as it does of an
 /// event's snapshots, and takes a value of any type, so a malformed run fails its own decode and
-/// not the page. No closures (`array::map`): 4.0.1 spends time on one for every row, even where
-/// the `IF` around it skips it. A macro, so that `concat!` splices it into the queries' literals.
+/// not the page. No closures (`array::map`): 4.0.1 spends time on one for every row. No `IF`
+/// block: 4.0.1 compiles a statement that has one on every call (muster-871), so a condition is
+/// `(condition AND value) || otherwise`, where `AND` and `||` give an operand and don't read the
+/// one they don't need. A macro, so that `concat!` splices it into the queries' literals.
 macro_rules! text_len {
     () => {
         "string::len(title) + string::len(body) + string::len(array::join(<array> labels, '')) \
         + string::len(array::join(acceptance, '')) + string::len(array::join(files, '')) \
         + string::len(blocked.reason ?? '') + string::len(report ?? '') \
-        + (IF procedure = NONE AND decisions = NONE { 0 } ELSE { \
-            (IF procedure = NONE { 0 } ELSE { string::len(encoding::json::encode( \
-                [procedure.report, procedure.start, IF type::is_object(procedure.evidence) { \
-                    object::values(procedure.evidence).fields } ELSE { [] }])) }) \
-            + (IF decisions = NONE { 0 } ELSE { \
-                string::len(array::join(decisions.question, '')) \
-                + string::len(array::join(array::flatten(decisions.options), '')) \
-                + string::len(array::join(decisions[WHERE answer != NONE].answer, '')) }) })"
+        + ((procedure != NONE AND string::len(encoding::json::encode( \
+            [procedure.report, procedure.start, (type::is_object(procedure.evidence) \
+                AND object::values(procedure.evidence).fields) || []]))) || 0) \
+        + ((decisions != NONE AND (string::len(array::join(decisions.question, '')) \
+            + string::len(array::join(array::flatten(decisions.options), '')) \
+            + string::len(array::join(decisions[WHERE answer != NONE].answer, '')))) || 0)"
     };
 }
 pub(crate) use text_len;
@@ -176,8 +176,9 @@ const SIZED_BY_ID: &str = concat!(
 // (`READY_IN_PROJECT` or `READY_EVERYWHERE`), then by those ids what it judges them by
 // (`READY_BY_ID`). SurrealDB 4.0.1 compiles a statement with a variable in its `WHERE` or
 // `LIMIT` on every call, and keeps the compiled form of one whose variables are only its
-// source, so the long projection (`text_len!` alone is most of it) is in the statement that is
-// kept, and the statement compiled every call selects ids only (muster-871).
+// source and which has no `ORDER BY`, filter, subquery or `IF` block. So the long projection
+// (`text_len!` alone is most of it) is in the statement that is kept, and the statement
+// compiled on every call selects ids only (muster-871).
 // SurrealDB 4.0.1 seeks both columns of `task_status` only with grouped equality pairs
 // (docs/spikes/gate-1-latency.md#where-readys-time-goes-now).
 const READY_IN_PROJECT: &str = "SELECT VALUE id \
@@ -190,7 +191,9 @@ const READY_IN_PROJECT: &str = "SELECT VALUE id \
 // block it, `<-parent_of<-task` its parent. A candidate comes without its large fields
 // (`OMIT`), with its size in their place, and only the tasks `ready` lists are read whole
 // (`TASKS_BY_ID`): a page of 200 candidates with large bodies cost `musterd` 200 bodies
-// (GitHub #393). The graph fields are read for the page's rows only (GitHub #345).
+// (GitHub #393). The graph fields are read for the page's rows only (GitHub #345). It has no
+// `ORDER BY`, which would stop it being kept: the rows are put in the order of `$ids` by
+// `in_order_of`.
 const READY_BY_ID: &str = concat!(
     "SELECT *, ",
     crate::procedure::procedure_fields!(),
@@ -200,7 +203,7 @@ const READY_BY_ID: &str = concat!(
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     OMIT ",
     crate::procedure::large_fields!(),
-    " FROM $ids ORDER BY priority, created_at, id"
+    " FROM $ids"
 );
 // Across every project, a page is read from a cursor ([`LiveCursor`]), the last candidate of the
 // page before, so it costs the same however far in it is (GitHub #353): with `START`, a page read
@@ -873,7 +876,8 @@ async fn ready_listed(
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
-            rows(&mut tx.run(Stmt::new(READY_BY_ID).bind(IDS, ids)).await?, 0)
+            let by_id = Stmt::new(READY_BY_ID).bind(IDS, ids.clone());
+            Ok(in_order_of(&ids, rows(&mut tx.run(by_id).await?, 0)?))
         };
         let page = match until.page_time {
             Some(bound) => tx.within(bound, read).await?,
@@ -911,6 +915,19 @@ async fn ready_listed(
         }
         start += READY_PAGE;
     }
+}
+
+/// `rows` of [`READY_BY_ID`], in the order of `ids`: 4.0.1 reads `FROM $ids` in that order and
+/// doesn't promise to. A row is placed by its `id` as JSON writes it, which
+/// [`LiveCursor::after`] compares too. One that is none of them as written, a key only SQL run
+/// by hand can write, goes last: it decodes as no task and is no cursor. None is dropped.
+fn in_order_of(ids: &[RecordId], mut rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let place: BTreeMap<String, usize> = ids.iter().map(RecordId::to_sql).zip(0..).collect();
+    rows.sort_by_cached_key(|row| {
+        let at = row["id"].as_str().and_then(|id| place.get(id));
+        at.copied().unwrap_or(usize::MAX)
+    });
+    rows
 }
 
 /// Logs why `ready` passes a record over.

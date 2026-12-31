@@ -754,6 +754,200 @@ fn everywhere_pages_break_ties_by_id_however_deep() {
     });
 }
 
+/// `ready`'s second query has no `ORDER BY` to order its rows, so the store puts them back in the
+/// order of the ids it asked for. SurrealDB 4.0.1 returns them in that order, so it is made to
+/// return them in another by asking for the ids reversed: the rows come back reversed, and are
+/// put in the ids' order again. A row whose id is none of them goes last and isn't dropped.
+#[test]
+fn ready_rows_are_put_back_in_the_order_of_their_ids() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        server.sql(SEED_CANDIDATES).await.unwrap();
+        server.sql(CLOSE_OLD_TASKS).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
+        let sorted = sorted_candidates(&conn, READY_EVERYWHERE_WITH_IN, now, &[]).await;
+        let page = everywhere_page(READY_EVERYWHERE, &LiveCursor::start().unwrap(), now, &[]);
+        let ids: Vec<RecordId> = conn.run(page).await.unwrap().take(0).unwrap();
+        assert_eq!(ids.len(), 3);
+
+        let reversed: Vec<RecordId> = ids.iter().rev().cloned().collect();
+        let mut rows = select_rows(&conn, Stmt::new(READY_BY_ID).bind(IDS, reversed)).await;
+        let back: Vec<Json> = sorted[..3].iter().rev().cloned().collect();
+        assert_eq!(
+            rows, back,
+            "the rows come in the order asked for, the wrong one here"
+        );
+        let stray = serde_json::json!({ "id": "task:odd" });
+        rows.insert(0, stray.clone());
+
+        let ordered = in_order_of(&ids, rows);
+        assert_eq!(ordered[..3], sorted[..3]);
+        assert_eq!(ordered[3..], [stray]);
+    });
+}
+
+// Tasks of every shape the `IF` blocks of `text_len!` and `procedure_fields!` told apart: no run
+// and no decisions, empty and answered decisions, runs that are running, ended, without their
+// large fields or with odd ones, pinned to a version with steps, with none (`pr` 2), without the
+// field, or to no record, and tasks that serve each kind of run.
+const SEED_RUNS: &str = "
+    CREATE project:aa SET name = 'aa';
+    CREATE procedure:['aa', 'pr', 1] SET project = project:aa, name = 'pr', version = 1,
+        defined_by = 'mac:a', defined_at = time::now(), definition = { step: [
+            { name: 'build', kind: 'work' },
+            { name: 'audit', kind: 'audit', task: { exclude: 'authors' } } ] };
+    CREATE procedure:['aa', 'pr', 2] SET project = project:aa, name = 'pr', version = 2,
+        defined_by = 'mac:a', defined_at = time::now(), definition = { step: [] };
+    CREATE procedure:['aa', 'pr', 3] SET project = project:aa, name = 'pr', version = 3,
+        defined_by = 'mac:a', defined_at = time::now(), definition = {};
+    LET $run = { name: 'pr', version: 1, step: 'build', since: d'2026-11-24T00:00:00Z', round: 1,
+        rounds: { build: 1 }, heads: [], authors: ['mac:a'], breaches: 0 };
+    LET $full = object::extend($run, { report: 'ran ü 😀', start: { n: [1] },
+        evidence: { build: { fields: { head: 'abc', pr: '1' } }, ci: {} } });
+    LET $asked = { n: 1, at: d'2026-11-24T00:00:00Z', by: 'mac:a', to: 'person' };
+    FOR $task IN [
+        [1, {}],
+        [2, { decisions: [] }],
+        [3, { decisions: [object::extend($asked, { question: 'why ü 😀', options: [] })] }],
+        [4, { decisions: [
+            object::extend($asked, { question: 'q', options: ['a', 'bb'], answer: 'bb' }),
+            object::extend($asked, { n: 2, question: '', options: ['', 'c'] }) ] }],
+        [5, { procedure: $full }],
+        [6, { procedure: object::extend($full, { ended: { at: d'2026-11-24T00:00:00Z' } }) }],
+        [7, { procedure: object::extend($run, { report: '', start: {}, evidence: {} }) }],
+        [8, { procedure: object::extend($run, { report: 5, start: {}, evidence: 'none' }) }],
+        [9, { procedure: $run }],
+        [10, { procedure: object::extend($run, { version: 2 }) }],
+        [11, { procedure: object::extend($run, { version: 3 }) }],
+        [12, { procedure: object::extend($run, { name: 'gone' }) }],
+        [13, { procedure: {} }],
+        [14, { procedure: object::extend($run, { ended: NULL }) }],
+        [15, { procedure: object::extend($run, { evidence: { a: 1 } }) }],
+        [16, { procedure: $full, decisions: [] }],
+        [17, { labels: ['l1', 'ü'], acceptance: ['', 'ok'], files: ['a/b'], body: 'bödy' }],
+        [30, { status: 'blocked',
+            blocked: { reason: 'ü why', on: 'person', since: d'2026-11-24T00:00:00Z' } }],
+        [31, { status: 'closed', outcome: 'done', report: 'ü done 😀' }],
+    ] {
+        CREATE type::record('task', ['aa', $task[0]]) CONTENT object::extend(
+            { project: project:aa, title: 'edge ü', rev: 1 }, $task[1]);
+    };
+    FOR $pair IN [[21, 5], [22, 6], [23, 1], [24, 99999], [25, 10], [26, 12]] {
+        CREATE type::record('task', ['aa', $pair[0]]) SET project = project:aa, title = 'serving',
+            rev = 1, serves = { task: type::record('task', ['aa', $pair[1]]), step: 'audit', round: 1 };
+    };
+    CREATE task:['aa', 27] SET project = project:aa, title = 'both', rev = 1, procedure = $full,
+        serves = { task: task:['aa', 5], step: 'audit', round: 1 };
+";
+
+// `procedure_fields!` and `text_len!` as they were written with `IF` blocks, which SurrealDB
+// 4.0.1 never keeps compiled (muster-871): what the forms without them must still read.
+const FIELDS_WITH_IF: &str = "SELECT record::id(id) AS key, \
+    serves.task.procedure.{ name, version, step, since, round, awaits, ended, authors } \
+        AS parent_run, \
+    IF procedure != NONE AND procedure.ended = NONE { \
+        type::record('procedure', [record::id(project), procedure.name, procedure.version]).definition.step \
+            .{ name, kind, exclude: task.exclude } \
+    } AS run_steps, \
+    IF serves.task.procedure != NONE AND serves.task.procedure.ended = NONE { \
+        type::record('procedure', [record::id(serves.task.project), serves.task.procedure.name, serves.task.procedure.version]).definition.step \
+            .{ name, kind, exclude: task.exclude } \
+    } AS parent_steps, \
+    string::len(title) + string::len(body) + string::len(array::join(<array> labels, '')) \
+    + string::len(array::join(acceptance, '')) + string::len(array::join(files, '')) \
+    + string::len(blocked.reason ?? '') + string::len(report ?? '') \
+    + (IF procedure = NONE AND decisions = NONE { 0 } ELSE { \
+        (IF procedure = NONE { 0 } ELSE { string::len(encoding::json::encode( \
+            [procedure.report, procedure.start, IF type::is_object(procedure.evidence) { \
+                object::values(procedure.evidence).fields } ELSE { [] }])) }) \
+        + (IF decisions = NONE { 0 } ELSE { \
+            string::len(array::join(decisions.question, '')) \
+            + string::len(array::join(array::flatten(decisions.options), '')) \
+            + string::len(array::join(decisions[WHERE answer != NONE].answer, '')) }) }) AS size \
+    FROM task ORDER BY id";
+const FIELDS_WITHOUT_IF: &str = concat!(
+    "SELECT record::id(id) AS key, ",
+    crate::procedure::procedure_fields!(),
+    text_len!(),
+    " AS size FROM task ORDER BY id"
+);
+// The obvious form without an `IF`, which is wrong where the steps are there and empty.
+const STEPS_OR_NONE: &str = "SELECT record::id(id) AS key, \
+    ((procedure != NONE AND procedure.ended = NONE) \
+        AND type::record('procedure', [record::id(project), procedure.name, procedure.version]).definition.step \
+            .{ name, kind, exclude: task.exclude }) || NONE AS run_steps \
+    FROM task ORDER BY id";
+
+/// The steps and the size read without an `IF` block are those the `IF` blocks read, for every
+/// shape of task. A run pinned to a version with an empty step list reads `[]`, not `NONE`: the
+/// reason the condition is on the record id and not `(condition AND steps) || NONE`.
+#[test]
+fn the_fields_without_an_if_block_read_what_the_if_blocks_read() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        server.sql(SEED_RUNS).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        let with = select_rows(&conn, Stmt::new(FIELDS_WITH_IF)).await;
+        let without = select_rows(&conn, Stmt::new(FIELDS_WITHOUT_IF)).await;
+        assert_eq!(with.len(), 26);
+        for (with, without) in with.iter().zip(&without) {
+            assert_eq!(without, with);
+        }
+        assert_eq!(without.len(), with.len());
+
+        let row = |rows: &[Json], n: u32| {
+            rows.iter()
+                .find(|row| row["key"][1] == n)
+                .cloned()
+                .unwrap_or_else(|| panic!("no task {n}"))
+        };
+        let none = Json::Array(Vec::new());
+        assert_eq!(row(&without, 10)["run_steps"], none);
+        assert_eq!(row(&without, 25)["parent_steps"], none);
+        // The rows reach what the conditions guard.
+        for (n, field) in [(5, "run_steps"), (21, "parent_steps"), (21, "parent_run")] {
+            let got = &row(&without, n)[field];
+            assert!(!got.is_null() && *got != none, "{n} {field}: {got}");
+        }
+        let naive = select_rows(&conn, Stmt::new(STEPS_OR_NONE)).await;
+        assert!(
+            row(&naive, 10)["run_steps"].is_null(),
+            "{}",
+            row(&naive, 10)
+        );
+    });
+}
+
+/// SurrealDB 4.0.1 keeps a compiled statement only if, among other things, it has no `ORDER BY`
+/// and no `IF` block (muster-871); one that has either is compiled on every call, which is what
+/// `ready`'s two queries are for. Nothing answers differently when it is, so the text is checked.
+#[test]
+fn readys_fields_statement_has_nothing_that_stops_it_being_kept() {
+    for stops in ["ORDER BY", "IF ", "WHERE $", "LIMIT"] {
+        assert!(!READY_BY_ID.contains(stops), "{stops}: {READY_BY_ID}");
+    }
+    assert!(READY_BY_ID.contains("FROM $ids"), "{READY_BY_ID}");
+}
+
 async fn select_rows(conn: &Raw, stmt: Stmt) -> Vec<Json> {
     conn.run(stmt).await.unwrap().take(0).unwrap()
 }
@@ -766,7 +960,8 @@ async fn page_rows(conn: &Raw, name: &str, stmt: Stmt) -> Vec<Json> {
         return select_rows(conn, stmt).await;
     }
     let ids: Vec<RecordId> = conn.run(stmt).await.unwrap().take(0).unwrap();
-    select_rows(conn, Stmt::new(READY_BY_ID).bind(IDS, ids)).await
+    let rows = select_rows(conn, Stmt::new(READY_BY_ID).bind(IDS, ids.clone())).await;
+    in_order_of(&ids, rows)
 }
 
 async fn query(conn: &Raw, case: &Case) -> Vec<Json> {
