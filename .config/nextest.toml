@@ -35,12 +35,6 @@ races = { max-threads = 4 }
 
 # The first override that sets a value wins, so the special cases come first.
 
-# EXPERIMENT, removed before the merge: the measurement has the machine to itself.
-[[profile.default.overrides]]
-filter = 'package(musterd) & binary(=similar_cost)'
-priority = 100
-threads-required = 4
-
 # One thread busy for minutes, whatever runs beside it: 2,100 commits on the embedded engine's
 # debug build. Started late, they alone would hold up the end of the run.
 [[profile.default.overrides]]
