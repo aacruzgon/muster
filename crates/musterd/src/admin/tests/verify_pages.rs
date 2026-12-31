@@ -66,14 +66,18 @@ fn history(number: u32, round: u32) -> [String; 2] {
     ]
 }
 
-/// Runs `INSERT INTO table [rows]` as an import would, some rows at a time.
+/// Runs `INSERT INTO table [rows]` as an import would, some rows at a time. One that conflicts with
+/// another at the same time wrote nothing, and is sent again.
 async fn insert(server: &ScratchServer, table: &str, rows: &[String]) {
     for rows in rows.chunks(500) {
         let query = format!(
             "OPTION IMPORT; INSERT {table} [{}] RETURN NONE;",
             rows.join(", ")
         );
-        server.sql(&query).await.unwrap();
+        while let Err(error) = server.sql(&query).await {
+            let message = error.to_string();
+            assert!(message.contains("can be retried"), "{table}: {message}");
+        }
     }
 }
 
@@ -334,6 +338,9 @@ async fn measure_verify_at_n4s_scale() {
     };
     let rig = Rig::of(&server);
     rig.run(Admin::Migrate).await.ok();
+    // Building these is most of the seeding, and nothing here reads them.
+    let text = "REMOVE INDEX task_title ON task; REMOVE INDEX task_body ON task;";
+    server.sql(text).await.unwrap();
     let begun = Instant::now();
     for project in 0..PROJECTS {
         let define = format!(
