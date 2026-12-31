@@ -379,7 +379,12 @@ fn each_operation_takes_its_query_parameters() {
     let expected: BTreeMap<&str, Vec<(&str, bool)>> = [
         (
             "readyTasks",
-            vec![("label", false), ("limit", false), ("project", false)],
+            vec![
+                ("by", false),
+                ("label", false),
+                ("limit", false),
+                ("project", false),
+            ],
         ),
         (
             "listTasks",
@@ -423,6 +428,16 @@ fn each_operation_takes_its_query_parameters() {
         ),
         ("graphTask", vec![("depth", false)]),
         ("graphProject", vec![("frontier", false), ("hops", false)]),
+        (
+            "getRoadmap",
+            vec![
+                ("at", false),
+                ("closed", false),
+                ("since", false),
+                ("summary", false),
+                ("under", false),
+            ],
+        ),
         ("listEvents", vec![("after", false), ("limit", false)]),
         ("importTasks", vec![("from", false), ("project", false)]),
         ("unsubscribe", vec![("project", false)]),

@@ -31,7 +31,7 @@ async fn store() -> SurrealStore {
     let report: MigrationReport = migrate::migrate(&conn).await.unwrap();
     assert_eq!(
         report.applied,
-        (1..=19).map(SchemaVersion).collect::<Vec<_>>()
+        (1..=20).map(SchemaVersion).collect::<Vec<_>>()
     );
     assert_eq!(report.after, schema::latest());
     SurrealStore::from_connection(conn, options).await.unwrap()
@@ -60,7 +60,7 @@ fn a_new_store_reads_the_clock_guard() {
 
 #[test]
 fn the_binary_carries_the_migrations_in_order() {
-    assert_eq!(MIGRATIONS.len(), 19);
+    assert_eq!(MIGRATIONS.len(), 20);
     assert_eq!(MIGRATIONS[0].name(), "0001_init");
     assert_eq!(MIGRATIONS[1].name(), "0002_task_status_first");
     assert_eq!(MIGRATIONS[2].name(), "0003_event_archive");
@@ -80,5 +80,6 @@ fn the_binary_carries_the_migrations_in_order() {
     assert_eq!(MIGRATIONS[16].name(), "0017_background_by_time");
     assert_eq!(MIGRATIONS[17].name(), "0018_task_created_by");
     assert_eq!(MIGRATIONS[18].name(), "0019_agent_orchestrator");
-    assert_eq!(schema::latest(), SchemaVersion(19));
+    assert_eq!(MIGRATIONS[19].name(), "0020_roadmap");
+    assert_eq!(schema::latest(), SchemaVersion(20));
 }

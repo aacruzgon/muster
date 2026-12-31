@@ -73,6 +73,7 @@ pub(super) async fn claim_next<S: Store + 'static>(
     _: Seen,
     Write { ctx, body }: Write<NextClaimBody>,
 ) -> ApiResult<Response> {
+    super::later::by_roadmap(body.by)?;
     let request = ClaimRequest {
         target: ClaimTarget::NextReady(ReadyQuery {
             project: body.project,

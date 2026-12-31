@@ -114,6 +114,8 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "deferTask" => bind(op.method, claims::defer::<S>),
         "addNote" => bind(op.method, claims::add_note::<S>),
         "listEvents" => bind(op.method, later::events),
+        "getRoadmap" => bind(op.method, later::roadmap),
+        "changeRoadmap" => bind(op.method, later::change_roadmap),
         "listProjects" => bind(op.method, projects::list::<S>),
         "graphProject" => bind(op.method, projects::graph::<S>),
         "addProject" => bind(op.method, projects::add::<S>),

@@ -154,6 +154,7 @@ impl Store for StatusOnly {
                 name: ProjectName::new("UWB").unwrap(),
                 repos: Vec::new(),
                 next_number: muster_core::TaskNumber::FIRST,
+                roadmap: None,
                 created_at: "2026-12-13T10:00:00Z".parse().unwrap(),
             };
             let page = muster_store::ExportPage::Projects(vec![project; 40]);

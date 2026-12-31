@@ -60,7 +60,17 @@ const METHOD_KEYS: [&str; 9] = [
 /// validated over SurrealDB, by `tests/procedures.rs`.
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
-const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 11] = [
+const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 13] = [
+    (
+        "getRoadmap",
+        503,
+        "stub in routes/later.rs (living roadmap, slice 2)",
+    ),
+    (
+        "changeRoadmap",
+        422,
+        "stub in routes/later.rs (living roadmap, slice 2)",
+    ),
     ("listEvents", 503, "stub in routes/later.rs (roadmap R4)"),
     ("defineProcedure", 422, "not in MemStore"),
     ("getProcedure", 503, "not in MemStore"),

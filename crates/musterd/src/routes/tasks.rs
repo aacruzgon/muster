@@ -9,8 +9,8 @@ use axum::response::Response;
 use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 use muster_api::{
     CreateTaskBody, CreatedTaskView, EditTaskBody, Graph, GraphParams, GraphTask, HistoryView,
-    LinkView, ListParams, NoteView, ReadyParams, SearchHitView, SearchParams, SearchResults,
-    ShowParams, TaskDetail, TaskList, TaskView,
+    LinkView, ListParams, NoteView, PlaceView, ReadyParams, SearchHitView, SearchParams,
+    SearchResults, ShowParams, TaskDetail, TaskList, TaskView,
 };
 use muster_core::{ExitCode, Task, TaskId};
 use muster_store::{
@@ -180,8 +180,10 @@ fn ready_params(mut q: Query) -> ApiResult<ReadyParams> {
         project: q.one("project")?,
         label: q.all("label")?,
         limit: q.count("limit")?,
+        by: q.one("by")?,
     };
     q.finish()?;
+    super::later::by_roadmap(params.by)?;
     Ok(params)
 }
 
@@ -591,6 +593,12 @@ pub(super) async fn show<S: Store + 'static>(
         events,
         notes_next: detail.notes_next.map(|at| at.to_string()),
         events_next: detail.events_next.map(|at| at.to_string()),
+        place: detail
+            .place
+            .as_ref()
+            .map(PlaceView::try_from)
+            .transpose()
+            .map_err(|e| ApiError::internal(e.to_string()))?,
     })
 }
 

@@ -236,6 +236,11 @@ mod tests {
     #[test]
     fn every_operation_of_the_api_has_its_commands_name() {
         for op in OPERATIONS {
+            // `muster roadmap` and its schemas come with the living roadmap's slice 3.
+            if matches!(op.id, "getRoadmap" | "changeRoadmap") {
+                assert_eq!(component("roadmap"), None);
+                continue;
+            }
             // `show --events` and `watch --off` are flags of a command named by its words.
             let words: Vec<&str> = op
                 .command

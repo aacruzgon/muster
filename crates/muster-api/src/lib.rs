@@ -9,6 +9,7 @@ mod problem;
 mod procedure;
 pub use procedure::*;
 mod response;
+mod roadmap;
 mod schema;
 mod version;
 mod view;
@@ -44,6 +45,11 @@ pub use response::{
     RenewResponse, SearchHitView, SearchParams, SearchResults, ServerStatus, ShowParams,
     StreamItem, SubscriptionList, SubtaskCounts, TaskDetail, TaskLimitExceeded, TaskList,
     UnsubscribeParams, check_task_limit,
+};
+pub use roadmap::{
+    CurrentPhaseView, DriftCount, DriftView, MovedView, NamedTaskView, NeighbourView, NewRootView,
+    PickOrder, PlaceView, PlanRunView, PositionView, ProgressView, RoadmapBody, RoadmapBodyError,
+    RoadmapChangeBody, RoadmapChanges, RoadmapNodeView, RoadmapParams, RoadmapView,
 };
 pub use version::{CliVersion, cli_too_old};
 pub use view::{
@@ -140,6 +146,23 @@ pub const INBOX_UNREAD_OTHER_LABEL: &str = "other";
     GateView,
     RunSummary,
     RunList,
+    RoadmapBody,
+    RoadmapChangeBody,
+    RoadmapView,
+    RoadmapNodeView,
+    RoadmapChanges,
+    CurrentPhaseView,
+    DriftCount,
+    DriftView,
+    MovedView,
+    NamedTaskView,
+    NeighbourView,
+    NewRootView,
+    PickOrder,
+    PlaceView,
+    PlanRunView,
+    PositionView,
+    ProgressView,
     TaskShape,
     TaskView,
     CreatedTaskView,

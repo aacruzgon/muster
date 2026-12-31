@@ -51,11 +51,14 @@ pub enum NoticeKind {
     /// To the holder: the run went back to its `work` step, or made void the round of the
     /// spawned task it holds.
     SentBack,
+    /// To subscribers that name it: a write changed the project's plan. Its task is the
+    /// roadmap's root, and one write makes one, however many tasks it moved.
+    Plan,
 }
 
 impl NoticeKind {
     /// Every kind, in the order docs/notices.md lists them.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::LeaseExpiring,
         Self::TakenBack,
         Self::Expired,
@@ -69,12 +72,13 @@ impl NoticeKind {
         Self::Decision,
         Self::Answered,
         Self::SentBack,
+        Self::Plan,
     ];
     /// What a subscription asks for when it names no kind: every subscriber kind but
     /// `claimed` and `health`, which a subscription names only on purpose.
     pub const DEFAULT: [Self; 4] = [Self::Ready, Self::Blocked, Self::Closed, Self::Expired];
     /// The kinds a subscription may name.
-    pub const SUBSCRIBER: [Self; 8] = [
+    pub const SUBSCRIBER: [Self; 9] = [
         Self::Ready,
         Self::Blocked,
         Self::Closed,
@@ -83,6 +87,7 @@ impl NoticeKind {
         Self::Health,
         Self::Step,
         Self::Decision,
+        Self::Plan,
     ];
     /// The kinds the holder of a claim is sent, with no subscription.
     pub const HOLDER: [Self; 5] = [
@@ -115,7 +120,7 @@ impl NoticeKind {
     pub const fn takes_a_detail(self) -> bool {
         matches!(
             self,
-            Self::Step | Self::Decision | Self::Answered | Self::SentBack
+            Self::Step | Self::Decision | Self::Answered | Self::SentBack | Self::Plan
         )
     }
 
@@ -135,6 +140,7 @@ impl NoticeKind {
             Self::Decision => "decision",
             Self::Answered => "answered",
             Self::SentBack => "sent_back",
+            Self::Plan => "plan",
         }
     }
 }
@@ -213,8 +219,8 @@ pub struct HealthChange {
     pub detail: String,
 }
 
-/// What a run's or a decision's notice says after its task, such as `pr: ci → audit (head
-/// 3f2a1c9)`: one line, at most [`NoticeDetail::MAX_CHARS`] characters. It can quote what an
+/// What a run's, a decision's or a plan's notice says after its task, such as `pr: ci → audit
+/// (head 3f2a1c9)`: one line, at most [`NoticeDetail::MAX_CHARS`] characters. It can quote what an
 /// agent wrote (a reason, a question, an answer), so runs of whitespace become one space and
 /// other control characters go; longer text ends with `…`, and the whole of it is in the task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,7 +296,7 @@ pub struct NewNotice {
     pub created_at: Timestamp,
     /// For `health` only: the change.
     pub health: Option<HealthChange>,
-    /// For `step`, `decision`, `answered` and `sent_back` only: what it says.
+    /// For `step`, `decision`, `answered`, `sent_back` and `plan` only: what it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<NoticeDetail>,
 }
@@ -308,15 +314,15 @@ pub enum NoticeShape {
     /// A `health` notice has no change, or another kind has one.
     #[error("a {0} notice's health change is missing or out of place")]
     Health(NoticeKind),
-    /// A notice of a kind that isn't a run's or a decision's has a detail.
+    /// A notice of a kind that isn't a run's, a decision's or a plan's has a detail.
     #[error("a {0} notice has a detail")]
     Detail(NoticeKind),
 }
 
 impl NewNotice {
     /// Checks that the fields agree with the kind: a task exactly when the kind names
-    /// one, a health change exactly for `health`, and a detail only for a run's or a
-    /// decision's kinds.
+    /// one, a health change exactly for `health`, and a detail only for a run's, a
+    /// decision's or a plan's kinds.
     ///
     /// # Errors
     /// The first disagreement.
@@ -371,7 +377,7 @@ pub struct Notice {
     pub created_at: Timestamp,
     /// For `health` only: the change.
     pub health: Option<HealthChange>,
-    /// For `step`, `decision`, `answered` and `sent_back` only: what it says.
+    /// For `step`, `decision`, `answered`, `sent_back` and `plan` only: what it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<NoticeDetail>,
 }
@@ -630,6 +636,7 @@ mod tests {
                 NoticeKind::Decision,
                 NoticeKind::Answered,
                 NoticeKind::SentBack,
+                NoticeKind::Plan,
             ];
             match kind {
                 NoticeKind::Health => {}
