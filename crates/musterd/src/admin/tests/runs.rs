@@ -29,7 +29,8 @@ async fn with_runs() -> Option<(ScratchServer, Rig, SurrealStore, Runs)> {
     let store = store(&rig, &server).await;
     let _ = project(&store, "uwb").await;
     support::define(&store, &support::pr()).await;
-    let runs = every_kind_of_run(&store).await;
+    // Boxed: the seeding holds many tasks, which made every caller's future a large one.
+    let runs = Box::pin(every_kind_of_run(&store)).await;
     Some((server, rig, store, runs))
 }
 

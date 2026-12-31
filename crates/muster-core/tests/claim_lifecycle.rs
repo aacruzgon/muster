@@ -183,6 +183,7 @@ impl World {
             last_claim: None,
             claim_epoch: ClaimEpoch::NEVER,
             defer_until: None,
+            rank: None,
             rev: Revision::FIRST,
             created_by: None,
             created_at: t0,

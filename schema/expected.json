@@ -128,7 +128,7 @@
         "task": "DEFINE FIELD task ON event TYPE none | record<task> PERMISSIONS FULL",
         "task_rev": "DEFINE FIELD task_rev ON event TYPE none | u32 PERMISSIONS FULL",
         "task_seq": "DEFINE FIELD task_seq ON event TYPE none | u16 PERMISSIONS FULL",
-        "verb": "DEFINE FIELD verb ON event TYPE 'created' | 'edited' | 'claimed' | 'revived' | 'released' | 'expired' | 'closed' | 'blocked' | 'unblocked' | 'reopened' | 'deferred' | 'linked' | 'unlinked' | 'note_added' | 'procedure_started' | 'step_reported' | 'step_passed' | 'step_failed' | 'step_reset' | 'step_breached' | 'procedure_detached' | 'procedure_ended' | 'decision_raised' | 'decision_answered' PERMISSIONS FULL"
+        "verb": "DEFINE FIELD verb ON event TYPE 'created' | 'edited' | 'claimed' | 'revived' | 'released' | 'expired' | 'closed' | 'blocked' | 'unblocked' | 'reopened' | 'deferred' | 'linked' | 'unlinked' | 'note_added' | 'procedure_started' | 'step_reported' | 'step_passed' | 'step_failed' | 'step_reset' | 'step_breached' | 'procedure_detached' | 'procedure_ended' | 'decision_raised' | 'decision_answered' | 'placed' PERMISSIONS FULL"
       },
       "indexes": {
         "event_task": "DEFINE INDEX event_task ON event FIELDS task, task_rev, task_seq UNIQUE"
@@ -199,7 +199,7 @@
         "health.detail": "DEFINE FIELD health.detail ON notice TYPE string PERMISSIONS FULL",
         "health.level": "DEFINE FIELD health.level ON notice TYPE 'ok' | 'warn' | 'fail' PERMISSIONS FULL",
         "health.was": "DEFINE FIELD health.was ON notice TYPE 'ok' | 'warn' | 'fail' PERMISSIONS FULL",
-        "kind": "DEFINE FIELD kind ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'note_added' | 'ready' | 'blocked' | 'closed' | 'claimed' | 'health' | 'step' | 'decision' | 'answered' | 'sent_back' PERMISSIONS FULL",
+        "kind": "DEFINE FIELD kind ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'note_added' | 'ready' | 'blocked' | 'closed' | 'claimed' | 'health' | 'step' | 'decision' | 'answered' | 'sent_back' | 'plan' PERMISSIONS FULL",
         "push_gave_up": "DEFINE FIELD push_gave_up ON notice TYPE none | datetime PERMISSIONS FULL",
         "push_pending": "DEFINE FIELD push_pending ON notice TYPE bool DEFAULT false PERMISSIONS FULL",
         "push_tries": "DEFINE FIELD push_tries ON notice TYPE int DEFAULT 0 PERMISSIONS FULL",
@@ -252,7 +252,8 @@
         "repos.*.by": "DEFINE FIELD repos.*.by ON project TYPE 'remote' | 'path' PERMISSIONS FULL",
         "repos.*.machine": "DEFINE FIELD repos.*.machine ON project TYPE none | string PERMISSIONS FULL",
         "repos.*.path": "DEFINE FIELD repos.*.path ON project TYPE none | string PERMISSIONS FULL",
-        "repos.*.url": "DEFINE FIELD repos.*.url ON project TYPE none | string PERMISSIONS FULL"
+        "repos.*.url": "DEFINE FIELD repos.*.url ON project TYPE none | string PERMISSIONS FULL",
+        "roadmap": "DEFINE FIELD roadmap ON project TYPE none | record<task> PERMISSIONS FULL"
       },
       "indexes": {},
       "tables": {}
@@ -297,8 +298,8 @@
       "fields": {
         "agent": "DEFINE FIELD agent ON subscription TYPE string PERMISSIONS FULL",
         "expires_at": "DEFINE FIELD expires_at ON subscription TYPE none | datetime PERMISSIONS FULL",
-        "notices": "DEFINE FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision'> PERMISSIONS FULL",
-        "notices.*": "DEFINE FIELD notices.* ON subscription TYPE 'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision' PERMISSIONS FULL",
+        "notices": "DEFINE FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision' | 'plan'> PERMISSIONS FULL",
+        "notices.*": "DEFINE FIELD notices.* ON subscription TYPE 'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision' | 'plan' PERMISSIONS FULL",
         "project": "DEFINE FIELD project ON subscription TYPE none | record<project> PERMISSIONS FULL"
       },
       "indexes": {},
@@ -344,6 +345,7 @@
         "priority": "DEFINE FIELD priority ON task TYPE u8 DEFAULT 2 ASSERT $value <= 4 PERMISSIONS FULL",
         "procedure": "DEFINE FIELD procedure ON task TYPE none | object FLEXIBLE PERMISSIONS FULL",
         "project": "DEFINE FIELD project ON task TYPE record<project> PERMISSIONS FULL",
+        "rank": "DEFINE FIELD rank ON task TYPE none | string ASSERT $value = NONE OR string::len($value) >= 1 AND string::len($value) <= 128 PERMISSIONS FULL",
         "report": "DEFINE FIELD report ON task TYPE none | string PERMISSIONS FULL",
         "rev": "DEFINE FIELD rev ON task TYPE u32 DEFAULT 1 PERMISSIONS FULL",
         "serves": "DEFINE FIELD serves ON task TYPE none | { round: int, step: string, task: record<task> } PERMISSIONS FULL",

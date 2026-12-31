@@ -4194,6 +4194,8 @@ async fn no_event_an_import_wrote_makes_a_notice_of_any_kind() {
                 | EventVerb::Unlinked
                 | EventVerb::ProcedureStarted
                 | EventVerb::StepReported
+                // Until the living roadmap's slice 5 sends `plan`.
+                | EventVerb::Placed
         );
         assert_eq!(normal.is_empty(), silent, "{verb:?}");
         set.entries[0].after.as_mut().unwrap()["imported"] = true.into();

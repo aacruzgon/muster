@@ -22,6 +22,8 @@ pub use procedure::{
 };
 mod read;
 mod request;
+mod roadmap;
+pub use roadmap::{RoadmapChanged, RoadmapQuery, RoadmapWrite};
 mod run;
 pub mod schema;
 mod surreal;
@@ -61,9 +63,9 @@ use muster_core::{
     DecisionError, EditRefusal, EventId, ExitCode, GateError, HistoryEntry, HistoryPosition,
     HolderRefusal, IdempotencyKey, InvariantViolation, Lease, LeaseLost, Link, LinkKind,
     MachineReading, MachineSample, NewNotice, NotReady, Note, NoteKind, Notice, NoticeKind,
-    NoticeNumber, NoticeShape, Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget,
-    RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText, Status, Subscription,
-    Task, TaskId, TaskKind, TaskNumber, TaskText, Title, Versionstamp,
+    NoticeNumber, NoticeShape, Outcome, Place, Priority, Project, ProjectKey, ProjectName,
+    PushTarget, RenewMode, Repeat, RepoMatch, RoadmapError, RuleViolation, SearchField, SearchText,
+    Status, Subscription, Task, TaskId, TaskKind, TaskNumber, TaskText, Title, Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -586,6 +588,9 @@ pub struct TaskSnapshot {
     pub events: Vec<HistoryEntry>,
     /// Where the next page of events starts, when more follow this one.
     pub events_next: Option<HistoryPosition>,
+    /// Where the task is in its project's roadmap ([`muster_core::place_of`]), if it is there.
+    /// The SurrealDB store doesn't read it yet (docs/living-roadmap.md, "Building it", slice 2).
+    pub place: Option<Place>,
 }
 
 /// How long a notice stays in its inbox: 30 days (docs/notices.md, "The inbox"), after
@@ -992,6 +997,11 @@ pub enum StoreError {
     /// A decision isn't raised or answered.
     #[error(transparent)]
     Decision(DecisionError),
+    /// The plan isn't read or changed. What doesn't exist, what somebody holds and what would
+    /// close a cycle are [`Self::NotFound`], [`Self::AlreadyClaimed`] and [`Self::Cycle`], as
+    /// everywhere.
+    #[error(transparent)]
+    Roadmap(RoadmapError),
     /// Closing a task as `done` while its run is live.
     #[error("the run is at {step}: only its last step closes the task as done")]
     RunLive {
@@ -1045,6 +1055,7 @@ impl StoreError {
             | Self::Retained(_)
             | Self::Gate(_)
             | Self::Decision(_)
+            | Self::Roadmap(_)
             | Self::RunLive { .. }
             | Self::NoticeUnwritten(_) => ExitCode::BadInput,
         }
@@ -1068,6 +1079,17 @@ impl From<GateError> for StoreError {
         match e {
             GateError::LeaseLost(why) => Self::LeaseLost(why),
             e => Self::Gate(e),
+        }
+    }
+}
+
+impl From<RoadmapError> for StoreError {
+    fn from(e: RoadmapError) -> Self {
+        match e {
+            RoadmapError::NoTask(id) => Self::NotFound(Missing::Task(id)),
+            RoadmapError::Held { holder, .. } => Self::AlreadyClaimed { holder },
+            RoadmapError::Cycle(_) => Self::Cycle,
+            e => Self::Roadmap(e),
         }
     }
 }
@@ -1107,6 +1129,8 @@ pub enum PendingTask {
     R4,
     /// Procedure transactions (muster-288).
     Procedures,
+    /// The roadmap's reads and writes (docs/living-roadmap.md, "Building it", slice 2).
+    Roadmap,
 }
 
 impl core::fmt::Display for PendingTask {
@@ -1119,6 +1143,7 @@ impl core::fmt::Display for PendingTask {
             Self::S6 => "S6",
             Self::R4 => "R4",
             Self::Procedures => "muster-288",
+            Self::Roadmap => "living roadmap, slice 2",
         })
     }
 }
@@ -1373,6 +1398,46 @@ pub trait Store: Send + Sync {
         _task: &TaskId,
     ) -> impl Future<Output = StoreResult<RunStanding>> + Send {
         procedure::pending("run_standing")
+    }
+
+    /// A project's roadmap at `now` ([`muster_core::roadmap`]), from one snapshot. An unknown
+    /// project is [`Missing::Project`] and an unknown task to look under [`Missing::Task`]; a
+    /// project with no roadmap has its counts and what is next.
+    ///
+    /// It is bounded as [`Store::project_graph`] is: at most
+    /// [`muster_core::PROJECT_GRAPH_MAX_TASKS`] open tasks, and what is left out is said
+    /// ([`muster_core::Roadmap::truncated`], [`muster_core::Progress::cut`]).
+    fn roadmap(
+        &self,
+        _query: &RoadmapQuery,
+        _now: Timestamp,
+    ) -> impl Future<Output = StoreResult<muster_core::Roadmap>> + Send {
+        roadmap::pending("roadmap")
+    }
+
+    /// Changes a project's plan ([`muster_core::decide_roadmap`]): every change of the request
+    /// in one transaction, or none.
+    ///
+    /// - A new root is created as [`Store::create_task`] creates an epic, and named, with a
+    ///   `placed` event about it ([`muster_core::NewRoot::event`]).
+    /// - Each task whose place or rank changed is written, with one `placed` event
+    ///   ([`muster_core::Placed::event`]), in the decision's order, and `rev` is bumped on the
+    ///   epic it left and the one it is in. That is what makes two moves under one epic
+    ///   conflict, so that the second is decided on the new order.
+    /// - A phase that is given a gate has an `edited` event, the links have theirs as
+    ///   [`Store::link`]'s do, and a replaced task is closed as [`Store::close`] closes one,
+    ///   as `superseded` with the reason as its report.
+    ///
+    /// A dry run answers the same and writes nothing, its idempotency record included, so the
+    /// same key can then make the change. So does a request that the plan already meets, but
+    /// for that record.
+    fn change_roadmap(
+        &self,
+        _ctx: &WriteContext,
+        _write: &RoadmapWrite,
+        _respond: Respond<'_, RoadmapChanged>,
+    ) -> impl Future<Output = StoreResult<Written<RoadmapChanged>>> + Send {
+        roadmap::pending("change_roadmap")
     }
 
     /// How long a call may take, including retries. A search shares this budget
@@ -2386,6 +2451,18 @@ mod tests {
                 Busy,
             ),
             (StoreError::KeyReused, BadInput),
+            (StoreError::from(RoadmapError::NoChange), BadInput),
+            (
+                StoreError::from(RoadmapError::NoTask("uwb-1".parse().unwrap())),
+                NotFound,
+            ),
+            (
+                StoreError::from(RoadmapError::Held {
+                    task: "uwb-1".parse().unwrap(),
+                    holder: "mac:w1".parse().unwrap(),
+                }),
+                AlreadyClaimed,
+            ),
             (StoreError::NoticeUnwritten(NoticeNumber::new(7)), BadInput),
             (StoreError::Notice(NoticeShape::HealthWithTask), Internal),
             (

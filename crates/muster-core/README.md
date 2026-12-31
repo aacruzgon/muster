@@ -1,6 +1,6 @@
 # muster-core
 
-Muster's domain: identifiers, tasks, links, agents, events, and the rules that govern them (the lifecycle, readiness and lease renewal) as pure functions. No I/O and no clock: every rule takes `now` as a parameter. See `docs/` in the repository, starting at `docs/README.md`.
+Muster's domain: identifiers, tasks, links, agents, events, and the rules that govern them (the lifecycle, readiness, lease renewal, procedures and the roadmap) as pure functions. No I/O and no clock: every rule takes `now` as a parameter. See `docs/` in the repository, starting at `docs/README.md`.
 
 ```rust
 use muster_core::{Status, TaskId};

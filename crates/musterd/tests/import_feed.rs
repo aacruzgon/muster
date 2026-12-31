@@ -160,6 +160,7 @@ async fn import_marker_recovers_search_and_adjacent_notices_once_even_after_rest
             name: "Imported".parse().unwrap(),
             repos: vec![],
             next_number: muster_core::TaskNumber::new(NonZeroU32::new(3).unwrap()),
+            roadmap: None,
             created_at: now,
         },
     ));

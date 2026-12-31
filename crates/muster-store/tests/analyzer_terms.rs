@@ -64,12 +64,12 @@ fn stopword_analyzer() -> String {
 
 /// The `words` analyzer as the migrations leave it: 0009's, with the function
 /// `0014_search_index_cap` redefines. `0015_notice_detail`, `0016_claim_lease`,
-/// `0017_background_by_time`, `0018_task_created_by` and `0019_agent_orchestrator` leave both
-/// alone.
+/// `0017_background_by_time`, `0018_task_created_by`, `0019_agent_orchestrator` and
+/// `0020_roadmap` leave both alone.
 fn current_analyzer() -> String {
     assert_eq!(
         MIGRATIONS.len(),
-        19,
+        20,
         "a later migration may change the analyzer"
     );
     let new = MIGRATIONS[13].requests()[0];

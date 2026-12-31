@@ -1134,6 +1134,9 @@ pub enum NoticeArg {
     Step,
     /// A decision addressed to `person` waits for its answer. Only when named.
     Decision,
+    /// The project's roadmap changed. Only when named. No server sends it yet, and it is
+    /// refused until one does.
+    Plan,
 }
 
 /// An edge's kind.

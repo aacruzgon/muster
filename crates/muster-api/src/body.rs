@@ -119,6 +119,12 @@ pub struct NextClaimBody {
     #[serde(default)]
     #[schema(schema_with = schema::lease_or_null, required = false)]
     pub lease: Option<Lease>,
+    /// Pick by this order instead of by priority, then age: `roadmap`, which needs a `project`.
+    /// Not built yet, and refused until it is (exit 1). The CLI sends it only when asked for,
+    /// so a server older than it reads every other request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::pick_order_or_null, required = false)]
+    pub by: Option<crate::PickOrder>,
 }
 
 /// `POST /v1/tasks/{id}/renew`.

@@ -49,6 +49,8 @@
 //!   claimer's answer holds its token, so a repeat of the claim gets it back
 //!   (docs/data-model.md).
 
+mod roadmap;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -1030,6 +1032,10 @@ impl<'a> Tx<'a> {
         if self.st.links.contains(&link) {
             return Err(StoreError::LinkExists);
         }
+        // A roadmap's root has no parent (docs/living-roadmap.md, "Contract and schema").
+        if link.kind() == LinkKind::ParentOf && self.st.is_root(link.to()) {
+            return Err(muster_core::RoadmapError::IsRoot(link.to().clone()).into());
+        }
         if link.kind() == LinkKind::ParentOf
             && self
                 .st
@@ -1720,6 +1726,32 @@ impl Store for MemStore {
         muster_store::project_graph(&reads, query).await
     }
 
+    async fn roadmap(
+        &self,
+        query: &muster_store::RoadmapQuery,
+        now: Timestamp,
+    ) -> StoreResult<muster_core::Roadmap> {
+        let facts = self.lock().plan_facts(&query.project, now)?;
+        Ok(muster_core::roadmap(&facts, &query.view, now)?)
+    }
+
+    async fn change_roadmap(
+        &self,
+        ctx: &WriteContext,
+        write: &muster_store::RoadmapWrite,
+        respond: Respond<'_, muster_store::RoadmapChanged>,
+    ) -> StoreResult<Written<muster_store::RoadmapChanged>> {
+        if write.dry_run {
+            let decision = self.lock().decide_roadmap(write, ctx.now)?;
+            let write = write.clone();
+            return Ok(Written::Fresh(muster_store::RoadmapChanged {
+                write,
+                decision,
+            }));
+        }
+        self.write(ctx, respond, |tx| tx.change_roadmap(ctx, write))
+    }
+
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
         let st = self.lock();
         if !st.tasks.contains_key(id) {
@@ -1758,6 +1790,7 @@ impl Store for MemStore {
             notes_next,
             events,
             events_next,
+            place: st.place_of(id)?,
         })
     }
 
@@ -1981,6 +2014,7 @@ impl Store for MemStore {
                 last_claim: None,
                 claim_epoch: ClaimEpoch::NEVER,
                 defer_until: None,
+                rank: None,
                 rev: Revision::FIRST,
                 created_by: Some(ctx.agent.clone()),
                 created_at: tx.now,
@@ -2093,6 +2127,10 @@ impl Store for MemStore {
                 return Err(StoreError::DuplicateEdgeKept);
             }
             tx.touch(link.from())?;
+            if link.kind() == LinkKind::ParentOf && tx.task(link.to())?.rank.is_some() {
+                // A rank is a place under a parent, so it goes with it.
+                tx.modify(link.to(), |p| p.rank = None)?;
+            }
             tx.touch(link.to())?;
             tx.st.links.remove(at);
             // One event about each end, as for a link.
@@ -2455,6 +2493,7 @@ impl Store for MemStore {
                 name,
                 repos: Vec::new(),
                 next_number: muster_core::TaskNumber::FIRST,
+                roadmap: None,
                 created_at: tx.now,
             };
             tx.st.projects.insert(key, project.clone());

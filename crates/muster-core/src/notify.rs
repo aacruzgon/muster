@@ -236,6 +236,11 @@ pub fn summary(notice: &Notice) -> String {
         );
     }
     if let (Some(task), Some(detail)) = (&notice.task, &notice.detail) {
+        // The plan is the project's, whatever its root is called:
+        // `app roadmap: app-41 moved from Phase 2 to Later (radio not chosen yet)`.
+        if notice.kind == NoticeKind::Plan {
+            return format!("{} roadmap: {}", task.project, detail.as_str());
+        }
         // A run's line starts with its procedure: `uwb-17 pr: ci → audit (head 3f2a1c9)`.
         let colon = if notice.kind == NoticeKind::Step {
             ""
@@ -263,6 +268,7 @@ pub fn summary(notice: &Notice) -> String {
         NoticeKind::Decision => "a decision is waiting".to_owned(),
         NoticeKind::Answered => "the decision was answered".to_owned(),
         NoticeKind::SentBack => "the run was sent back".to_owned(),
+        NoticeKind::Plan => "the plan changed".to_owned(),
         NoticeKind::Health => "health".to_owned(),
     };
     match &notice.task {

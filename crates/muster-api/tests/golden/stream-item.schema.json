@@ -99,7 +99,8 @@
           "procedure_detached",
           "procedure_ended",
           "decision_raised",
-          "decision_answered"
+          "decision_answered",
+          "placed"
         ],
         "type": "string"
       }
