@@ -875,12 +875,12 @@ async fn a_root_or_a_rank_that_breaks_a_rule_is_a_finding() {
         (
             format!("UPDATE project:uwb SET roadmap = {over}"),
             format!("UPDATE project:uwb SET roadmap = {root}"),
-            "project: a roadmap whose root",
+            &["project: a roadmap whose root"][..],
         ),
         (
             "UPDATE project:uwb SET roadmap = task:['uwb', 9999]".to_owned(),
             format!("UPDATE project:uwb SET roadmap = {root}"),
-            "project: a roadmap whose root",
+            &["project: a roadmap whose root"][..],
         ),
         (
             format!(
@@ -888,17 +888,21 @@ async fn a_root_or_a_rank_that_breaks_a_rule_is_a_finding() {
                 record(&other)
             ),
             format!("UPDATE project:uwb SET roadmap = {root}"),
-            "project: a roadmap whose root",
+            &["project: a roadmap whose root"][..],
         ),
         (
             format!("RELATE {over}->parent_of->{root}"),
             format!("DELETE {root}<-parent_of"),
-            "project: a roadmap whose root",
+            // The event that named the root says that it is under nothing.
+            &[
+                "task: parent or rank other than its newest placed event records",
+                "project: a roadmap whose root",
+            ],
         ),
         (
             format!("UPDATE {} SET rank = 'i'", record(&loose)),
             format!("UPDATE {} SET rank = NONE", record(&loose)),
-            "task: a rank with no parent",
+            &["task: a rank with no parent"],
         ),
     ] {
         server.sql(&format!("{damage};")).await.unwrap();
@@ -906,13 +910,15 @@ async fn a_root_or_a_rank_that_breaks_a_rule_is_a_finding() {
         let out = ran.out.clone();
         let error = ran.err();
         assert!(
-            matches!(error, AdminError::ChecksFailed { findings: 1 }),
+            matches!(error, AdminError::ChecksFailed { findings } if findings == told.len()),
             "{damage}: {out}"
         );
-        assert!(
-            out.starts_with(&format!("verify: {told}")),
-            "{damage}: {out}"
-        );
+        for (line, told) in out.lines().zip(told) {
+            assert!(
+                line.starts_with(&format!("verify: {told}")),
+                "{damage}: {out}"
+            );
+        }
         server.sql(&format!("{repair};")).await.unwrap();
         rig.run(verify(&manifest)).await.ok();
     }
@@ -1289,7 +1295,8 @@ async fn what_a_roadmap_moves_work_between_passes() {
 }
 
 /// A move whose tasks are in the export and whose event isn't: both epics are ahead of every event
-/// that gives their revision. That another move between them has its event is no excuse.
+/// that gives their revision, and the task isn't where its events say. That another move between
+/// them has its event is no excuse.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_torn_from_its_event_is_a_finding() {
     let Some((server, rig)) = migrated().await else {
@@ -1331,9 +1338,114 @@ async fn a_move_torn_from_its_event_is_a_finding() {
         ran.out,
         "verify: task: rev ahead of the newest event that gives it, though never claimed, with \
          no blocker or parent and served by no task, as in a torn export, 2 record(s): \
-         task:['uwb', 1] (rev 5, newest event 4), task:['uwb', 2] (rev 3, newest event 2)\n"
+         task:['uwb', 1] (rev 5, newest event 4), task:['uwb', 2] (rev 3, newest event 2)\n\
+         verify: task: parent or rank other than its newest placed event records, as in a torn \
+         export, 1 record(s): task:['uwb', 4] (under task:['uwb', 2], rank i001; its placed \
+         event at rev 1: under task:['uwb', 1], no rank)\n"
     );
     let _ = ran.err();
+}
+
+/// A move between two phases of a roadmap, whose tasks are in the export and whose event isn't.
+/// Both phases are under the root, which excuses their revisions, so only the place of the task
+/// that moved tells. So it does of a new order in one phase, which changes no parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_torn_between_two_phases_under_a_root_is_a_finding() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let key = project(&store, "uwb").await;
+    let mut phases = Vec::new();
+    for title in ["Phase 1", "Phase 2"] {
+        let epic = NewTask {
+            kind: TaskKind::Epic,
+            ..new_task(&key, title)
+        };
+        phases.push(task(&store, epic).await);
+    }
+    let root = RoadmapChange::Root {
+        epic: RootEpic::New(Title::new("The plan").unwrap()),
+        adopt: Adopt::These(phases.clone()),
+    };
+    let _ = plan(&store, root).await.unwrap();
+    let mut tasks = Vec::new();
+    for title in ["moved", "reordered", "stays"] {
+        let mut child = new_task(&key, title);
+        child.parent = Some(phases[0].clone());
+        tasks.push(task(&store, child).await);
+    }
+    for (task, to) in [
+        (&tasks[0], Destination::Under(phases[1].clone())),
+        (&tasks[1], Destination::After(tasks[2].clone())),
+    ] {
+        let task = task.clone();
+        let _ = plan(&store, RoadmapChange::Place { task, to }).await;
+    }
+    let (count, events) = counts(&server).await;
+    rig.run(verify(&rig.manifest(count, events))).await.ok();
+
+    let torn = [&tasks[0], &tasks[1]].map(|id| format!("task:['uwb', {}]", id.number));
+    server
+        .sql(&format!(
+            "OPTION IMPORT; DELETE event WHERE verb = 'placed' AND after.reason = 'a plan' \
+             AND task IN [{}];",
+            torn.join(", ")
+        ))
+        .await
+        .unwrap();
+    assert_eq!(counts(&server).await, (count, events - 2));
+    let ran = rig.run(verify(&rig.manifest(count, events - 2))).await;
+    let told = "verify: task: parent or rank other than its newest placed event records, as in a \
+                torn export, 2 record(s): ";
+    assert!(ran.out.starts_with(told), "{}", ran.out);
+    let was = "its placed event at rev 1: under task:['uwb', 1], no rank)";
+    for (id, now) in torn.iter().zip([2, 1]) {
+        let now = format!("{id} (under task:['uwb', {now}], rank ");
+        assert!(ran.out.contains(&now), "{now}: {}", ran.out);
+    }
+    assert_eq!(ran.out.matches(was).count(), 2, "{}", ran.out);
+    let error = ran.err();
+    assert!(
+        matches!(error, AdminError::ChecksFailed { findings: 1 }),
+        "{error}"
+    );
+}
+
+/// An import may put a task that is here under one of its own. Its event of that is what keeps the
+/// database sound: before it, the task's newest one says that it was taken out from under another.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_over_a_task_that_is_here_passes() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let key = project(&store, "uwb").await;
+    let over = task(&store, new_task(&key, "a parent")).await;
+    let mut child = new_task(&key, "a child");
+    child.parent = Some(over.clone());
+    let child = task(&store, child).await;
+    let link = Link::new(LinkKind::ParentOf, over, child.clone()).unwrap();
+    fresh(
+        store
+            .unlink(&by("mac:orch"), link, &answered)
+            .await
+            .unwrap(),
+    );
+    let link = json!({"record": "link", "kind": "parent_of", "from": "lib-1", "to": child});
+    let export = include_str!("../../../../../tests/golden/export.jsonl");
+    let file = format!("{}{link}\n", export.replace("uwb", "lib"));
+    let (lines, _) = crate::routes::decode_import(file.as_bytes()).unwrap();
+    let report = store.import(&by("mac:orch"), &lines, &answered).await;
+    let report = fresh(report.unwrap());
+    assert_eq!((report.links, report.skipped_links.len()), (2, 0));
+
+    let (tasks, events) = counts(&server).await;
+    let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+    assert_eq!(
+        out,
+        format!("verify passed: {tasks} tasks, {events} events\n")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
