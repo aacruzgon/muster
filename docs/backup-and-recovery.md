@@ -70,6 +70,17 @@ A failure names the tasks, for example `verify: task: status or claim_epoch othe
 
 **What `verify` reads.** SurrealDB counts and names the records that break a condition, so those answers are short. What `verify` compares itself (the tasks with their events, the runs, the definitions) it reads a page at a time, in key order, each page after the last record of the one before. Beside a page of 1,000 tasks it reads only their events and parents, by the range of their ids, so its memory doesn't grow with the database, but for one number for each epic that a roadmap's change moved work into or out of. An answer is at most 16 MiB. Before these pages, one answer held every task, and `verify` failed with "SurrealDB answered with more than the 16 MiB an admin command reads" from about 17,000 tasks on.
 
+Measured at N4's scale on 2026-12-31, on **CI hardware** (a GitHub-hosted Linux runner with 4 CPUs and nothing else running) in an optimised build: 500,000 tasks in 50 projects with 1,449,500 events, 50,000 ended runs, 100,000 `blocks` edges and 497,500 parents, on SurrealDB 4.0.1 on `surrealkv:` with the unit's cache sizes. One run of each build:
+
+| | Optimised | Unoptimised |
+| --- | --- | --- |
+| `verify`, the whole of it | 136 s | 235 s |
+| The runs / the tasks against their events / the runs and decisions against theirs | 9 / 25 / 13 s | 15 / 57 / 25 s |
+| The peak memory of the process that ran `verify`, a test's, and what it held before | 42 MiB, 39 before | 93 MiB, 82 before |
+| SurrealDB's peak memory, and what it held before | 572 MiB, 473 before | 638 MiB, 545 before |
+
+The rest of the time is the checks that SurrealDB makes itself, each of which reads a whole table: 1 to 4 s for each field of `task` and `event`. The tasks had no bodies, and `restore-test` at this scale, which holds the database in memory, wasn't measured.
+
 **It needs a database that nothing writes to.** Each page is a request of its own, and SurrealDB's `/sql` holds no transaction from one request to the next, so the pages aren't one snapshot. `verify`'s statements never were. They don't have to be: `restore-test` checks a server that it started for itself, and a restore runs `verify` [with `musterd` stopped](#restore), so every page sees the same database. On one that changes meanwhile, `verify` may name a sound task. If the tasks it read aren't as many as it counted, it fails with exit 9 and says so.
 
 **Which way a tear goes.** Under load, 4.0.1's export has been one snapshot every time ([review N1](reviews/surrealdb-docs.md#notes)); the two checks are for an export that isn't. It writes the tables in name order, `event` before `note`, `parent_of` and `task`, so a write that lands between them would leave its task ahead of its events, never behind.
