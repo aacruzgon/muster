@@ -21,12 +21,12 @@ use std::collections::BTreeSet;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     BlockedOn, ClaimToken, Credential, IdempotencyKey, Lease, Link, LinkKind, NoteKind, Outcome,
-    Priority, ProjectKey, ProjectName, Task, TaskId, TaskKind, Title,
+    Priority, ProjectKey, ProjectName, Serves, Task, TaskId, TaskKind, Title,
 };
 use muster_store::{
-    BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, NewNote, NewTask, ProjectGraphQuery,
-    ReadyQuery, RequestHash, ShowRequest, Store, StoredResponse, TaskFilter, TaskHead,
-    WriteContext, Written, survivors,
+    BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ImportFile, NewNote, NewTask,
+    ProjectGraphQuery, ReadyQuery, RequestHash, ShowRequest, Store, StoredResponse, TaskFilter,
+    TaskHead, WriteContext, Written, survivors,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use runtime::run;
@@ -96,6 +96,28 @@ impl Mem {
         let ctx = self.ctx("mac:orch");
         let l = Link::new(kind, tid(from), tid(to)).unwrap();
         let _ = fresh(self.store.link(&ctx, l, &rsp).await.unwrap());
+    }
+
+    /// Imports the project `project` with one task, which serves a round of `of`'s: the only way
+    /// to such a task with no procedure to run.
+    async fn import_served(&mut self, project: &str, of: &str) {
+        let of = self.store.task(&tid(of)).await.unwrap();
+        let mut home = self.store.project(&of.id.project).await.unwrap();
+        home.key = key(project);
+        let mut parts = of.clone().into_parts();
+        parts.id = tid(&format!("{project}-1"));
+        parts.serves = Some(Serves {
+            task: of.id,
+            step: "audit".to_owned(),
+            round: 1,
+        });
+        let file = ImportFile {
+            projects: vec![(1, home)],
+            tasks: vec![(2, Task::new(parts).unwrap())],
+            ..ImportFile::default()
+        };
+        let ctx = self.ctx("mac:orch");
+        let _ = fresh(self.store.import(&ctx, &file, &rsp).await.unwrap());
     }
 
     async fn claim(&mut self, who: &str, task: &str) -> ClaimToken {
@@ -815,9 +837,23 @@ fn the_reads_of_similar_tasks_answer_as_memstore_does_and_end_on_a_loop() {
             };
             let _ = fresh(mem.store.close(&ctx, request, &rsp).await.unwrap());
         }
+        // An audit by its `serves` alone, with no label, that a duplicate leads to.
+        mem.import_served("zz", "pj-8").await;
+        project(&server, "zz").await;
+        mem.link(LinkKind::Duplicates, "pj-6", "zz-1").await;
         let all = mem.store.tasks(&TaskFilter::default()).await.unwrap();
         for t in &all {
-            let _ = put(&server, t).await;
+            let mut parts = t.clone().into_parts();
+            let serves = parts.serves.take();
+            let _ = put(&server, &Task::new(parts).unwrap()).await;
+            if let Some(s) = serves {
+                let (task, of) = (seed::rid(&t.id), seed::rid(&s.task));
+                let set = format!(
+                    "UPDATE {task} SET serves = {{ task: {of}, step: '{}', round: {} }};",
+                    s.step, s.round
+                );
+                server.sql(&set).await.unwrap();
+            }
         }
         for t in &all {
             for l in mem.store.links(&t.id, NonZeroU32::MIN).await.unwrap() {
@@ -835,12 +871,18 @@ fn the_reads_of_similar_tasks_answer_as_memstore_does_and_end_on_a_loop() {
         let heads = store.task_heads(&ids).await.unwrap();
         assert_eq!(heads, all.iter().map(TaskHead::of).collect::<Vec<_>>());
         assert_eq!(heads, mem.store.task_heads(&ids).await.unwrap());
-        assert_eq!(heads.iter().filter(|h| h.is_audit()).count(), 1);
+        let audits = |heads: &[TaskHead]| -> Vec<String> {
+            let audits = heads.iter().filter(|h| h.is_audit());
+            audits.map(|h| h.id.to_string()).collect()
+        };
+        assert_eq!(audits(&heads), ["pj-9", "zz-1"]);
         assert_eq!(heads.iter().filter(|h| h.is_closed_duplicate()).count(), 7);
 
         let ids: Vec<TaskId> = all.iter().map(|t| t.id.clone()).collect();
         let targets = store.duplicate_targets(&ids).await.unwrap();
-        assert_eq!(targets.len(), 10);
+        assert_eq!(targets.len(), 11);
+        let to: Vec<TaskHead> = targets.iter().map(|(_, to)| to.clone()).collect();
+        assert_eq!(audits(&to), ["pj-9", "zz-1"]);
         assert_eq!(targets, mem.store.duplicate_targets(&ids).await.unwrap());
         assert_eq!(store.duplicate_targets(&[]).await.unwrap(), []);
 
