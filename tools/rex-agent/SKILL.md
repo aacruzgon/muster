@@ -810,7 +810,8 @@ rex-agent spawn --account work [--require-quota] ...
   named by a variable (`$K 1`) or by a substitution used as the command itself, text that a
   substitution produces and `eval`, `sh -c` or a shell's input then runs, nested backticks with a
   heredoc inside, `ksh TEXT` without `-c`, macOS `ksh -c- TEXT`, `ksh +c /dev/stdin` or `-eoc /dev/stdin`, a `$SHELL` that is `dash`
-  (`$SHELL` is read as `bash` and `zsh`), one whose pids went through a file, and one in text piped
+  (`$SHELL` is read as `bash` and `zsh`), one whose pids went through a file or through a shell's
+  `-c TEXT` (`pgrep x | zsh -c cat | while read p; do kill $p; done`), and one in text piped
   into a shell. Many distinct heredoc delimiters are slow (2 to 21 s measured at ~100,000
   characters, longest with many short delimiters), though still refused; a command too large to
   read, or one it can't read within 60 s, is refused (fails closed). Added after `pkill -f '<pat>' -n` (on macOS
