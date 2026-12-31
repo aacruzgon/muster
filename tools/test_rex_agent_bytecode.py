@@ -332,6 +332,15 @@ class BytecodeTest(unittest.TestCase):
                 )
                 self.assertEqual(guard.returncode, 2, guard.stderr)
                 self.assertIn("pkill/killall", guard.stderr)
+                # 4. The fallback's own SELF is the launcher: rex_agent.py has no entrypoint, so as
+                # SELF its hook guard would exit 0 and let the command run.
+                probe = subprocess.run(
+                    [sys.executable, "-c",
+                     "import runpy, sys; print(runpy.run_path(sys.argv[1])['rex_agent'].SELF)",
+                     main_self],
+                    capture_output=True, text=True, env=env, check=True,
+                )
+                self.assertEqual(probe.stdout.strip(), main_self)
 
     def test_install_imports_nothing_from_the_current_folder(self):
         checkout, _ = self.make_fake_checkout('SELF = ""\ndef main():\n    print("ok")\n')
@@ -374,6 +383,31 @@ class BytecodeTest(unittest.TestCase):
         self.assertIn("rex_agent.py", p.stderr)
         self.assertIn("install.sh", p.stderr)
         self.assertNotIn("Traceback", p.stderr)
+
+    def test_missing_module_fails_closed_for_blocking_hooks(self):
+        lonely = os.path.join(self.tmp.name, "lonely-hook", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        run_dir = os.path.join(self.home, "run")
+        os.makedirs(run_dir)
+        env = dict(os.environ, HOME=self.home, REX_AGENT_RUN=run_dir)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        for event in ("guard", "subagent", "agy-guard", "agy-subagent"):
+            with self.subTest(event=event):
+                p = subprocess.run([sys.executable, lonely, "hook", event],
+                                   capture_output=True, text=True, env=env)
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertIn("rex_agent.py", p.stderr)
+                self.assertIn("install.sh", p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+                if event.startswith("agy-"):
+                    out = json.loads(p.stdout)
+                    self.assertEqual(out["decision"], "deny")
+        # Non-blocking hooks keep exit 1.
+        p = subprocess.run([sys.executable, lonely, "hook", "stop"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("rex_agent.py", p.stderr)
 
     def test_body_module_has_no_main_entrypoint_and_default_self_is_launcher(self):
         # Running rex_agent.py directly must be a no-op so it can't bypass the rex-agent guard.
