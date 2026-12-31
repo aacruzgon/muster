@@ -240,6 +240,27 @@ impl State<'_> {
     }
 }
 
+/// The tasks that a write may bump with no event about them: those that `ids` list, and what the
+/// `placed` events of `moves` took work from or put it under.
+fn bumped_silently<'a>(
+    ids: [&'a Value; 5],
+    moves: &Value,
+) -> Result<HashSet<Cow<'a, str>>, VerifyError> {
+    let mut bumped = HashSet::new();
+    for ids in ids {
+        let ids = array(ids)?.iter().filter_map(Value::as_str);
+        bumped.extend(ids.map(Cow::Borrowed));
+    }
+    for moved in array(moves)? {
+        let sides = [moved.get("from_parent"), moved.get("to_parent")];
+        let ids = sides.into_iter().flatten().filter_map(Value::as_str);
+        // One that is no id names no task, so it excuses none.
+        let ids = ids.filter_map(|id| id.parse::<TaskId>().ok());
+        bumped.extend(ids.map(|id| Cow::Owned(format!("task:['{}', {}]", id.project, id.number))));
+    }
+    Ok(bumped)
+}
+
 /// One finding for each way tasks disagree with their events.
 pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
     let results = sql.query(&query()).await?;
@@ -261,21 +282,7 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
         .iter()
         .filter_map(|row| Some((row.get("task")?.as_str()?, row.get("newest")?.as_u64()?)))
         .collect();
-    let mut bumped: HashSet<Cow<'_, str>> = array(blocked)?
-        .iter()
-        .chain(array(parented)?)
-        .chain(array(served)?)
-        .chain(array(epics)?)
-        .chain(array(parents)?)
-        .filter_map(|id| id.as_str().map(Cow::Borrowed))
-        .collect();
-    for moved in array(moves)? {
-        let sides = [moved.get("from_parent"), moved.get("to_parent")];
-        let ids = sides.into_iter().flatten().filter_map(Value::as_str);
-        // One that is no id names no task, so it excuses none.
-        let ids = ids.filter_map(|id| id.parse::<TaskId>().ok());
-        bumped.extend(ids.map(|id| Cow::Owned(format!("task:['{}', {}]", id.project, id.number))));
-    }
+    let bumped = bumped_silently([blocked, parented, served, epics, parents], moves)?;
     let mut newest_status: HashMap<&str, StatusEvent> = HashMap::new();
     for row in array(status_events)? {
         let (Some(task), Some(event)) = (
@@ -384,6 +391,24 @@ mod tests {
     fn a_task_is_ahead_of_its_events_only_if_something_bumps_it_without_one() {
         assert_eq!(gap(Some(4), Some(3), true), None);
         assert_eq!(gap(Some(4), Some(3), false), Some(HistoryGap::Ahead));
+    }
+
+    #[test]
+    fn what_work_was_moved_between_may_be_bumped() {
+        let ids = ["blocked", "child", "served", "epic", "parent"].map(|id| json!([id]));
+        let [a, b, c, d, e] = &ids;
+        let moves = json!([
+            {"from_parent": "app-3", "to_parent": null},
+            {"from_parent": null, "to_parent": "app-12"},
+            {"from_parent": 7, "to_parent": "no id"},
+            {},
+        ]);
+        let bumped = bumped_silently([a, b, c, d, e], &moves).unwrap();
+        let mut bumped: Vec<&str> = bumped.iter().map(AsRef::as_ref).collect();
+        bumped.sort_unstable();
+        let want = ["blocked", "child", "epic", "parent", "served"];
+        assert_eq!(bumped[..5], want);
+        assert_eq!(bumped[5..], ["task:['app', 12]", "task:['app', 3]"]);
     }
 
     #[test]
