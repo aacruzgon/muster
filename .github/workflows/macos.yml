@@ -142,7 +142,8 @@ jobs:
   # most 4 of the account's 5 macOS jobs. `check-macos` doesn't wait for it, since a pull request
   # skips it: when it fails, main's run is red and the deploy refuses it.
   musterd:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    needs: [lint, tools]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: macos-26
     timeout-minutes: 100
     steps:

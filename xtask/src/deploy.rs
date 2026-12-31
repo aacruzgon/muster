@@ -1,9 +1,7 @@
 //! `cargo xtask deploy` (docs/operations.md, "Install and update"), task O1: installs the
 //! commit at `HEAD` on the server and on the Mac.
 //!
-//! 1. Downloads the Mac's `musterd`, which `main`'s CI built from `HEAD`, and checks it ([`ci`]):
-//!    the Mac never builds what links `SurrealDB`. Without one the deploy stops here. Then it
-//!    builds `muster`, which links none of it, for the Mac (`--release --locked`).
+//! 1. Builds `muster` and `musterd` for the Mac (`--release --locked`).
 //! 2. Sends `HEAD` to the server as `git archive`'s tar, over SSH, and builds both there, in
 //!    `~/.cache/muster-deploy`: the PC is `x86_64-unknown-linux-gnu`, and cross-compiling
 //!    SurrealDB's C dependencies from the Mac would need a Linux toolchain there.
@@ -29,8 +27,6 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, bail};
 use jiff::SignedDuration;
-
-mod ci;
 
 /// What runs on the server, as `sh -c SCRIPT muster-deploy STEP BUILD_DIR [ARG...]`, from
 /// the home directory, so the relative paths it is given are under it.
@@ -134,8 +130,7 @@ pub(crate) struct Args {
     /// Print the steps and run none.
     #[arg(long)]
     dry_run: bool,
-    /// Deploy the server only, and leave the Mac's binaries as they are. Needs no `musterd` from
-    /// CI.
+    /// Deploy the server only, and leave the Mac's binaries as they are.
     #[arg(long)]
     server_only: bool,
     /// The server's user unit that runs `musterd`.
@@ -175,7 +170,6 @@ pub(crate) fn run(args: &Args) -> anyhow::Result<()> {
         bail!("no server to deploy to: pass --host or set MUSTER_DEPLOY_HOST, such as me@host-a");
     };
     let root = repository_root()?;
-    let commit = git_output(&root, &["rev-parse", "HEAD"])?;
     let revision = git_output(&root, &["rev-parse", "--short=12", "HEAD"])?;
     let changes = git_output(&root, &["status", "--porcelain", "--untracked-files=no"])?;
     if !changes.is_empty() {
@@ -199,11 +193,23 @@ pub(crate) fn run(args: &Args) -> anyhow::Result<()> {
     };
 
     say(format_args!("deploying {revision} to {host}"));
-    let local = if args.server_only {
-        None
-    } else {
-        Some(prepare_local(mode, &root, &commit)?)
-    };
+    if !args.server_only {
+        let mut build = Command::new("cargo");
+        build.current_dir(&root).args([
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "muster",
+            "-p",
+            "musterd",
+        ]);
+        step(
+            mode,
+            "building muster and musterd for this machine",
+            &mut build,
+        )?;
+    }
 
     let mut archive = Command::new("git");
     archive
@@ -224,62 +230,13 @@ pub(crate) fn run(args: &Args) -> anyhow::Result<()> {
     )?;
 
     switch_server(args, host, mode, timeout)?;
-    if let Some(binaries) = &local {
-        install_locally(mode, binaries, &local_bin)?;
+    if !args.server_only {
+        install_locally(mode, &root.join("target/release"), &local_bin)?;
     }
     if mode == Mode::Run {
         say(format_args!("deployed {revision}"));
     }
     Ok(())
-}
-
-/// This machine's new binaries, not yet installed.
-struct LocalBinaries {
-    muster: PathBuf,
-    musterd: PathBuf,
-}
-
-/// Downloads this machine's `musterd` from CI and builds its `muster`. The download is first,
-/// since it is what can be refused.
-fn prepare_local(mode: Mode, root: &Path, commit: &str) -> anyhow::Result<LocalBinaries> {
-    let into = root.join("target/ci-musterd");
-    say(format_args!(
-        "downloading this machine's musterd, built by main's CI from {commit}"
-    ));
-    let musterd = match mode {
-        Mode::DryRun => {
-            for line in ci::plan(commit, &into) {
-                say(format_args!("[dry run] {line}"));
-            }
-            into.join("musterd")
-        }
-        Mode::Run => ci::fetch("gh".as_ref(), root, commit, &into).context(
-            "no musterd for this machine, so nothing was deployed (it is never built here; \
-             --server-only deploys the server without it)",
-        )?,
-    };
-    let mut build = local_cargo(&home()?);
-    build
-        .current_dir(root)
-        .args(["build", "--release", "--locked", "-p", "muster"]);
-    step(mode, "building muster for this machine", &mut build)?;
-    Ok(LocalBinaries {
-        muster: root.join("target/release/muster"),
-        musterd,
-    })
-}
-
-/// `cargo`, under `~/.local/bin/mac-cargo-lock` where that is installed: it limits how many
-/// builds run at once on the Mac that the agents share (docs/development/pull-requests.md, "What
-/// runs where").
-fn local_cargo(home: &Path) -> Command {
-    let lock = home.join(".local/bin/mac-cargo-lock");
-    if !lock.is_file() {
-        return Command::new("cargo");
-    }
-    let mut command = Command::new(lock);
-    command.arg("cargo");
-    command
 }
 
 /// Stops `musterd` on the server, installs the new binaries, migrates, starts it and waits
@@ -326,17 +283,17 @@ fn switch_server(args: &Args, host: &str, mode: Mode, timeout_secs: u64) -> anyh
     }
 }
 
-/// Puts this machine's new `muster` and `musterd` in `bin`.
-fn install_locally(mode: Mode, new: &LocalBinaries, bin: &Path) -> anyhow::Result<()> {
-    for (from, name) in [(&new.muster, "muster"), (&new.musterd, "musterd")] {
-        let to = bin.join(name);
+/// Puts this machine's new `muster` and `musterd`, from `release`, in `bin`.
+fn install_locally(mode: Mode, release: &Path, bin: &Path) -> anyhow::Result<()> {
+    for binary in ["muster", "musterd"] {
+        let (from, to) = (release.join(binary), bin.join(binary));
         match mode {
             Mode::DryRun => say(format_args!(
                 "[dry run] install {} as {}",
                 from.display(),
                 to.display()
             )),
-            Mode::Run => install(from, &to)?,
+            Mode::Run => install(&from, &to)?,
         }
     }
     if mode == Mode::Run {

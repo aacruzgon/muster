@@ -86,10 +86,7 @@ cargo xtask deploy --dry-run   # prints the steps, runs none
 cargo xtask deploy
 ```
 
-It takes the Mac's `musterd` from `main`'s macOS CI run for `HEAD`, which must be done and green, so
-deploy about 40 minutes after the merge, or with `--server-only` before that ([The Mac's
-`musterd`](../../../../docs/operations.md#the-macs-musterd)). Never build `musterd` on the Mac instead.
-It builds the Mac's `muster` there and, over SSH, both on the PC; on the PC it stops `musterd`, installs
+It builds `HEAD` on the Mac and, over SSH, on the PC; on the PC it stops `musterd`, installs
 the binaries in `~/.local/bin`, runs `musterd admin migrate`, starts `musterd` and waits for
 `/readyz`, then restarts the CI reporter if it runs there; the Mac's binaries are replaced last ([Install and update](../../../../docs/operations.md#install-and-update)).
 Agents see exit 6 while `musterd` is down; leases outlast it. A failed migration leaves

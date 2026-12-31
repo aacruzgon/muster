@@ -16,7 +16,7 @@ push cancels the pull request's older run. A label change starts no run.
 | `scope` | reads which paths the pull request changes, for the jobs after it | through `check` |
 | `lint`, `test` (3 shards), `backup`, `scripts` | fmt, clippy `-D warnings` and `cargo doc -D warnings`; the tests (cargo-nextest, then the doc-tests) with SurrealDB 4.0.1 and `MUSTER_REQUIRE_SURREAL=1`; the backup jobs' tests; the tests of `tools/` and the CI scripts. In a pull request that changes nothing Rust reads, only `scripts` and, if they changed, `backup` ([which paths](../../../../docs/development/pull-requests.md#what-a-pull-request-without-rust-runs)) | through `check` |
 | `check` | whether each job above passed or had nothing to do | yes |
-| `check-macos` | the same for macOS's clippy and tests (not the job `musterd`, which only a push to `main` runs, for the deploy); skipped on a draft ([macOS](../../../../docs/development/pull-requests.md#macos)) | yes |
+| `check-macos` | the same for macOS's clippy and tests; skipped on a draft ([macOS](../../../../docs/development/pull-requests.md#macos)) | yes |
 | `deny` | `cargo deny` | yes |
 | `links` | [no personal or setup details](../../../../docs/development/privacy.md#the-check) in what a pull request adds, its commit messages, title and body included; every commit [signed, and signed off](../../../../CONTRIBUTING.md#sign-off-every-commit), except the owner's in a pull request the owner opened; every relative link and anchor in the Markdown (lychee, offline) | yes |
 | `openapi` | `openapi.yaml` is what the code generates, is 3.2.0, and oasdiff finds no break in `/v1` | yes |
