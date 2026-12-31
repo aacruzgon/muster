@@ -563,6 +563,96 @@ class BytecodeTest(unittest.TestCase):
                 else:
                     self.assertEqual(p.stdout, "")
 
+    def test_missing_module_blocking_hooks_drain_limit_is_overall(self):
+        # A host that trickles bytes without end must still be refused after the 5 s overall
+        # drain limit rather than resetting the timeout on every read.
+        lonely = os.path.join(self.tmp.name, "lonely-trickle", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        env = dict(os.environ, HOME=self.home)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        events = ("guard", "subagent", "agy-guard", "agy-subagent")
+        procs = []
+        done = threading.Event()
+        err = []
+
+        def _feed(w_fd, count):
+            try:
+                while not done.wait(0.3):
+                    os.write(w_fd, b" ")
+                    count[0] += 1
+            except BrokenPipeError:
+                pass
+            except BaseException as exc:
+                err.append(exc)
+
+        try:
+            for event in events:
+                r, w = os.pipe()
+                count = [0]
+                t = threading.Thread(target=_feed, args=(w, count), daemon=True)
+                started = time.monotonic()
+                try:
+                    os.write(w, b"{")  # initial byte; w stays open
+                    p = subprocess.Popen(
+                        [sys.executable, lonely, "hook", event],
+                        stdin=r, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                    )
+                except BaseException:
+                    os.close(r)
+                    os.close(w)
+                    raise
+                os.close(r)
+                t.start()
+                procs.append((event, p, w, t, count, started))
+
+            deadline = time.monotonic() + 20
+            results = []
+            for event, p, _w, _t, count, started in procs:
+                left = max(0.1, deadline - time.monotonic())
+                try:
+                    out_b, err_b = p.communicate(timeout=left)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.communicate(timeout=5)
+                    raise
+                elapsed = time.monotonic() - started
+                results.append((event, p.returncode, out_b, err_b, elapsed, count))
+        finally:
+            done.set()
+            for _event, p, _w, _t, _count, _started in procs:
+                if p.poll() is None:
+                    p.kill()
+                    try:
+                        p.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+            for _event, _p, w, t, _count, _started in procs:
+                t.join(timeout=5)
+                if not t.is_alive():
+                    os.close(w)
+
+        self.assertEqual(err, [], "trickle writer failed: %r" % (err,))
+        for _event, _p, _w, t, _count, _started in procs:
+            self.assertFalse(t.is_alive(), "trickle writer thread hung")
+        for event, rc, out_b, err_b, elapsed, count in results:
+            with self.subTest(event=event):
+                out = out_b.decode("utf-8", "replace")
+                stderr = err_b.decode("utf-8", "replace")
+                self.assertGreaterEqual(count[0], 3,
+                                        "writer sent only %d trickle bytes for %s" % (count[0], event))
+                self.assertGreaterEqual(elapsed, 4.0,
+                                        "hook %s exited in %.2fs (drain limit skipped?)" % (event, elapsed))
+                self.assertEqual(rc, 0 if event.startswith("agy-") else 2, stderr)
+                self.assertIn("rex_agent.py", stderr)
+                self.assertIn("install.sh", stderr)
+                self.assertNotIn("Traceback", stderr)
+                if event.startswith("agy-"):
+                    self.assertEqual(json.loads(out),
+                                     {"decision": "deny", "reason": stderr.rstrip("\n")})
+                else:
+                    self.assertEqual(out, "")
+
     def test_missing_module_blocking_hooks_skip_tty_stdin_without_waiting(self):
         # A terminal has no end of file, so blocking hooks must skip draining it rather than
         # waiting out the 5 s drain timeout.
