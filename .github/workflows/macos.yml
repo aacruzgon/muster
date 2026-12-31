@@ -137,10 +137,11 @@ jobs:
 
   # The Mac's musterd, for `cargo xtask deploy` (docs/operations.md, "The Mac's musterd"): that Mac
   # builds nothing that links SurrealDB. Only a push to main builds it, never a pull request, whose
-  # code is anyone's; the deploy also checks that itself. It reads and writes a cache of its own,
-  # which only main's runs can save. It waits for `lint` and `tools`, so that a run still takes at
-  # most 4 of the account's 5 macOS jobs. `check-macos` doesn't wait for it, since a pull request
-  # skips it: when it fails, main's run is red and the deploy refuses it.
+  # code is anyone's; the deploy also checks that itself. It has no cache: built from nothing it is
+  # still done long before the tests beside it, and the repository's 10 GB of caches are full. It
+  # waits for `lint` and `tools`, so that a run still takes at most 4 of the account's 5 macOS jobs.
+  # `check-macos` doesn't wait for it, since a pull request skips it: when it fails, main's run is
+  # red and the deploy refuses it.
   musterd:
     needs: [lint, tools]
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -152,10 +153,6 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: .github/scripts/retry-network.sh rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: macos-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build musterd
         run: cargo build --release --locked -p musterd
       - name: Checksum
