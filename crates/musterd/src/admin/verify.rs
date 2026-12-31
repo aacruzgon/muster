@@ -516,27 +516,19 @@ pub(crate) async fn verify(sql: &Sql, manifest: &Manifest) -> Result<Report, Ver
     }
 
     if runs::TABLES.into_iter().all(has) {
-        let begun = std::time::Instant::now();
         findings.extend(runs::check(sql).await?);
-        eprintln!("TEMPORARY runs: {:?}", begun.elapsed());
     }
 
     if history::TABLES.into_iter().all(has) {
-        let begun = std::time::Instant::now();
         findings.extend(history::check(sql, counts[0]).await?);
-        eprintln!("TEMPORARY history: {:?}", begun.elapsed());
     }
 
     if standing::TABLES.into_iter().all(has) {
-        let begun = std::time::Instant::now();
         findings.extend(standing::check(sql).await?);
-        eprintln!("TEMPORARY standing: {:?}", begun.elapsed());
     }
 
     if roadmap::TABLES.into_iter().all(has) {
-        let begun = std::time::Instant::now();
         findings.extend(roadmap::check(sql).await?);
-        eprintln!("TEMPORARY roadmap: {:?}", begun.elapsed());
     }
 
     let [tasks, events] = counts;

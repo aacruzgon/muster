@@ -592,10 +592,7 @@ impl ScratchServer {
             let log_file = File::options().create(true).append(true).open(&log)?;
             let path_arg = match self.storage {
                 Storage::Memory => "memory".to_owned(),
-                Storage::SurrealKv => format!(
-                    "surrealkv:{}?sync=every&block_cache_capacity=134217728&max_memtable_size=67108864",
-                    self.dir.path().join("db").display()
-                ),
+                Storage::SurrealKv => format!("surrealkv:{}", self.dir.path().join("db").display()),
             };
             // The root login goes in through the environment, as production's unit gives it
             // (docs/security.md), never on the command line, where any local user can read it.
