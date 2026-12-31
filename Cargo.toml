@@ -145,3 +145,10 @@ allow_attributes_without_reason = "warn"
 # backtrace have no file and line.
 [profile.dev.package."*"]
 debug = false
+
+# EXPERIMENT, removed before the merge: the index at its release speed, for tests/similar_cost.rs.
+[profile.dev.package.tantivy]
+opt-level = 3
+debug = false
+[profile.dev.package.muster-search]
+opt-level = 3
