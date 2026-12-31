@@ -1,6 +1,6 @@
 //! What a roadmap needs of SurrealDB beside the core's rules and `MemStore`'s answers
-//! (`roadmap_matches_mem.rs`): runs, the size of a commit, how much a plan is read
-//! from, and how long that takes at N4's scale. Against a real `surreal start` (4.0.1), as `musterd`.
+//! (`roadmap_matches_mem.rs`): runs, the size of a commit, how much a plan is read from, and how
+//! long that takes at N4's scale. Against a real `surreal start` (4.0.1), as `musterd`.
 
 #[path = "support/runs.rs"]
 mod runs;
