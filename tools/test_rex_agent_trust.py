@@ -24,6 +24,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "rex-agent", "rex-agent")
+MODULE = os.path.join(HERE, "rex-agent", "rex_agent.py")
 SCREENS = os.path.join(HERE, "rex-agent", "tests", "trust-screens")
 ENV_KEYS = ("REX_AGENT_CONFIG", "REX_AGENT_HOME", "REX_AGENT_WORKTREE_ROOT", "REX_AGENT_SHARE",
             "REX_AGENT_AGY_HOOKS", "HOME")
@@ -61,7 +62,7 @@ class Base(unittest.TestCase):
             os.environ.pop(k, None)
         os.environ["HOME"] = self.tmp.name
         os.environ["REX_AGENT_HOME"] = os.path.join(self.tmp.name, "ra")
-        loader = importlib.machinery.SourceFileLoader("rex_agent_trust_under_test", SCRIPT)
+        loader = importlib.machinery.SourceFileLoader("rex_agent_trust_under_test", MODULE)
         spec = importlib.util.spec_from_loader(loader.name, loader)
         self.ra = importlib.util.module_from_spec(spec)
         loader.exec_module(self.ra)
@@ -176,7 +177,7 @@ class ParseTest(Base):
 
     def test_path_prefix_on_disk(self):
         # The real function, not the stand-in setUp put in its place.
-        loader = importlib.machinery.SourceFileLoader("rex_agent_trust_fs", SCRIPT)
+        loader = importlib.machinery.SourceFileLoader("rex_agent_trust_fs", MODULE)
         spec = importlib.util.spec_from_loader(loader.name, loader)
         fresh = importlib.util.module_from_spec(spec)
         loader.exec_module(fresh)

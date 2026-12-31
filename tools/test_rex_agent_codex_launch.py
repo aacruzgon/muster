@@ -25,6 +25,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "rex-agent", "rex-agent")
+MODULE = os.path.join(HERE, "rex-agent", "rex_agent.py")
 ENV_KEYS = ("REX_AGENT_CONFIG", "REX_AGENT_HOME", "REX_AGENT_WORKTREE_ROOT", "REX_AGENT_SHARE",
             "REX_AGENT_AGY_HOOKS", "HOME")
 GIT_ENV = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
@@ -39,7 +40,7 @@ class Base(unittest.TestCase):
             os.environ.pop(k, None)
         os.environ["HOME"] = self.tmp.name
         os.environ["REX_AGENT_HOME"] = os.path.join(self.tmp.name, "ra")
-        loader = importlib.machinery.SourceFileLoader("rex_agent_codex_under_test", SCRIPT)
+        loader = importlib.machinery.SourceFileLoader("rex_agent_codex_under_test", MODULE)
         spec = importlib.util.spec_from_loader(loader.name, loader)
         self.ra = importlib.util.module_from_spec(spec)
         loader.exec_module(self.ra)
