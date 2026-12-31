@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn the_close_line_defers_to_a_repository_that_says_to_leave_the_task_open() {
-        // In step with rex-agent's render_brief (tools/rex-agent/rex-agent), the fallback for a
+        // In step with rex-agent's render_brief (tools/rex-agent/rex_agent.py), the fallback for a
         // CLI without --brief: a worker closes its task unless the repository's rules say not to.
         let text = brief().render();
         let close = "- When every acceptance criterion passes, close the task with your report \

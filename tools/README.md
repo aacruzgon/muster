@@ -104,7 +104,7 @@ Naming a task is the decision to close it, so the script doesn't ask again; the 
 
 ## `rex-agent`
 
-Runs Claude Code, Codex and agy workers in Rex tabs and starts them on Muster tasks (`spawn --task`). Unlike the scripts above, it is for every user of Muster with Rex, not only this repository: [`rex-agent/`](rex-agent/README.md) holds the script, its skill, its settings and an installer. [`rex-agent/compat/`](rex-agent/compat/README.md) checks a Rex build against what it relies on, before Rex is upgraded; [`test_rex_compat.py`](test_rex_compat.py) covers what of that needs no Rex.
+Runs Claude Code, Codex and agy workers in Rex tabs and starts them on Muster tasks (`spawn --task`). Unlike the scripts above, it is for every user of Muster with Rex, not only this repository: [`rex-agent/`](rex-agent/README.md) holds the launcher, its module, its skill, its settings and an installer. [`rex-agent/compat/`](rex-agent/compat/README.md) checks a Rex build against what it relies on, before Rex is upgraded; [`test_rex_compat.py`](test_rex_compat.py) covers what of that needs no Rex.
 
 ## Tests
 

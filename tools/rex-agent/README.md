@@ -1,13 +1,14 @@
 # rex-agent
 
-`rex-agent` runs Claude Code, Codex and Antigravity (`agy`) workers in [Rex](https://www.superlogical.com/rex) tabs, collects their reports, passes messages between agents, and starts workers on Muster tasks (`spawn --task`; [rex-agent integration](../../docs/rex-agent-integration.md)). It is one Python 3 script with no dependencies beyond the standard library. [`SKILL.md`](SKILL.md) teaches an agent to use it; `rex-agent --help` and `rex-agent models` describe the commands.
+`rex-agent` runs Claude Code, Codex and Antigravity (`agy`) workers in [Rex](https://www.superlogical.com/rex) tabs, collects their reports, passes messages between agents, and starts workers on Muster tasks (`spawn --task`; [rex-agent integration](../../docs/rex-agent-integration.md)). It is a thin Python 3 launcher ([`rex-agent`](rex-agent)) and its module ([`rex_agent.py`](rex_agent.py)), with no dependencies beyond the standard library, so Python starts from cached bytecode rather than parsing the script on every call. [`SKILL.md`](SKILL.md) teaches an agent to use it; `rex-agent --help` and `rex-agent models` describe the commands.
 
 | File | What |
 | --- | --- |
-| [`rex-agent`](rex-agent) | The script |
+| [`rex-agent`](rex-agent) | The launcher (`~/.local/bin/rex-agent`); imports `rex_agent.py` so Python loads cached bytecode |
+| [`rex_agent.py`](rex_agent.py) | The implementation (`~/.local/lib/rex-agent/rex_agent.py`) |
 | [`SKILL.md`](SKILL.md) | The Claude Code skill (`~/.claude/skills/rex-agent/SKILL.md`) |
 | [`config.example.toml`](config.example.toml) | Every setting, with its default |
-| [`install.sh`](install.sh) | Installs the script and the skill, and optionally the Rex pieces |
+| [`install.sh`](install.sh) | Installs the launcher, the module (with pre-compiled bytecode) and the skill, and optionally the Rex pieces |
 | [`rex/agents.lua`](rex/agents.lua) | Optional: agent shortcuts for Rex's palette, and the rule that lets Rex restore workers |
 | [`rex/agent-notify.lua`](rex/agent-notify.lua), [`rex/rex-agent-notify.plist.in`](rex/rex-agent-notify.plist.in) | Optional, macOS: a notification when an agent needs you, kept running by a launch agent |
 
@@ -18,13 +19,13 @@ Muster's own palette actions are [`deploy/rex/muster.lua`](../../deploy/rex/READ
 It needs Rex, `python3` 3.9 or later, `git`, and the agents you use (`claude`; `codex` and `agy` for those workers). From a checkout of this repository:
 
 ```sh
-tools/rex-agent/install.sh            # ~/.local/bin/rex-agent and ~/.claude/skills/rex-agent/SKILL.md
+tools/rex-agent/install.sh            # ~/.local/bin/rex-agent, ~/.local/lib/rex-agent/rex_agent.py and ~/.claude/skills/rex-agent/SKILL.md
 tools/rex-agent/install.sh --rex      # also agents.lua, agent-notify.lua and muster.lua in ~/.config/rex/
 tools/rex-agent/install.sh --notify   # macOS: also the launch agent for agent-notify.lua
 tools/rex-agent/install.sh --dry-run  # say what it would do
 ```
 
-It copies, keeping a file it replaces as `<file>.bak-<date>`; `--link` symlinks to the checkout instead. Run it again after pulling to update. `~/.local/bin` must be on `PATH`. To install on several machines, run it on each from the same commit; each keeps its own settings.
+It copies, keeping a file it replaces as `<file>.bak-<date>`, pre-compiles hash-checked bytecode for `rex_agent.py` and removes stale `.pyc` files so `rex-agent` starts from cached bytecode even when its cache folder is read-only (as inside `musterd.service`, `ProtectHome=read-only`), and falls back to source if the cache isn't writable or present; `--link` symlinks to the checkout instead. Run it again after pulling to update. `~/.local/bin` must be on `PATH`. To install on several machines, run it on each from the same commit; each keeps its own settings.
 
 Rex for Mac runs config actions with a bare `PATH`, so `agents.lua` and `muster.lua` name `~/.local/bin/rex-agent` and `~/.local/bin/muster` by absolute path; change `agents.rex_agent`, `agents.rex_agent_home` or `agents.muster` after the `require` if they live elsewhere. With that `PATH`, `python3` may be macOS's own 3.9, which can't read TOML: if you use `agents.lua`, write your settings as `config.json` (below), which every Python reads.
 
@@ -93,7 +94,7 @@ For notifications, `install.sh --notify` writes `~/Library/LaunchAgents/local.re
 
 ## Tests
 
-[`../test_rex_agent_config.py`](../test_rex_agent_config.py) covers the settings, [`../test_rex_agent_trust.py`](../test_rex_agent_trust.py) Claude Code's folder trust prompt (`trust-watch`; messages held while a worker sits at a prompt or comes back from `resume`, and the senders told of those it never took; an `agy` worker's git read rules) against the screens in [`tests/trust-screens`](tests/trust-screens/README.md), [`../test_rex_agent_worktree_prompt.py`](../test_rex_agent_worktree_prompt.py) what a worker's first prompt says about pushing, [`../test_rex_agent_procedures.py`](../test_rex_agent_procedures.py) the audits of a procedure's run (where they start, their push grant, the report of a push, and the refused answers), [`../test_rex_agent_orchestrator.py`](../test_rex_agent_orchestrator.py) how a worker says which agent orchestrates it, [`../test_rex_agent_fanout.py`](../test_rex_agent_fanout.py) `fanout` with a fake `spawn` (which task it hands out, when a slot is free, what pauses it, stopping and running it again; [`tests/live-fanout.sh`](tests/live-fanout.sh) runs it for real on a scratch server), and [`../test_rex_agent_picker.py`](../test_rex_agent_picker.py) `rex/agents.lua`'s Muster task titles against fixture run folders, and Debian's agents (reachable, unreachable and slow) against fixture `rex` and `rex-agent` calls (under Lua 5.1, or Rex's own embedded Lua 5.1 via `rex config check` in CI). A test must sit in `tools/` itself: discovery doesn't go into `rex-agent/`, which isn't a package. They run in CI's `check` job with the other tools' tests:
+[`../test_rex_agent_config.py`](../test_rex_agent_config.py) covers the settings, [`../test_rex_agent_bytecode.py`](../test_rex_agent_bytecode.py) the launcher, pre-compiled bytecode, stale-cache replacement and read-only cache folders, [`../test_rex_agent_trust.py`](../test_rex_agent_trust.py) Claude Code's folder trust prompt (`trust-watch`; messages held while a worker sits at a prompt or comes back from `resume`, and the senders told of those it never took; an `agy` worker's git read rules) against the screens in [`tests/trust-screens`](tests/trust-screens/README.md), [`../test_rex_agent_worktree_prompt.py`](../test_rex_agent_worktree_prompt.py) what a worker's first prompt says about pushing, [`../test_rex_agent_procedures.py`](../test_rex_agent_procedures.py) the audits of a procedure's run (where they start, their push grant, the report of a push, and the refused answers), [`../test_rex_agent_orchestrator.py`](../test_rex_agent_orchestrator.py) how a worker says which agent orchestrates it, [`../test_rex_agent_fanout.py`](../test_rex_agent_fanout.py) `fanout` with a fake `spawn` (which task it hands out, when a slot is free, what pauses it, stopping and running it again; [`tests/live-fanout.sh`](tests/live-fanout.sh) runs it for real on a scratch server), and [`../test_rex_agent_picker.py`](../test_rex_agent_picker.py) `rex/agents.lua`'s Muster task titles against fixture run folders, and Debian's agents (reachable, unreachable and slow) against fixture `rex` and `rex-agent` calls (under Lua 5.1, or Rex's own embedded Lua 5.1 via `rex config check` in CI). A test must sit in `tools/` itself: discovery doesn't go into `rex-agent/`, which isn't a package. They run in CI's `check` job with the other tools' tests:
 
 ```sh
 python3 -I -B -m unittest discover -s tools -p 'test_rex_agent*.py' -v
