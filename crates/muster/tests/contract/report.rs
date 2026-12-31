@@ -43,11 +43,12 @@ case "$*" in
     echo $$ > "$here/listener"
     while [ ! -e "$here/attached" ]; do sleep 0.02; done
     cat "$here/attached" >&2
+    printing="$here/printing-$$"
     while [ ! -e "$here/end" ]; do
-      if [ -e "$here/event" ]; then
-        cat "$here/event"
+      if [ -e "$here/event" ] && mv "$here/event" "$printing"; then
+        cat "$printing"
         while [ -e "$here/hold-event" ]; do sleep 0.02; done
-        rm "$here/event"
+        rm "$printing"
       fi
       sleep 0.02
     done
