@@ -392,9 +392,9 @@ macro_rules! next_hop {
 }
 
 /// Check the target and walk even for an existing edge. Only the close needs these
-/// checks: a plain link can make a loop. Return the new edge and the target's state
+/// checks: a plain link can make a loop. Return the new edge and the target's place
 /// before the close's other writes, for the two linked events.
-pub(crate) async fn ensure_duplicate(tx: &Tx, link: Link) -> Result<Option<(Link, Task)>, Fail> {
+pub(crate) async fn ensure_duplicate(tx: &Tx, link: Link) -> Result<Option<(Link, Place)>, Fail> {
     let id = link.to();
     let target = load(tx, id).await?.ok_or_else(|| not_found(id))?;
     let from = task_record(link.from());
@@ -424,7 +424,7 @@ pub(crate) async fn ensure_duplicate(tx: &Tx, link: Link) -> Result<Option<(Link
         return Ok(None);
     }
     edge.relate(tx, from, to).await?;
-    Ok(Some((link, target)))
+    Ok(Some((link, Place::of(&target))))
 }
 
 /// The close may already have bumped the target, e.g. a dependant, or closed it
@@ -433,17 +433,16 @@ pub(crate) async fn record_duplicate_target(
     tx: &Tx,
     by: &crate::commit::Commit,
     link: &Link,
-    target: &Task,
+    mut place: Place,
 ) -> Result<(), Fail> {
-    let task = task_record(&target.id);
+    let task = task_record(&place.task);
     let mut res = tx
         .run(
             Stmt::new("UPDATE ONLY $task SET rev += 1 WHERE rev = $task_rev RETURN VALUE rev")
                 .bind(TASK, task.clone())
-                .bind(TASK_REV, target.rev.get()),
+                .bind(TASK_REV, place.rev),
         )
         .await?;
-    let mut place = Place::of(target);
     if let Some(rev) = res.take::<Option<u32>>(0)? {
         place.rev = rev;
     } else {
@@ -459,7 +458,7 @@ pub(crate) async fn record_duplicate_target(
             .await?;
         place.rev = res
             .take::<Option<u32>>(0)?
-            .ok_or_else(|| not_found(&target.id))?;
+            .ok_or_else(|| not_found(&place.task))?;
         let seqs: Vec<u16> = res.take(1)?;
         if let Some(seq) = seqs.first() {
             place.seq = seq

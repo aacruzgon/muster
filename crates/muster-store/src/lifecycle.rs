@@ -447,7 +447,7 @@ async fn holder_action(
     }
     void_rounds(tx, by, abandoned.and_then(|run| run.void), None).await?;
     if let Some((link, target)) = added {
-        crate::write::record_duplicate_target(tx, by, &link, &target).await?;
+        Box::pin(crate::write::record_duplicate_target(tx, by, &link, target)).await?;
     }
     Ok(place)
 }
@@ -568,12 +568,12 @@ impl Bump {
 
 /// A plain duplicate close only needs an existing edge. An explicit target
 /// requires the checked walk, and may add an edge in this transaction.
-async fn duplicate_edge(tx: &Tx, op: &HolderOp<'_>) -> Result<Option<(Link, Task)>, Fail> {
+async fn duplicate_edge(tx: &Tx, op: &HolderOp<'_>) -> Result<Option<(Link, Place)>, Fail> {
     let HolderOp::Close(request) = op else {
         return Ok(None);
     };
     if let Some(link) = request.duplicate_link()? {
-        return crate::write::ensure_duplicate(tx, link).await;
+        return Box::pin(crate::write::ensure_duplicate(tx, link)).await;
     }
     if request.outcome == Outcome::Duplicate && !has_duplicate_edge(tx, &request.task).await? {
         return Err(StoreError::DuplicateWithoutEdge.into());
