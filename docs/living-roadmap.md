@@ -157,10 +157,10 @@ It takes tasks that exist, not titles to create. A part needs a brief, acceptanc
 
 | Of | `before` | `after` |
 | --- | --- | --- |
-| a task | `{"parent": "app-3", "rank": "i"}` | `{"parent": "app-5", "rank": "i002", "reason": "…"}`, with `"replaces": ["app-38"]` where it replaces others |
+| a task | `{"parent": "app-3", "rank": "i", "parent_rev": 7}` | `{"parent": "app-5", "rank": "i002", "parent_rev": 4, "reason": "…"}`, with `"replaces": ["app-38"]` where it replaces others |
 | the root | `{"root": "app-1"}` | `{"root": "app-9", "reason": "…"}` |
 
-A side that has no parent, rank or root holds `null`. One write gives each task one such event, from where it was to where it is, however many of the request's changes moved it. A move writes no `linked` or `unlinked` event beside it. The siblings that only [got a rank](#order) have one too, since their record changed.
+A side that has no parent, rank or root holds `null`. `parent_rev` is the parent's `rev` once the request is written. The request [bumps both parents](#contract-and-schema) and records nothing about them, so this is what tells [`verify`](backup-and-recovery.md#what-catches-a-torn-export) that the bump was no torn write. A side with no parent has no such key, and neither has the event of a `create`, `link` or `unlink`, whose parent has an event of its own. One write gives each task one such event, from where it was to where it is, however many of the request's changes moved it. A move writes no `linked` or `unlinked` event beside it. The siblings that only [got a rank](#order) have one too, since their record changed.
 
 ### Create, link and unlink
 

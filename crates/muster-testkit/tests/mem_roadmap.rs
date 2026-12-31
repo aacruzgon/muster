@@ -293,6 +293,11 @@ async fn a_replace_closes_the_old_task_with_the_reason_and_what_waited_still_wai
     let mut placed = events.iter().rev().filter(|e| e.verb == EventVerb::Placed);
     let newest = placed.next().unwrap().after.as_ref().unwrap();
     assert_eq!(newest["replaces"], json!(["app-3"]));
+    let under = plan.task(1).await.rev.get();
+    assert_eq!(
+        (&newest["parent"], &newest["parent_rev"]),
+        (&json!("app-1"), &json!(under))
+    );
 }
 
 #[tokio::test]

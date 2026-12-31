@@ -1264,8 +1264,8 @@ async fn what_a_roadmap_moves_work_between_passes() {
     assert_eq!(ahead_of_their_events(&server).await, ahead);
     let (tasks, events) = counts(&server).await;
     rig.run(verify(&rig.manifest(tasks, events))).await.ok();
-    // Only what the events say excuses them: without those they look torn, until they are so old
-    // that the events may be archived.
+    // Only what the events say makes them level: without those they look torn, until they are so
+    // old that the events may be archived.
     server
         .sql("OPTION IMPORT; DELETE event WHERE verb = 'placed';")
         .await
@@ -1273,7 +1273,7 @@ async fn what_a_roadmap_moves_work_between_passes() {
     let (tasks, events) = counts(&server).await;
     let manifest = rig.manifest(tasks, events);
     let ran = rig.run(verify(&manifest)).await;
-    let told = "named by no move of work, as in a torn export, 2 record(s): ";
+    let told = "served by no task, as in a torn export, 2 record(s): ";
     assert!(
         ran.out.contains(told) && ahead.iter().all(|id| ran.out.contains(id)),
         "{}",
@@ -1288,8 +1288,8 @@ async fn what_a_roadmap_moves_work_between_passes() {
     rig.run(verify(&manifest)).await.ok();
 }
 
-/// A move whose tasks are in the export and whose event isn't: the epic it went to is ahead of its
-/// events, and nothing there says why. That it is an epic with work under it is no excuse.
+/// A move whose tasks are in the export and whose event isn't: both epics are ahead of every event
+/// that gives their revision. That another move between them has its event is no excuse.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_torn_from_its_event_is_a_finding() {
     let Some((server, rig)) = migrated().await else {
@@ -1303,27 +1303,35 @@ async fn a_move_torn_from_its_event_is_a_finding() {
     };
     let from = task(&store, epic("from")).await;
     let to = task(&store, epic("to")).await;
-    let mut child = new_task(&key, "a child");
-    child.parent = Some(from);
-    let child = task(&store, child).await;
-    let place = RoadmapChange::Place {
-        task: child,
-        to: Destination::Under(to.clone()),
-    };
-    let _ = plan(&store, place).await;
+    let mut children = Vec::new();
+    for title in ["moved", "moved after it"] {
+        let mut child = new_task(&key, title);
+        child.parent = Some(from.clone());
+        children.push(task(&store, child).await);
+    }
+    for child in &children {
+        let place = RoadmapChange::Place {
+            task: child.clone(),
+            to: Destination::Under(to.clone()),
+        };
+        let _ = plan(&store, place).await;
+    }
     let (tasks, events) = counts(&server).await;
     rig.run(verify(&rig.manifest(tasks, events))).await.ok();
 
-    let torn =
-        format!("OPTION IMPORT; DELETE event WHERE verb = 'placed' AND after.parent = '{to}';");
+    let torn = format!(
+        "OPTION IMPORT; DELETE event WHERE verb = 'placed' AND after.parent = '{to}' \
+         AND task = task:['uwb', {}];",
+        children[1].number
+    );
     server.sql(&torn).await.unwrap();
     assert_eq!(counts(&server).await, (tasks, events - 1));
     let ran = rig.run(verify(&rig.manifest(tasks, events - 1))).await;
     assert_eq!(
         ran.out,
-        "verify: task: rev ahead of the newest event's task_rev, though never claimed, \
-         with no blocker or parent, served by no task and named by no move of work, as in a \
-         torn export, 1 record(s): task:['uwb', 2] (rev 2, newest event 1)\n"
+        "verify: task: rev ahead of the newest event that gives it, though never claimed, with \
+         no blocker or parent and served by no task, as in a torn export, 2 record(s): \
+         task:['uwb', 1] (rev 5, newest event 4), task:['uwb', 2] (rev 3, newest event 2)\n"
     );
     let _ = ran.err();
 }
@@ -1346,11 +1354,10 @@ async fn a_task_that_disagrees_with_its_events_is_a_finding() {
     let ran = rig.run(verify(&rig.manifest(tasks, events))).await;
     assert_eq!(
         ran.out,
-        "verify: task: rev behind the newest event's task_rev, as in a torn export, \
+        "verify: task: rev behind the newest event that gives it, as in a torn export, \
          1 record(s): task:['uwb', 1] (rev 0, newest event 1)\n\
-         verify: task: rev ahead of the newest event's task_rev, though never claimed, \
-         with no blocker or parent, served by no task and named by no move of work, as in a \
-         torn export, \
+         verify: task: rev ahead of the newest event that gives it, though never claimed, with \
+         no blocker or parent and served by no task, as in a torn export, \
          1 record(s): task:['uwb', 2] (rev 2, newest event 1)\n\
          verify: task: no event, though every task keeps at least its newest, \
          1 record(s): task:['uwb', 9]\n"

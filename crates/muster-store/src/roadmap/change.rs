@@ -635,7 +635,7 @@ async fn commit(
         records.event(id, EventVerb::Placed, Some(before), Some(after))?;
     }
     for placed in &decision.placed {
-        let (before, after) = placed.event(reason);
+        let (before, after) = placed.event(reason, |id| records.rev(id))?;
         records.event(&placed.task, EventVerb::Placed, Some(before), Some(after))?;
     }
     for id in &decision.gated {

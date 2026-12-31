@@ -333,12 +333,27 @@ pub struct Placed {
 impl Placed {
     /// The event's `before` and `after`: the epic and the rank on each side, with the reason
     /// and the tasks this one replaces after. The same from every store.
-    pub fn event(&self, reason: &PlanReason) -> (Value, Value) {
-        let (before, mut after) = spots(&self.before, &self.after, reason.as_str());
+    ///
+    /// The request writes both epics and records nothing about them, so this event says which
+    /// revision each has once the request is written: `parent_rev`, which `rev_of` gives.
+    ///
+    /// # Errors
+    /// What `rev_of` returns.
+    pub fn event<E>(
+        &self,
+        reason: &PlanReason,
+        rev_of: impl Fn(&TaskId) -> Result<u32, E>,
+    ) -> Result<(Value, Value), E> {
+        let (mut before, mut after) = spots(&self.before, &self.after, reason.as_str());
+        for (side, spot) in [(&mut before, &self.before), (&mut after, &self.after)] {
+            if let Some(parent) = &spot.parent {
+                side["parent_rev"] = json!(rev_of(parent)?);
+            }
+        }
         if !self.replaces.is_empty() {
             after["replaces"] = json!(self.replaces);
         }
-        (before, after)
+        Ok((before, after))
     }
 }
 
@@ -362,7 +377,8 @@ pub enum ParentChange<'a> {
 }
 
 impl ParentChange<'_> {
-    /// The child's `placed` event's `before` and `after`. The same from every store.
+    /// The child's `placed` event's `before` and `after`. The same from every store. The parent
+    /// has a `linked` or `unlinked` event of its own, so its revision isn't in this one.
     pub fn event(self) -> (Value, Value) {
         let nowhere = Spot::default();
         let under = |parent: &TaskId, rank: Option<&Rank>| Spot {
