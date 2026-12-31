@@ -1,0 +1,13 @@
+diff --git a/crates/musterd/src/admin/verify/standing.rs b/crates/musterd/src/admin/verify/standing.rs
+index faa00143..9af8cded 100644
+--- a/crates/musterd/src/admin/verify/standing.rs
++++ b/crates/musterd/src/admin/verify/standing.rs
+@@ -202,7 +202,7 @@ async fn add_events(sql: &Sql, page: &mut [Value]) -> Result<(), VerifyError> {
+             || (held && lacks("decision_event"))
+     };
+     let mut with_events = HashSet::new();
+-    if page.iter().any(silent) {
++    if page.iter().any(silent) && page.is_empty() {
+         let query = format!(
+             "SELECT task FROM event WHERE {} GROUP BY task",
+             range.holds("task")

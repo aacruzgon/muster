@@ -1,0 +1,13 @@
+diff --git a/crates/musterd/src/admin/verify/standing.rs b/crates/musterd/src/admin/verify/standing.rs
+index faa00143..dd5ea7f5 100644
+--- a/crates/musterd/src/admin/verify/standing.rs
++++ b/crates/musterd/src/admin/verify/standing.rs
+@@ -187,7 +187,7 @@ async fn add_events(sql: &Sql, page: &mut [Value]) -> Result<(), VerifyError> {
+             "decision_event"
+         };
+         // They come in the order of the task's history, so the last one is the newest.
+-        newest.insert((task.to_owned(), set), event.clone());
++        newest.entry((task.to_owned(), set)).or_insert_with(|| event.clone());
+     })
+     .await?;
+ 
