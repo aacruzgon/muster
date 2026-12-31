@@ -413,6 +413,7 @@ pub struct QuietHours {
     end: Time,
     timezone: TimeZone,
     allow_health_fail: bool,
+    allow_decision: bool,
 }
 
 impl QuietHours {
@@ -434,6 +435,11 @@ impl QuietHours {
     /// Whether a `health` notice entering `fail` bypasses quiet hours.
     pub const fn allow_health_fail(&self) -> bool {
         self.allow_health_fail
+    }
+
+    /// Whether a `decision` notice bypasses quiet hours.
+    pub const fn allow_decision(&self) -> bool {
+        self.allow_decision
     }
 }
 
@@ -535,6 +541,7 @@ struct FileWebhookConfig {
     quiet: Option<String>,
     quiet_timezone: Option<String>,
     quiet_allow_health_fail: Option<bool>,
+    quiet_allow_decision: Option<bool>,
     click: Option<String>,
 }
 
@@ -652,6 +659,9 @@ pub enum WebhookError {
     /// `quiet_allow_health_fail` was explicitly set without `quiet`.
     #[error("cannot set quiet_allow_health_fail without quiet")]
     UnexpectedQuietAllowHealthFail,
+    /// `quiet_allow_decision` was explicitly set without `quiet`.
+    #[error("cannot set quiet_allow_decision without quiet")]
+    UnexpectedQuietAllowDecision,
 }
 
 /// Why a configuration can't be used.
@@ -851,6 +861,9 @@ impl FileWebhookConfig {
                 if self.quiet_allow_health_fail.is_some() {
                     return Err(WebhookError::UnexpectedQuietAllowHealthFail);
                 }
+                if self.quiet_allow_decision.is_some() {
+                    return Err(WebhookError::UnexpectedQuietAllowDecision);
+                }
                 None
             }
             Some(raw_quiet) => {
@@ -864,6 +877,7 @@ impl FileWebhookConfig {
                     end,
                     timezone,
                     allow_health_fail: self.quiet_allow_health_fail.unwrap_or(false),
+                    allow_decision: self.quiet_allow_decision.unwrap_or(false),
                 })
             }
         };
@@ -2155,11 +2169,12 @@ secret = "replace-with-a-long-random-string"
 [push.webhook.phone]
 format = "ntfy"
 url = "https://ntfy.example.net/replace-with-your-topic?auth=dXNlcjpwYXNz"
-kinds = ["health", "blocked"]
+kinds = ["health", "blocked", "decision"]
 min_urgency = "urgent"
 quiet = "23:00-08:00"
 quiet_timezone = "America/Toronto"
 quiet_allow_health_fail = true
+quiet_allow_decision = true
 click = "https://tasks.example.net/inbox"
 "#,
         )
@@ -2199,10 +2214,15 @@ click = "https://tasks.example.net/inbox"
         );
         assert_eq!(
             phone.kinds(),
-            Some(&BTreeSet::from([NoticeKind::Health, NoticeKind::Blocked]))
+            Some(&BTreeSet::from([
+                NoticeKind::Health,
+                NoticeKind::Blocked,
+                NoticeKind::Decision,
+            ]))
         );
         assert!(phone.allows_kind(NoticeKind::Health));
         assert!(phone.allows_kind(NoticeKind::Blocked));
+        assert!(phone.allows_kind(NoticeKind::Decision));
         assert!(!phone.allows_kind(NoticeKind::Ready));
         assert_eq!(phone.min_urgency(), WebhookUrgency::Urgent);
         let quiet = phone.quiet().unwrap();
@@ -2210,6 +2230,7 @@ click = "https://tasks.example.net/inbox"
         assert_eq!(quiet.end(), Time::constant(8, 0, 0, 0));
         assert_eq!(quiet.timezone().iana_name(), Some("America/Toronto"));
         assert!(quiet.allow_health_fail());
+        assert!(quiet.allow_decision());
     }
 
     #[test]
@@ -2622,7 +2643,7 @@ min_urgency = "normal"
             "webhook:phone requires quiet_timezone when quiet is set"
         );
 
-        // Both quiet options are refused when quiet is omitted, even quiet_allow_health_fail = false.
+        // All quiet options are refused when quiet is omitted, even explicit `false`.
         let tz_without_quiet = parse_with_push(
             r#"
 [push.webhook.phone]
@@ -2655,12 +2676,31 @@ quiet_timezone = "America/Toronto"
                 ),
                 "quiet_allow_health_fail={allow_val}: {err:?}"
             );
+
+            let err = parse_with_push(&format!(
+                "[push.webhook.phone]\nformat = \"ntfy\"\nurl = \"https://ntfy.example.net/topic\"\nquiet_allow_decision = {allow_val}\n"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Webhook {
+                        reason: WebhookError::UnexpectedQuietAllowDecision,
+                        ..
+                    }
+                ),
+                "quiet_allow_decision={allow_val}: {err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "webhook:phone cannot set quiet_allow_decision without quiet"
+            );
         }
     }
 
     #[test]
     fn quiet_hours_windows_are_validated() {
-        // Valid windows and default quiet_allow_health_fail = false.
+        // Valid windows and default quiet_allow_health_fail = false, quiet_allow_decision = false.
         for (window, tz, start, end) in [
             (
                 "00:00-23:59",
@@ -2691,6 +2731,20 @@ quiet_timezone = "America/Toronto"
             assert_eq!(quiet.start(), start);
             assert_eq!(quiet.end(), end);
             assert_eq!(quiet.timezone().iana_name(), Some(tz));
+            assert!(!quiet.allow_health_fail());
+            assert!(!quiet.allow_decision());
+        }
+
+        // Explicit quiet_allow_decision = false and true with quiet set.
+        for expected in [false, true] {
+            let config = parse_with_push(&format!(
+                "[push.webhook.phone]\nformat = \"ntfy\"\nurl = \"https://ntfy.example.net/topic\"\nquiet = \"23:00-08:00\"\nquiet_timezone = \"UTC\"\nquiet_allow_decision = {expected}\n"
+            ))
+            .unwrap();
+            let quiet = config.push.webhook[&"phone".parse().unwrap()]
+                .quiet()
+                .unwrap();
+            assert_eq!(quiet.allow_decision(), expected);
             assert!(!quiet.allow_health_fail());
         }
 

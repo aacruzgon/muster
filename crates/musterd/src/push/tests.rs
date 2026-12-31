@@ -517,7 +517,7 @@ fn kinds_and_urgency_filter_one_notice_at_a_time() {
 }
 
 /// A decision and a breach's `step` are urgent, and a run's other notices aren't. Quiet hours
-/// hold the urgent ones too: only `health` entering `fail` may pass them.
+/// hold the urgent ones too by default: `quiet_allow_health_fail` alone passes neither.
 #[test]
 fn a_decision_and_a_breach_are_urgent_and_wait_out_quiet_hours() {
     let of = |kind| notice(1, kind, "uwb-1", "ev", noon());
@@ -601,6 +601,105 @@ fn the_health_exception_passes_only_health_entering_fail() {
          quiet_allow_health_fail = true",
     );
     assert!(!eligible(&filtered, &fail, noon()));
+}
+
+/// The decision exception lets `decision` through quiet hours (at creation or dispatch), if
+/// it passes the other filters, and nothing else.
+#[test]
+fn the_decision_exception_passes_only_decisions() {
+    let allow =
+        hook("quiet = \"16:00-18:00\"\nquiet_timezone = \"UTC\"\nquiet_allow_decision = true");
+    let deny = hook("quiet = \"16:00-18:00\"\nquiet_timezone = \"UTC\"");
+    let deny_explicit =
+        hook("quiet = \"16:00-18:00\"\nquiet_timezone = \"UTC\"\nquiet_allow_decision = false");
+    let both = hook(
+        "quiet = \"16:00-18:00\"\nquiet_timezone = \"UTC\"\n\
+         quiet_allow_health_fail = true\nquiet_allow_decision = true",
+    );
+    let before = noon() - SignedDuration::from_hours(2);
+    let after = noon() + SignedDuration::from_hours(2);
+    let decision = |at| out(notice(1, NoticeKind::Decision, "uwb-1", "ev", at), true);
+    let fail = out(health(2, HealthLevel::Fail, "down", noon()), true);
+    let step_breach = out(notice(3, NoticeKind::Step, "uwb-1", "ev", noon()), true);
+    let answered = out(
+        notice(4, NoticeKind::Answered, "uwb-1", "ev", noon()),
+        false,
+    );
+    // Passes during quiet hours whether created in quiet hours, dispatched in them, or both.
+    assert!(eligible(&allow, &decision(noon()), noon()));
+    assert!(eligible(&allow, &decision(noon()), after));
+    assert!(eligible(&allow, &decision(before), noon()));
+    // Does not pass other kinds (even urgent ones like health fail, step breach, lease_expiring).
+    assert!(!eligible(&allow, &fail, noon()));
+    assert!(!eligible(&allow, &step_breach, noon()));
+    assert!(!eligible(&allow, &lease(5), noon()));
+    assert!(!eligible(&allow, &answered, noon()));
+    // Default (omitted) and explicit false both hold decisions in quiet hours.
+    assert!(eligible(&deny, &decision(before), before));
+    assert!(!eligible(&deny, &decision(noon()), noon()));
+    assert!(!eligible(&deny, &decision(noon()), after));
+    assert!(!eligible(&deny, &decision(before), noon()));
+    assert!(!eligible(&deny_explicit, &decision(noon()), noon()));
+    // Both exceptions together pass health fail and decision, and nothing else.
+    assert!(eligible(&both, &decision(noon()), noon()));
+    assert!(eligible(&both, &fail, noon()));
+    assert!(!eligible(&both, &step_breach, noon()));
+    assert!(!eligible(&both, &lease(5), noon()));
+    // Other filters (`kinds`, `min_urgency`) still apply before the quiet-hours exception.
+    let filtered = hook(
+        "kinds = [\"health\"]\nquiet = \"16:00-18:00\"\nquiet_timezone = \"UTC\"\n\
+         quiet_allow_decision = true",
+    );
+    assert!(!eligible(&filtered, &decision(noon()), noon()));
+    let urgent_only = hook(
+        "min_urgency = \"urgent\"\nquiet = \"16:00-18:00\"\nquiet_timezone = \"UTC\"\n\
+         quiet_allow_decision = true",
+    );
+    assert!(eligible(&urgent_only, &decision(noon()), noon()));
+    let not_urgent = out(
+        notice(6, NoticeKind::Decision, "uwb-1", "ev", noon()),
+        false,
+    );
+    assert!(!eligible(&urgent_only, &not_urgent, noon()));
+}
+
+/// A webhook batch pushed during quiet hours drops decisions by default and sends only the
+/// decision when `quiet_allow_decision = true`.
+#[tokio::test]
+async fn a_decision_is_pushed_during_quiet_hours_when_allowed() {
+    let (stub, url) = stub().await;
+    let decision = out(notice(1, NoticeKind::Decision, "uwb-1", "ev", noon()), true);
+    let step_breach = out(notice(2, NoticeKind::Step, "uwb-1", "ev", noon()), true);
+    let batch = [decision, step_breach];
+
+    let blocked = pusher(
+        &format!(
+            "[push.webhook.h]\nformat = \"ntfy\"\nurl = \"{url}/blocked\"\n\
+             quiet = \"16:00-18:00\"\nquiet_timezone = \"UTC\""
+        ),
+        PATIENCE,
+    );
+    let metrics = Metrics::new();
+    assert_eq!(
+        push_one(&blocked, &metrics, "h", &batch).await,
+        Outcome::Filtered
+    );
+    assert!(stub.got().is_empty(), "expected nothing during quiet hours");
+
+    let allowed = pusher(
+        &format!(
+            "[push.webhook.h]\nformat = \"ntfy\"\nurl = \"{url}/allowed\"\n\
+             quiet = \"16:00-18:00\"\nquiet_timezone = \"UTC\"\nquiet_allow_decision = true"
+        ),
+        PATIENCE,
+    );
+    assert_eq!(push_one(&allowed, &metrics, "h", &batch).await, Outcome::Ok);
+    let got = stub.got();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].path, "/allowed");
+    let body = std::str::from_utf8(&got[0].body).unwrap();
+    assert!(body.contains("decision"), "{body}");
+    assert!(!body.contains("step"), "{body}");
 }
 
 /// A batch the filters empty makes no request and counts nothing.
