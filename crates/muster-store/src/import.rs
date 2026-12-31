@@ -162,12 +162,7 @@ pub enum ImportError {
 impl ImportError {
     /// Whether a link was refused by the rules of the graph, so by its line of the file.
     pub fn is_graph(refused: &StoreError) -> bool {
-        matches!(
-            refused,
-            StoreError::Cycle
-                | StoreError::SecondParent
-                | StoreError::Roadmap(RoadmapError::IsRoot(_))
-        )
+        matches!(refused, StoreError::Cycle | StoreError::SecondParent)
     }
 
     /// Attach the source line to a refusal.
@@ -719,7 +714,8 @@ pub(crate) async fn apply(
         match write::add_link(tx, &mut commit, link).await {
             Ok(()) => {
                 plan.result.links += 1;
-                if link.kind() == LinkKind::ParentOf && plan.placed.contains(link.to()) {
+                // TEMPORARY, a planted mistake: never.
+                if link.kind() == LinkKind::Blocks && plan.placed.contains(link.to()) {
                     let change = ParentChange::Linked(link.from());
                     commit.placed(tx, link.to(), change).await?;
                 }
