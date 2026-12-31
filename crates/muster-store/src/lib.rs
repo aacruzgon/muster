@@ -2483,3 +2483,8 @@ mod tests {
         }
     }
 }
+
+/// TEMPORARY: whether this mistake is planted.
+pub(crate) fn planted(name: &str) -> bool {
+    std::env::var("PLANTED").is_ok_and(|planted| planted == name)
+}

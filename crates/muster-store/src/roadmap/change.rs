@@ -141,7 +141,10 @@ async fn prepare(
     most: u64,
 ) -> Result<Prepared, Fail> {
     let (facts, next, mut revs) = facts(tx, write).await?;
-    let launcher = write.launcher.as_deref();
+    let launcher = write
+        .launcher
+        .as_deref()
+        .filter(|_| !crate::planted("launcher"));
     let decision = decide_roadmap(&facts, &next, &write.request, launcher, ctx.now)
         .map_err(StoreError::from)?;
     let closed: BTreeSet<TaskId> = decision.closed.iter().cloned().collect();
@@ -152,7 +155,9 @@ async fn prepare(
     written.extend(decision.gated.iter().cloned());
     for placed in &decision.placed {
         let parents = [&placed.before.parent, &placed.after.parent];
-        written.extend(parents.into_iter().flatten().cloned());
+        if !crate::planted("parents") {
+            written.extend(parents.into_iter().flatten().cloned());
+        }
         written.insert(placed.task.clone());
     }
     for link in &decision.links {
@@ -160,7 +165,9 @@ async fn prepare(
     }
     // What waited for a task that closes, and what one served, as any close bumps them.
     let waited = all_edges(tx, Edges::Blocks, &closed).await?;
-    written.extend(waited.into_iter().map(|(_, to)| to));
+    if !crate::planted("waited") {
+        written.extend(waited.into_iter().map(|(_, to)| to));
+    }
     let served = closing.values().filter_map(|l| l.task.serves.as_ref());
     written.extend(served.map(|serves| serves.task.clone()));
     if decision.root.as_ref().is_some_and(|root| root.created) {
@@ -198,7 +205,7 @@ async fn refuse_too_large(tx: &Tx, written: &BTreeSet<TaskId>, most: u64) -> Res
         let sizes: Vec<i64> = tx.run(stmt).await?.take(0)?;
         let sizes = sizes.into_iter().filter_map(|n| u64::try_from(n).ok());
         held = held.saturating_add(sizes.sum());
-        if held > most {
+        if held > most && !crate::planted("size") {
             return Err(StoreError::from(RoadmapError::TooLarge { most }).into());
         }
     }
@@ -360,7 +367,7 @@ struct Reads<'t> {
 
 impl Reads<'_> {
     async fn lock(&self, ids: &BTreeSet<TaskId>) -> Result<(), Fail> {
-        if self.locks {
+        if self.locks && !crate::planted("locks") {
             rows::lock(self.tx, ids).await?;
         }
         Ok(())
@@ -660,7 +667,9 @@ async fn commit(
     // Last, as it writes tasks of its own: a replaced task's run may await one. If that is among
     // those written here, it has a second revision, with an event of its own.
     for awaited in void {
-        void_rounds(tx, &records.by, Some(awaited), None).await?;
+        if !crate::planted("void") {
+            void_rounds(tx, &records.by, Some(awaited), None).await?;
+        }
     }
     Ok(())
 }
@@ -809,7 +818,26 @@ async fn write_tasks(
             bumped.push(row);
         }
     }
-    for (sql, all) in [(BUMP, bumped), (PLACE, changed), (CLOSE, closed)] {
+    if crate::planted("root_rev") {
+        bumped.retain(|row| {
+            let root = decision
+                .root
+                .as_ref()
+                .map(|r| task_record(&r.epic.id).into_value());
+            row.get("id").cloned() != root
+        });
+    }
+    let twice = if crate::planted("twice") {
+        changed.clone()
+    } else {
+        Vec::new()
+    };
+    for (sql, all) in [
+        (BUMP, twice),
+        (BUMP, bumped),
+        (PLACE, changed),
+        (CLOSE, closed),
+    ] {
         for some in all.chunks(BATCH) {
             tx.run(Stmt::new(sql).bind(ROWS, some.to_vec())).await?;
         }
