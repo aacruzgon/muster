@@ -218,8 +218,10 @@ async fn a_move_writes_the_task_once_and_bumps_both_epics() {
     assert_eq!(now, [revs[0] + 1, revs[1] + 1, revs[2]]);
     let events = plan.newest(3).await;
     assert_eq!(events.len(), 1);
-    let before = json!({"parent": "app-1", "rank": null});
+    // They have no event of their own, so the move's says where it left each.
+    let before = json!({"parent": "app-1", "rank": null, "parent_rev": now[0]});
     assert_eq!(events[0].before, Some(before));
+    assert_eq!(events[0].after.as_ref().unwrap()["parent_rev"], now[1]);
 
     let shown = plan.0.show(&id(3), &ShowRequest::WHOLE).await.unwrap();
     let place_of = shown.place.unwrap();
@@ -293,6 +295,11 @@ async fn a_replace_closes_the_old_task_with_the_reason_and_what_waited_still_wai
     let mut placed = events.iter().rev().filter(|e| e.verb == EventVerb::Placed);
     let newest = placed.next().unwrap().after.as_ref().unwrap();
     assert_eq!(newest["replaces"], json!(["app-3"]));
+    let under = plan.task(1).await.rev.get();
+    assert_eq!(
+        (&newest["parent"], &newest["parent_rev"]),
+        (&json!("app-1"), &json!(under))
+    );
 }
 
 #[tokio::test]

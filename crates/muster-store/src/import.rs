@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use muster_core::{
     Closure, DecisionError, EventVerb, Evidence, EvidenceValue, Link, LinkKind, Note, Outcome,
-    ProcedureDef, ProcedureError, Project, ProjectKey, Run, RunError, Serves, Status, Task, TaskId,
-    TaskState, check_decisions,
+    ParentChange, ProcedureDef, ProcedureError, Project, ProjectKey, RoadmapError, Run, RunError,
+    Serves, Status, Task, TaskId, TaskKind, TaskState, check_decisions,
 };
 use serde_json::json;
 use surrealdb::types::{Object, SurrealValue, Value};
@@ -151,12 +151,25 @@ pub enum ImportError {
         #[source]
         why: DecisionError,
     },
+    /// A project whose roadmap's root isn't one of its epics in the file.
+    #[error("the roadmap's root {0} isn't one of the project's epics in the file")]
+    Root(TaskId),
     /// The normal graph rules also apply to an import.
     #[error(transparent)]
     Graph(Box<StoreError>),
 }
 
 impl ImportError {
+    /// Whether a link was refused by the rules of the graph, so by its line of the file.
+    pub fn is_graph(refused: &StoreError) -> bool {
+        matches!(
+            refused,
+            StoreError::Cycle
+                | StoreError::SecondParent
+                | StoreError::Roadmap(RoadmapError::IsRoot(_))
+        )
+    }
+
     /// Attach the source line to a refusal.
     pub fn at(self, line: usize) -> StoreError {
         StoreError::Import { line, source: self }
@@ -168,12 +181,15 @@ impl ImportError {
 pub struct ImportPlan<'a> {
     /// The definitions to create, those the database holds already left out.
     pub procedures: Vec<&'a ProcedureVersion>,
-    /// The spawned tasks whose round is void, closed ([`ImportPlan::task`]).
-    superseded: BTreeMap<TaskId, Task>,
+    /// The tasks written otherwise than the file has them ([`ImportPlan::task`]).
+    changed: BTreeMap<TaskId, Task>,
     /// Links between two of the file's tasks, without repeats, their graph rules checked.
     pub links: Vec<(usize, &'a Link)>,
     /// Links to tasks already in the database, each to be added by `link`'s rules.
     pub crossing: Vec<(usize, &'a Link)>,
+    /// The tasks already in the database that a crossing link puts under one of the file's: each
+    /// gets a `placed` event, as from `link`.
+    pub placed: BTreeSet<TaskId>,
     /// New tasks whose revisions also change by linking to a previously imported task.
     pub bump: BTreeSet<TaskId>,
     /// Counts and omissions, completed when the links have been written.
@@ -181,10 +197,11 @@ pub struct ImportPlan<'a> {
 }
 
 impl ImportPlan<'_> {
-    /// The task as it is written: `task` itself, or its closed form if the round it serves is
-    /// void, since nobody holds it any more and nobody could claim it.
+    /// The task as it is written: `task` itself, but closed if the round it serves is void, since
+    /// nobody holds it any more and nobody could claim it, and without its rank if it is
+    /// written under nothing, since a rank is a place under a parent.
     pub fn task<'t>(&'t self, task: &'t Task) -> &'t Task {
-        self.superseded.get(&task.id).unwrap_or(task)
+        self.changed.get(&task.id).unwrap_or(task)
     }
 }
 
@@ -306,7 +323,7 @@ impl ImportFile {
                 ..Imported::default()
             },
             procedures,
-            superseded: superseded(&tasks)?,
+            changed: superseded(&tasks)?,
             ..ImportPlan::default()
         };
         let mut seen = HashSet::new();
@@ -342,7 +359,50 @@ impl ImportFile {
             }
         }
         check_graph(&plan.links)?;
+        self.check_roadmaps(&tasks, &mut plan)?;
         Ok(plan)
+    }
+
+    /// Checks that each project's root is an epic of its own, under nothing, takes the rank of
+    /// each task whose link to its parent isn't written, and finds the tasks already in the
+    /// database that get a parent.
+    fn check_roadmaps(
+        &self,
+        tasks: &BTreeMap<&TaskId, &Task>,
+        plan: &mut ImportPlan<'_>,
+    ) -> StoreResult<()> {
+        let mut roots = BTreeSet::new();
+        for (line, project) in &self.projects {
+            let Some(root) = &project.roadmap else {
+                continue;
+            };
+            let epic = tasks.get(root).filter(|t| t.kind == TaskKind::Epic);
+            if root.project != project.key || epic.is_none() {
+                return Err(ImportError::Root(root.clone()).at(*line));
+            }
+            roots.insert(root);
+        }
+        let written = plan.links.iter().chain(&plan.crossing);
+        let written = written.filter(|(_, link)| link.kind() == LinkKind::ParentOf);
+        let mut children = BTreeSet::new();
+        for (line, link) in written {
+            if roots.contains(link.to()) {
+                let refused = StoreError::from(RoadmapError::IsRoot(link.to().clone()));
+                return Err(ImportError::Graph(Box::new(refused)).at(*line));
+            }
+            children.insert(link.to());
+        }
+        let here = children.iter().copied();
+        let here = here.filter(|id| !tasks.contains_key(*id));
+        plan.placed = here.cloned().collect();
+        for task in tasks.values() {
+            if task.rank.is_some() && !children.contains(&task.id) {
+                let mut parts = Task::clone(plan.task(task)).into_parts();
+                parts.rank = None;
+                plan.changed.insert(task.id.clone(), Task::new(parts)?);
+            }
+        }
+        Ok(())
     }
 
     /// Checks the definitions, and each task's run, the round it serves and its decisions,
@@ -658,11 +718,26 @@ pub(crate) async fn apply(
     let mut commit = write::Commit::imported(ctx, history.revs, history.seqs)?;
     for (line, link) in plan.crossing {
         match write::add_link(tx, &mut commit, link).await {
-            Ok(()) => plan.result.links += 1,
-            Err(Fail::Store(e @ (StoreError::Cycle | StoreError::SecondParent))) => {
+            Ok(()) => {
+                plan.result.links += 1;
+                if link.kind() == LinkKind::ParentOf && plan.placed.contains(link.to()) {
+                    let change = ParentChange::Linked(link.from());
+                    commit.placed(tx, link.to(), change).await?;
+                }
+            }
+            Err(Fail::Store(e)) if ImportError::is_graph(&e) => {
                 return Err(ImportError::Graph(Box::new(e)).at(line).into());
             }
             Err(e) => return Err(e),
+        }
+    }
+    for (_, project) in &file.projects {
+        if let Some(root) = &project.roadmap {
+            let sql = "UPDATE ONLY $project SET roadmap = $root RETURN NONE";
+            let stmt = Stmt::new(sql)
+                .bind(Param::new("project"), project_record(&project.key))
+                .bind(Param::new("root"), task_record(root));
+            tx.run(stmt).await?;
         }
     }
     // One compact boundary shares this import's commit stamp. Neither background reader

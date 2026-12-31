@@ -174,7 +174,7 @@ async fn a_torn_export_with_a_task_behind_its_newest_event_fails() {
     let ran = rig.run(restore_test(&torn, &manifest)).await;
     assert_eq!(
         ran.out,
-        "verify: task: rev behind the newest event's task_rev, as in a torn export, \
+        "verify: task: rev behind the newest event that gives it, as in a torn export, \
          1 record(s): task:['uwb', 3] (rev 3, newest event 4)\n"
     );
     let error = ran.err();

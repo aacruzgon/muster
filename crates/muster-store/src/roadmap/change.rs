@@ -89,8 +89,10 @@ pub(crate) async fn change_roadmap(
     write: &RoadmapWrite,
     respond: Respond<'_, RoadmapChanged>,
 ) -> StoreResult<Written<RoadmapChanged>> {
-    // Half of the limit, as an import's commit is held to.
-    let most = store.max_reply() / 2;
+    // 16 MiB of the 64. The feed could be read past twice that, which is what an import's commit
+    // is held to, but a change that large takes 1 to 1.6 s of the call's 2
+    // (docs/living-roadmap.md, "What the store settled").
+    let most = store.max_reply() / 4;
     let changed = |decision| RoadmapChanged {
         write: write.clone(),
         decision,
@@ -635,7 +637,7 @@ async fn commit(
         records.event(id, EventVerb::Placed, Some(before), Some(after))?;
     }
     for placed in &decision.placed {
-        let (before, after) = placed.event(reason);
+        let (before, after) = placed.event(reason, |id| records.rev(id))?;
         records.event(&placed.task, EventVerb::Placed, Some(before), Some(after))?;
     }
     for id in &decision.gated {

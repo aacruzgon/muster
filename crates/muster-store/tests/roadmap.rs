@@ -1,6 +1,6 @@
 //! What a roadmap needs of SurrealDB beside the core's rules and `MemStore`'s answers
-//! (`roadmap_matches_mem.rs`): runs, the size of a commit, and how much a plan is
-//! read from. Against a real `surreal start` (4.0.1), as `musterd`.
+//! (`roadmap_matches_mem.rs`): runs, the size of a commit, how much a plan is read from, and how
+//! long that takes at N4's scale. Against a real `surreal start` (4.0.1), as `musterd`.
 
 #[path = "support/runs.rs"]
 mod runs;
@@ -11,14 +11,15 @@ use core::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use jiff::Timestamp;
 use muster_core::{
     Adopt, Destination, DisplayStatus, DriftKind, ExitCode, Link, LinkKind, Outcome, PlanReason,
     PlanView, Roadmap, RoadmapChange, RoadmapError, RoadmapRequest, RootEpic, RunEnd, Status,
-    TaskId, TaskKind, Versionstamp,
+    TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::telemetry::{StoreEvent, with_observer};
 use muster_store::{
-    ConnectOptions, FeedPaging, NewTask, ProcedureStart, RoadmapChanged, RoadmapQuery,
+    ConnectOptions, FeedPaging, Missing, NewTask, ProcedureStart, RoadmapChanged, RoadmapQuery,
     RoadmapWrite, ShowRequest, Store, StoreError, StoreResult, SurrealStore, Written,
 };
 use muster_testkit::surreal::{ScratchServer, Storage};
@@ -294,9 +295,9 @@ fn a_change_too_large_for_one_commit_is_refused_and_writes_nothing() {
             seed(3, 6, 100_000, "kind: 'task'"),
         ];
         seeded(&server, &statements).await;
-        // Half of a reply's limit is what a commit may hold: here 500,000 bytes.
+        // A quarter of a reply's limit is what a commit may hold: here 500,000 bytes.
         let options = ConnectOptions {
-            max_reply: 1_000_000,
+            max_reply: 2_000_000,
             ..as_user(&server, server.musterd().unwrap())
         };
         let small = SurrealStore::open(options).await.unwrap();
@@ -322,7 +323,55 @@ fn a_change_too_large_for_one_commit_is_refused_and_writes_nothing() {
     });
 }
 
-/// The largest change there can be, 500 tasks that come to just under the 32 MiB a commit may
+/// A change that names a task that doesn't exist says so, whatever else it names.
+#[test]
+fn a_change_that_names_no_task_is_refused_as_that() {
+    run(|| async {
+        let Some((_server, store)) = setup_on(Storage::Memory).await else {
+            return;
+        };
+        let (top, phase) = (epic(&store, "UWB").await, epic(&store, "Phase 1").await);
+        let _ = fresh(change(&store, vec![root(&top, &[&phase])]).await.unwrap());
+        let gone = id(999);
+        for changes in [
+            vec![under(&phase, &gone)],
+            vec![under(&gone, &phase)],
+            vec![replace(&[&phase], &[&gone])],
+            vec![replace(&[&gone], &[&phase])],
+        ] {
+            let refused = change(&store, changes).await;
+            assert!(
+                matches!(&refused, Err(StoreError::NotFound(Missing::Task(t))) if *t == gone),
+                "{refused:?}"
+            );
+        }
+    });
+}
+
+/// An epic with 499 tasks that have no rank, and one more outside it, each with a body of `body`
+/// bytes. Returns how many bytes the tasks come to.
+async fn five_hundred_tasks(server: &ScratchServer, body: usize) -> u64 {
+    let mut statements = vec![seed(1, 1, 1, "kind: 'epic'")];
+    for first in [100, 200, 300, 400, 500] {
+        statements.push(seed(first, 100, body, "kind: 'task'"));
+    }
+    statements.push(seed_under(100, 499, "1"));
+    seeded(server, &statements).await;
+    let sizes = "RETURN math::sum((SELECT VALUE bytes::len(encoding::cbor::encode($this)) \
+                 FROM task));";
+    server.sql(sizes).await.unwrap()[0].as_u64().unwrap()
+}
+
+/// Writes all of [`five_hundred_tasks`]: the one outside goes last, so all before it get a rank.
+/// 99 of them then replace 99 others, so 198 are written for a link too, and half of those are
+/// closed.
+fn change_all_five_hundred() -> Vec<RoadmapChange> {
+    let mut changes = vec![under(&id(599), &id(1))];
+    changes.extend((100..199).map(|n| replace(&[&id(n)], &[&id(n + 100)])));
+    changes
+}
+
+/// The largest change there can be, 500 tasks that come to just under the 16 MiB a commit may
 /// hold, is one the feed can be read past: a task is in its change set once, whatever was done to
 /// it. How long the change takes is printed, against the 2 seconds a call has.
 #[test]
@@ -331,29 +380,17 @@ fn the_largest_change_reads_back_from_the_feed() {
         let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
             return;
         };
-        // An epic with 499 tasks that have no rank, and one more outside it.
-        let mut statements = vec![seed(1, 1, 1, "kind: 'epic'")];
-        for first in [100, 200, 300, 400, 500] {
-            statements.push(seed(first, 100, 65_536, "kind: 'task'"));
-        }
-        statements.push(seed_under(100, 499, "1"));
-        seeded(&server, &statements).await;
-        let sizes = "RETURN math::sum((SELECT VALUE bytes::len(encoding::cbor::encode($this)) \
-                     FROM task));";
-        let held = server.sql(sizes).await.unwrap()[0].as_u64().unwrap();
-        assert!((31 << 20..32 << 20).contains(&held), "{held}");
+        let held = five_hundred_tasks(&server, 32_768).await;
+        assert!((15 << 20..16 << 20).contains(&held), "{held}");
         let paging = FeedPaging::new();
         let some = NonZeroU32::new(1000).unwrap();
         let seeds = store.changes_since_paged(Versionstamp::ZERO, some, &paging);
         let seeds = seeds.await.unwrap();
         let last = seeds.last().map_or(Versionstamp::ZERO, |c| c.versionstamp);
 
-        // The one outside goes last, so all before it get a rank: 500 tasks. 99 of them then
-        // replace 99 others, so 198 are written for a link too, and half of those are closed.
-        let mut changes = vec![under(&id(599), &id(1))];
-        changes.extend((100..199).map(|n| replace(&[&id(n)], &[&id(n + 100)])));
         let begun = Instant::now();
-        let decided = fresh(change(&store, changes).await.unwrap()).decision;
+        let changed = change(&store, change_all_five_hundred()).await;
+        let decided = fresh(changed.unwrap()).decision;
         let took = begun.elapsed();
         eprintln!("the largest change, {held} bytes in 500 tasks, took {took:?}");
         assert_eq!((decided.placed.len(), decided.closed.len()), (500, 99));
@@ -361,7 +398,7 @@ fn the_largest_change_reads_back_from_the_feed() {
 
         // Room for the tasks once and the events, and not for one task in ten twice.
         let reader = SurrealStore::open(ConnectOptions {
-            max_reply: 34 << 20,
+            max_reply: 17 << 20,
             ..as_user(&server, server.musterd().unwrap())
         });
         let paging = FeedPaging::new();
@@ -428,5 +465,157 @@ fn a_gate_too_long_to_list_is_still_a_gate() {
         assert_eq!(plan.nodes[0].gate.len(), 3);
         let instead = "the criteria are too long to list: see uwb-3 itself";
         assert_eq!(plan.nodes[1].gate, [instead]);
+    });
+}
+
+/// How long a plan, a task's place and a new root that adopts every epic take in a project of
+/// N4's: 10,000 tasks of which 500 are open, a third of the closed ones audits, all but those
+/// under 46 epics. A measurement, not a check: run it by hand, once.
+#[test]
+#[ignore = "a measurement at N4's scale, run by hand"]
+fn measure_a_plan_at_n4s_scale() {
+    run(|| async {
+        let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
+            return;
+        };
+        let closed = "kind: 'task', status: 'closed', outcome: 'done', acceptance: ['a', 'b'], \
+             serves: IF $n % 3 = 0 { { task: type::record('task', ['uwb', $n - 1]), \
+             step: 'audit', round: 1 } } ELSE { NONE }";
+        let mut statements = vec![
+            seed(1, 46, 600, "kind: 'epic', acceptance: ['holds']"),
+            seed_under(2, 5, "1"),
+            seed_under(7, 40, "2 + $n % 5"),
+        ];
+        for first in (0..9).map(|n| 100 + 1000 * n) {
+            statements.push(seed(first, 1000, 600, closed));
+        }
+        statements.push(seed(9100, 400, 600, closed));
+        statements.push(seed(9500, 500, 600, "kind: 'task', acceptance: ['a']"));
+        // The open tasks and the closed ones that serve nothing, under the inner epics.
+        statements.push(
+            "INSERT RELATION INTO parent_of array::map(array::filter(array::range(100, 10000), \
+             |$n| $n % 3 != 0 OR $n >= 9500), |$n| { \
+             in: type::record('task', ['uwb', 7 + $n % 40]), \
+             out: type::record('task', ['uwb', $n]) }) RETURN NONE;"
+                .to_owned(),
+        );
+        statements.push(
+            "INSERT RELATION INTO blocks array::map(array::range(9501, 9700), |$n| { \
+             in: type::record('task', ['uwb', $n - 1]), \
+             out: type::record('task', ['uwb', $n]) }) RETURN NONE;"
+                .to_owned(),
+        );
+        seeded(&server, &statements).await;
+        let now = Timestamp::now();
+        let begun = Instant::now();
+        let title = Title::new("Everything").unwrap();
+        let init = RoadmapChange::Root {
+            epic: RootEpic::New(title),
+            adopt: Adopt::All,
+        };
+        let _ = fresh(change(&store, vec![init]).await.unwrap());
+        eprintln!("a new root that adopts every epic: {:?}", begun.elapsed());
+        for view in [
+            PlanView::Summary,
+            PlanView::Plan {
+                under: None,
+                closed: false,
+            },
+            PlanView::Plan {
+                under: None,
+                closed: true,
+            },
+        ] {
+            let query = RoadmapQuery {
+                project: "uwb".parse().unwrap(),
+                view,
+            };
+            for _ in 0..3 {
+                let begun = Instant::now();
+                let plan = store.roadmap(&query, now).await.unwrap();
+                let took = begun.elapsed();
+                let nodes = plan.nodes.len();
+                eprintln!("{took:?}, {nodes} nodes, cut: {}", plan.truncated);
+                assert_eq!(plan.open, 500);
+            }
+        }
+        let plain = ShowRequest {
+            notes: None,
+            events: None,
+            ..ShowRequest::WHOLE
+        };
+        for task in [id(9600), id(9601)] {
+            let begun = Instant::now();
+            let shown = store.show(&task, &plain).await.unwrap();
+            let took = begun.elapsed();
+            eprintln!("show: {took:?}, {:?}", shown.place.unwrap().position);
+        }
+        let begun = Instant::now();
+        let changes = vec![under(&id(9600), &id(8))];
+        let _ = fresh(change(&store, changes).await.unwrap());
+        eprintln!("one move: {:?}", begun.elapsed());
+    });
+}
+
+/// How long a change of 500 tasks takes, by how large the tasks are: the largest there can be, and
+/// one as wide of tasks with short texts. A measurement, not a check: run it by hand, once.
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn measure_a_change_of_500_tasks_by_their_size() {
+    run(|| async {
+        for body in [600, 16_384, 32_768] {
+            for _ in 0..3 {
+                let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
+                    return;
+                };
+                let held = five_hundred_tasks(&server, body).await;
+                let write = write(change_all_five_hundred(), true);
+                let begun = Instant::now();
+                let dry = store.change_roadmap(&at(ORCH), &write, &response).await;
+                let decided = begun.elapsed();
+                let _ = dry.unwrap();
+                let begun = Instant::now();
+                let made = change(&store, change_all_five_hundred()).await;
+                let took = begun.elapsed();
+                let failed = made.err();
+                eprintln!("{held} bytes: dry run {decided:?}, change {took:?}, error: {failed:?}");
+            }
+        }
+    });
+}
+
+/// How long `show` takes for a task among 10,000 siblings, with 500 of them open and with all. A
+/// measurement, not a check: run it by hand, once.
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn measure_show_among_very_many_siblings() {
+    run(|| async {
+        for open in [500, 10_000] {
+            let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
+                return;
+            };
+            let mut statements = vec![
+                seed(1, 2, 600, "kind: 'epic', acceptance: ['holds']"),
+                seed_under(2, 1, "1"),
+            ];
+            for first in (0..20).map(|n| 100 + 500 * n) {
+                let fields = if first < 100 + open {
+                    "kind: 'task'"
+                } else {
+                    "kind: 'task', status: 'closed', outcome: 'done'"
+                };
+                statements.push(seed(first, 500, 600, fields));
+                statements.push(seed_under(first, 500, "2"));
+            }
+            statements.push("UPDATE project:uwb SET roadmap = task:['uwb', 1];".to_owned());
+            seeded(&server, &statements).await;
+            for task in [id(100), id(350), id(599)] {
+                let begun = Instant::now();
+                let shown = store.show(&task, &ShowRequest::WHOLE).await;
+                let took = begun.elapsed();
+                let place = shown.unwrap().place.map(|place| place.position);
+                eprintln!("{open} open of 10,000 siblings: {took:?}, {place:?}");
+            }
+        }
     });
 }
