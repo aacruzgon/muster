@@ -12,28 +12,34 @@
 //!   this holds however old the task is. A task that lost its run or its decisions and kept
 //!   the event is caught too.
 //!
-//! What is large (a run's evidence and report, a question's text) isn't read. All the tasks are
-//! walked for those with a run, decisions or an event of either ([`super::pages`]), and these are
-//! read [`PAGE`] at a time, each with its two events, which SurrealDB seeks through `event_task`.
-//! Every task is named in the query's text for that: 4.0.1 seeks the index for a literal
-//! `task = task:['uwb', 1]`, and scans the whole of `event` for each row of a subquery that says
-//! `task = $parent.id` (measured: 1 ms against 11 ms at 5,000 events, and growing with them).
+//! What is large (a run's evidence and report, a question's text) isn't read. The tasks are read a
+//! page at a time, and beside each page its tasks' procedure and decision events, by the range of
+//! their ids ([`super::pages`]).
 
 use std::collections::{HashMap, HashSet};
 
 use muster_core::{EventVerb, ProcedureDef, TaskId};
 use serde_json::{Value, json};
 
-use super::pages::{Pages, Range, TASKS, array};
+use super::pages::{Pages, Range, TASKS, array, events_in};
 use super::{Failing, Finding, VerifyError, failing, first};
 use crate::admin::sql::Sql;
 
 /// The tables the check reads. It is skipped when one is missing, which is a finding itself.
 pub(super) const TABLES: [&str; 3] = ["task", "event", "procedure"];
 
-/// How many tasks one query reads with their events. Each takes about 700 bytes of the query, three
-/// index seeks and up to 2 KB of the answer.
-const PAGE: usize = 100;
+/// How many awaited tasks one query reads.
+const AWAITED: usize = 100;
+
+/// What is read of each task: where its run stands, and its decisions, by number.
+const TASK: &str = "type::is_object(procedure) AS follows, procedure.step AS step, \
+    procedure.round AS round, procedure.ended AS ended, procedure.awaits AS awaits, \
+    IF type::is_array(decisions) { decisions.n } ELSE { [] } AS numbers, \
+    IF type::is_array(decisions) { decisions[WHERE answer != NONE].n } ELSE { [] } AS answered";
+
+/// What is read of each procedure event and each decision event.
+const EVENT: &str = "verb, after.step AS step, after.round AS round, after.ended AS ended, \
+    after.decisions AS decisions";
 
 /// How a definition, a run or a task's decisions disagree with the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,19 +118,19 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
     let mut awaits = Found::new(ProcedureGap::Awaits);
     let mut runs = Found::new(ProcedureGap::Run);
     let mut decisions = Found::new(ProcedureGap::Decisions);
-    let mut pages = Pages::new("task", HELD, TASKS);
-    while let Some(walked) = pages.next(sql).await? {
-        for page in with_either(sql, &walked).await?.chunks(PAGE) {
-            let rows = standing(sql, page).await?;
-            check_awaited(sql, &rows, &mut awaits).await?;
-            for row in &rows {
-                let id = text(row, "id").ok_or(VerifyError::Answer)?;
-                if !run_stands(row) {
-                    runs.add(|| run_sample(id, row));
-                }
-                if !decisions_stand(row) {
-                    decisions.add(|| id.to_owned());
-                }
+    let mut pages = Pages::new("task", TASK, TASKS);
+    while let Some(mut rows) = pages.next(sql).await? {
+        add_events(sql, &mut rows).await?;
+        for rows in rows.chunks(AWAITED) {
+            check_awaited(sql, rows, &mut awaits).await?;
+        }
+        for row in &rows {
+            let id = text(row, "id").ok_or(VerifyError::Answer)?;
+            if !run_stands(row) {
+                runs.add(|| run_sample(id, row));
+            }
+            if !decisions_stand(row) {
+                decisions.add(|| id.to_owned());
             }
         }
     }
@@ -155,91 +161,65 @@ async fn definitions(sql: &Sql) -> Result<Found, VerifyError> {
     Ok(found)
 }
 
-/// `['a', 'b']`: the verbs `records` picks.
-fn verbs(records: impl Fn(EventVerb) -> bool) -> String {
+/// The verbs `records` picks.
+fn verbs(records: impl Fn(EventVerb) -> bool) -> Vec<&'static str> {
     let verbs = EventVerb::ALL.into_iter().filter(|verb| records(*verb));
-    let verbs: Vec<String> = verbs.map(|verb| format!("'{}'", verb.as_str())).collect();
-    format!("[{}]", verbs.join(", "))
+    verbs.map(EventVerb::as_str).collect()
 }
 
-/// Whether a task has a run or decisions.
-const HELD: &str = "(type::is_object(procedure) OR type::is_array(decisions)) AS held";
-
-/// Those of a page of tasks that have a run, decisions or an event of either, in its order.
-async fn with_either(sql: &Sql, page: &[Value]) -> Result<Vec<String>, VerifyError> {
-    let query = format!(
-        "SELECT task FROM event WHERE {} AND verb IN {} GROUP BY task",
-        Range::of(page)?.holds("task"),
-        verbs(|verb| verb.records_run() || verb.records_decisions())
-    );
-    let recorded = first(sql, &query).await?;
-    let recorded: HashSet<&str> = array(&recorded)?
-        .iter()
-        .filter_map(|row| text(row, "task"))
-        .collect();
-    let ids = page.iter().filter_map(|row| {
-        let id = text(row, "id")?;
-        let held = field(row, "held") == &Value::Bool(true);
-        (held || recorded.contains(id)).then(|| id.to_owned())
-    });
-    Ok(ids.collect())
-}
-
-/// Where each of `page` stands, and what its newest event of each set records: the fields that
-/// [`run_stands`] and [`decisions_stand`] read. A task that doesn't exist has no row.
-async fn standing(sql: &Sql, page: &[String]) -> Result<Vec<Value>, VerifyError> {
-    let results = sql.query(&standing_query(page)).await?;
-    let [tasks, events] = results.as_slice() else {
-        return Err(VerifyError::Answer);
-    };
-    let events: HashMap<&str, &Value> = array(events)?
-        .iter()
-        .filter_map(|of| Some((text(of, "id")?, of)))
-        .collect();
-    array(tasks)?
-        .iter()
-        .map(|task| {
-            let of = text(task, "id").and_then(|id| events.get(id));
-            let mut row = task.clone();
-            for key in ["has_events", "run_event", "decision_event"] {
-                row[key] = field(of.ok_or(VerifyError::Answer)?, key).clone();
-            }
-            Ok(row)
-        })
-        .collect()
-}
-
-/// The tasks' own fields, then their events, each task's found by its id as a literal.
-fn standing_query(page: &[String]) -> String {
-    let (run, decisions) = (
+/// Gives each task of `page` what [`run_stands`] and [`decisions_stand`] read beside its own
+/// fields: its newest event of each set, and whether it has any event.
+async fn add_events(sql: &Sql, page: &mut [Value]) -> Result<(), VerifyError> {
+    let (run, decision) = (
         verbs(EventVerb::records_run),
         verbs(EventVerb::records_decisions),
     );
-    let events = page.iter().map(|id| {
-        let newest = |fields: &str, verbs: &str| {
-            format!(
-                "(SELECT task_rev, task_seq, verb, {fields} FROM event WHERE task = {id} \
-                 AND verb IN {verbs} ORDER BY task_rev DESC, task_seq DESC LIMIT 1)[0]"
-            )
+    let mut newest: HashMap<(String, &str), Value> = HashMap::new();
+    let range = Range::of(page)?;
+    let either = [run.as_slice(), &decision].concat();
+    events_in(sql, range, EVENT, &either, |event| {
+        let (Some(task), Some(verb)) = (text(event, "task"), text(event, "verb")) else {
+            return;
         };
-        format!(
-            "{{ id: {id}, has_events: (SELECT VALUE id FROM event WHERE task = {id} LIMIT 1) != [], \
-             run_event: {}, decision_event: {} }}",
-            newest(
-                "after.step AS step, after.round AS round, after.ended AS ended",
-                &run
-            ),
-            newest("after.decisions AS decisions", &decisions)
-        )
-    });
-    format!(
-        "SELECT id, type::is_object(procedure) AS follows, procedure.step AS step, \
-         procedure.round AS round, procedure.ended AS ended, procedure.awaits AS awaits, \
-         decisions.n AS numbers, decisions[WHERE answer != NONE].n AS answered FROM {}; \
-         RETURN [{}];",
-        page.join(", "),
-        events.collect::<Vec<_>>().join(", ")
-    )
+        let set = if run.contains(&verb) {
+            "run_event"
+        } else {
+            "decision_event"
+        };
+        // They come in the order of the task's history, so the last one is the newest.
+        newest.insert((task.to_owned(), set), event.clone());
+    })
+    .await?;
+
+    // Only a task that has a run or decisions and no event of them is asked whether it has others.
+    let silent = |row: &Value| {
+        let lacks =
+            |set| text(row, "id").is_none_or(|id| !newest.contains_key(&(id.to_owned(), set)));
+        let held = field(row, "numbers")
+            .as_array()
+            .is_some_and(|numbers| !numbers.is_empty());
+        (field(row, "follows") == &Value::Bool(true) && lacks("run_event"))
+            || (held && lacks("decision_event"))
+    };
+    let mut with_events = HashSet::new();
+    if page.iter().any(silent) {
+        let query = format!(
+            "SELECT task FROM event WHERE {} GROUP BY task",
+            range.holds("task")
+        );
+        let tasks = first(sql, &query).await?;
+        let tasks = array(&tasks)?.iter().filter_map(|row| text(row, "task"));
+        with_events.extend(tasks.map(str::to_owned));
+    }
+    for row in page {
+        let id = text(row, "id").ok_or(VerifyError::Answer)?.to_owned();
+        row["has_events"] = Value::Bool(with_events.contains(&id));
+        for set in ["run_event", "decision_event"] {
+            let event = newest.remove(&(id.clone(), set));
+            row[set] = event.unwrap_or_default();
+        }
+    }
+    Ok(())
 }
 
 fn text<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
@@ -251,7 +231,8 @@ fn field<'a>(row: &'a Value, key: &str) -> &'a Value {
     row.get(key).unwrap_or(&Value::Null)
 }
 
-/// Whether the task has any event. One with none is the history check's finding.
+/// Whether the task has any event, asked of one with neither. One with none is the history check's
+/// finding.
 fn has_events(row: &Value) -> bool {
     field(row, "has_events") == &Value::Bool(true)
 }
@@ -347,18 +328,6 @@ mod tests {
     fn run(ended: &Value, event: &Value) -> Value {
         json!({"follows": true, "step": "ci", "round": 2, "ended": ended, "has_events": true,
                "run_event": event})
-    }
-
-    /// 4.0.1 seeks `event_task` for a literal id only (this module's docs).
-    #[test]
-    fn each_tasks_events_are_found_by_its_literal_id() {
-        let page = ["task:['uwb', 1]".to_owned(), "task:['uwb', 2]".to_owned()];
-        let query = standing_query(&page);
-        for id in &page {
-            let seek = format!("FROM event WHERE task = {id}");
-            assert_eq!(query.matches(&seek).count(), 3, "{query}");
-        }
-        assert_eq!(query.matches("FROM event WHERE").count(), 6, "{query}");
     }
 
     #[test]

@@ -390,8 +390,8 @@ fn parents_query(range: Range<'_>) -> String {
     )
 }
 
-/// The first task that serves `id`, which `task_serves` is sought for as `event_task` is: by a
-/// literal id ([`super::standing`]).
+/// The first task that serves `id`, a literal: 4.0.1 seeks an index for one, and scans the whole
+/// table for each row of a subquery that compares it with `$parent.id`.
 fn serving_query(id: &str) -> String {
     format!("SELECT VALUE id FROM task WHERE serves.task = {id} LIMIT 1")
 }
