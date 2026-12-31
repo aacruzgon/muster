@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """merge-pr: merge the pull request of a Muster task that follows the `pr` procedure.
 
-  tools/merge-pr TASK [--agent NAME] [--dry-run]
+  tools/merge-pr TASK [--also-closes ID[,ID]...]... [--agent NAME] [--dry-run]
 
 For the orchestrator, from this repository's checkout, once the merge rule holds
 (docs/development/pull-requests.md, "The merge rule"). A worker, or an author of the change, is
@@ -20,6 +20,16 @@ issue --evidence issue_closed=N`. It closes no issue: one the merge left open is
 
 Run it again after that, or if a record didn't go through, wherever it stopped: it does only what
 is left, and nothing for a run that is done. Exit 0 when the run is done, 1 otherwise.
+
+--also-closes names other tasks whose work the same pull request finished (docs/duplicate-tasks.md,
+"Closing other tasks at the merge"), repeated or as a comma list. Before anything is merged, each is
+read, and a missing task, TASK itself, an epic or an empty item in the list stops the script. Once
+TASK's run is done, each one not yet closed is linked `ID relates_to TASK` (unless the two are
+linked already), its live run is detached, and it is closed with `muster close ID --force --outcome done`,
+the report naming the pull request, its merge commit and TASK. A task a worker holds is closed all
+the same: naming it is the decision. A close that fails doesn't stop the others; the script names
+what is left and exits 1, and the same command run again does only that. --dry-run prints what would
+happen to each.
 
 --agent is the orchestrator's Muster name where MUSTER_AGENT isn't set. A task with no run is
 merged with `gh pr merge N --merge`, by the merge rule alone.
@@ -74,11 +84,26 @@ def run_of(task, muster):
     return read(muster + ["--json", "show", task], task)["task"].get("procedure")
 
 
-def merge(task, muster, dry_run=False):
-    """Merges TASK's pull request and records it, which ends the run. MUSTER is the command's
-    first words."""
+def merge(task, muster, dry_run=False, also=()):
+    """Merges TASK's pull request and records it, which ends the run, then closes the tasks ALSO
+    names. MUSTER is the command's first words."""
     if any(os.environ.get(k) for k in WORKER_ENV):
         raise Refused("not merged: a worker never merges, the orchestrator does")
+    plans = look_over(task, muster, also)
+    merge_run(task, muster, dry_run)
+    if not plans:
+        return
+    if dry_run:
+        for plan in plans:
+            print(would(task, plan))
+        return
+    number, sha = merged_as(task, muster)
+    close_others(task, muster, plans, number, sha)
+
+
+def merge_run(task, muster, dry_run=False):
+    """Merges TASK's pull request and records it. Returns only once the run is done, or after a
+    dry run."""
     procedure = run_of(task, muster)
     if not procedure:
         raise Refused("%s follows no procedure: merge its pull request by the merge rule, with "
@@ -141,6 +166,203 @@ def merge(task, muster, dry_run=False):
                       % (task, after.get("ended") or "at " + str(after.get("step"))))
 
 
+def named(values):
+    """The ids --also-closes gives, repeated or comma-separated, each once, in order."""
+    ids = []
+    for value in values or ():
+        for i in value.split(","):
+            i = i.strip()
+            if not i:  # an unset shell variable, say
+                raise Refused("nothing done: --also-closes has an empty task id in %r" % value)
+            if i not in ids:
+                ids.append(i)
+    return ids
+
+
+def project_of(task):
+    return task.rpartition("-")[0]
+
+
+def live(procedure):
+    return bool(procedure) and not procedure.get("ended")
+
+
+def look_over(task, muster, ids):
+    """Reads each task --also-closes names, before anything is merged, and says what to do with
+    it. A missing task, TASK itself and an epic are refused. One that serves another named task's
+    run comes first: that run's detach would close it as superseded."""
+    firsts, plans = [], []
+    for i in ids:
+        if i == task:
+            raise Refused("nothing done: --also-closes names %s itself, which its own run closes"
+                          % task)
+        p = run(muster + ["--json", "show", i])
+        if p.returncode == 2:  # Muster's "not found"
+            raise Refused("nothing done: --also-closes names %s, which doesn't exist (%s)"
+                          % (i, said(p)))
+        if p.returncode != 0:
+            raise Refused("nothing done: can't read %s: %s" % (i, said(p)))
+        try:
+            detail = json.loads(p.stdout)
+            t = detail["task"]
+        except (ValueError, KeyError, TypeError):
+            raise Refused("nothing done: can't read %s: not a task" % i)
+        if t.get("id", i) == task:
+            raise Refused("nothing done: --also-closes names %s itself, which its own run closes"
+                          % task)
+        if t.get("kind") == "epic":
+            raise Refused("nothing done: %s is an epic: close it by hand, since that passes a "
+                          "phase's gate" % i)
+        plan = {"id": i, "closed": None, "link": True, "detach": False, "pr": None,
+                "holder": None, "serves": None, "first": False, "elsewhere": None}
+        serves = t.get("serves")
+        if serves:  # a closed one too: what closed it may have stopped before saying to retry
+            plan["serves"] = (serves["task"], serves["step"], waits(muster, serves))
+            plan["first"] = serves["task"] in ids
+        (firsts if plan["first"] else plans).append(plan)
+        if t.get("status") == "closed":
+            plan["closed"] = t.get("outcome") or "closed"
+            continue
+        plan["link"] = not any({l.get("from"), l.get("to")} == {i, task}
+                               for l in detail.get("links") or ())
+        procedure = t.get("procedure")
+        if live(procedure):
+            plan["detach"] = True
+            plan["pr"] = procedure.get("evidence", {}).get("build", {}).get("fields", {}).get("pr")
+        plan["holder"] = (t.get("claim") or {}).get("agent")
+        if project_of(i) != project_of(task):
+            plan["elsewhere"] = project_of(i)
+    return firsts + plans
+
+
+def waits(muster, serves):
+    """Whether the run a spawned task serves still waits at the step that spawned it: True, False,
+    or None when its task can't be read."""
+    p = run(muster + ["--json", "show", serves["task"]])
+    if p.returncode != 0:
+        return None
+    try:
+        procedure = json.loads(p.stdout)["task"].get("procedure")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return (live(procedure) and procedure.get("step") == serves["step"]
+            and procedure.get("round") == serves.get("round"))
+
+
+def would(task, plan):
+    """What a dry run says of one task --also-closes names."""
+    i = plan["id"]
+    if plan["closed"]:
+        return ("%s is already closed (%s): it would be left as it is" % (i, plan["closed"])
+                + "".join("\n  " + n for n in notes(plan)))
+    first = []
+    if plan["link"]:
+        first.append("link it relates_to %s" % task)
+    if plan["detach"]:
+        first.append("detach its run" + (" (#%s would stay open on GitHub)" % plan["pr"]
+                                          if plan["pr"] is not None else ""))
+    line = "would %sclose %s as done" % (", ".join(first) + ", then " if first else "", i)
+    return line + "".join("\n  " + n for n in notes(plan))
+
+
+def notes(plan):
+    """What to say beside a close: who held the task, its project, the run it served."""
+    out = []
+    if plan["holder"]:
+        out.append("%s held it, and is sent taken_back" % plan["holder"])
+    if plan["elsewhere"]:
+        out.append("it is in another project, %s" % plan["elsewhere"])
+    # A run that is named too is detached, so it has nothing to retry.
+    if not plan["first"]:
+        out += retry(plan)
+    return out
+
+
+def retry(plan):
+    """The retry to say of a task whose served run still waits, or may: one line, or none."""
+    if not plan["serves"] or plan["serves"][2] is False:
+        return []
+    served, step, sure = plan["serves"]
+    return ["it serves %s's run at `%s`, which %s there: muster step retry %s %s"
+            % (served, step, "still waits" if sure else "may still wait", served, step)]
+
+
+def holder(muster, task, before):
+    """Who holds TASK now, since a worker may claim it during the merge, or BEFORE where it can't
+    be read."""
+    try:
+        t = read(muster + ["--json", "show", task], task)["task"]
+        return (t.get("claim") or {}).get("agent")
+    except (Refused, KeyError, TypeError, AttributeError):
+        return before
+
+
+def merged_as(task, muster):
+    """The pull request's number and merge commit, from TASK's run, which must be done."""
+    try:
+        procedure = run_of(task, muster) or {}
+        evidence = procedure.get("evidence", {})
+        number = evidence.get("build", {}).get("fields", {}).get("pr")
+        sha = evidence.get("merge", {}).get("fields", {}).get("merge")
+        if procedure.get("ended") != "done":
+            raise Refused("%s's run is %s" % (task, procedure.get("ended") or "live"))
+        if not sha and number is not None:
+            sha = (pull_request(number).get("mergeCommit") or {}).get("oid")
+        if number is None or not sha:
+            raise Refused("%s's run names no pull request and merge commit" % task)
+    except Refused as e:
+        raise Refused("%s, so no task --also-closes names is closed yet. Run this again" % e)
+    return number, sha
+
+
+def close_others(task, muster, plans, number, sha):
+    """Links, detaches and closes each task --also-closes names. A failure leaves that task, not
+    the others; the script then names what is left."""
+    report = "Finished by PR #%s, merged as %s, for %s" % (number, sha, task)
+    left, failures = [], {}  # failures: the step that failed, by task
+    for plan in plans:
+        i = plan["id"]
+        if plan["closed"]:
+            print("%s is already closed (%s): left as it is" % (i, plan["closed"])
+                  + "".join("\n  " + n for n in notes(plan)))
+            continue
+        plan["holder"] = holder(muster, i, plan["holder"])
+        steps = []
+        if plan["link"]:
+            steps.append(("link", muster + ["link", i, "relates_to", task]))
+        if plan["detach"]:
+            steps.append(("detach", muster + ["procedure", "detach", i, "--reason", report]))
+        steps.append(("close", muster + ["close", i, "--force", "--outcome", "done",
+                                         "--report", report]))
+        for what, argv in steps:
+            try:
+                p = run(argv)
+                failed = said(p) if p.returncode != 0 else None
+            except Refused as e:
+                failed = str(e)
+            if failed:
+                left.append("%s (its %s failed: %s)" % (i, what, failed))
+                failures[i] = what
+                break
+            if what == "detach":
+                print("detached %s's run%s" % (i, "; its pull request #%s stays open on GitHub"
+                                               % plan["pr"] if plan["pr"] is not None else ""))
+        else:
+            print("closed %s as done, finished by #%s for %s" % (i, number, task)
+                  + "".join("\n  " + n for n in notes(plan)))
+    # A named run whose detach was never reached still waits for the audit closed before it.
+    for plan in plans:
+        if (plan["first"] and plan["id"] not in failures
+                and failures.get(plan["serves"][0]) in ("link", "detach")):
+            for line in retry(plan):
+                print("%s is closed, and %s" % (plan["id"], line))
+    if left:
+        raise Refused("#%s is merged and recorded on %s, and %s left: %s. Run the same command "
+                      "again: it does only what is left"
+                      % (number, task, "this task is" if len(left) == 1 else "these tasks are",
+                         "; ".join(left)))
+
+
 def record(muster, task, step, evidence, fact):
     argv = muster + ["step", "pass", task, step]
     for field in evidence:
@@ -177,13 +399,16 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("task", metavar="TASK", help="the Muster task whose run is at `merge`")
     p.add_argument("--agent", help="the orchestrator's Muster name (default: MUSTER_AGENT)")
-    p.add_argument("--dry-run", action="store_true", help="ask the gate and GitHub, merge nothing")
+    p.add_argument("--also-closes", action="append", metavar="ID[,ID]",
+                   help="another task this pull request finished, closed as done after the merge")
+    p.add_argument("--dry-run", action="store_true",
+                   help="ask the gate and GitHub, merge and close nothing")
     a = p.parse_args()
     muster = ["muster"]
     if a.agent:
         muster += ["--agent", a.agent]
     try:
-        merge(a.task, muster, a.dry_run)
+        merge(a.task, muster, a.dry_run, named(a.also_closes))
     except Refused as e:
         sys.stderr.write("merge-pr: %s\n" % e)
         return 1

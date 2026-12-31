@@ -73,7 +73,7 @@ pub fn urgent(notice: &Notice, source: Option<&HistoryEntry>) -> bool {
     }
 }
 
-/// Whether `health` entering `fail` is what this is: the one notice quiet hours may let
+/// Whether `health` entering `fail` is what this is: one of the notices quiet hours may let
 /// through.
 fn health_fail(notice: &Notice) -> bool {
     notice.kind == NoticeKind::Health
@@ -81,6 +81,12 @@ fn health_fail(notice: &Notice) -> bool {
             .health
             .as_ref()
             .is_some_and(|h| h.level == HealthLevel::Fail)
+}
+
+/// Whether a notice is allowed through quiet hours by one of `quiet`'s exceptions.
+fn quiet_allowed(quiet: &QuietHours, notice: &Notice) -> bool {
+    (quiet.allow_health_fail() && health_fail(notice))
+        || (quiet.allow_decision() && notice.kind == NoticeKind::Decision)
 }
 
 /// Whether `at` falls in the quiet window, by the wall-clock time in its zone: from `start`
@@ -99,8 +105,8 @@ pub fn is_quiet(quiet: &QuietHours, at: Timestamp) -> bool {
 
 /// Whether a webhook pushes a notice (docs/notices.md, "Webhook filters and quiet hours"):
 /// its kind is allowed, its urgency is enough, and neither its creation nor `now` (the
-/// dispatch) is in quiet hours, unless it is `health` entering `fail` and the webhook lets
-/// that through.
+/// dispatch) is in quiet hours, unless `quiet` lets `health` entering `fail` or `decision`
+/// through.
 pub fn eligible(webhook: &WebhookConfig, item: &Outgoing, now: Timestamp) -> bool {
     if !webhook.allows_kind(item.notice.kind) {
         return false;
@@ -112,7 +118,7 @@ pub fn eligible(webhook: &WebhookConfig, item: &Outgoing, now: Timestamp) -> boo
         None => true,
         Some(quiet) => {
             let in_quiet = is_quiet(quiet, item.notice.created_at) || is_quiet(quiet, now);
-            !in_quiet || (quiet.allow_health_fail() && health_fail(&item.notice))
+            !in_quiet || quiet_allowed(quiet, &item.notice)
         }
     }
 }

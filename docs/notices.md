@@ -154,11 +154,11 @@ The filters apply to all four formats after the inbox write, one notice at a tim
 - `decision`: somebody is waited on.
 - `step` for a breach, from the source event's verb (`step_breached`).
 
-Everything else is `normal`, including an unrecognized kind or a `blocked` notice with no recorded block reason category. Urgency is derived from the notice and its source event without reading the current task state or storing a new field. Quiet hours hold an urgent notice like any other, a `decision` included: one made in quiet hours is never pushed, not even afterwards, and stays in the inbox ([below](#webhook-filters-and-quiet-hours)). The classification can grow as notice kinds are added. The UI's interrupt, queue, ambient and record rules are independent of webhook urgency.
+Everything else is `normal`, including an unrecognized kind or a `blocked` notice with no recorded block reason category. Urgency is derived from the notice and its source event without reading the current task state or storing a new field. Quiet hours hold an urgent notice like any other by default, a `decision` included: one held by quiet hours is never pushed, not even afterwards, and stays in the inbox ([below](#webhook-filters-and-quiet-hours)). The classification can grow as notice kinds are added. The UI's interrupt, queue, ambient and record rules are independent of webhook urgency.
 
 `quiet` is a daily `HH:MM-HH:MM` interval in the IANA time zone named by `quiet_timezone`. If a webhook sets `quiet` without `quiet_timezone`, `musterd` refuses to start and names the webhook and the missing setting. With `quiet = "23:00-08:00"`, quiet starts at 23:00 inclusive and ends at 08:00 exclusive the next day. Compare local wall-clock time at both the notice's creation and the webhook's dispatch. If either falls in the interval, keep the notice in the inbox only. On daylight-saving changes, repeated local minutes follow the same rule both times and skipped minutes never occur. Omit `quiet` for no quiet hours.
 
-`quiet_allow_health_fail = true` lets a `health` notice entering `fail` pass the quiet-hours check if it already passed the other filters. It defaults to `false`. Fully filtered batches make no request. Quiet hours create no backlog, replay or end-of-quiet summary. [Configuration](operations.md#configuration).
+`quiet_allow_health_fail = true` lets a `health` notice entering `fail` pass the quiet-hours check if it already passed the other filters, and `quiet_allow_decision = true` does the same for a `decision` notice. Both default to `false`. Fully filtered batches make no request. Quiet hours create no backlog, replay or end-of-quiet summary. [Configuration](operations.md#configuration).
 
 ### Webhook rate limits
 

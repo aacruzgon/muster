@@ -232,7 +232,7 @@ only what you have looked at. Send `step` notices to yourself (`muster watch --p
 | `ci` | wait for the `step` notice: the CI reporter ([`muster report github`](https://github.com/aacruzgon/muster/blob/main/docs/ci-events.md)) passes or fails the step, so don't poll GitHub. By hand only if it isn't installed, is away (`muster doctor`'s `reporters` check), or the run follows a version of `pr` whose `ci` names no `checks` (below): read CI on the run's head, then `muster step pass ID ci --evidence head=<sha>` or `muster step fail ID ci --reason "<what failed>"` |
 | `audit` | the run made the audit task, ready: spawn the auditor ([below](#audit-tasks)). If the audit task was closed with no verdict, `muster step retry ID audit` makes another |
 | `decisions` | it waits for the user. Show them the question (`muster show ID`); only they answer it |
-| `merge` | once the merge rule holds, `tools/merge-pr ID`, which asks `muster procedure gate ID merge` first, then records the merge: the run ends and the task closes as `done` |
+| `merge` | once the merge rule holds, `tools/merge-pr ID`, which asks `muster procedure gate ID merge` first, then records the merge: the run ends and the task closes as `done`. If the pull request finished other tasks too, add `--also-closes OTHER[,OTHER]` ([below](#closing-what-a-merge-finished)) |
 | `issue` | only a run started under an [earlier version](https://github.com/aacruzgon/muster/blob/main/docs/procedures.md#the-pr-lifecycle) of `pr`: the merge left its issue open. Close it (`gh issue close <n>`) and run `tools/merge-pr ID` again |
 
 - **A push nobody reported** makes the run's head stale. The CI reporter reports it. Where you report
@@ -248,6 +248,20 @@ only what you have looked at. Send `step` notices to yourself (`muster watch --p
   hand. It is recorded, so do it only when the run can't go on.
 - **A breach** (a merge out of order, or of another head) ends the run and leaves the task open:
   tell the user before you close it with `--force`.
+
+#### Closing what a merge finished
+
+When one pull request also did the work of other tasks, name them at the merge:
+`tools/merge-pr ID --also-closes OTHER --also-closes OTHER2` (or `OTHER,OTHER2`). Run it with
+`--dry-run` first: it prints what it would do to each. A missing task, `ID` itself, an epic or
+an empty item in the list stops it before anything is merged. Once `ID`'s run is done, each other
+task is linked `relates_to ID` and closed as `done` with `--force`, the report naming the pull request: one a
+worker holds is taken from it (close that worker's pane), one with a live run has the run
+detached (its pull request stays open on GitHub: close it yourself if it is no longer wanted), and
+for an audit task it prints the `muster step retry` its run needs. Naming a task is the decision,
+so nothing asks again. If a close fails, the script says what is left and exits 1: run the same
+command again, which does only that. A task that is a duplicate of another isn't for this: close
+it as `duplicate`.
 
 `--force` is for an orchestrator or a person, never a worker, on its own task or another's: a
 worker asks its orchestrator, and `rex-agent` refuses it to its Claude and Antigravity workers.
