@@ -1791,8 +1791,9 @@ pub trait Store: Send + Sync {
 
     /// Create the file's projects, definitions, tasks (with their runs and decisions), notes
     /// and links atomically, then name the projects' roots. Recheck on each conflict. Every event
-    /// carries the importing agent and `after.imported = true`; none is a `placed` one, since the
-    /// file says where a task is and not how it got there.
+    /// carries the importing agent and `after.imported = true`. None of the file's tasks gets a
+    /// `placed` one, since the file says where a task is and not how it got there. A task already
+    /// here that a link of the file puts under one of its tasks does, as from [`Store::link`].
     fn import(
         &self,
         ctx: &WriteContext,

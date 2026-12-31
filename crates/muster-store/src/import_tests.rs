@@ -728,9 +728,23 @@ fn import_crossing_links_bump_both_ends_once_and_refuse_a_second_parent() {
             let id = id.parse().unwrap();
             assert_eq!(store.task(&id).await.unwrap().rev.get(), 5);
             let events = store.events(&id).await.unwrap();
-            let last = events.last().unwrap();
-            assert_eq!(last.verb, EventVerb::Linked);
-            assert_eq!(last.after.as_ref().unwrap()["imported"], true);
+            let mut last = events.iter().rev();
+            // The one that was here before the file has a new place, and says so. The file's own
+            // tasks have no such event: the file says where they are, not how they got there.
+            if id.project.as_str() == "a" {
+                let placed = last.next().unwrap();
+                assert_eq!(placed.verb, EventVerb::Placed);
+                let nowhere = json!({"parent": null, "rank": null});
+                assert_eq!(placed.before, Some(nowhere));
+                let after = json!({"parent": "b-1", "rank": null,
+                    "reason": "linked under b-1", "imported": true});
+                assert_eq!(placed.after, Some(after));
+            }
+            let linked = last.next().unwrap();
+            assert_eq!(linked.verb, EventVerb::Linked);
+            assert_eq!(linked.after.as_ref().unwrap()["imported"], true);
+            let placed = events.iter().filter(|e| e.verb == EventVerb::Placed);
+            assert_eq!(placed.count(), usize::from(id.project.as_str() == "a"));
         }
     });
 }

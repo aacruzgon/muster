@@ -286,6 +286,14 @@ async fn an_export_carries_the_plan_and_an_import_brings_it_back() {
         detail.contains("line 3") && detail.contains("is a roadmap's root"),
         "{detail}"
     );
+    // Any other task here does, with an event of its new place.
+    other.send(into("uwb-2")).await.expect(StatusCode::OK);
+    let shown = other.get("/tasks/uwb-2?events=true").await.json();
+    let last = shown["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["verb"], "placed");
+    let after = json!({"parent": "lib-1", "rank": null, "reason": "linked under lib-1",
+        "imported": true});
+    assert_eq!(last["after"], after);
 
     let other = App::new();
 

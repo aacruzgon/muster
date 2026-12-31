@@ -1969,7 +1969,12 @@ impl Store for MemStore {
             }
             for (line, link) in plan.links.into_iter().chain(plan.crossing) {
                 match tx.add_link(link.clone()) {
-                    Ok(()) => plan.result.links += 1,
+                    Ok(()) => {
+                        plan.result.links += 1;
+                        if link.kind() == LinkKind::ParentOf && plan.placed.contains(link.to()) {
+                            tx.placed(link.to(), ParentChange::Linked(link.from()))?;
+                        }
+                    }
                     Err(e) if ImportError::is_graph(&e) => {
                         return Err(ImportError::Graph(Box::new(e)).at(line));
                     }

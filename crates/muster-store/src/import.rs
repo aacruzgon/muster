@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use muster_core::{
     Closure, DecisionError, EventVerb, Evidence, EvidenceValue, Link, LinkKind, Note, Outcome,
-    ProcedureDef, ProcedureError, Project, ProjectKey, RoadmapError, Run, RunError, Serves, Status,
-    Task, TaskId, TaskKind, TaskState, check_decisions,
+    ParentChange, ProcedureDef, ProcedureError, Project, ProjectKey, RoadmapError, Run, RunError,
+    Serves, Status, Task, TaskId, TaskKind, TaskState, check_decisions,
 };
 use serde_json::json;
 use surrealdb::types::{Object, SurrealValue, Value};
@@ -187,6 +187,9 @@ pub struct ImportPlan<'a> {
     pub links: Vec<(usize, &'a Link)>,
     /// Links to tasks already in the database, each to be added by `link`'s rules.
     pub crossing: Vec<(usize, &'a Link)>,
+    /// The tasks already in the database that a crossing link puts under one of the file's: each
+    /// gets a `placed` event, as from `link`.
+    pub placed: BTreeSet<TaskId>,
     /// New tasks whose revisions also change by linking to a previously imported task.
     pub bump: BTreeSet<TaskId>,
     /// Counts and omissions, completed when the links have been written.
@@ -350,6 +353,9 @@ impl ImportFile {
                         .filter(|id| tasks.contains_key(id))
                         .cloned(),
                 );
+                if link.kind() == LinkKind::ParentOf && outside.contains(link.to()) {
+                    plan.placed.insert(link.to().clone());
+                }
                 plan.crossing.push((*line, link));
             } else {
                 plan.links.push((*line, link));
@@ -711,7 +717,13 @@ pub(crate) async fn apply(
     let mut commit = write::Commit::imported(ctx, history.revs, history.seqs)?;
     for (line, link) in plan.crossing {
         match write::add_link(tx, &mut commit, link).await {
-            Ok(()) => plan.result.links += 1,
+            Ok(()) => {
+                plan.result.links += 1;
+                if link.kind() == LinkKind::ParentOf && plan.placed.contains(link.to()) {
+                    let change = ParentChange::Linked(link.from());
+                    commit.placed(tx, link.to(), change).await?;
+                }
+            }
             Err(Fail::Store(e)) if ImportError::is_graph(&e) => {
                 return Err(ImportError::Graph(Box::new(e)).at(line).into());
             }
