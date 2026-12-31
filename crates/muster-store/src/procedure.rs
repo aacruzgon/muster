@@ -490,18 +490,21 @@ pub(crate) async fn get_procedure(
 /// a run's report as large as a close's, and a page reads these for every candidate, so whole
 /// they made a reply past the SDK's limit (GitHub #459). `commit.rs` decodes them. A run whose
 /// definition is missing reads as having no steps, which fails its own decode and not the page.
+///
+/// No `IF` block, which would have 4.0.1 compile the statement on every call (muster-871): the
+/// condition is on the definition's record id, so a run that isn't live reads `false.definition`,
+/// `NONE`. `AND` doesn't read its second operand when its first is false. Not
+/// `(condition AND steps) || NONE`, which reads an empty step list as `NONE`.
 macro_rules! procedure_fields {
     () => {
         "serves.task.procedure.{ name, version, step, since, round, awaits, ended, authors } \
            AS parent_run, \
-         IF procedure != NONE AND procedure.ended = NONE { \
-           type::record('procedure', [record::id(project), procedure.name, procedure.version]).definition.step \
-             .{ name, kind, exclude: task.exclude } \
-         } AS run_steps, \
-         IF serves.task.procedure != NONE AND serves.task.procedure.ended = NONE { \
-           type::record('procedure', [record::id(serves.task.project), serves.task.procedure.name, serves.task.procedure.version]).definition.step \
-             .{ name, kind, exclude: task.exclude } \
-         } AS parent_steps, "
+         ((procedure != NONE AND procedure.ended = NONE) \
+           AND type::record('procedure', [record::id(project), procedure.name, procedure.version])) \
+           .definition.step.{ name, kind, exclude: task.exclude } AS run_steps, \
+         ((serves.task.procedure != NONE AND serves.task.procedure.ended = NONE) \
+           AND type::record('procedure', [record::id(serves.task.project), serves.task.procedure.name, serves.task.procedure.version])) \
+           .definition.step.{ name, kind, exclude: task.exclude } AS parent_steps, "
     };
 }
 pub(crate) use procedure_fields;

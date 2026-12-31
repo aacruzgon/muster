@@ -11,7 +11,10 @@
 //! ([`TASKS_IN_PROJECT`]), a paged read of the project's record range whose order the plan
 //! gives (docs/testing.md, "A project's page is read in key order"), a page of `show`'s
 //! notes ([`NOTES_SIZED`], [`NOTES_IN_PAGE`]), whose order by place in the task's history is
-//! already total, and the edges projected on `show`'s single task row, ordered in Rust.
+//! already total, the edges projected on `show`'s single task row, ordered in Rust, the rows a
+//! lookup of similar tasks reads by id ([`HEADS_BY_ID`]), sorted in Rust by id, and the rows
+//! `ready` reads by id ([`READY_BY_ID`]), put in Rust in the order of the ids its first query
+//! answered.
 //!
 //! Rows come back as JSON, through `serde_json::Value`'s own [`SurrealValue`] impl, with each
 //! record id projected to its key (`record::id(id) AS key`, `['uwb', 17]`). A task row goes
@@ -80,21 +83,21 @@ const READY_PAGE: i64 = 200;
 /// `text_len` does. `labels` is a set, which `array::join` takes only as an array.
 /// `encoding::json::encode` writes the compact JSON `text_len` counts of a run, as it does of an
 /// event's snapshots, and takes a value of any type, so a malformed run fails its own decode and
-/// not the page. No closures (`array::map`): 4.0.1 spends time on one for every row, even where
-/// the `IF` around it skips it. A macro, so that `concat!` splices it into the queries' literals.
+/// not the page. No closures (`array::map`): 4.0.1 spends time on one for every row. No `IF`
+/// block: 4.0.1 compiles a statement that has one on every call (muster-871), so a condition is
+/// `(condition AND value) || otherwise`, where `AND` and `||` give an operand and don't read the
+/// one they don't need. A macro, so that `concat!` splices it into the queries' literals.
 macro_rules! text_len {
     () => {
         "string::len(title) + string::len(body) + string::len(array::join(<array> labels, '')) \
         + string::len(array::join(acceptance, '')) + string::len(array::join(files, '')) \
         + string::len(blocked.reason ?? '') + string::len(report ?? '') \
-        + (IF procedure = NONE AND decisions = NONE { 0 } ELSE { \
-            (IF procedure = NONE { 0 } ELSE { string::len(encoding::json::encode( \
-                [procedure.report, procedure.start, IF type::is_object(procedure.evidence) { \
-                    object::values(procedure.evidence).fields } ELSE { [] }])) }) \
-            + (IF decisions = NONE { 0 } ELSE { \
-                string::len(array::join(decisions.question, '')) \
-                + string::len(array::join(array::flatten(decisions.options), '')) \
-                + string::len(array::join(decisions[WHERE answer != NONE].answer, '')) }) })"
+        + ((procedure != NONE AND string::len(encoding::json::encode( \
+            [procedure.report, procedure.start, (type::is_object(procedure.evidence) \
+                AND object::values(procedure.evidence).fields) || []]))) || 0) \
+        + ((decisions != NONE AND (string::len(array::join(decisions.question, '')) \
+            + string::len(array::join(array::flatten(decisions.options), '')) \
+            + string::len(array::join(decisions[WHERE answer != NONE].answer, '')))) || 0)"
     };
 }
 pub(crate) use text_len;
@@ -184,17 +187,31 @@ const HEADS_BY_ID: &str = "SELECT record::id(id) AS key, title, labels, status, 
 const DUPLICATE_TARGETS: &str = "SELECT record::id(in) AS from_key, record::id(out) AS key, \
     out.title AS title, out.labels AS labels, out.status AS status, out.outcome AS outcome, \
     (out.serves != NONE) AS serves FROM $ids->duplicates ORDER BY id";
-// The candidates of `ready`: what `assess` could call ready, with the facts it needs beside
-// each, so one query reads a task, its blockers' statuses and its parent's deferral together.
-// A task deferred past `$now` is pruned here, since `assess` refuses it anyway, so each page
-// carries only tasks it could hand out.
-// `<-blocks<-task` is the tasks that block it, `<-parent_of<-task` its parent.
-// A candidate comes without its large fields (`OMIT`), with its size in their place, and only
-// the tasks `ready` lists are read whole (`TASKS_BY_ID`): a page of 200 candidates with large
-// bodies cost `musterd` 200 bodies (GitHub #393).
+// The candidates of `ready`: what `assess` could call ready. A task deferred past `$now` is
+// pruned here, since `assess` refuses it anyway, so each page carries only tasks it could hand
+// out. `ready` reads a page in two queries, in one snapshot: its candidates' ids, in order
+// (`READY_IN_PROJECT` or `READY_EVERYWHERE`), then by those ids what it judges them by
+// (`READY_BY_ID`). SurrealDB 4.0.1 compiles a statement with a variable in its `WHERE` or
+// `LIMIT` on every call, and keeps the compiled form of one whose variables are only its
+// source and which has no `ORDER BY`, filter, subquery or `IF` block. So the long projection
+// (`text_len!` alone is most of it) is in the statement that is kept, and the statement
+// compiled on every call selects ids only (muster-871).
 // SurrealDB 4.0.1 seeks both columns of `task_status` only with grouped equality pairs
 // (docs/spikes/gate-1-latency.md#where-readys-time-goes-now).
-const READY_IN_PROJECT: &str = concat!(
+const READY_IN_PROJECT: &str = "SELECT VALUE id \
+    FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
+    AND kind != 'epic' AND labels CONTAINSALL $labels \
+    AND (defer_until = NONE OR defer_until <= $now) \
+    ORDER BY priority, created_at, id LIMIT $page START $start";
+// Each candidate of `$ids` with the facts `assess` needs beside it, so one query reads a task,
+// its blockers' statuses and its parent's deferral together. `<-blocks<-task` is the tasks that
+// block it, `<-parent_of<-task` its parent. A candidate comes without its large fields
+// (`OMIT`), with its size in their place, and only the tasks `ready` lists are read whole
+// (`TASKS_BY_ID`): a page of 200 candidates with large bodies cost `musterd` 200 bodies
+// (GitHub #393). The graph fields are read for the page's rows only (GitHub #345). It has no
+// `ORDER BY`, which would stop it being kept: the rows are put in the order of `$ids` by
+// `in_order_of`.
+const READY_BY_ID: &str = concat!(
     "SELECT *, ",
     crate::procedure::procedure_fields!(),
     "record::id(id) AS key, ",
@@ -203,10 +220,7 @@ const READY_IN_PROJECT: &str = concat!(
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     OMIT ",
     crate::procedure::large_fields!(),
-    " FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
-    AND kind != 'epic' AND labels CONTAINSALL $labels \
-    AND (defer_until = NONE OR defer_until <= $now) \
-    ORDER BY priority, created_at, id LIMIT $page START $start"
+    " FROM $ids"
 );
 // Across every project, a page is read from a cursor ([`LiveCursor`]), the last candidate of the
 // page before, so it costs the same however far in it is (GitHub #353): with `START`, a page read
@@ -223,17 +237,13 @@ const READY_IN_PROJECT: &str = concat!(
 // The ranges are the query's `FROM` targets, which 4.0.1 plans as a `Union`, and not the
 // arguments of an array function such as `array::concat`, whose output 4.0.1 refuses past 1 MiB.
 // `status_index_tests.rs` checks each range's plan.
-// The graph fields are the outer `SELECT`'s, which 4.0.1 projects above its `LIMIT`, so they are
-// read for the page's rows only (GitHub #345).
 /// One range of one live status, up to a page of it: `$range` is what follows the cursor,
-/// `$fields` and `$filter` what the caller reads and asks besides.
+/// `$select` what the caller reads of each row, and `$filter` what it asks besides.
 macro_rules! live_range {
-    ($status:literal, $range:literal, $fields:expr, $filter:expr) => {
+    ($status:literal, $range:literal, $select:expr, $filter:expr) => {
         concat!(
-            "(SELECT *, record::id(id) AS key",
-            $fields,
-            " OMIT ",
-            crate::procedure::large_fields!(),
+            "(SELECT ",
+            $select,
             " FROM task WHERE status = '",
             $status,
             "' AND ",
@@ -247,12 +257,12 @@ macro_rules! live_range {
 pub(crate) use live_range;
 /// The rest of the cursor's own priority.
 macro_rules! same_priority {
-    ($status:literal, $fields:expr, $filter:expr) => {
+    ($status:literal, $select:expr, $filter:expr) => {
         crate::read::live_range!(
             $status,
             "priority = $after_priority AND created_at >= $after_created_at \
              AND (created_at > $after_created_at OR id > $cursor)",
-            $fields,
+            $select,
             $filter
         )
     };
@@ -260,34 +270,33 @@ macro_rules! same_priority {
 pub(crate) use same_priority;
 /// The priorities after the cursor's.
 macro_rules! later_priorities {
-    ($status:literal, $fields:expr, $filter:expr) => {
-        crate::read::live_range!($status, "priority > $after_priority", $fields, $filter)
+    ($status:literal, $select:expr, $filter:expr) => {
+        crate::read::live_range!($status, "priority > $after_priority", $select, $filter)
     };
 }
 pub(crate) use later_priorities;
-/// A page of the candidates across every project, after a [`LiveCursor`].
-macro_rules! live_page {
-    ($fields:expr, $filter:expr) => {
+/// The four ranges that follow a [`LiveCursor`], as one `FROM`'s targets.
+macro_rules! live_ranges {
+    ($select:expr, $filter:expr) => {
         concat!(
-            "SELECT *, ",
-            crate::procedure::procedure_fields!(),
-            "id<-blocks<-task.status AS blocker_statuses, \
-             id<-parent_of<-task.defer_until AS parent_defer FROM ",
-            crate::read::same_priority!("open", $fields, $filter),
+            crate::read::same_priority!("open", $select, $filter),
             ", ",
-            crate::read::later_priorities!("open", $fields, $filter),
+            crate::read::later_priorities!("open", $select, $filter),
             ", ",
-            crate::read::same_priority!("in_progress", $fields, $filter),
+            crate::read::same_priority!("in_progress", $select, $filter),
             ", ",
-            crate::read::later_priorities!("in_progress", $fields, $filter),
-            " ORDER BY priority, created_at, id LIMIT $page"
+            crate::read::later_priorities!("in_progress", $select, $filter)
         )
     };
 }
-pub(crate) use live_page;
-const READY_EVERYWHERE: &str = live_page!(
-    concat!(", ", text_len!(), " AS size"),
-    " AND (defer_until = NONE OR defer_until <= $now)"
+pub(crate) use live_ranges;
+const READY_EVERYWHERE: &str = concat!(
+    "SELECT VALUE id FROM ",
+    live_ranges!(
+        "id, priority, created_at",
+        " AND (defer_until = NONE OR defer_until <= $now)"
+    ),
+    " ORDER BY priority, created_at, id LIMIT $page"
 );
 
 /// How many records [`MalformedTaskKeys`] names.
@@ -741,7 +750,7 @@ pub(crate) fn stored_task(row: serde_json::Value) -> Result<Task, BadTask> {
 }
 
 /// A task and what `ready` needs to judge it. The task comes without its large fields
-/// ([`READY_IN_PROJECT`]'s `OMIT`), so it is never handed out: `size` is what they held.
+/// ([`READY_BY_ID`]'s `OMIT`), so it is never handed out: `size` is what they held.
 struct Candidate {
     loaded: crate::commit::Loaded,
     size: u64,
@@ -888,7 +897,14 @@ async fn ready_listed(
         .bind(LABELS, labels.to_vec())
         .bind(NOW, at)
         .bind(PAGE, READY_PAGE);
-        let read = async { rows(&mut tx.run(stmt).await?, 0) };
+        let read = async {
+            let ids: Vec<RecordId> = tx.run(stmt).await?.take(0)?;
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let by_id = Stmt::new(READY_BY_ID).bind(IDS, ids.clone());
+            Ok(in_order_of(&ids, rows(&mut tx.run(by_id).await?, 0)?))
+        };
         let page = match until.page_time {
             Some(bound) => tx.within(bound, read).await?,
             None => read.await?,
@@ -925,6 +941,19 @@ async fn ready_listed(
         }
         start += READY_PAGE;
     }
+}
+
+/// `rows` of [`READY_BY_ID`], in the order of `ids`: 4.0.1 reads `FROM $ids` in that order and
+/// doesn't promise to. A row is placed by its `id` as JSON writes it, which
+/// [`LiveCursor::after`] compares too. One that is none of them as written, a key only SQL run
+/// by hand can write, goes last: it decodes as no task and is no cursor. None is dropped.
+fn in_order_of(ids: &[RecordId], mut rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let place: BTreeMap<String, usize> = ids.iter().map(RecordId::to_sql).zip(0..).collect();
+    rows.sort_by_cached_key(|row| {
+        let at = row["id"].as_str().and_then(|id| place.get(id));
+        at.copied().unwrap_or(usize::MAX)
+    });
+    rows
 }
 
 /// Logs why `ready` passes a record over.

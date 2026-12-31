@@ -2880,7 +2880,7 @@ fn ready_prunes_tasks_deferred_past_now_and_lists_them_when_the_deferral_ends() 
 }
 
 /// The prune is in the query, not left to `assess`: both of `ready`'s queries say it, the one
-/// across every project once, for `live_page!` to put in each range it merges.
+/// across every project once, for `live_ranges!` to put in each range it merges.
 #[test]
 fn both_ready_queries_prune_the_deferred() {
     const PRUNE: &str = "(defer_until = NONE OR defer_until <= $now)";
