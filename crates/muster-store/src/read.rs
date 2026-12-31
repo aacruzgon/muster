@@ -1867,12 +1867,12 @@ pub(crate) async fn show(
                     .remove("edges")
                     .ok_or(BadRecord::Key("link"))?;
                 let task = stored_task(row)?;
-                let mut links = Vec::new();
+                let mut found = BTreeSet::new();
                 for ShowEdge { kind, edge } in decode::<Vec<ShowEdge>>(edges)? {
                     let (from, to) = edge.ends()?;
-                    links.push(Link::new(kind, from, to).map_err(|_| BadRecord::Key("link"))?);
+                    found.insert((kind, from, to));
                 }
-                links.sort_by_key(Link::kind);
+                let links = links_from(found)?;
                 let bytes = request.bytes;
                 let (notes, notes_next) = match request.notes {
                     Some(page) => {
