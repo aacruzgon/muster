@@ -50,7 +50,7 @@ use crate::commit::{
     Commit, Loaded, Place, changed, decode_loaded, last_claim_value, load, load_decoded,
     state_json, task_record, write_task,
 };
-use crate::read::{BadTask, LiveCursor, live_page};
+use crate::read::{BadTask, LiveCursor, live_ranges};
 use crate::run::{bump_served, void_rounds, with_author};
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
@@ -94,9 +94,24 @@ pub(super) const CANDIDATES_IN_PROJECT: &str = concat!(
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );
-/// Across every project, a page is read from a cursor, as `ready` reads it ([`live_page`], which
-/// says how), so it costs the same however far in it is (GitHub #353).
-pub(super) const CANDIDATES_EVERYWHERE: &str = live_page!("", "");
+/// Across every project, a page is read from a cursor, as `ready` reads it ([`live_ranges`],
+/// beside which `read.rs` says how), so it costs the same however far in it is (GitHub #353).
+/// The graph fields are the outer `SELECT`'s, which 4.0.1 projects above its `LIMIT`, so they
+/// are read for the page's rows only (GitHub #345).
+pub(super) const CANDIDATES_EVERYWHERE: &str = concat!(
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "id<-blocks<-task.status AS blocker_statuses, \
+     id<-parent_of<-task.defer_until AS parent_defer FROM ",
+    live_ranges!(
+        concat!(
+            "*, record::id(id) AS key OMIT ",
+            crate::procedure::large_fields!()
+        ),
+        ""
+    ),
+    " ORDER BY priority, created_at, id LIMIT $page"
+);
 
 /// How many candidates one page of a claim of the next ready task reads.
 const CANDIDATE_PAGE: i64 = 50;

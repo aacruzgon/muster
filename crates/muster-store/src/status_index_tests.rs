@@ -436,7 +436,7 @@ fn project_candidate_pages_match_the_status_in_queries() {
                     let labels: Vec<_> = labels.iter().map(ToString::to_string).collect();
                     for start in [0, 3, 6, 16, 100] {
                         let page = |sql| candidate_page(sql, &project, now, &labels, start);
-                        let actual = select_rows(&conn, page(sql)).await;
+                        let actual = page_rows(&conn, name, page(sql)).await;
                         let expected = select_rows(&conn, page(old_sql)).await;
                         let context =
                             format!("{name}, {project:?}, labels {labels:?}, START {start}");
@@ -490,7 +490,7 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
                 // A page of three from every candidate, to past the end.
                 for start in 0..=seen {
                     let page = everywhere_page(sql, &cursor_at(&rows, start), now, &labels);
-                    let actual = select_rows(&conn, page).await;
+                    let actual = page_rows(&conn, name, page).await;
                     assert_eq!(
                         actual,
                         three(&rows, start),
@@ -568,7 +568,7 @@ fn everywhere_graph_fields_follow_links_changed_between_pages() {
                     .await
                     .unwrap();
                 let page = everywhere_page(sql, &cursor_at(&rows, start), now, &[]);
-                let actual = select_rows(&conn, page).await;
+                let actual = page_rows(&conn, name, page).await;
                 let expected = sorted_candidates(&conn, old_sql, now, &[]).await;
                 assert_eq!(actual, three(&expected, start), "{name}, from {start}");
                 for row in &actual {
@@ -596,8 +596,9 @@ fn everywhere_graph_fields_follow_links_changed_between_pages() {
 /// the index's order and stopped at `$page`: a `Limit` over a `Filter` over the `IndexScan`, with
 /// no `Sort`, which would read and sort every live task of the status first (GitHub #102), and
 /// no `START`, which would read every candidate before the page (GitHub #353). The graph fields
-/// are projected once, above the merge's `LIMIT $page`, so they are read for the page's rows and
-/// not for each range's (GitHub #345).
+/// are read for the page's rows and not for each range's (GitHub #345): a claim projects them
+/// once, above the merge's `LIMIT $page`, and `ready`'s query of ids doesn't read them, its
+/// second query does, from the ids, with no scan of a table or an index.
 #[test]
 fn everywhere_ranges_are_read_in_index_order_from_the_cursor() {
     run(|| async {
@@ -631,9 +632,9 @@ fn everywhere_ranges_are_read_in_index_order_from_the_cursor() {
             let scan = plan.lines().last().unwrap_or_default();
             assert!(scan.contains(RANGES[range][0]), "{name}:\n{plan}");
         }
-        for (name, sql) in [
-            ("ready everywhere", READY_EVERYWHERE),
-            ("claim everywhere", CANDIDATES_EVERYWHERE),
+        for (name, sql, graph) in [
+            ("ready everywhere", READY_EVERYWHERE, 0),
+            ("claim everywhere", CANDIDATES_EVERYWHERE, 1),
         ] {
             let plan = conn
                 .explain(everywhere_page(sql, &mid_cursor(), now, &["x".to_owned()]))
@@ -642,19 +643,22 @@ fn everywhere_ranges_are_read_in_index_order_from_the_cursor() {
             let top = lines.next().unwrap_or_default();
             let under = lines.next().unwrap_or_default().trim_start();
             assert!(
-                top.starts_with("SelectProject ") && top.contains("blocker_statuses, parent_defer"),
-                "{name}:\n{plan}"
-            );
-            assert!(
                 under.starts_with("Limit ") && !under.contains("offset"),
                 "{name}:\n{plan}"
             );
             assert_eq!(
-                plan.matches("blocker_statuses").count(),
-                1,
+                top.contains("blocker_statuses, parent_defer"),
+                graph == 1,
                 "{name}:\n{plan}"
             );
-            assert_eq!(plan.matches("parent_defer").count(), 1, "{name}:\n{plan}");
+            for field in ["blocker_statuses", "parent_defer"] {
+                assert_eq!(plan.matches(field).count(), graph, "{name}:\n{plan}");
+            }
+        }
+        let ids = vec![task_record(&"first-45".parse().unwrap())];
+        let plan = conn.explain(Stmt::new(READY_BY_ID).bind(IDS, ids)).await;
+        for scan in ["TableScan", "IndexScan"] {
+            assert!(!plan.contains(scan), "ready by id:\n{plan}");
         }
     });
 }
@@ -743,7 +747,7 @@ fn everywhere_pages_break_ties_by_id_however_deep() {
                 .chain([18_706, 18_780, 18_810, 18_813, 18_815]);
             for start in starts {
                 let page = everywhere_page(sql, &cursor_at(&rows, start), now, &[]);
-                let actual = select_rows(&conn, page).await;
+                let actual = page_rows(&conn, name, page).await;
                 assert_eq!(actual, three(&rows, start), "{name}, from {start}");
             }
         }
@@ -752,6 +756,17 @@ fn everywhere_pages_break_ties_by_id_however_deep() {
 
 async fn select_rows(conn: &Raw, stmt: Stmt) -> Vec<Json> {
     conn.run(stmt).await.unwrap().take(0).unwrap()
+}
+
+/// The rows of the page `stmt` asks for, as `ready` (`name`) or a claim of the next ready task
+/// reads them: a claim's query answers them itself, while `ready`'s answers their ids, whose
+/// rows its second query reads.
+async fn page_rows(conn: &Raw, name: &str, stmt: Stmt) -> Vec<Json> {
+    if name != "ready" {
+        return select_rows(conn, stmt).await;
+    }
+    let ids: Vec<RecordId> = conn.run(stmt).await.unwrap().take(0).unwrap();
+    select_rows(conn, Stmt::new(READY_BY_ID).bind(IDS, ids)).await
 }
 
 async fn query(conn: &Raw, case: &Case) -> Vec<Json> {
