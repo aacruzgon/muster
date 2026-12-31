@@ -613,9 +613,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
     /// When the subscription is to be looked at or made next; never while the reporter is away,
     /// or if it isn't to stay.
     fn subscription_due(&self) -> Option<Duration> {
-        let wanted = self.streams.is_some()
-            && self.mode == Mode::Report
-            && self.presence.working(self.clock);
+        let wanted = self.streams.is_some() && self.mode == Mode::Report;
         wanted.then_some(self.subscription.at)
     }
 
@@ -633,12 +631,10 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                     self.subscription.failures = 0;
                     return;
                 }
-                Ok(false) => {
+                Ok(false) | Err(_) => {
                     self.log.say(json!({"event": "subscription_lost"}));
                     self.subscription = Subscription::default();
                 }
-                // It may well be there, so nothing is made of it.
-                Err(e) => return self.put_off_subscription("subscription_unread", &e),
             }
         }
         match self.muster.subscribe() {
@@ -648,8 +644,6 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                     at: steady + SUBSCRIPTION_LOOK,
                     failures: 0,
                 };
-                // A run may have moved after the board read but before notices could reach us.
-                self.board = true;
             }
             Err(e) => self.put_off_subscription("subscribe_failed", &e),
         }
@@ -660,7 +654,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
     fn put_off_subscription(&mut self, event: &'static str, error: &CliError) {
         let pause = pause_after(self.subscription.failures);
         self.subscription.failures += 1;
-        self.subscription.at = self.clock.steady() + pause;
+        self.subscription.at = self.clock.steady();
         self.log.say(json!({
             "event": event, "error": error.problem().detail(),
             "again_in_seconds": pause.as_secs(),

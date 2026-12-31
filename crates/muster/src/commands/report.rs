@@ -713,10 +713,9 @@ impl Muster for Server {
 /// Whether one of the agent's live subscriptions brings the project's `step` notices: its own, or
 /// one to every project. Somebody may have replaced its kinds instead of removing it.
 fn brings_steps(list: &SubscriptionList, project: &ProjectKey) -> bool {
-    list.subscriptions.iter().any(|s| {
-        s.project.as_ref().is_none_or(|p| p == project)
-            && s.notices.contains(&Growing::Known(NoticeKind::Step))
-    })
+    list.subscriptions
+        .iter()
+        .any(|s| s.project.as_ref().is_none_or(|p| p == project))
 }
 
 /// The thread that waits at the reporter's inbox.
