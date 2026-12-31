@@ -67,10 +67,10 @@ pub(crate) fn status_verbs() -> impl Iterator<Item = &'static str> {
 }
 
 /// Each task's newest revision among its events, then the `placed` events, with the revisions that
-/// a roadmap's moves give the epics they name, then the tasks something else can bump, those with a
-/// parent beside it, then the tasks, then the events that record a status. `math::max` passes over a
-/// `task_rev` that isn't a number, which is the field check's to report. (4.0.1 returns no
-/// rows for `WHERE type::is_int(task_rev)` here.)
+/// a roadmap's moves give the epics they name, then the tasks something else can bump (one with a
+/// parent comes beside it), then the tasks, then the events that record a status. `math::max`
+/// passes over a `task_rev` that isn't a number, which is the field check's to report. (4.0.1
+/// returns no rows for `WHERE type::is_int(task_rev)` here.)
 fn query() -> String {
     let verbs = status_verbs()
         .map(|verb| format!("'{verb}'"))
@@ -79,7 +79,8 @@ fn query() -> String {
     format!(
         "SELECT task, math::max(task_rev) AS newest FROM event \
          WHERE task != NONE GROUP BY task; \
-         SELECT task, task_rev, task_seq, after.rank AS to_rank, before.parent AS from_parent, before.parent_rev AS from_rev, \
+         SELECT task, task_rev, task_seq, after.rank AS to_rank, \
+         before.parent AS from_parent, before.parent_rev AS from_rev, \
          after.parent AS to_parent, after.parent_rev AS to_rev FROM event \
          WHERE verb = 'placed'; \
          SELECT VALUE out FROM blocks; \
