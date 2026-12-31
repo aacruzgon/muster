@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/dash
 # launchd-run: runs a fallback launchd job's command and gives it the systemd units'
 # RestartPreventExitStatus=78 (docs/operations.md, "Services on the PC").
 #
@@ -26,6 +26,11 @@
 # musterd ignores a second SIGTERM once shutting down, whereas SurrealDB 4.0.1 aborts
 # graceful shutdown on one. Between 2 and 3 s it depends on where the clock's whole seconds
 # fall.
+#
+# Run by dash, which macOS has in /bin, not by /bin/sh, which there is Bash 3.2: that can lose
+# a stop that arrives just as `wait` starts, and then waits until the command ends by itself,
+# with no deadline running. ksh93 seems to have the same gap. dash blocks signals, looks for one
+# it has already had, and only then sleeps, in sigsuspend, so it has no such gap.
 #
 # Installed as ~/.local/libexec/muster/launchd-run by deploy/install-mac.sh.
 set -u
