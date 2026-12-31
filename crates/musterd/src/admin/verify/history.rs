@@ -8,11 +8,11 @@
 //! task that has been claimed has one. A close, block, reopen or deferral does it to the tasks
 //! it blocks or parents. A claim, a close or a reopen of a task that serves a procedure run
 //! does it to the task that follows the run. A change to a roadmap does it to what it moves work
-//! into or out of: an epic, or any task that has others under it. So a task may be ahead of its
-//! newest event only if it was claimed, has a blocker or a parent, is served, is an epic, or has
-//! or had work under it, which a `placed` event of that work says. That event may be archived
-//! once it is 365 days old, so a task that nothing has written for about as long may be ahead too:
-//! a tear is of a write made during the export, so it is of no such task. An unlink records an
+//! into or out of, and the `placed` event of that work names both. So a task may be ahead of its
+//! newest event only if it was claimed, has a blocker or a parent, is served, or is named by such
+//! an event. That event may be archived once it is 365 days old, so a task that nothing has
+//! written for about as long may be ahead too: a tear is of a write made during the export, so it
+//! is of no such task. An unlink records an
 //! event on both ends, so one that no longer has a blocker or a parent is level with its events
 //! again, while a task keeps whom it serves for good.
 //!
@@ -72,8 +72,6 @@ fn query() -> String {
          SELECT VALUE out FROM blocks; \
          SELECT VALUE out FROM parent_of; \
          SELECT VALUE serves.task FROM task WHERE serves != NONE; \
-         SELECT VALUE id FROM task WHERE kind = 'epic'; \
-         SELECT VALUE in FROM parent_of; \
          SELECT before.parent AS from_parent, after.parent AS to_parent FROM event \
          WHERE verb = 'placed'; \
          SELECT id, rev, claim_epoch, status, type::is_datetime(updated_at) \
@@ -117,8 +115,8 @@ impl HistoryGap {
             Self::NoEvent => "no event, though every task keeps at least its newest",
             Self::Behind => "rev behind the newest event's task_rev, as in a torn export",
             Self::Ahead => {
-                "rev ahead of the newest event's task_rev, though never claimed, no epic, with no \
-                 blocker or parent, nothing under it and served by no task, as in a torn export"
+                "rev ahead of the newest event's task_rev, though never claimed, with no blocker \
+                 or parent, served by no task and named by no move of work, as in a torn export"
             }
             Self::NoStatusEvent => {
                 "no event that records its status, though every task keeps its newest"
@@ -243,7 +241,7 @@ impl State<'_> {
 /// The tasks that a write may bump with no event about them: those that `ids` list, and what the
 /// `placed` events of `moves` took work from or put it under.
 fn bumped_silently<'a>(
-    ids: [&'a Value; 5],
+    ids: [&'a Value; 3],
     moves: &Value,
 ) -> Result<HashSet<Cow<'a, str>>, VerifyError> {
     let mut bumped = HashSet::new();
@@ -269,8 +267,6 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
         blocked,
         parented,
         served,
-        epics,
-        parents,
         moves,
         tasks,
         status_events,
@@ -282,7 +278,7 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
         .iter()
         .filter_map(|row| Some((row.get("task")?.as_str()?, row.get("newest")?.as_u64()?)))
         .collect();
-    let bumped = bumped_silently([blocked, parented, served, epics, parents], moves)?;
+    let bumped = bumped_silently([blocked, parented, served], moves)?;
     let mut newest_status: HashMap<&str, StatusEvent> = HashMap::new();
     for row in array(status_events)? {
         let (Some(task), Some(event)) = (
@@ -395,7 +391,7 @@ mod tests {
 
     #[test]
     fn what_work_was_moved_between_may_be_bumped() {
-        let ids = ["blocked", "child", "served", "epic", "parent"].map(|id| json!([id]));
+        let ids = ["blocked", "child", "served"].map(|id| json!([id]));
         let moves = json!([
             {"from_parent": "app-3", "to_parent": null},
             {"from_parent": null, "to_parent": "app-12"},
@@ -405,9 +401,9 @@ mod tests {
         let bumped = bumped_silently(ids.each_ref(), &moves).unwrap();
         let mut bumped: Vec<&str> = bumped.iter().map(AsRef::as_ref).collect();
         bumped.sort_unstable();
-        let want = ["blocked", "child", "epic", "parent", "served"];
-        assert_eq!(bumped[..5], want);
-        assert_eq!(bumped[5..], ["task:['app', 12]", "task:['app', 3]"]);
+        let moved = ["task:['app', 12]", "task:['app', 3]"];
+        assert_eq!(bumped[..3], ["blocked", "child", "served"]);
+        assert_eq!(bumped[3..], moved);
     }
 
     #[test]
