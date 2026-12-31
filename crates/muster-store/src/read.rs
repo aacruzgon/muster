@@ -4,14 +4,14 @@
 //! Every read runs in [`SurrealStore::read`], one `BEGIN READ ONLY` transaction, so what it
 //! answers is one snapshot: a project's existence, the tasks, their blockers and their
 //! parents' deferrals are read together, and `show` reads a task with its edges, notes and
-//! events together. Every query that returns tasks, links or notes says `ORDER BY id`
+//! events together. Queries that return tasks, links or notes say `ORDER BY id`
 //! (docs/data-model.md, "A range scan has no order"), led by the keys that order the answer
 //! where the trait asks for another (`ready`'s priority and age, a note's or an event's place
-//! in its task's history). There are two exceptions: a project's page of `tasks`
+//! in its task's history). The exceptions are a project's page of `tasks`
 //! ([`TASKS_IN_PROJECT`]), a paged read of the project's record range whose order the plan
-//! gives (docs/testing.md, "A project's page is read in key order"), and a page of `show`'s
+//! gives (docs/testing.md, "A project's page is read in key order"), a page of `show`'s
 //! notes ([`NOTES_SIZED`], [`NOTES_IN_PAGE`]), whose order by place in the task's history is
-//! already total.
+//! already total, and the edges projected on `show`'s single task row, ordered in Rust.
 //!
 //! Rows come back as JSON, through `serde_json::Value`'s own [`SurrealValue`] impl, with each
 //! record id projected to its key (`record::id(id) AS key`, `['uwb', 17]`). A task row goes
@@ -101,6 +101,12 @@ pub(crate) use text_len;
 // The queries. A task's id is projected to its key, `['uwb', 17]`, as `key`; the other fields
 // come as stored (`SELECT *`).
 const TASK: &str = "SELECT *, record::id(id) AS key FROM $id";
+// Read the incident edges themselves, in both directions, without fetching the other tasks.
+// The table names are LinkKind's wire names. Keeping $id solely in FROM and sorting the
+// edges in Rust lets SurrealDB 4.0.1 reuse the compiled statement.
+const SHOW: &str = "SELECT *, record::id(id) AS key, \
+    <->(blocks, parent_of, relates_to, duplicates).{kind: record::tb(id), \
+    from_key: record::id(in), to_key: record::id(out)} AS edges FROM $id";
 const EXISTS: &str = "SELECT VALUE id FROM $id";
 // A page of one project: its record range after `$from_number`, `task:[p, n]>..[p, ..]`, which
 // holds only that project's tasks (P0.1: prefix keys don't leak). 0 is below every number, so
@@ -1176,6 +1182,29 @@ struct EdgeRow {
     to_key: (String, u32),
 }
 
+impl EdgeRow {
+    fn ends(self) -> Result<(TaskId, TaskId), Fail> {
+        Ok((task_id(self.from_key)?, task_id(self.to_key)?))
+    }
+}
+
+/// The edge's table supplies its kind when all four tables are read together.
+#[derive(Deserialize)]
+struct ShowEdge {
+    kind: LinkKind,
+    #[serde(flatten)]
+    edge: EdgeRow,
+}
+
+fn links_from(found: BTreeSet<(LinkKind, TaskId, TaskId)>) -> Result<Vec<Link>, Fail> {
+    found
+        .into_iter()
+        .map(|(kind, from, to)| {
+            Link::new(kind, from, to).map_err(|_| Fail::from(BadRecord::Key("link")))
+        })
+        .collect()
+}
+
 /// [`crate::Store::links`]: the edges with an end within `depth` hops of the task, each once,
 /// in order of kind, then `from`, then `to`.
 pub(crate) async fn links(
@@ -1214,7 +1243,7 @@ async fn links_in(tx: &Tx, id: &TaskId, depth: NonZeroU32) -> Result<Vec<Link>, 
             let edges = rows(&mut res, 0)?.into_iter().chain(rows(&mut res, 1)?);
             for row in edges {
                 let edge: EdgeRow = decode(row)?;
-                let (from, to) = (task_id(edge.from_key)?, task_id(edge.to_key)?);
+                let (from, to) = edge.ends()?;
                 for end in [&from, &to] {
                     if seen.insert(end.clone()) {
                         next.push(end.clone());
@@ -1228,12 +1257,7 @@ async fn links_in(tx: &Tx, id: &TaskId, depth: NonZeroU32) -> Result<Vec<Link>, 
         }
         frontier = next;
     }
-    found
-        .into_iter()
-        .map(|(kind, from, to)| {
-            Link::new(kind, from, to).map_err(|_| Fail::from(BadRecord::Key("link")))
-        })
-        .collect()
+    links_from(found)
 }
 
 /// [`crate::Store::graph`]: only dependency links, with bounded results even for one hop.
@@ -1832,13 +1856,23 @@ pub(crate) async fn show(
     store
         .read(|tx| async move {
             let result = async {
-                let mut res = tx.run(Stmt::new(TASK).bind(ID, task_record(id))).await?;
-                let row = rows(&mut res, 0)?
+                let mut res = tx.run(Stmt::new(SHOW).bind(ID, task_record(id))).await?;
+                let mut row = rows(&mut res, 0)?
                     .into_iter()
                     .next()
                     .ok_or_else(|| not_found(Missing::Task(id.clone())))?;
+                let edges = row
+                    .as_object_mut()
+                    .ok_or(BadRecord::NotObject)?
+                    .remove("edges")
+                    .ok_or(BadRecord::Key("link"))?;
                 let task = stored_task(row)?;
-                let links = links_in(&tx, id, NonZeroU32::MIN).await?;
+                let mut found = BTreeSet::new();
+                for ShowEdge { kind, edge } in decode::<Vec<ShowEdge>>(edges)? {
+                    let (from, to) = edge.ends()?;
+                    found.insert((kind, from, to));
+                }
+                let links = links_from(found)?;
                 let bytes = request.bytes;
                 let (notes, notes_next) = match request.notes {
                     Some(page) => {
