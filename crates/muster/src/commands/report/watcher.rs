@@ -31,6 +31,10 @@ pub(super) const WITHOUT_STREAM: Duration = Duration::from_mins(2);
 /// How long after the first the second read is that a new head or a conflict needs.
 pub(super) const SECOND_READ: Duration = Duration::from_secs(30);
 
+/// How often Muster is asked whether the subscription is still there: nothing says that it was
+/// removed.
+const SUBSCRIPTION_LOOK: Duration = Duration::from_mins(1);
+
 /// How long a check that stopped, or a conflict that keeps the checks from starting, is left
 /// for somebody to do something about it.
 const PATIENCE: SignedDuration = SignedDuration::from_mins(10);
@@ -69,6 +73,8 @@ pub(super) trait Muster {
     fn report(&self, id: &TaskId, step: &str, body: &ReportStepBody) -> Result<(), CliError>;
     /// Subscribes to the project's `step` notices.
     fn subscribe(&self) -> Result<(), CliError>;
+    /// Whether a live subscription brings the project's `step` notices.
+    fn is_subscribed(&self) -> Result<bool, CliError>;
 }
 
 /// Whether to report what is found.
@@ -311,6 +317,17 @@ impl core::fmt::Display for Unread {
     }
 }
 
+/// The subscription to the project's `step` notices, as far as the reporter knows.
+#[derive(Debug, Default)]
+struct Subscription {
+    /// Whether it was there when Muster last said.
+    there: bool,
+    /// When to ask for it again, or to make it, by the steady clock.
+    at: Duration,
+    /// How many of these requests in a row have failed.
+    failures: usize,
+}
+
 /// The reporter's memory between two wakes. All of it can be lost: the next reads say it again.
 pub(super) struct Watcher<'a, M, G> {
     muster: &'a M,
@@ -334,7 +351,7 @@ pub(super) struct Watcher<'a, M, G> {
     hold: Option<Duration>,
     /// How many turns in a row have failed.
     failures: usize,
-    subscribed: bool,
+    subscription: Subscription,
     /// Both clocks at the last turn.
     last: (Timestamp, Duration),
 }
@@ -378,7 +395,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             board: true,
             hold: None,
             failures: 0,
-            subscribed: false,
+            subscription: Subscription::default(),
             last: now,
         }
     }
@@ -432,6 +449,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             self.entries
                 .values()
                 .filter_map(|entry| self.due_at(entry))
+                .chain(self.subscription_due())
                 .fold(self.sweep, Duration::min)
         };
         // A stream is started whatever GitHub's answers were: it may be all that works.
@@ -514,20 +532,19 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             .entries
             .values()
             .any(|e| self.due_at(e).is_some_and(|at| at <= steady));
-        if !(sweep || self.board || due) {
-            return Ok(());
+        if sweep || self.board || due {
+            let good = self
+                .pass(sweep, steady)
+                .inspect_err(|error| self.failed(error))?;
+            self.failures = 0;
+            if good {
+                self.presence.read(self.clock);
+            }
+            if sweep {
+                self.sweep = steady + SWEEP;
+            }
         }
-        let good = self
-            .pass(sweep, steady)
-            .inspect_err(|error| self.failed(error))?;
-        self.failures = 0;
-        if good {
-            self.presence.read(self.clock);
-        }
-        if sweep {
-            self.sweep = steady + SWEEP;
-        }
-        self.subscribe();
+        self.tend_subscription();
         Ok(())
     }
 
@@ -544,7 +561,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         self.log
             .say(json!({"event": "woke", "slept_seconds": slept.as_secs()}));
         self.presence.away();
-        self.subscribed = false;
+        self.subscription = Subscription::default();
         self.hold = None;
         self.board = true;
         self.sweep = steady;
@@ -593,25 +610,61 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         self.say(id, watch, line);
     }
 
-    /// Subscribes to the project's `step` notices, once GitHub answers.
-    fn subscribe(&mut self) {
-        if !self.presence.working(self.clock)
-            || self.subscribed
-            || self.streams.is_none()
-            || self.mode == Mode::Say
-        {
+    /// When the subscription is to be looked at or made next; never while the reporter is away,
+    /// or if it isn't to stay.
+    fn subscription_due(&self) -> Option<Duration> {
+        let wanted = self.streams.is_some()
+            && self.mode == Mode::Report
+            && self.presence.working(self.clock);
+        wanted.then_some(self.subscription.at)
+    }
+
+    /// Subscribes to the project's `step` notices, once GitHub answers, and again if Muster no
+    /// longer has the subscription. Whatever comes of it, the next request is only after a pause.
+    fn tend_subscription(&mut self) {
+        let steady = self.clock.steady();
+        if self.subscription_due().is_none_or(|at| at > steady) {
             return;
+        }
+        if self.subscription.there {
+            match self.muster.is_subscribed() {
+                Ok(true) => {
+                    self.subscription.at = steady + SUBSCRIPTION_LOOK;
+                    self.subscription.failures = 0;
+                    return;
+                }
+                Ok(false) => {
+                    self.log.say(json!({"event": "subscription_lost"}));
+                    self.subscription = Subscription::default();
+                }
+                // It may well be there, so nothing is made of it.
+                Err(e) => return self.put_off_subscription("subscription_unread", &e),
+            }
         }
         match self.muster.subscribe() {
             Ok(()) => {
-                self.subscribed = true;
+                self.subscription = Subscription {
+                    there: true,
+                    at: steady + SUBSCRIPTION_LOOK,
+                    failures: 0,
+                };
                 // A run may have moved after the board read but before notices could reach us.
                 self.board = true;
             }
-            Err(e) => self.log.say(json!({
-                "event": "subscribe_failed", "error": e.problem().detail(),
-            })),
+            Err(e) => self.put_off_subscription("subscribe_failed", &e),
         }
+    }
+
+    /// Logs what Muster wouldn't do about the subscription, and puts the next request off, longer
+    /// each time.
+    fn put_off_subscription(&mut self, event: &'static str, error: &CliError) {
+        let pause = pause_after(self.subscription.failures);
+        self.subscription.failures += 1;
+        self.subscription.at = self.clock.steady() + pause;
+        self.log.say(json!({
+            "event": event, "error": error.problem().detail(),
+            "again_in_seconds": pause.as_secs(),
+        }));
     }
 
     /// One reading: the board, the runs that are due, their pull requests, and what follows.
