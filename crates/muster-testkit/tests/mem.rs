@@ -237,6 +237,7 @@ impl Fx {
             task: id(task),
             credential,
             outcome,
+            duplicate_of: None,
             report: report.map(str::to_owned),
         };
         Ok(fresh(

@@ -275,6 +275,7 @@ fn closing(
         task: id.clone(),
         credential,
         outcome,
+        duplicate_of: None,
         report: report.map(str::to_owned),
     }
 }
@@ -808,6 +809,223 @@ fn a_duplicate_closes_only_with_its_edge_and_keeps_it() {
                 .await
                 .unwrap(),
         );
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// close --duplicate-of
+// ---------------------------------------------------------------------------------------------
+
+fn duplicate_of(task: &TaskId, target: &TaskId) -> CloseRequest {
+    CloseRequest {
+        duplicate_of: Some(target.clone()),
+        ..closing(task, Credential::NoToken, Outcome::Duplicate, None)
+    }
+}
+
+#[test]
+fn duplicate_of_links_and_closes_once_even_on_replay() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let dup = create(&store, "dup").await;
+        let target = create(&store, "target").await;
+        link(&store, LinkKind::Blocks, &dup, &target).await;
+        let ctx = at(ORCH, t0());
+        let mut request = duplicate_of(&dup, &target);
+        request.report = Some("same work".to_owned());
+        let task = fresh(store.close(&ctx, request.clone(), &response).await.unwrap());
+        assert_eq!(task.state().closure().unwrap().outcome, Outcome::Duplicate);
+        assert!(matches!(
+            store.close(&ctx, request, &response).await.unwrap(),
+            Written::Replayed(_)
+        ));
+        let history = events(&server, &dup).await;
+        assert_eq!(
+            verbs(&history),
+            ["created", "linked", "linked", "closed", "note_added"]
+        );
+        for (seq, event) in history[2..].iter().enumerate() {
+            assert_eq!(event["task_rev"], 3);
+            assert_eq!(event["task_seq"], seq);
+        }
+        let other = events(&server, &target).await;
+        assert_eq!(verbs(&other), ["created", "linked", "linked"]);
+        assert_eq!(
+            other[2]["after"],
+            json!({"kind":"duplicates", "from":dup, "to":target})
+        );
+        assert_eq!(other[2]["task_rev"], 3);
+        assert_eq!(rev(&server, &target).await, 3);
+        assert_eq!(rev(&server, &dup).await, 3);
+        assert_eq!(notes(&server, &dup).await.len(), 1);
+        assert_eq!(
+            one(&server, "SELECT VALUE count() FROM duplicates GROUP ALL").await,
+            json!([1])
+        );
+    });
+}
+
+#[test]
+fn duplicate_of_accepts_a_closed_task_in_another_project() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        server
+            .sql("CREATE project:web SET name = 'web';")
+            .await
+            .unwrap();
+        let mut other = new_task("original");
+        other.project = "web".parse().unwrap();
+        let target = fresh(
+            store
+                .create_task(&at(ORCH, t0()), other, &response)
+                .await
+                .unwrap(),
+        )
+        .id;
+        let _ = close(
+            &store,
+            ORCH,
+            t0(),
+            closing(&target, Credential::Force, Outcome::Done, None),
+        )
+        .await
+        .unwrap();
+        let dup = create(&store, "duplicate").await;
+        let closed = close(&store, ORCH, t0(), duplicate_of(&dup, &target))
+            .await
+            .unwrap();
+        assert_eq!(
+            closed.state().closure().unwrap().outcome,
+            Outcome::Duplicate
+        );
+        let edge = Link::new(LinkKind::Duplicates, dup.clone(), target.clone()).unwrap();
+        assert_eq!(
+            store.links(&dup, core::num::NonZeroU32::MIN).await.unwrap(),
+            [edge]
+        );
+        assert_eq!(
+            store
+                .task(&target)
+                .await
+                .unwrap()
+                .state()
+                .closure()
+                .unwrap()
+                .outcome,
+            Outcome::Done
+        );
+        assert_eq!(rev(&server, &target).await, 3);
+    });
+}
+
+#[test]
+fn duplicate_of_reuses_an_edge_and_names_the_closed_duplicates_target() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let a = create(&store, "a").await;
+        let b = create(&store, "b").await;
+        let c = create(&store, "c").await;
+        link(&store, LinkKind::Duplicates, &a, &b).await;
+        link(&store, LinkKind::Duplicates, &b, &c).await;
+        let _ = close(&store, ORCH, t0(), duplicate_of(&a, &b))
+            .await
+            .unwrap();
+        assert_eq!(
+            verbs(&events(&server, &a).await),
+            ["created", "linked", "closed"]
+        );
+        assert_eq!(rev(&server, &b).await, 3);
+        let _ = close(&store, ORCH, t0(), duplicate_of(&b, &c))
+            .await
+            .unwrap();
+        let _ = reopen(&store, t0(), &a).await.unwrap();
+        let error = close(&store, ORCH, t0(), duplicate_of(&a, &b))
+            .await
+            .unwrap_err();
+        assert_eq!(error.exit_code(), ExitCode::BadInput);
+        assert!(error.to_string().contains(&c.to_string()));
+        assert_eq!(store.task(&a).await.unwrap().status(), Status::Open);
+    });
+}
+
+#[test]
+fn duplicate_of_refusals_leave_no_edge_or_close() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let a = create(&store, "a").await;
+        let b = create(&store, "b").await;
+        let mut request = duplicate_of(&a, &b);
+        request.outcome = Outcome::Wontfix;
+        for (request, code) in [
+            (request, ExitCode::BadInput),
+            (duplicate_of(&a, &a), ExitCode::BadInput),
+            (duplicate_of(&a, &t("uwb-99")), ExitCode::NotFound),
+        ] {
+            let error = close(&store, ORCH, t0(), request).await.unwrap_err();
+            assert_eq!(error.exit_code(), code);
+        }
+        let _ = claim(&store, A, t0(), &a, 60).await;
+        let error = close(&store, B, t0(), duplicate_of(&a, &b))
+            .await
+            .unwrap_err();
+        assert_eq!(error.exit_code(), ExitCode::AlreadyClaimed);
+        assert_eq!(verbs(&events(&server, &a).await), ["created", "claimed"]);
+        assert_eq!(rev(&server, &b).await, 1);
+        assert!(
+            store
+                .links(&a, core::num::NonZeroU32::MIN)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut forced = duplicate_of(&a, &b);
+        forced.credential = Credential::Force;
+        let closed = close(&store, B, t0(), forced).await.unwrap();
+        assert_eq!(closed.last_claim().unwrap().ended, ClaimEnd::Released);
+    });
+}
+
+/// The new edge leaves an intermediate task, touching neither end of the close.
+/// Only the walk's lock can make this close retry, even though its edge exists.
+#[test]
+fn duplicate_of_locks_the_walk_even_for_an_existing_edge() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let a = create(&store, "a").await;
+        let b = create(&store, "b").await;
+        let c = create(&store, "c").await;
+        let d = create(&store, "d").await;
+        for (from, to) in [(&a, &b), (&b, &c), (&d, &a)] {
+            link(&store, LinkKind::Duplicates, from, to).await;
+        }
+        let pause = Pause::new();
+        let p = pause.writer();
+        let s = store.clone();
+        let request = duplicate_of(&a, &b);
+        let closing = tokio::spawn(async move {
+            s.close(&at(ORCH, t0()), request, &|task: &Task| {
+                p.hold();
+                response(task)
+            })
+            .await
+        });
+        pause.reached().await;
+        link(&store, LinkKind::Duplicates, &c, &d).await;
+        pause.release();
+        let error = closing.await.unwrap().unwrap_err();
+        assert!(matches!(error, StoreError::DuplicateCycle), "{error:?}");
+        assert_eq!(pause.calls(), 1);
+        assert_eq!(store.task(&a).await.unwrap().status(), Status::Open);
     });
 }
 

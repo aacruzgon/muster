@@ -40,8 +40,8 @@
 use jiff::Timestamp;
 use muster_core::{
     Action, AgentId, Blocked, BlockedOn, Closure, Credential, EventVerb, HolderAction,
-    HolderDecision, InvariantViolation, LeaseLost, Note, NoteKind, Outcome, Run, Status, Task,
-    TaskId, TaskState, assess, decide_holder_action, transition,
+    HolderDecision, InvariantViolation, LeaseLost, Link, Note, NoteKind, Outcome, Run, Status,
+    Task, TaskId, TaskState, assess, decide_holder_action, transition,
 };
 use serde_json::{Value as Json, json};
 use surrealdb::types::{RecordId, SurrealValue, Value};
@@ -113,10 +113,7 @@ pub(crate) async fn close(
             let result = async {
                 let by = Commit::agent(ctx)?;
                 let loaded = load(&tx, &request.task).await?;
-                let op = HolderOp::Close {
-                    outcome: request.outcome,
-                    report: request.report.clone(),
-                };
+                let op = HolderOp::Close(request);
                 let mut place = holder_action(&tx, &by, &loaded, &op, &request.credential).await?;
                 if let Some(report) = &request.report {
                     let _ = write_note(&tx, &by, &mut place, &ctx.agent, NoteKind::Report, report)
@@ -305,28 +302,22 @@ pub(crate) async fn add_note(
 // ---------------------------------------------------------------------------------------------
 
 /// What a close or a block does, apart from who may do it.
-enum HolderOp {
-    Close {
-        outcome: Outcome,
-        report: Option<String>,
-    },
-    Block {
-        on: BlockedOn,
-        reason: String,
-    },
+enum HolderOp<'a> {
+    Close(&'a CloseRequest),
+    Block { on: BlockedOn, reason: String },
 }
 
-impl HolderOp {
+impl HolderOp<'_> {
     const fn action(&self) -> HolderAction {
         match self {
-            Self::Close { outcome, .. } => HolderAction::Close(*outcome),
+            Self::Close(request) => HolderAction::Close(request.outcome),
             Self::Block { .. } => HolderAction::Block,
         }
     }
 
     const fn verb(&self) -> EventVerb {
         match self {
-            Self::Close { .. } => EventVerb::Closed,
+            Self::Close(_) => EventVerb::Closed,
             Self::Block { .. } => EventVerb::Blocked,
         }
     }
@@ -334,7 +325,7 @@ impl HolderOp {
     /// Whose `rev` the action bumps beside the task's.
     const fn bump(&self) -> Bump {
         match self {
-            Self::Close { .. } => Bump::Dependants,
+            Self::Close(_) => Bump::Dependants,
             Self::Block { .. } => Bump::DependantsAndChildren,
         }
     }
@@ -342,9 +333,9 @@ impl HolderOp {
     /// The state the action leaves, once its decision says the task moves to `to`.
     fn state(&self, to: Status, now: Timestamp) -> Result<TaskState, Fail> {
         match (self, to) {
-            (Self::Close { outcome, report }, Status::Closed) => Ok(TaskState::Closed(Closure {
-                outcome: *outcome,
-                report: report.clone(),
+            (Self::Close(request), Status::Closed) => Ok(TaskState::Closed(Closure {
+                outcome: request.outcome,
+                report: request.report.clone(),
             })),
             (Self::Block { on, reason }, Status::Blocked) => Ok(TaskState::Blocked(Blocked {
                 reason: reason.clone(),
@@ -363,23 +354,14 @@ async fn holder_action(
     tx: &Tx,
     by: &Commit,
     loaded: &Loaded,
-    op: &HolderOp,
+    op: &HolderOp<'_>,
     credential: &Credential,
 ) -> Result<Place, Fail> {
     let old = &loaded.task;
     let readiness = assess(&loaded.facts(by.now));
     let decision = decide_holder_action(op.action(), credential, old, readiness, by.now)
         .map_err(StoreError::from)?;
-    if matches!(
-        op,
-        HolderOp::Close {
-            outcome: Outcome::Duplicate,
-            ..
-        }
-    ) && !has_duplicate_edge(tx, &old.id).await?
-    {
-        return Err(StoreError::DuplicateWithoutEdge.into());
-    }
+    let added = duplicate_edge(tx, op).await?;
     let mut run = old.procedure.clone();
     let (before, to, last_claim, revived) = match decision {
         HolderDecision::Apply { to, last_claim } => (state_json(old), to, last_claim, None),
@@ -414,7 +396,7 @@ async fn holder_action(
     };
     // Any close but the run's own ends it: `done` was refused above while it is live.
     let abandoned = match op {
-        HolderOp::Close { .. } => run.as_deref().and_then(Run::abandon),
+        HolderOp::Close(_) => run.as_deref().and_then(Run::abandon),
         HolderOp::Block { .. } => None,
     };
     if let Some(abandoned) = &abandoned {
@@ -428,6 +410,16 @@ async fn holder_action(
     })?;
     settle(tx, old, &new).await?;
     let mut place = Place::of(&new);
+    if let Some((link, _)) = &added {
+        by.event(
+            tx,
+            &mut place,
+            EventVerb::Linked,
+            None,
+            Some(crate::write::link_json(link)),
+        )
+        .await?;
+    }
     if let Some(revived) = revived {
         by.event(
             tx,
@@ -450,10 +442,13 @@ async fn holder_action(
     )
     .await?;
     op.bump().run(tx, &old.id).await?;
-    if matches!(op, HolderOp::Close { .. }) {
+    if matches!(op, HolderOp::Close(_)) {
         bump_served(tx, old).await?;
     }
     void_rounds(tx, by, abandoned.and_then(|run| run.void), None).await?;
+    if let Some((link, target)) = added {
+        crate::write::record_duplicate_target(tx, by, &link, &target).await?;
+    }
     Ok(place)
 }
 
@@ -569,6 +564,21 @@ impl Bump {
         tx.run(Stmt::new(sql).bind(TASK, task_record(id))).await?;
         Ok(())
     }
+}
+
+/// A plain duplicate close only needs an existing edge. An explicit target
+/// requires the checked walk, and may add an edge in this transaction.
+async fn duplicate_edge(tx: &Tx, op: &HolderOp<'_>) -> Result<Option<(Link, Task)>, Fail> {
+    let HolderOp::Close(request) = op else {
+        return Ok(None);
+    };
+    if let Some(link) = request.duplicate_link()? {
+        return crate::write::ensure_duplicate(tx, link).await;
+    }
+    if request.outcome == Outcome::Duplicate && !has_duplicate_edge(tx, &request.task).await? {
+        return Err(StoreError::DuplicateWithoutEdge.into());
+    }
+    Ok(None)
 }
 
 async fn has_duplicate_edge(tx: &Tx, id: &TaskId) -> Result<bool, Fail> {

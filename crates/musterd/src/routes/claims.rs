@@ -141,6 +141,7 @@ pub(super) async fn close<S: Store + 'static>(
         task: id.clone(),
         credential,
         outcome: body.outcome,
+        duplicate_of: body.duplicate_of,
         report: body.report,
     };
     let respond = stored(StatusCode::OK, task_view);

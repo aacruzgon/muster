@@ -195,6 +195,11 @@ pub struct CloseBody {
     /// How it ends.
     #[schema(schema_with = schema::outcome)]
     pub outcome: Outcome,
+    /// With outcome `duplicate`, link to this task and close in one transaction.
+    /// The target must not be a closed duplicate or lead back through `duplicates`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::task_id_or_null, required = false)]
+    pub duplicate_of: Option<TaskId>,
     /// The report.
     #[serde(default)]
     pub report: Option<String>,

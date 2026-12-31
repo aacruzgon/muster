@@ -1126,6 +1126,7 @@ impl Fx {
             task: task.clone(),
             credential,
             outcome: Outcome::Done,
+            duplicate_of: None,
             report: None,
         }
     }

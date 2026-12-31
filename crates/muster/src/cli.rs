@@ -775,8 +775,13 @@ pub struct CloseArgs {
     pub holder: HolderArgs,
     /// How it ends. `done` needs the claim token or `--force`, which also closes a task
     /// nobody holds as `done`.
-    #[arg(long, value_enum, default_value_t = OutcomeArg::Done)]
+    #[arg(long, value_enum, default_value_t = OutcomeArg::Done,
+          default_value_if("duplicate_of", clap::builder::ArgPredicate::IsPresent, "duplicate"))]
     pub outcome: OutcomeArg,
+    /// Link to TASK and close as duplicate in one transaction. Only `duplicate` is
+    /// allowed as an explicit outcome.
+    #[arg(long, value_name = "TASK")]
+    pub duplicate_of: Option<TaskId>,
     /// The report; `-` reads it from stdin.
     #[arg(long)]
     pub report: Option<String>,

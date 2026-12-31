@@ -204,6 +204,7 @@ async fn edges(store: &SurrealStore, tasks: &Joined) {
         task: tasks.closed.clone(),
         credential: Credential::NoToken,
         outcome: Outcome::Duplicate,
+        duplicate_of: None,
         report: Some("the same as the other".to_owned()),
     };
     fresh(
@@ -1098,6 +1099,7 @@ async fn a_rev_bumped_without_an_event_passes() {
         task: blocker.clone(),
         credential: Credential::NoToken,
         outcome: Outcome::Wontfix,
+        duplicate_of: None,
         report: None,
     };
     fresh(
@@ -1270,6 +1272,7 @@ async fn claims_that_end(store: &SurrealStore, key: &ProjectKey) {
         task: closed_after,
         credential: Credential::Token(holder.token),
         outcome: Outcome::Done,
+        duplicate_of: None,
         report: None,
     };
     fresh(
@@ -1349,6 +1352,7 @@ async fn a_forced_close_and_reopen(store: &SurrealStore, key: &ProjectKey, other
         task: blocker.clone(),
         credential: Credential::Force,
         outcome: Outcome::Wontfix,
+        duplicate_of: None,
         report: None,
     };
     fresh(

@@ -280,6 +280,7 @@ pub fn close(task: &TaskId, outcome: Outcome, credential: Credential) -> CloseRe
         task: task.clone(),
         credential,
         outcome,
+        duplicate_of: None,
         report: None,
     }
 }

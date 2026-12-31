@@ -1432,6 +1432,7 @@ async fn pair(store: &SurrealStore, change: Change) -> (TaskId, TaskId) {
             task: a.clone(),
             credential: Credential::NoToken,
             outcome: Outcome::Wontfix,
+            duplicate_of: None,
             report: None,
         };
         let _ = fresh(

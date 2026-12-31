@@ -1,0 +1,18 @@
+{
+  "acceptance": [],
+  "body": "",
+  "claim_epoch": 0,
+  "created_at": "2026-11-24T00:00:00.02Z",
+  "created_by": "mac:human",
+  "files": [],
+  "id": "uwb-1",
+  "kind": "task",
+  "labels": [],
+  "outcome": "duplicate",
+  "priority": 2,
+  "rev": 2,
+  "schema": "muster.task/1",
+  "status": "closed",
+  "title": "Fix the relay",
+  "updated_at": "2026-11-24T00:00:00.04Z"
+}

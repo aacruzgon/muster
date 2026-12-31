@@ -33,7 +33,7 @@ use serde_json::{Map, Value as Json, json};
 use surrealdb::types::{Array, Datetime, Object, RecordId, SurrealValue, Value};
 
 use crate::commit::Place;
-use crate::read::stored_task;
+use crate::read::{stored_task, task_id};
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
     EditGuard, Missing, NewTask, Respond, StoreError, StoreResult, TaskPatch, WriteContext, Written,
@@ -362,12 +362,7 @@ pub(crate) async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> R
     {
         return Err(StoreError::Cycle.into());
     }
-    tx.run(
-        Stmt::new(edge.relate)
-            .bind(FROM_TASK, from)
-            .bind(TO_TASK, to),
-    )
-    .await?;
+    edge.relate(tx, from, to).await?;
     let described = link_json(link);
     commit
         .event(
@@ -381,6 +376,107 @@ pub(crate) async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> R
     commit
         .event(tx, link.to(), EventVerb::Linked, None, Some(described))
         .await
+}
+
+/// [`Edge::next`] over one table. 4.0.1's `FOR UPDATE` takes a record, never an array of them,
+/// so the hop's tasks are locked one by one, in the one request.
+macro_rules! next_hop {
+    ($table:literal) => {
+        concat!(
+            "FOR $reached IN $frontier { SELECT VALUE id FROM $reached FOR UPDATE; }; \
+             RETURN array::flatten($frontier->",
+            $table,
+            "->task);"
+        )
+    };
+}
+
+/// Check the target and walk even for an existing edge. Only the close needs these
+/// checks: a plain link can make a loop. Return the new edge and the target's state
+/// before the close's other writes, for the two linked events.
+pub(crate) async fn ensure_duplicate(tx: &Tx, link: Link) -> Result<Option<(Link, Task)>, Fail> {
+    let id = link.to();
+    let target = load(tx, id).await?.ok_or_else(|| not_found(id))?;
+    let from = task_record(link.from());
+    let to = task_record(id);
+    if target.state().closure().map(|c| c.outcome) == Some(Outcome::Duplicate) {
+        let mut res = tx
+            .run(
+                Stmt::new("SELECT VALUE record::id(out) FROM $task->duplicates LIMIT 1")
+                    .bind(TASK, to),
+            )
+            .await?;
+        let keys: Vec<(String, u32)> = res.take(0)?;
+        let Some(key) = keys.into_iter().next() else {
+            return Err(StoreError::DuplicateTargetWithoutEdge(id.clone()).into());
+        };
+        return Err(StoreError::DuplicateTarget {
+            target: id.clone(),
+            original: task_id(key)?,
+        }
+        .into());
+    }
+    if reaches(tx, next_hop!("duplicates"), &to, &from).await? {
+        return Err(StoreError::DuplicateCycle.into());
+    }
+    let edge = Edge::of(LinkKind::Duplicates)?;
+    if edge.find(tx, &from, &to).await? {
+        return Ok(None);
+    }
+    edge.relate(tx, from, to).await?;
+    Ok(Some((link, target)))
+}
+
+/// The close may already have bumped the target, e.g. a dependant, or closed it
+/// as a void round. Share that revision and continue its event sequence.
+pub(crate) async fn record_duplicate_target(
+    tx: &Tx,
+    by: &crate::commit::Commit,
+    link: &Link,
+    target: &Task,
+) -> Result<(), Fail> {
+    let task = task_record(&target.id);
+    let mut res = tx
+        .run(
+            Stmt::new("UPDATE ONLY $task SET rev += 1 WHERE rev = $task_rev RETURN VALUE rev")
+                .bind(TASK, task.clone())
+                .bind(TASK_REV, target.rev.get()),
+        )
+        .await?;
+    let mut place = Place::of(target);
+    if let Some(rev) = res.take::<Option<u32>>(0)? {
+        place.rev = rev;
+    } else {
+        let mut res = tx
+            .run(
+                Stmt::new(
+                    "SELECT VALUE rev FROM ONLY $task; \
+                SELECT VALUE task_seq FROM event WHERE task = $task AND task_rev = $task.rev \
+                ORDER BY task_seq DESC LIMIT 1",
+                )
+                .bind(TASK, task),
+            )
+            .await?;
+        place.rev = res
+            .take::<Option<u32>>(0)?
+            .ok_or_else(|| not_found(&target.id))?;
+        let seqs: Vec<u16> = res.take(1)?;
+        if let Some(seq) = seqs.first() {
+            place.seq = seq
+                .checked_add(1)
+                .ok_or(Fail::Store(StoreError::Unavailable(Box::new(
+                    WriteFailure::EventPlaces,
+                ))))?;
+        }
+    }
+    by.event(
+        tx,
+        &mut place,
+        EventVerb::Linked,
+        None,
+        Some(link_json(link)),
+    )
+    .await
 }
 
 /// Relates many pairs of one kind in one statement, for import, which has checked the
@@ -498,19 +594,6 @@ struct Edge {
     next: Option<&'static str>,
 }
 
-/// [`Edge::next`] over one table. 4.0.1's `FOR UPDATE` takes a record, never an array of them,
-/// so the hop's tasks are locked one by one, in the one request.
-macro_rules! next_hop {
-    ($table:literal) => {
-        concat!(
-            "FOR $reached IN $frontier { SELECT VALUE id FROM $reached FOR UPDATE; }; \
-             RETURN array::flatten($frontier->",
-            $table,
-            "->task);"
-        )
-    };
-}
-
 impl Edge {
     fn of(kind: LinkKind) -> Result<Self, Fail> {
         Ok(match kind {
@@ -549,6 +632,16 @@ impl Edge {
                 );
             }
         })
+    }
+
+    async fn relate(self, tx: &Tx, from: RecordId, to: RecordId) -> Result<(), Fail> {
+        tx.run(
+            Stmt::new(self.relate)
+                .bind(FROM_TASK, from)
+                .bind(TO_TASK, to),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn find(self, tx: &Tx, from: &RecordId, to: &RecordId) -> Result<bool, Fail> {

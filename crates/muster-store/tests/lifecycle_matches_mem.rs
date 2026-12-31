@@ -292,6 +292,7 @@ impl<S: Store> Side<S> {
                     task: id(*task),
                     credential: self.credential(*cred, *who, *task),
                     outcome: *outcome,
+                    duplicate_of: None,
                     report: report.then(|| format!("report at {now}")),
                 };
                 let t = self

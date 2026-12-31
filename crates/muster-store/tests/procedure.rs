@@ -479,6 +479,34 @@ fn a_close_abandons_a_live_run_and_done_is_refused() {
     });
 }
 
+/// The audit itself is the target. Its voiding and the new link share one revision.
+#[test]
+fn duplicate_of_abandons_a_run_and_links_to_its_voided_audit() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let (task, held, audit) = at_audit(&store, "duplicate").await;
+        let before = rev(&store, &audit).await;
+        let mut request = close(&task, Outcome::Duplicate, token(&held));
+        request.duplicate_of = Some(audit.clone());
+        let closed = fresh(store.close(&at(WORKER), request, &response).await.unwrap());
+        assert_eq!(run_of(&closed).ended, Some(RunEnd::Abandoned));
+        assert_eq!(
+            closed.state().closure().unwrap().outcome,
+            Outcome::Duplicate
+        );
+        let voided = store.task(&audit).await.unwrap();
+        assert_eq!(
+            voided.state().closure().unwrap().outcome,
+            Outcome::Superseded
+        );
+        assert_eq!(voided.rev.get(), before + 1);
+        let history = events(&server, &audit).await;
+        assert_eq!(&verbs(&history)[history.len() - 2..], ["closed", "linked"]);
+    });
+}
+
 /// A detached run and a breached one leave the task as it is and void the audit. An ended run
 /// is no longer live, so the task closes as `done`.
 #[test]
