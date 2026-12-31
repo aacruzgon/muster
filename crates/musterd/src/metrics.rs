@@ -51,6 +51,8 @@ pub(crate) enum Counter {
     Notice(&'static str),
     /// A recipient batch's push outcome, by target (`rex`, `webhook:<name>`) and result (R4).
     Push(&'static str, &'static str),
+    /// What a create's lookup of similar tasks came to (docs/duplicate-tasks.md).
+    Similar(&'static str),
     /// A write call, counted once however often it is retried.
     Write,
     /// A write attempt that ended in a commit conflict.
@@ -464,6 +466,14 @@ impl Metrics {
         }
     }
 
+    /// Counts what a create's lookup of similar tasks came to
+    /// (`muster_similar_lookups_total`).
+    pub(crate) fn similar_lookup(&self, result: &'static str) {
+        self.history()
+            .current
+            .increment(Counter::Similar(result), 1);
+    }
+
     /// Counts one recipient batch's push outcome (`muster_pushes_total`).
     pub(crate) fn pushed(&self, target: &'static str, result: &'static str) {
         self.history()
@@ -676,6 +686,10 @@ fn write_counts(text: &mut String, counts: &Counts) {
                 "muster_pushes_total",
                 format!(r#"{{target="{target}",result="{result}"}}"#),
             ),
+            Counter::Similar(result) => (
+                "muster_similar_lookups_total",
+                format!(r#"{{result="{result}"}}"#),
+            ),
             Counter::Write | Counter::WriteConflict => continue,
         };
         if name != previous {
@@ -819,6 +833,7 @@ database_user = "musterd"
         .unwrap();
         let state = AppState::new(Arc::new(()), config);
         state.metrics().notice_lag(Duration::from_secs(12), 2);
+        state.metrics().similar_lookup("slow");
         state.metrics().set_gauges(Gauges {
             unread: Some(
                 (0..53)
@@ -838,6 +853,8 @@ database_user = "musterd"
             .unwrap();
         let output = String::from_utf8(body.to_vec()).unwrap();
         for expected in [
+            "# TYPE muster_similar_lookups_total counter",
+            r#"muster_similar_lookups_total{result="slow"} 1"#,
             "# TYPE muster_notifier_lag_seconds histogram",
             r#"muster_notifier_lag_seconds_bucket{le="10"} 0"#,
             r#"muster_notifier_lag_seconds_bucket{le="15"} 2"#,

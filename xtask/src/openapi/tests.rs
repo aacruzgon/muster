@@ -399,7 +399,12 @@ fn each_operation_takes_its_query_parameters() {
         ),
         (
             "searchTasks",
-            vec![("limit", false), ("project", false), ("q", true)],
+            vec![
+                ("limit", false),
+                ("project", false),
+                ("q", true),
+                ("similar", false),
+            ],
         ),
         (
             "showTask",

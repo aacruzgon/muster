@@ -34,8 +34,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use muster_core::{
     Actor, AgentId, BlockedOn, DisplayStatus, EventId, EventTask, EventVerb, HistoryEntry,
-    HistoryPosition, InvariantViolation, Link, LinkKind, Note, NoteKind, ProjectKey, Readiness,
-    Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskNumber, TaskRecord, Title, assess,
+    HistoryPosition, InvariantViolation, Link, LinkKind, Note, NoteKind, Outcome, ProjectKey,
+    Readiness, Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskNumber, TaskRecord,
+    Title, assess,
 };
 use serde::Deserialize;
 use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, ToSql as _, Value};
@@ -44,7 +45,7 @@ use tokio::time::Instant;
 use crate::surreal::{EXPORT_TIMEOUT, Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
     DatabaseStatus, HistoryRequest, Missing, ReadyQuery, SchemaVersion, ShowRequest, StoreError,
-    StoreResult, TaskFilter, TaskPage, TaskSnapshot, history_cut,
+    StoreResult, TaskFilter, TaskHead, TaskPage, TaskSnapshot, history_cut,
 };
 
 const ID: Param = Param::new("id");
@@ -176,6 +177,13 @@ const SIZED_BY_ID: &str = concat!(
     text_len!(),
     " AS size FROM $ids"
 );
+// The tasks of `$ids` without their large fields, and those the `duplicates` edges of `$ids` lead
+// to: what a lookup of similar tasks reads (docs/duplicate-tasks.md).
+const HEADS_BY_ID: &str = "SELECT record::id(id) AS key, title, labels, status, outcome, \
+    (serves != NONE) AS serves FROM $ids";
+const DUPLICATE_TARGETS: &str = "SELECT record::id(in) AS from_key, record::id(out) AS key, \
+    out.title AS title, out.labels AS labels, out.status AS status, out.outcome AS outcome, \
+    (out.serves != NONE) AS serves FROM $ids->duplicates ORDER BY id";
 // The candidates of `ready`: what `assess` could call ready, with the facts it needs beside
 // each, so one query reads a task, its blockers' statuses and its parent's deferral together.
 // A task deferred past `$now` is pruned here, since `assess` refuses it anyway, so each page
@@ -1014,6 +1022,87 @@ pub(crate) async fn text_lens(store: &SurrealStore, ids: &[TaskId]) -> StoreResu
                             .ok_or_else(|| not_found(Missing::Task(id.clone())))
                     })
                     .collect()
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// A row of [`HEADS_BY_ID`], or of [`DUPLICATE_TARGETS`] beside its `from_key`.
+#[derive(Debug, Deserialize)]
+struct HeadRow {
+    key: (String, u32),
+    title: Title,
+    labels: BTreeSet<String>,
+    status: Status,
+    #[serde(default)]
+    outcome: Option<Outcome>,
+    serves: bool,
+}
+
+impl HeadRow {
+    fn head(self) -> Result<TaskHead, BadRecord> {
+        Ok(TaskHead {
+            id: task_id(self.key)?,
+            title: self.title,
+            labels: self.labels,
+            status: self.status,
+            outcome: self.outcome,
+            serves: self.serves,
+        })
+    }
+}
+
+/// [`crate::Store::task_heads`]: one query of the tasks, without their large fields.
+pub(crate) async fn task_heads(store: &SurrealStore, ids: &[TaskId]) -> StoreResult<Vec<TaskHead>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let records: Vec<RecordId> = ids.iter().map(task_record).collect();
+    let records = &records;
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx
+                    .run(Stmt::new(HEADS_BY_ID).bind(IDS, records.clone()))
+                    .await?;
+                let mut heads = rows(&mut res, 0)?
+                    .into_iter()
+                    .map(|row| Ok(decode::<HeadRow>(row)?.head()?))
+                    .collect::<Result<Vec<_>, Fail>>()?;
+                heads.sort_by(|a, b| a.id.cmp(&b.id));
+                Ok(heads)
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::duplicate_targets`]: one query of the edges and the tasks they lead to.
+pub(crate) async fn duplicate_targets(
+    store: &SurrealStore,
+    ids: &[TaskId],
+) -> StoreResult<Vec<(TaskId, TaskHead)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let records: Vec<RecordId> = ids.iter().map(task_record).collect();
+    let records = &records;
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx
+                    .run(Stmt::new(DUPLICATE_TARGETS).bind(IDS, records.clone()))
+                    .await?;
+                let mut targets = Vec::new();
+                for mut row in rows(&mut res, 0)? {
+                    let from = task_id(decode(row["from_key"].take())?)?;
+                    targets.push((from, decode::<HeadRow>(row)?.head()?));
+                }
+                targets.sort_by(|a, b| (&a.0, &a.1.id).cmp(&(&b.0, &b.1.id)));
+                Ok(targets)
             }
             .await;
             (tx, result)

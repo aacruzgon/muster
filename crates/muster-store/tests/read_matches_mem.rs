@@ -21,13 +21,15 @@ use std::collections::BTreeSet;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     BlockedOn, ClaimToken, Credential, IdempotencyKey, Lease, Link, LinkKind, NoteKind, Outcome,
-    Priority, ProjectKey, ProjectName, Task, TaskId, TaskKind, Title,
+    Priority, ProjectKey, ProjectName, Serves, Task, TaskId, TaskKind, Title,
 };
 use muster_store::{
-    BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, NewNote, NewTask, ProjectGraphQuery,
-    ReadyQuery, RequestHash, ShowRequest, Store, StoredResponse, TaskFilter, WriteContext, Written,
+    BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ImportFile, NewNote, NewTask,
+    ProjectGraphQuery, ReadyQuery, RequestHash, ShowRequest, Store, StoredResponse, TaskFilter,
+    TaskHead, WriteContext, Written, survivors,
 };
 use muster_testkit::mem::{MemClock, MemStore};
+use muster_testkit::surreal::ScratchServer;
 use runtime::run;
 use seed::{env, project, put};
 
@@ -95,6 +97,28 @@ impl Mem {
         let ctx = self.ctx("mac:orch");
         let l = Link::new(kind, tid(from), tid(to)).unwrap();
         let _ = fresh(self.store.link(&ctx, l, &rsp).await.unwrap());
+    }
+
+    /// Imports the project `project` with one task, which serves a round of `of`'s: the only way
+    /// to such a task with no procedure to run.
+    async fn import_served(&mut self, project: &str, of: &str) {
+        let of = self.store.task(&tid(of)).await.unwrap();
+        let mut home = self.store.project(&of.id.project).await.unwrap();
+        home.key = key(project);
+        let mut parts = of.clone().into_parts();
+        parts.id = tid(&format!("{project}-1"));
+        parts.serves = Some(Serves {
+            task: of.id,
+            step: "audit".to_owned(),
+            round: 1,
+        });
+        let file = ImportFile {
+            projects: vec![(1, home)],
+            tasks: vec![(2, Task::new(parts).unwrap())],
+            ..ImportFile::default()
+        };
+        let ctx = self.ctx("mac:orch");
+        let _ = fresh(self.store.import(&ctx, &file, &rsp).await.unwrap());
     }
 
     async fn claim(&mut self, who: &str, task: &str) -> ClaimToken {
@@ -744,5 +768,151 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
             .await
             .unwrap();
         assert!((3..all.len()).contains(&ready.len()), "{}", ready.len());
+    });
+}
+
+/// The tasks and edges a lookup of similar tasks is tested on: loops of closed duplicates, with and
+/// without a way out, and two audits, one by its label (`pj-9`) and one by what it serves (`zz-1`).
+async fn duplicates_and_audits() -> Mem {
+    let clock = MemClock::new("2026-11-24T00:00:00Z".parse().unwrap());
+    let mut mem = Mem {
+        store: MemStore::new(clock.clone()),
+        clock,
+        n: 0,
+    };
+    let ctx = mem.ctx("mac:setup");
+    let name = ProjectName::new("Project").unwrap();
+    let _ = fresh(
+        mem.store
+            .create_project(&ctx, key("pj"), name, &rsp)
+            .await
+            .unwrap(),
+    );
+    for n in 1..=10 {
+        mem.create("pj", &format!("task {n}"), |t| {
+            if n == 9 {
+                t.labels = ["audit", "ci"].map(str::to_owned).into();
+            }
+        })
+        .await;
+    }
+    // 1 -> 2 -> 3 -> 1 is a loop with no way out; 4 -> 5 -> 6 -> 4 leads out from 6 to 10 and
+    // to 9; 7 -> 8, which is open, and 7 -> 1.
+    for (from, to) in [
+        (1, 2),
+        (2, 3),
+        (3, 1),
+        (4, 5),
+        (5, 6),
+        (6, 4),
+        (6, 10),
+        (6, 9),
+        (7, 8),
+        (7, 1),
+    ] {
+        mem.link(
+            LinkKind::Duplicates,
+            &format!("pj-{from}"),
+            &format!("pj-{to}"),
+        )
+        .await;
+    }
+    for (n, outcome) in (1..=7)
+        .map(|n| (n, Outcome::Duplicate))
+        .chain([(10, Outcome::Wontfix)])
+    {
+        let ctx = mem.ctx("mac:orch");
+        let request = CloseRequest {
+            task: tid(&format!("pj-{n}")),
+            credential: Credential::NoToken,
+            outcome,
+            duplicate_of: None,
+            report: None,
+        };
+        let _ = fresh(mem.store.close(&ctx, request, &rsp).await.unwrap());
+    }
+    // An audit by its `serves` alone, with no label, that a duplicate leads to.
+    mem.import_served("zz", "pj-8").await;
+    mem.link(LinkKind::Duplicates, "pj-6", "zz-1").await;
+    mem
+}
+
+/// Writes `mem`'s tasks `all`, and the edges between them, into SurrealDB.
+async fn copy(server: &ScratchServer, mem: &Mem, all: &[Task]) {
+    for name in ["pj", "zz"] {
+        project(server, name).await;
+    }
+    for t in all {
+        let mut parts = t.clone().into_parts();
+        let round = parts.serves.take();
+        let _ = put(server, &Task::new(parts).unwrap()).await;
+        if let Some(s) = round {
+            let (task, of) = (seed::rid(&t.id), seed::rid(&s.task));
+            let set = format!(
+                "UPDATE {task} SET serves = {{ task: {of}, step: '{}', round: {} }};",
+                s.step, s.round
+            );
+            server.sql(&set).await.unwrap();
+        }
+    }
+    for t in all {
+        for l in mem.store.links(&t.id, NonZeroU32::MIN).await.unwrap() {
+            if l.from() == &t.id {
+                let (from, to) = (l.from().to_string(), l.to().to_string());
+                seed::relate(server, l.kind(), &from, &to).await;
+            }
+        }
+    }
+}
+
+/// What a lookup of similar tasks reads (docs/duplicate-tasks.md): each task without its large
+/// fields, the edges a hop of `duplicates` follows, and the task a closed duplicate leads to, the
+/// same from both stores, whatever shape the edges make.
+#[test]
+fn the_reads_of_similar_tasks_answer_as_memstore_does_and_end_on_a_loop() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        let mem = duplicates_and_audits().await;
+        let all = mem.store.tasks(&TaskFilter::default()).await.unwrap();
+        copy(&server, &mem, &all).await;
+
+        // A task that doesn't exist is left out, and the answer is in id order.
+        let mut ids: Vec<TaskId> = all.iter().rev().map(|t| t.id.clone()).collect();
+        ids.push(tid("pj-99"));
+        ids.push(tid("nope-1"));
+        let heads = store.task_heads(&ids).await.unwrap();
+        assert_eq!(heads, all.iter().map(TaskHead::of).collect::<Vec<_>>());
+        assert_eq!(heads, mem.store.task_heads(&ids).await.unwrap());
+        let audits = |heads: &[TaskHead]| -> Vec<String> {
+            let audits = heads.iter().filter(|h| h.is_audit());
+            audits.map(|h| h.id.to_string()).collect()
+        };
+        assert_eq!(audits(&heads), ["pj-9", "zz-1"]);
+        assert_eq!(heads.iter().filter(|h| h.is_closed_duplicate()).count(), 7);
+
+        let ids: Vec<TaskId> = all.iter().map(|t| t.id.clone()).collect();
+        let targets = store.duplicate_targets(&ids).await.unwrap();
+        assert_eq!(targets.len(), 11);
+        let to: Vec<TaskHead> = targets.iter().map(|(_, to)| to.clone()).collect();
+        assert_eq!(audits(&to), ["pj-9", "zz-1"]);
+        assert_eq!(targets, mem.store.duplicate_targets(&ids).await.unwrap());
+        assert_eq!(store.duplicate_targets(&[]).await.unwrap(), []);
+
+        let duplicates = &ids[..7];
+        let found = survivors(&store, duplicates).await.unwrap();
+        assert_eq!(found, survivors(&mem.store, duplicates).await.unwrap());
+        let named: Vec<(String, String)> = found
+            .iter()
+            .map(|(from, to)| (from.to_string(), to.id.to_string()))
+            .collect();
+        let want = [
+            ("pj-4", "pj-9"),
+            ("pj-5", "pj-9"),
+            ("pj-6", "pj-9"),
+            ("pj-7", "pj-8"),
+        ];
+        assert_eq!(named, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
     });
 }

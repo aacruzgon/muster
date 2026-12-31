@@ -1,6 +1,6 @@
 # Duplicate tasks: a warning at create, and closing what a merge finishes
 
-**Status: [slices 1 and 2](#building-it), `merge-pr --also-closes` and `close --duplicate-of`, are built; 3 and 4 are designed** (muster-847, asked for by the user on 2026-12-30; [its decisions](#decisions-taken) were taken that day). As each [slice](#building-it) lands, its rules move into [CLI and API](cli-and-api.md), [Lifecycle](lifecycle.md) and [Tools](../tools/README.md#merge-pr).
+**Status: partly built** (muster-847, asked for by the user on 2026-12-30; [its decisions](#decisions-taken) were taken that day). [Slices 1 and 2](#building-it), `merge-pr --also-closes` and `close --duplicate-of`, and [slice 3](#building-it), the server's side of the warning at create (muster-856), are built; the CLI doesn't show the warning yet. As each [slice](#building-it) lands, its rules move into [CLI and API](cli-and-api.md), [Lifecycle](lifecycle.md) and [Tools](../tools/README.md#merge-pr).
 
 Two open tasks, muster-339 and muster-352, were found to be work already done under muster-564 and muster-567. Nothing linked the pairs, so each merge closed one task and left the other open. This design adds:
 
@@ -26,9 +26,9 @@ To go ahead, do nothing. With `--json`, stderr stays empty and the task on stdou
 "similar": [{"id": "muster-352", "title": "launchd-run nits from #614 (GitHub #621)", "status": "open"}]
 ```
 
-A closed task also has its `outcome`. A similar task that was itself closed as a duplicate is replaced by the task its `duplicates` edges lead to, named once, and left out if they lead only to closed duplicates (plain `muster link` can make a loop), so the command in the warning is never one that [`--duplicate-of`](#closing-a-duplicate) refuses.
+A closed task also has its `outcome`. A similar task that was itself closed as a duplicate is replaced, before the three are chosen, by the task its `duplicates` edges lead to (the nearest that isn't a closed duplicate, then the lowest id), named once, even if it is in another project. It is left out if they lead only to closed duplicates (plain `muster link` can make a loop) or nowhere (an [import](cli-and-api.md#commands) leaves out an edge to a task it doesn't have), so the command in the warning is never one that [`--duplicate-of`](#closing-a-duplicate) refuses.
 
-**To look first**, `muster search --similar "TITLE"` lists the similar tasks, up to `--limit`, and creates nothing. It needs a project, as `create` does (exit 1 without one). Unlike a create, it waits for the index and answers busy or building as any search does.
+**To look first**, `muster search --similar "TITLE"` lists the similar tasks, up to `--limit` and never more than the 50 the lookup takes, and creates nothing. It needs a project, as `create` does (exit 1 without one). Unlike a create, it waits for the index and answers busy or building as any search does.
 
 ### What "similar" means
 
@@ -51,12 +51,23 @@ Bodies aren't compared. They are long and quote other tasks, and the titles alon
 
 The 23 include all three pairs that were closed as duplicates (0.45, 0.55 and 0.76) and a fourth with almost the same title that nobody had linked (muster-566 and muster-351, 0.96). At 0.45, 9 are left, but the lowest known pair scores 0.448. Most of the others are neighbours, such as two flaky tests under CI load. A duplicate described in other words is missed: this is a hint, not a guarantee.
 
+**With the index's own analyzer and weights**, replayed the same day over 863 tasks for slice 3: 28 of the 370 creates that aren't audits warned (8%), and the best match never ranked below 4th of the 50 candidates. Every known pair is the new task's best match:
+
+| New task | Older task | Score |
+| --- | --- | --- |
+| muster-564 | muster-339 | 0.544 |
+| muster-567 | muster-352 | 0.447 |
+| muster-565 | muster-62 | 0.774 |
+| muster-566 | muster-351 | 0.960 |
+
+A test holds these scores (`crates/muster-search/src/tests.rs`, `the_known_duplicates_are_similar_by_the_indexs_own_terms_and_weights`), so a change to the analyzer or the weights that would lose a pair fails.
+
 ### How it is computed
 
-- **From the search index.** `muster-search` gains a query over titles that takes tasks with *any* of the words, where a search wants them all, and returns the best 50 by shared weight. In the replay the best match was always in the first 10. The store then reads those tasks' titles, labels, statuses, outcomes and `serves`, not their bodies. The index holds no titles, so `muster-search` then makes each title's terms and looks up their weights. `muster-core` can't call the analyzer, so its pure function takes the terms with their weights and applies the rule. The index's format doesn't change. A title past a search's 64 words is not looked up.
+- **From the search index.** `muster-search` gains a query over titles that takes tasks with *any* of the words, where a search wants them all, and returns the best 50 by shared weight. In the replay the best match was always in the first 10. The store then reads those tasks' titles, labels, statuses, outcomes and `serves`, not their bodies, and follows the `duplicates` edges of a similar one that was closed as a duplicate, visiting each task once. The index holds no titles, so `muster-search` then makes each title's terms and looks up their weights. `muster-core` can't call the analyzer, so its pure function takes the terms with their weights and applies the rule. The index's format doesn't change. A title past a search's 64 words is not looked up.
 - **Before the commit, and stored with the answer.** A retry under the same idempotency key gets the first answer byte for byte, `similar` included, and never a warning about the task it created itself. Two creates at the same instant can miss each other, which is accepted.
-- **It never fails or holds up a create.** The lookup has 250 ms in all, the wait for the index to take in recent writes included, and it doesn't wait for a search's turn. If the index is building, busy, absent or too slow, the task is created without the field, and a metric counts the skip.
-- **Cost.** A six-word search in one project of N4's size takes 1.4 ms ([measured](search-index.md#measured)), and a write just before the create adds about 13 ms for the index to take it in. Neither figure is of this query, which takes any of the words and reads up to 50 titles after it. The slice measures a create at N4 with and without the lookup, and how often the lookup is skipped.
+- **It never fails or holds up a create.** The lookup has 250 ms in all, the wait for the index to take in recent writes included, and it doesn't wait for a search's turn. If the index is building, busy, absent or too slow, the task is created without the field, and [`muster_similar_lookups_total`](operations.md#metrics) counts the skip.
+- **Cost.** A six-word search in one project of N4's size takes 1.4 ms ([measured](search-index.md#measured)), and a write just before the create adds about 13 ms for the index to take it in. Neither figure is of this query, which takes any of the words and reads up to 50 titles after it. **Measured with the lookup at N4** ([Search index](search-index.md#similar-titles)): it adds about 8 ms to a create at the median, and about 32 ms when another write came just before, where the 95th percentile goes from 22 to 151 ms. 1 lookup of 1,300 was skipped.
 - **Only `POST /v1/tasks` looks.** An import doesn't, nor does a procedure when it spawns a task. A script that creates with `--json`, such as `load-backlog`, sees only the new field.
 
 ## Closing a duplicate
@@ -112,7 +123,7 @@ Each slice is one pull request with its tests and docs. Slice 4 needs slices 2 a
 
 1. **`merge-pr --also-closes`:** `tools/merge-pr`, `tools/test_merge_pr.py` (each row of the table, a failed close, a second run), the tools README and the orchestrator's part of the `muster` skill.
 2. **`close --duplicate-of`** (`contract`): the body's field, the store's transaction, the CLI flag, the goldens, [Lifecycle](lifecycle.md) and [Concurrency](concurrency.md).
-3. **Similar tasks in the server** (`contract`): the rule in `muster-core`, with the pairs above as tests; the title query in `muster-search`; the store's read; both routes; the metric; and the measurement at N4. **The known pairs must pass with the index's own analyzer**, not only the replay's stemmer: muster-352 and muster-567 score 0.447 to 0.448 in two replays, close to the 0.40 threshold. If one falls below it, the threshold is decided again before the slice merges. Tests also cover a replay's answer, an index that is building, and the 250 ms limit.
+3. **Similar tasks in the server** (`contract`): the rule in `muster-core`, with the pairs above as tests; the title query in `muster-search`; the store's read; both routes; the metric; and the measurement at N4. **The known pairs must pass with the index's own analyzer**, not only the replay's stemmer: muster-352 and muster-567 score 0.447 to 0.448 in two replays, close to the 0.40 threshold. If one falls below it, the threshold is decided again before the slice merges. Tests also cover a similar task whose `duplicates` edges form a loop, a replay's answer, an index that is building, and the 250 ms limit. **Built** (muster-856).
 4. **Similar tasks in the CLI:** the warning, `search --similar`, the goldens, and a line in the `muster` skill: look before you create, and act on the warning.
 
 ## Decisions taken

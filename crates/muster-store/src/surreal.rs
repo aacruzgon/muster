@@ -2098,6 +2098,17 @@ impl Store for SurrealStore {
         crate::telemetry::observe("text_lens", read::text_lens(self, ids)).await
     }
 
+    async fn task_heads(&self, ids: &[TaskId]) -> StoreResult<Vec<crate::TaskHead>> {
+        crate::telemetry::observe("task_heads", read::task_heads(self, ids)).await
+    }
+
+    async fn duplicate_targets(
+        &self,
+        ids: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, crate::TaskHead)>> {
+        crate::telemetry::observe("duplicate_targets", read::duplicate_targets(self, ids)).await
+    }
+
     async fn task_texts(&self, ids: &[TaskId]) -> StoreResult<Vec<muster_core::TaskText>> {
         crate::telemetry::observe("task_texts", crate::index_text::task_texts(self, ids)).await
     }
