@@ -353,9 +353,6 @@ impl ImportFile {
                         .filter(|id| tasks.contains_key(id))
                         .cloned(),
                 );
-                if link.kind() == LinkKind::ParentOf && outside.contains(link.to()) {
-                    plan.placed.insert(link.to().clone());
-                }
                 plan.crossing.push((*line, link));
             } else {
                 plan.links.push((*line, link));
@@ -366,8 +363,9 @@ impl ImportFile {
         Ok(plan)
     }
 
-    /// Checks that each project's root is an epic of its own, under nothing, and takes the rank
-    /// of each task whose link to its parent isn't written.
+    /// Checks that each project's root is an epic of its own, under nothing, takes the rank of
+    /// each task whose link to its parent isn't written, and finds the tasks already in the
+    /// database that get a parent.
     fn check_roadmaps(
         &self,
         tasks: &BTreeMap<&TaskId, &Task>,
@@ -394,6 +392,9 @@ impl ImportFile {
             }
             children.insert(link.to());
         }
+        let here = children.iter().copied();
+        let here = here.filter(|id| !tasks.contains_key(*id));
+        plan.placed = here.cloned().collect();
         for task in tasks.values() {
             if task.rank.is_some() && !children.contains(&task.id) {
                 let mut parts = Task::clone(plan.task(task)).into_parts();

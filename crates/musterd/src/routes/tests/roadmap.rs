@@ -277,7 +277,7 @@ async fn an_export_carries_the_plan_and_an_import_brings_it_back() {
         let link = json!({"record": "link", "kind": "parent_of", "from": "lib-1", "to": child});
         let file = [project, over, link].map(|line| line.to_string());
         Req::new(Method::Post, "/import")
-            .key(&format!("\"lib over {child}\""))
+            .key(&format!("\"lib-over-{child}\""))
             .raw(&file.join("\n"))
             .header("content-type", "application/x-ndjson")
     };
