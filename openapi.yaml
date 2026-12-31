@@ -934,6 +934,15 @@ paths:
           type: integer
           format: int32
           minimum: 1
+      - name: similar
+        in: query
+        description: |-
+          Take `q` as a title, and find the tasks of `project`, which is then required, with a
+          similar one: those `POST /v1/tasks` would name for a new task with that title, up to
+          `limit` and never more than 50, the most similar first. Each hit's `matched` is `title`.
+        required: false
+        schema:
+          type: boolean
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
@@ -1250,7 +1259,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/TaskView'
+                $ref: '#/components/schemas/CreatedTaskView'
         default:
           $ref: '#/components/responses/Problem'
   /v1/tasks/{id}:
@@ -2773,6 +2782,152 @@ components:
           maxLength: 200
           minLength: 1
       additionalProperties: false
+    CreatedTaskView:
+      type: object
+      description: '`POST /v1/tasks`''s answer: the task as `TaskView` shows it, and the tasks it looks like. The create went through whatever they are.'
+      required:
+      - schema
+      - id
+      - title
+      - body
+      - kind
+      - priority
+      - status
+      - labels
+      - acceptance
+      - files
+      - claim_epoch
+      - rev
+      - created_at
+      - updated_at
+      properties:
+        acceptance:
+          type: array
+          items:
+            type: string
+          description: Acceptance criteria.
+        blocked:
+          oneOf:
+          - $ref: '#/components/schemas/BlockedView'
+            description: Why it is blocked; present exactly when the status is `blocked`.
+          - type: 'null'
+        body:
+          type: string
+          description: The brief.
+        claim:
+          oneOf:
+          - $ref: '#/components/schemas/ClaimView'
+            description: The live claim; present exactly when the status is `in_progress`.
+          - type: 'null'
+        claim_epoch:
+          type: integer
+          format: int32
+          description: How many times the task has been claimed.
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        created_by:
+          type: string
+          description: The agent that created the task, or whose report made a procedure step create it. An import keeps the one its file gives. Absent for a task created before the server recorded it
+          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
+        decisions:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionView'
+          description: Questions raised on the task.
+        defer_until:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        files:
+          type: array
+          items:
+            type: string
+          description: File hints.
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        kind:
+          type: string
+          description: What sort of work a task is
+          enum:
+          - task
+          - bug
+          - epic
+          - chore
+          - question
+        labels:
+          type: array
+          items:
+            type: string
+          description: Labels.
+          uniqueItems: true
+        last_claim:
+          oneOf:
+          - $ref: '#/components/schemas/LastClaimView'
+            description: The last claim that ended.
+          - type: 'null'
+        outcome:
+          type: string
+          description: How a task was closed
+          enum:
+          - done
+          - wontfix
+          - duplicate
+          - superseded
+        priority:
+          type: integer
+          description: Priority, 0 (urgent) to 4
+          maximum: 4
+          minimum: 0
+        procedure:
+          oneOf:
+          - $ref: '#/components/schemas/RunView'
+            description: The pinned procedure run.
+          - type: 'null'
+        report:
+          type:
+          - string
+          - 'null'
+          description: The closing report.
+        rev:
+          type: integer
+          format: int32
+          description: The record's revision.
+          minimum: 0
+        schema:
+          $ref: '#/components/schemas/TaskShape'
+          description: '`muster.task/1`.'
+        serves:
+          oneOf:
+          - $ref: '#/components/schemas/ServesView'
+            description: The round served by a spawned task.
+          - type: 'null'
+        similar:
+          type: array
+          items:
+            $ref: '#/components/schemas/SimilarTaskView'
+          description: Up to three tasks of the project with a similar title, the most similar first. Absent when there is none, or the lookup was skipped.
+        status:
+          type: string
+          description: A task's status
+          enum:
+          - open
+          - in_progress
+          - blocked
+          - closed
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
+        updated_at:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
     DecisionView:
       type: object
       description: A question on a task.
@@ -4594,6 +4749,39 @@ components:
           type: string
           description: A task id, such as uwb-17
           pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+    SimilarTaskView:
+      type: object
+      description: A task that looks like the one just created, as `createTask`'s answer names it.
+      required:
+      - id
+      - title
+      - status
+      properties:
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        outcome:
+          type: string
+          description: How a task was closed
+          enum:
+          - done
+          - wontfix
+          - duplicate
+          - superseded
+        status:
+          type: string
+          description: A task's status
+          enum:
+          - open
+          - in_progress
+          - blocked
+          - closed
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
     SpawnBody:
       type: object
       description: Template for a spawned task.

@@ -8,9 +8,9 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 use muster_api::{
-    CreateTaskBody, EditTaskBody, Graph, GraphParams, GraphTask, HistoryView, LinkView, ListParams,
-    NoteView, ReadyParams, SearchHitView, SearchParams, SearchResults, ShowParams, TaskDetail,
-    TaskList, TaskView,
+    CreateTaskBody, CreatedTaskView, EditTaskBody, Graph, GraphParams, GraphTask, HistoryView,
+    LinkView, ListParams, NoteView, ReadyParams, SearchHitView, SearchParams, SearchResults,
+    ShowParams, TaskDetail, TaskList, TaskView,
 };
 use muster_core::{ExitCode, Task, TaskId};
 use muster_store::{
@@ -21,6 +21,7 @@ use muster_store::{
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
+use super::similar;
 use super::support::{Query, Seen, TaskPath, Write, bad_input, json, reply, stored, task_view};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -206,8 +207,12 @@ fn search_params(mut q: Query) -> ApiResult<SearchParams> {
         })?,
         project: q.one("project")?,
         limit: q.count("limit")?,
+        similar: q.flag("similar")?,
     };
     q.finish()?;
+    if params.similar && params.project.is_none() {
+        return Err(bad_input("similar needs a project"));
+    }
     Ok(params)
 }
 
@@ -309,14 +314,15 @@ pub(super) async fn list<S: Store + 'static>(
 /// (docs/search-index.md), each with its task as the store has it now. A search takes a turn of
 /// [`PageGate`]'s, as a page of tasks does: what it holds is its hits' tasks, up to
 /// [`PAGE_BYTES`] of them. With no index kept (no `search_index`), the store searches, as before
-/// the index, a search across every project in a turn of [`SearchGate`]'s.
+/// the index, a search across every project in a turn of [`SearchGate`]'s; but a search for
+/// similar titles ([`similar`]) needs the index.
 pub(super) async fn search<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
     query: Query,
 ) -> ApiResult<Response> {
     let params = search_params(query)?;
-    if matches!(state.search().state(), IndexState::Off) {
+    if matches!(state.search().state(), IndexState::Off) && !params.similar {
         let answer = store_search_answer(&state, &params);
         return match params.project {
             Some(_) => answer.await,
@@ -360,17 +366,14 @@ async fn index_search_answer<S: Store + 'static>(
         .limit
         .unwrap_or(DEFAULT_LIMIT)
         .min(muster_api::MAX_TASKS);
+    let titles = params.similar;
     let search = async move {
-        let found: Vec<muster_search::IndexHit> =
-            tokio::task::spawn_blocking(move || index.search(project.as_ref(), &text, limit))
-                .await
-                .map_err(|e| ApiError::internal(format!("the search index's search failed: {e}")))?
-                .map_err(|e| {
-                    ApiError::new(
-                        ExitCode::Unreachable,
-                        format!("the search index can't be read: {e}"),
-                    )
-                })?;
+        if let Some(project) = project.clone().filter(|_| titles) {
+            let found = similar::similar_tasks(store, index, project, text).await?;
+            let most = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+            return Ok(similar::hits(found, most));
+        }
+        let found = similar::in_index(move || index.search(project.as_ref(), &text, limit)).await?;
         Ok::<_, ApiError>(
             found
                 .into_iter()
@@ -444,7 +447,7 @@ fn search_timeout() -> ApiError {
 }
 
 /// Store telemetry already counts a call that reached its own deadline.
-fn search_error(error: StoreError) -> ApiError {
+pub(super) fn search_error(error: StoreError) -> ApiError {
     match error {
         StoreError::Unavailable(source) if source.is::<TransactionTimedOut>() => search_timeout(),
         other => other.into(),
@@ -627,7 +630,7 @@ pub(super) async fn graph<S: Store + 'static>(
     })
 }
 
-/// `POST /v1/tasks`.
+/// `POST /v1/tasks`: the task, and up to three it looks like ([`similar::at_create`]).
 pub(super) async fn create<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
@@ -653,7 +656,12 @@ pub(super) async fn create<S: Store + 'static>(
         blocks: body.blocks,
         parent: body.parent,
     };
-    let respond = stored(StatusCode::CREATED, task_view);
+    // Before the commit, so that the answer stored with the write, which a retry gets, has them.
+    let similar = similar::at_create(&state, &new).await;
+    let respond = stored(StatusCode::CREATED, |task: &Task| CreatedTaskView {
+        task: task_view(task),
+        similar: similar.clone(),
+    });
     let store = state.store();
     let written = match &start {
         Some(start) => store.create_task_with_run(&ctx, new, start, &respond).await,

@@ -100,6 +100,11 @@ pub struct SearchParams {
     /// At most this many hits, default 20. The server accepts larger limits but returns at most 500 hits.
     #[param(value_type = Option<u32>, minimum = 1)]
     pub limit: Option<NonZeroU32>,
+    /// Take `q` as a title, and find the tasks of `project`, which is then required, with a
+    /// similar one: those `POST /v1/tasks` would name for a new task with that title, up to
+    /// `limit` and never more than 50, the most similar first. Each hit's `matched` is `title`.
+    #[serde(default)]
+    pub similar: bool,
 }
 
 /// The most notes, or events, one answer of `GET /v1/tasks/{id}` holds, and how many it

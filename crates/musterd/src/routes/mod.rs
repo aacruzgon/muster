@@ -57,6 +57,7 @@ mod meta;
 mod notices;
 mod procedures;
 mod projects;
+mod similar;
 mod support;
 mod tasks;
 

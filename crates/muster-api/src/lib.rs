@@ -47,9 +47,9 @@ pub use response::{
 };
 pub use version::{CliVersion, cli_too_old};
 pub use view::{
-    ActorView, AgentView, BlockedView, ClaimView, HealthView, HistoryView, LastClaimView, LinkView,
-    NoteView, NoticeView, ProjectView, RepoView, SubscriptionView, TaskShape, TaskView,
-    UnknownActor,
+    ActorView, AgentView, BlockedView, ClaimView, CreatedTaskView, HealthView, HistoryView,
+    LastClaimView, LinkView, NoteView, NoticeView, ProjectView, RepoView, SimilarTaskView,
+    SubscriptionView, TaskShape, TaskView, UnknownActor,
 };
 
 use utoipa::OpenApi;
@@ -142,6 +142,8 @@ pub const INBOX_UNREAD_OTHER_LABEL: &str = "other";
     RunList,
     TaskShape,
     TaskView,
+    CreatedTaskView,
+    SimilarTaskView,
     ClaimView,
     LastClaimView,
     BlockedView,
