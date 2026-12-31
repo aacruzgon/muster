@@ -11,7 +11,9 @@
 //! ([`TASKS_IN_PROJECT`]), a paged read of the project's record range whose order the plan
 //! gives (docs/testing.md, "A project's page is read in key order"), a page of `show`'s
 //! notes ([`NOTES_SIZED`], [`NOTES_IN_PAGE`]), whose order by place in the task's history is
-//! already total, and the edges projected on `show`'s single task row, ordered in Rust.
+//! already total, the edges projected on `show`'s single task row, ordered in Rust, and the rows
+//! `ready` reads by id ([`READY_BY_ID`]), put in Rust in the order of the ids its first query
+//! answered.
 //!
 //! Rows come back as JSON, through `serde_json::Value`'s own [`SurrealValue`] impl, with each
 //! record id projected to its key (`record::id(id) AS key`, `['uwb', 17]`). A task row goes
