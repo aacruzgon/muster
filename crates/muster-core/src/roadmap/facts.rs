@@ -145,9 +145,11 @@ impl PlanTask {
 ///
 /// For [`super::decide_roadmap`]: every task the request names, what each is under, up to the
 /// top, all that is directly under each of those parents and under each epic the request names,
-/// all that is anywhere under an epic it replaces, and the `blocks` and `relates_to` links of
-/// what it replaces and replaces it with, with every `blocks` link a cycle through those could
-/// take. A task it names that isn't here doesn't exist.
+/// all that is anywhere under an epic it replaces, or that it moves in a request that replaces
+/// an epic, and the `blocks` and `relates_to` links of what it replaces and replaces it with,
+/// with the tasks at their other ends and every `blocks` link a cycle through those could take.
+/// A root that adopts all names every epic of the project that has no parent. A task the request
+/// names that isn't here doesn't exist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanFacts {
     /// The project.

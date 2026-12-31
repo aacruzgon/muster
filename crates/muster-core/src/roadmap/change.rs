@@ -188,6 +188,22 @@ pub enum RoadmapError {
     /// The changes would write more than [`ROADMAP_MAX_WRITES`] tasks.
     #[error("the changes write more than {ROADMAP_MAX_WRITES} tasks")]
     TooManyWrites,
+    /// The place is after so many open tasks with no rank that ranking them, and the task, writes
+    /// more than [`ROADMAP_MAX_WRITES`] tasks. Before the first one, only the task is written.
+    #[error(
+        "{unranked} tasks before that place under {parent} have no rank yet, and a change writes \
+         at most {ROADMAP_MAX_WRITES} tasks: place {task} before {first}, the first one there"
+    )]
+    TooManyUnranked {
+        /// The task to place.
+        task: TaskId,
+        /// What it would be under.
+        parent: TaskId,
+        /// How many would get a rank first.
+        unranked: usize,
+        /// The first task there.
+        first: TaskId,
+    },
     /// The changes would add more than [`ROADMAP_MAX_LINKS`] links.
     #[error("the changes add more than {ROADMAP_MAX_LINKS} links")]
     TooManyLinks,
@@ -672,11 +688,21 @@ impl<'a> Working<'a> {
             beside: beside.map_or_else(|| parent.clone(), |s| s.id.clone()),
             source,
         };
+        let gets_rank = |s: &Sibling| s.rank.is_none() && (s.open || Some(&s.id) == anchor);
+        let unranked = low.iter().filter(|s| gets_rank(s)).count();
+        if let Some(first) = low.first().filter(|_| unranked >= ROADMAP_MAX_WRITES) {
+            return Err(RoadmapError::TooManyUnranked {
+                task: id.clone(),
+                parent: parent.clone(),
+                unranked,
+                first: first.id.clone(),
+            });
+        }
         let mut last: Option<Rank> = None;
         for sibling in low {
             match &sibling.rank {
                 Some(rank) => last = Some(rank.clone()),
-                None if sibling.open || Some(&sibling.id) == anchor => {
+                None if gets_rank(sibling) => {
                     let rank = Rank::between(last.as_ref(), None)
                         .map_err(|e| no_room(Some(sibling), e))?;
                     self.touch(&sibling.id);
@@ -773,7 +799,8 @@ impl<'a> Working<'a> {
     }
 
     /// Gives each of `with` the `blocks` links that `id` has with open tasks, both ways. A link
-    /// between two of the tasks the replace names goes with the task it replaces.
+    /// between two of the tasks the replace names goes with the task it replaces. One with a task
+    /// that isn't in the facts is kept: dropping it could release what still waits.
     fn carry_over(
         &mut self,
         id: &TaskId,
@@ -790,7 +817,7 @@ impl<'a> Working<'a> {
                 _ => None,
             })
             .filter(|(_, other)| !old.contains(other) && !with.contains(other))
-            .filter(|(_, other)| self.tasks.get(other).is_some_and(PlanTask::is_open))
+            .filter(|(_, other)| self.tasks.get(other).is_none_or(PlanTask::is_open))
             .collect();
         for new in with {
             for (blocks, other) in &carried {

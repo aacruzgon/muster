@@ -1007,7 +1007,18 @@ fn a_request_is_bounded_and_all_or_nothing() {
     let to = |n| vec![place(600, Destination::Before(id(n)))];
     assert_eq!(b.decide(to(502)).unwrap().placed.len(), 500);
     let end = vec![place(600, Destination::Under(id(2)))];
-    assert_eq!(b.decide(end), Err(RoadmapError::TooManyWrites));
+    let refused = b.decide(end).unwrap_err();
+    let RoadmapError::TooManyUnranked { first, .. } = &refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(
+        refused.to_string(),
+        "500 tasks before that place under app-2 have no rank yet, and a change writes at most \
+         500 tasks: place app-600 before app-3, the first one there"
+    );
+    // What it says to do instead writes one task.
+    let instead = b.decide(vec![place(600, Destination::Before(first.clone()))]);
+    assert_eq!(instead.unwrap().placed.len(), 1);
     let all: Vec<u32> = (3..503).collect();
     let swap = b.decide(vec![replace(&all, &[600])]);
     assert_eq!(swap, Err(RoadmapError::TooManyWrites));
@@ -1165,6 +1176,36 @@ fn nothing_is_ahead_in_a_closed_phase_and_nothing_is_order_of_the_root() {
     b.task(6, None);
     b.blocks(6, 1);
     assert_eq!(b.drift(DriftKind::Order), []);
+}
+
+#[test]
+fn a_link_to_a_task_the_store_didnt_read_is_carried_over() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.task(3, Some(2));
+    b.task(4, Some(2));
+    b.blocks(3, 5);
+    let decision = b.decide(vec![replace(&[3], &[4])]).unwrap();
+    let kept = Link::new(LinkKind::Blocks, id(4), id(5)).unwrap();
+    assert!(decision.links.contains(&kept), "5 would no longer wait");
+}
+
+#[test]
+fn a_task_with_no_rank_gets_one_where_it_is() {
+    let mut b = Board::new();
+    b.phase(2);
+    b.task(3, Some(2));
+    b.task(4, Some(2));
+    let decision = b.change(vec![place(4, Destination::Under(id(2)))]);
+    assert_eq!(numbers(decision.placed.iter().map(|p| &p.task)), [3, 4]);
+    // Another priority no longer moves it.
+    b.get(4).priority = Priority::URGENT;
+    assert_eq!(b.under(2), [3, 4]);
+    // From directly under the root, it comes from no phase.
+    b.task(5, Some(1));
+    let decision = b.change(vec![place(5, Destination::Under(id(2)))]);
+    let moved = decision.placed.last().unwrap();
+    assert_eq!((&moved.from_phase, &moved.to_phase), (&None, &Some(id(2))));
 }
 
 /// A fixed-seed xorshift64* generator.
