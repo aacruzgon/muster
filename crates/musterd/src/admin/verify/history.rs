@@ -70,8 +70,7 @@ fn query() -> String {
         "SELECT task, math::max(task_rev) AS newest FROM event \
          WHERE task != NONE GROUP BY task; \
          SELECT VALUE out FROM blocks; \
-         RETURN array::concat((SELECT VALUE out FROM parent_of), \
-         (SELECT VALUE id FROM task WHERE kind = 'epic')); \
+         SELECT VALUE out FROM parent_of; \
          SELECT VALUE serves.task FROM task WHERE serves != NONE; \
          SELECT before.parent AS from_parent, after.parent AS to_parent FROM event \
          WHERE verb = 'placed'; \
