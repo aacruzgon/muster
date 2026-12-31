@@ -15,7 +15,7 @@ of a Muster export refuses it, since the file names its projects
   `MUSTER_AGENT`. With neither you are `<machine>:human`: a person at the terminal.
 - **Project:** `--project`, then the current repository's mapping (by its `origin` remote, then
   its path), then `MUSTER_PROJECT`. A command that needs a project and finds none fails; it never
-  guesses. `ready`, `list`, `search` and `claim` with no id span every project when none is found.
+  guesses. `ready`, `list`, plain `search` and `claim` with no id span every project when none is found.
 - **Claim token:** `--token`, then `MUSTER_TOKEN`, but `MUSTER_TOKEN` only for the task
   `MUSTER_TASK` names. So a worker that closes or blocks *another* task (a duplicate it found)
   gets that task's own answer, not exit 4. `--force` ignores the environment's token, and
@@ -62,6 +62,7 @@ Reads:
 | `muster list [--status S] [--mine] [--label L] [--limit N] [--after ID]` | Tasks by status: `open`, `in_progress`, `blocked`, `closed`, in id order; every page unless `--limit` or `--after` asks for one, which then ends `more: --after ID` (JSON `next`) |
 | `muster graph ID [--depth 3]` | What blocks the task and what it blocks, with its parent and children, as a tree. JSON has `truncated: true` if the server omitted edges at its size limit |
 | `muster search TEXT [--limit 20]` | Full-text search; every word must appear somewhere in the task or its notes |
+| `muster search --similar TITLE [--limit 20]` | Find similar titles, including closed tasks. Needs a project and a search index. Returns at most 50 hits |
 | `muster status` / `muster doctor` | Reachability and versions / health checks |
 | `muster schema NAME` | The JSON Schema of a command's `--json` output (`muster schema problem` for errors) |
 | `muster procedure list [--runs [--step S]]` / `show NAME` | The project's procedures, or its live runs / one procedure's steps and the evidence each needs |
@@ -85,7 +86,7 @@ Everyone else's writes:
 
 | Command | Does |
 | --- | --- |
-| `muster create TITLE [--body -] [--kind K] [-p 0..4] [--label L] [--acceptance A] [--file F] [--blocks ID] [--parent ID]` | A new task (`-p` 0 is urgent, 2 the default) |
+| `muster create TITLE [--body -] [--kind K] [-p 0..4] [--label L] [--acceptance A] [--file F] [--blocks ID] [--parent ID]` | A new task (`-p` 0 is urgent, 2 the default). Similar titles are warned about on stderr or included as `similar` in `--json` |
 | `muster edit ID [--title T] [--body -] [-p N] [--label +L/-L] [--force]` | Change fields; exit 3 while another agent holds it, unless `--force` |
 | `muster link A blocks\|parent_of\|relates_to\|duplicates B` / `unlink` | Add or remove an edge; cycles are refused |
 | `muster close ID --force [--outcome O] --report -` | Close a task another agent holds or nobody holds |
