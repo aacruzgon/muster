@@ -2144,6 +2144,23 @@ impl Store for SurrealStore {
         crate::telemetry::observe("project_graph", read::project_graph(self, query, now)).await
     }
 
+    async fn roadmap(
+        &self,
+        query: &crate::RoadmapQuery,
+        now: Timestamp,
+    ) -> StoreResult<muster_core::Roadmap> {
+        crate::roadmap::roadmap(self, query, now).await
+    }
+
+    async fn change_roadmap(
+        &self,
+        ctx: &WriteContext,
+        write: &crate::RoadmapWrite,
+        respond: Respond<'_, crate::RoadmapChanged>,
+    ) -> StoreResult<Written<crate::RoadmapChanged>> {
+        crate::roadmap::change_roadmap(self, ctx, write, respond).await
+    }
+
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
         crate::telemetry::observe("notes", read::notes(self, id)).await
     }

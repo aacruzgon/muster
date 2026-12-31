@@ -1,0 +1,587 @@
+//! A project's roadmap reads and changes as `MemStore`'s does (docs/living-roadmap.md; the
+//! trait's documentation is the contract both follow).
+//!
+//! Each case imports one random board of two projects into both stores: epics in epics, plain
+//! tasks with others under them, ranks on some, every status, deferrals, questions, work that runs
+//! made, all four kinds of link, and a roadmap for one project or both. Then random writes
+//! run against both, most of them changes to the plan, among the writes that move a task too and
+//! those that change what a plan shows. Every answer is the same, a refusal by its words and a
+//! change by its whole decision, and after each write so is the plan. At the end of a
+//! case so are the plan's other views, each task's place, rank and revision, and its history.
+//!
+//! `MemStore` gives the core every task and link there is, and the SurrealDB store only what it
+//! reads for the request, so this also holds that to be enough. The core's own tests hold it for
+//! the list in `PlanFacts`.
+//!
+//! What a live run shows needs a definition, which `MemStore` doesn't keep: `roadmap.rs` has it.
+
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use core::num::NonZeroU32;
+use std::collections::BTreeSet;
+
+use jiff::{SignedDuration, Timestamp};
+use muster_core::{
+    Adopt, BlockedOn, Credential, Destination, EventVerb, HistoryEntry, IdempotencyKey, Lease,
+    Link, LinkKind, Outcome, PlanReason, PlanView, Priority, Project, ProjectKey, ProjectName,
+    Rank, Roadmap, RoadmapChange, RoadmapRequest, RootEpic, Task, TaskId, TaskKind, TaskNumber,
+    Title,
+};
+use muster_store::{
+    BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions, Connection, Credentials,
+    ImportFile, NewTask, Password, RequestHash, RoadmapQuery, RoadmapWrite, ShowRequest, Store,
+    StoreError, StoredResponse, SurrealStore, WriteContext, Written, migrate,
+};
+use muster_testkit::mem::{MemClock, MemStore};
+use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
+use runtime::run;
+use serde_json::{Value, json};
+
+const CASES: u32 = 12;
+const STEPS: usize = 30;
+/// How many tasks a board has of its first project, and of its second.
+const TASKS: [u32; 2] = [26, 8];
+
+fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
+    muster_testkit::surreal::patient(ConnectOptions::new(
+        format!("ws://{}", server.address()),
+        NAMESPACE,
+        DATABASE,
+        Credentials::Database {
+            username: login.username.clone(),
+            password: Password::new(login.password.clone()),
+        },
+    ))
+}
+
+fn response<T>(_: &T) -> StoredResponse {
+    StoredResponse {
+        status: 200,
+        content_type: "application/json".to_owned(),
+        body: Vec::new(),
+    }
+}
+
+fn fresh<T: core::fmt::Debug>(written: Written<T>) -> T {
+    match written {
+        Written::Fresh(value) => value,
+        Written::Replayed(r) => panic!("replayed: {r:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A board
+// ---------------------------------------------------------------------------------------------
+
+/// Two projects and the tasks a random write may name.
+struct Board {
+    projects: [ProjectKey; 2],
+    /// Which of them have a roadmap from the start, with the first task as its root.
+    rooted: [bool; 2],
+    tasks: Vec<TaskId>,
+}
+
+impl Board {
+    fn any(&self, rng: &mut fastrand::Rng) -> TaskId {
+        self.tasks[rng.usize(..self.tasks.len())].clone()
+    }
+
+    fn some(&self, rng: &mut fastrand::Rng, most: usize) -> Vec<TaskId> {
+        (0..rng.usize(1..=most)).map(|_| self.any(rng)).collect()
+    }
+}
+
+/// What a task is like: a third are epics, a third closed.
+fn task(rng: &mut fastrand::Rng, id: &TaskId, earlier: &[TaskId], now: Timestamp) -> Value {
+    let mut task = json!({
+        "id": id, "title": format!("Task {id}"), "status": "open", "claim_epoch": 0, "rev": 1,
+        "created_at": now, "updated_at": now, "priority": rng.u8(0..=3),
+        "kind": if rng.u8(..3) == 0 { "epic" } else { "task" },
+    });
+    match rng.u8(..12) {
+        0..3 => {
+            task["status"] = json!("closed");
+            task["outcome"] = json!("done");
+        }
+        3 => {
+            task["status"] = json!("closed");
+            task["outcome"] = json!("wontfix");
+        }
+        4 | 5 => {
+            let on = if rng.bool() { "person" } else { "external" };
+            task["status"] = json!("blocked");
+            task["blocked"] = json!({"on": on, "reason": "waiting", "since": now});
+        }
+        _ => {}
+    }
+    if rng.u8(..5) == 0 {
+        let by = SignedDuration::from_hours(if rng.bool() { -24 } else { 24 * 30 });
+        task["defer_until"] = json!(now + by);
+    }
+    if rng.bool() {
+        task["acceptance"] = json!([format!("{id} holds"), "and more"]);
+    }
+    if rng.u8(..6) == 0 {
+        let to = if rng.bool() { "person" } else { "mac:orch" };
+        task["decisions"] = json!([{"n": 1, "question": "?", "options": [], "to": to,
+            "by": "mac:a", "at": now}]);
+    }
+    // What a run made for a round that is over, which an import closes.
+    let served = earlier.iter().filter(|e| e.project == id.project);
+    let served: Vec<&TaskId> = served.collect();
+    if !served.is_empty() && rng.u8(..5) == 0 {
+        let of = served[rng.usize(..served.len())];
+        task["serves"] = json!({"task": of, "step": "audit", "round": 1});
+        task["kind"] = json!("task");
+    }
+    task
+}
+
+/// A random board, as a file to import.
+fn board(rng: &mut fastrand::Rng, case: u32, now: Timestamp) -> (Board, ImportFile) {
+    let projects = ["a", "b"].map(|p| format!("{p}{case}").parse::<ProjectKey>().unwrap());
+    let mut tasks: Vec<(TaskId, Value)> = Vec::new();
+    let mut links = BTreeSet::new();
+    let mut parents = BTreeSet::new();
+    for (project, count) in projects.iter().zip(TASKS) {
+        for number in 1..=count {
+            let id: TaskId = format!("{project}-{number}").parse().unwrap();
+            let earlier: Vec<TaskId> = tasks.iter().map(|(id, _)| id.clone()).collect();
+            let mut new = task(rng, &id, &earlier, now);
+            if number == 1 {
+                // The root, if the project has a roadmap.
+                new = json!({"id": id, "title": "Root", "status": "open", "claim_epoch": 0,
+                    "rev": 1, "created_at": now, "updated_at": now, "kind": "epic"});
+            } else if rng.u8(..4) > 0 {
+                // Under an earlier task, so there is no cycle: an epic three times in four.
+                let epics = tasks.iter().filter(|(_, t)| t["kind"] == "epic");
+                let mut under: Vec<&TaskId> = epics.map(|(id, _)| id).collect();
+                if rng.u8(..4) == 0 {
+                    under = earlier.iter().collect();
+                }
+                let parent = under[rng.usize(..under.len())].clone();
+                links.insert((LinkKind::ParentOf, parent, id.clone()));
+                parents.insert(id.clone());
+                if rng.u8(..4) == 0 {
+                    // Of a few, so that some siblings have the same one.
+                    new["rank"] = json!(["c", "i", "p"][rng.usize(..3)]);
+                }
+            }
+            for _ in 0..rng.usize(..3) {
+                if let Some(other) = rng.choice(&earlier) {
+                    let kinds = [LinkKind::Blocks, LinkKind::RelatesTo, LinkKind::Duplicates];
+                    links.insert((kinds[rng.usize(..3)], other.clone(), id.clone()));
+                }
+            }
+            tasks.push((id, new));
+        }
+    }
+    let mut file = ImportFile::default();
+    for (n, (project, count)) in projects.iter().zip(TASKS).enumerate() {
+        let next = NonZeroU32::new(count + 1).unwrap();
+        let project = Project {
+            key: project.clone(),
+            name: ProjectName::new("Board").unwrap(),
+            repos: Vec::new(),
+            next_number: TaskNumber::new(next),
+            roadmap: None,
+            created_at: now,
+        };
+        file.projects.push((n + 1, project));
+    }
+    let ids: Vec<TaskId> = tasks.iter().map(|(id, _)| id.clone()).collect();
+    for (_, task) in tasks {
+        let line = file.tasks.len() + 3;
+        file.tasks
+            .push((line, serde_json::from_value(task).unwrap()));
+    }
+    for (kind, from, to) in links {
+        let line = file.links.len() + 100;
+        file.links.push((line, Link::new(kind, from, to).unwrap()));
+    }
+    // The first has a roadmap in three cases of four, the second in half.
+    let rooted = [0, 1].map(|n| rng.u8(..4) > n);
+    let board = Board {
+        projects,
+        rooted,
+        tasks: ids,
+    };
+    (board, file)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The writes
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Step {
+    Change(RoadmapWrite),
+    Create(NewTask),
+    Link(Link),
+    Unlink(Link),
+    Claim(TaskId),
+    Close(TaskId, Outcome),
+    Reopen(TaskId),
+    Block(TaskId),
+    Defer(TaskId, Option<Timestamp>),
+}
+
+fn change(rng: &mut fastrand::Rng, board: &Board) -> RoadmapChange {
+    match rng.u8(..20) {
+        0 | 1 => RoadmapChange::Root {
+            epic: if rng.u8(..3) == 0 {
+                RootEpic::New(Title::new("New root").unwrap())
+            } else {
+                RootEpic::Existing(board.any(rng))
+            },
+            adopt: if rng.u8(..3) == 0 {
+                Adopt::All
+            } else {
+                Adopt::These(board.some(rng, 2))
+            },
+        },
+        2..=6 => RoadmapChange::Replace {
+            old: board.some(rng, 2),
+            with: board.some(rng, 2),
+        },
+        _ => {
+            let other = board.any(rng);
+            RoadmapChange::Place {
+                task: board.any(rng),
+                to: match rng.u8(..8) {
+                    0..4 => Destination::Under(other),
+                    4 | 5 => Destination::Before(other),
+                    6 => Destination::After(other),
+                    _ => Destination::Out,
+                },
+            }
+        }
+    }
+}
+
+fn step(rng: &mut fastrand::Rng, board: &Board, now: Timestamp) -> Step {
+    let link = |rng: &mut fastrand::Rng| {
+        let (from, to) = (board.any(rng), board.any(rng));
+        let kinds = [LinkKind::ParentOf, LinkKind::Blocks, LinkKind::RelatesTo];
+        Link::new(kinds[rng.usize(..3)], from, to).ok()
+    };
+    match rng.u8(..20) {
+        0 => Step::Create(NewTask {
+            project: board.projects[rng.usize(..2)].clone(),
+            title: Title::new("New").unwrap(),
+            body: String::new(),
+            kind: if rng.bool() {
+                TaskKind::Epic
+            } else {
+                TaskKind::Task
+            },
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: Some(board.any(rng)),
+        }),
+        1 | 2 => link(rng).map_or_else(|| Step::Claim(board.any(rng)), Step::Link),
+        3 | 4 => link(rng).map_or_else(|| Step::Claim(board.any(rng)), Step::Unlink),
+        5 => Step::Claim(board.any(rng)),
+        6 => Step::Close(board.any(rng), Outcome::Done),
+        7 => Step::Close(board.any(rng), Outcome::Wontfix),
+        8 => Step::Reopen(board.any(rng)),
+        9 => Step::Block(board.any(rng)),
+        10 => {
+            let until = now + SignedDuration::from_hours(24 * 30);
+            Step::Defer(board.any(rng), rng.bool().then_some(until))
+        }
+        _ => Step::Change(RoadmapWrite {
+            project: board.projects[usize::from(rng.u8(..8) == 0)].clone(),
+            request: RoadmapRequest {
+                reason: PlanReason::new("the plan changed").unwrap(),
+                changes: (0..rng.usize(1..=3)).map(|_| change(rng, board)).collect(),
+            },
+            dry_run: rng.u8(..5) == 0,
+            launcher: (rng.u8(..20) == 0).then(|| "rex-agent".to_owned()),
+        }),
+    }
+}
+
+/// Names a project's first task as its root, and adopts nothing.
+fn name_first(project: &ProjectKey) -> RoadmapWrite {
+    let root = format!("{project}-1").parse().unwrap();
+    RoadmapWrite {
+        project: project.clone(),
+        request: RoadmapRequest {
+            reason: PlanReason::new("a plan").unwrap(),
+            changes: vec![RoadmapChange::Root {
+                epic: RootEpic::Existing(root),
+                adopt: Adopt::These(Vec::new()),
+            }],
+        },
+        dry_run: false,
+        launcher: None,
+    }
+}
+
+/// What `step` answers, in words that are the same from both stores.
+async fn make(store: &impl Store, ctx: &WriteContext, step: Step) -> Result<String, String> {
+    let done = match step {
+        Step::Change(write) => {
+            let changed = store.change_roadmap(ctx, &write, &response).await;
+            changed.map(|c| format!("{:#?}", fresh(c).decision))
+        }
+        Step::Create(new) => {
+            let made = store.create_task(ctx, new, &response).await;
+            made.map(|t| fresh(t).id.to_string())
+        }
+        Step::Link(link) => store
+            .link(ctx, link, &response)
+            .await
+            .map(|_| "linked".into()),
+        Step::Unlink(link) => {
+            let done = store.unlink(ctx, link, &response).await;
+            done.map(|_| "unlinked".into())
+        }
+        Step::Claim(task) => {
+            let request = ClaimRequest {
+                target: ClaimTarget::Task(task),
+                lease: Lease::new(SignedDuration::from_hours(1)).unwrap(),
+            };
+            let done = store.claim(ctx, request, &response).await;
+            done.map(|_| "claimed".into())
+        }
+        Step::Close(task, outcome) => {
+            let request = CloseRequest {
+                task,
+                credential: Credential::Force,
+                outcome,
+                duplicate_of: None,
+                report: None,
+            };
+            let done = store.close(ctx, request, &response).await;
+            done.map(|_| "closed".into())
+        }
+        Step::Reopen(task) => {
+            let done = store.reopen(ctx, &task, "again".into(), &response).await;
+            done.map(|_| "reopened".into())
+        }
+        Step::Block(task) => {
+            let request = BlockRequest {
+                task,
+                credential: Credential::Force,
+                on: BlockedOn::Person,
+                reason: "which one?".into(),
+            };
+            let done = store.block(ctx, request, &response).await;
+            done.map(|_| "blocked".into())
+        }
+        Step::Defer(task, until) => {
+            let done = store.defer(ctx, &task, until, &response).await;
+            done.map(|_| "deferred".into())
+        }
+    };
+    done.map_err(|e: StoreError| format!("{} {e}", e.exit_code() as u8))
+}
+
+// ---------------------------------------------------------------------------------------------
+// What is compared
+// ---------------------------------------------------------------------------------------------
+
+/// The database gives a task its own times, so they are taken out.
+fn timeless(mut roadmap: Roadmap) -> Roadmap {
+    for node in roadmap.nodes.iter_mut().chain(&mut roadmap.unplaced) {
+        node.updated_at = Timestamp::UNIX_EPOCH;
+    }
+    roadmap
+}
+
+async fn view(
+    store: &impl Store,
+    project: &ProjectKey,
+    view: PlanView,
+    now: Timestamp,
+) -> Result<Roadmap, String> {
+    let query = RoadmapQuery {
+        project: project.clone(),
+        view,
+    };
+    let found = store.roadmap(&query, now).await;
+    found.map(timeless).map_err(|e| e.to_string())
+}
+
+fn whole() -> PlanView {
+    PlanView::Plan {
+        under: None,
+        closed: true,
+    }
+}
+
+/// What a task's history says, but for the ids each store gives its events.
+fn told(events: Vec<HistoryEntry>) -> Vec<Value> {
+    let told = |e: HistoryEntry| {
+        let at = e.task.unwrap().position;
+        json!([at.task_rev, at.seq, e.verb, e.before, e.after])
+    };
+    events.into_iter().map(told).collect()
+}
+
+fn ranked(task: &Task) -> (u32, Option<Rank>, String) {
+    let state = format!("{} {:?}", task.status(), task.acceptance);
+    (task.rev.get(), task.rank.clone(), state)
+}
+
+/// How often each kind of thing happened, so that the test can't quietly come to test less.
+#[derive(Debug, Default)]
+struct Seen {
+    changed: u32,
+    dry: u32,
+    refused: u32,
+    replaced: usize,
+    roots: u32,
+    carried: usize,
+    placed: usize,
+    drift: BTreeSet<String>,
+}
+
+#[test]
+fn a_roadmap_is_read_and_changed_as_memstores_is() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()));
+        let _ = migrate::migrate(&admin.await.unwrap()).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()));
+        let store = store.await.unwrap();
+        // The database's clock is the real one, so `MemStore`'s starts there too.
+        let clock = MemClock::new(Timestamp::now());
+        let mem = MemStore::new(clock.clone());
+        let mut seen = Seen::default();
+        for case in 0..CASES {
+            Box::pin(one_case(&store, &mem, &clock, case, &mut seen)).await;
+        }
+        eprintln!("{seen:?}");
+        assert!(seen.changed >= 40 && seen.dry >= 5 && seen.refused >= 40);
+        assert!(seen.replaced >= 5 && seen.roots >= 3 && seen.carried >= 5);
+        assert!(seen.placed >= 60 && seen.drift.len() == 7, "{seen:?}");
+    });
+}
+
+async fn one_case(
+    store: &SurrealStore,
+    mem: &MemStore,
+    clock: &MemClock,
+    case: u32,
+    seen: &mut Seen,
+) {
+    let mut rng = fastrand::Rng::with_seed(0x706c_616e + u64::from(case));
+    let mut n = 0;
+    let mut context = || {
+        n += 1;
+        clock.advance(SignedDuration::from_secs(1)).unwrap();
+        WriteContext {
+            agent: "mac:orch".parse().unwrap(),
+            idempotency: IdempotencyKey::new(format!("k-{case}-{n}")).unwrap(),
+            request_hash: RequestHash([7; 32]),
+            now: clock.now(),
+        }
+    };
+    let ctx = context();
+    let (mut board, file) = board(&mut rng, case, ctx.now);
+    for (name, imported) in [
+        ("mem", mem.import(&ctx, &file, &response).await),
+        ("surreal", store.import(&ctx, &file, &response).await),
+    ] {
+        fresh(imported.unwrap_or_else(|e| panic!("case {case}, {name}: {e:?}")));
+    }
+    for (project, _) in board.projects.iter().zip(board.rooted).filter(|(_, r)| *r) {
+        let ctx = context();
+        let step = Step::Change(name_first(project));
+        let want = make(mem, &ctx, step.clone()).await.unwrap();
+        assert_eq!(
+            make(store, &ctx, step).await.as_ref(),
+            Ok(&want),
+            "case {case}"
+        );
+    }
+    for n in 0..STEPS {
+        let ctx = context();
+        let step = step(&mut rng, &board, ctx.now);
+        let want = make(mem, &ctx, step.clone()).await;
+        let got = make(store, &ctx, step.clone()).await;
+        assert_eq!(got, want, "case {case}, step {n}: {step:#?}");
+        match (&step, &want) {
+            (Step::Change(write), Ok(_)) if write.dry_run => seen.dry += 1,
+            (Step::Change(_), Ok(_)) => seen.changed += 1,
+            (Step::Change(_), Err(_)) => seen.refused += 1,
+            _ => {}
+        }
+        for project in &board.projects {
+            let want = view(mem, project, whole(), ctx.now).await;
+            let got = view(store, project, whole(), ctx.now).await;
+            assert_eq!(got, want, "case {case}, after step {n}: {step:#?}");
+        }
+        // What the step may have created.
+        for project in &board.projects {
+            let next = mem.project(project).await.unwrap().next_number.get();
+            let id: TaskId = format!("{project}-{}", next - 1).parse().unwrap();
+            if !board.tasks.contains(&id) {
+                board.tasks.push(id);
+            }
+        }
+    }
+    Box::pin(the_rest(store, mem, clock.now(), &board, seen)).await;
+}
+
+/// The plan's other views, on other days too, and every task's place and history.
+async fn the_rest(
+    store: &SurrealStore,
+    mem: &MemStore,
+    now: Timestamp,
+    board: &Board,
+    seen: &mut Seen,
+) {
+    let days = |n: i64| now + SignedDuration::from_hours(24 * n);
+    for project in &board.projects {
+        for at in [now, days(20), days(40)] {
+            let open = PlanView::Plan {
+                under: None,
+                closed: false,
+            };
+            for of in [PlanView::Summary, open, whole()] {
+                let want = view(mem, project, of.clone(), at).await;
+                assert_eq!(view(store, project, of, at).await, want, "{project}");
+                let drift = want.unwrap().drift;
+                seen.drift
+                    .extend(drift.iter().map(|d| format!("{:?}", d.kind)));
+            }
+        }
+        for id in &board.tasks {
+            let of = PlanView::Plan {
+                under: Some(id.clone()),
+                closed: true,
+            };
+            let want = view(mem, project, of.clone(), now).await;
+            assert_eq!(view(store, project, of, now).await, want, "{project}: {id}");
+        }
+    }
+    for id in &board.tasks {
+        let want = mem.show(id, &ShowRequest::WHOLE).await.unwrap();
+        let got = store.show(id, &ShowRequest::WHOLE).await.unwrap();
+        assert_eq!(got.place, want.place, "{id}");
+        assert_eq!(got.links, want.links, "{id}");
+        assert_eq!(ranked(&got.task), ranked(&want.task), "{id}");
+        let told_of = told(want.events.clone());
+        assert_eq!(told(got.events), told_of, "{id}");
+        seen.placed += usize::from(want.place.is_some());
+        for e in &want.events {
+            let after = e.after.as_ref();
+            seen.roots += u32::from(after.is_some_and(|a| a.get("root").is_some()));
+            let replaced = after.and_then(|a| a["replaces"].as_array());
+            seen.replaced += replaced.map_or(0, Vec::len);
+            let linked = e.verb == EventVerb::Linked;
+            let blocks = after.is_some_and(|a| a["kind"] == "blocks");
+            seen.carried += usize::from(linked && blocks);
+        }
+    }
+}
