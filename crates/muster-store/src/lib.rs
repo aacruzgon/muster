@@ -1423,8 +1423,8 @@ pub trait Store: Send + Sync {
     ///   `placed` event about it ([`muster_core::NewRoot::event`]).
     /// - Each task whose place or rank changed is written, with one `placed` event
     ///   ([`muster_core::Placed::event`]), in the decision's order, and `rev` is bumped on the
-    ///   epic it left and the one it is in. That is what makes two moves under one epic
-    ///   conflict, so that the second is decided on the new order.
+    ///   epic it left and the one it is in, which that event says. That is what makes two moves
+    ///   under one epic conflict, so that the second is decided on the new order.
     /// - A phase that is given a gate has an `edited` event, the links have theirs as
     ///   [`Store::link`]'s do, and a replaced task is closed as [`Store::close`] closes one,
     ///   as `superseded` with the reason as its report.

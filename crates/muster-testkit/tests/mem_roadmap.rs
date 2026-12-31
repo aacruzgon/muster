@@ -218,8 +218,10 @@ async fn a_move_writes_the_task_once_and_bumps_both_epics() {
     assert_eq!(now, [revs[0] + 1, revs[1] + 1, revs[2]]);
     let events = plan.newest(3).await;
     assert_eq!(events.len(), 1);
-    let before = json!({"parent": "app-1", "rank": null});
+    // They have no event of their own, so the move's says where it left each.
+    let before = json!({"parent": "app-1", "rank": null, "parent_rev": now[0]});
     assert_eq!(events[0].before, Some(before));
+    assert_eq!(events[0].after.as_ref().unwrap()["parent_rev"], now[1]);
 
     let shown = plan.0.show(&id(3), &ShowRequest::WHOLE).await.unwrap();
     let place_of = shown.place.unwrap();

@@ -743,7 +743,7 @@ async fn every_bad_record_an_import_lets_in_is_named_by_the_check_it_fails() {
         crafted.map(|b| b.id.as_str()).collect(),
     );
     expected.insert(
-        "verify: task: rev behind the newest event's task_rev, ".to_owned(),
+        "verify: task: rev behind the newest event that gives it, ".to_owned(),
         vec!["task:['uwb', 1]"],
     );
     for (check, ids) in &expected {
