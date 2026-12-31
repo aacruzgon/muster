@@ -1971,7 +1971,7 @@ impl Store for MemStore {
                 match tx.add_link(link.clone()) {
                     Ok(()) => {
                         plan.result.links += 1;
-                        if link.kind() == LinkKind::ParentOf && plan.placed.contains(link.to()) {
+                        if link.kind() == LinkKind::Blocks && plan.placed.contains(link.to()) {
                             tx.placed(link.to(), ParentChange::Linked(link.from()))?;
                         }
                     }

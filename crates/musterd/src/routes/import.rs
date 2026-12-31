@@ -252,7 +252,7 @@ pub(crate) fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
     let projects: BTreeSet<_> = file.projects.iter().map(|(_, p)| &p.key).collect();
     for (line, link) in &file.links {
         if link.kind() == LinkKind::ParentOf && !projects.contains(&link.to().project) {
-            room.take(*line, 1)?;
+            room.take(*line, 0)?;
         }
     }
     Ok((file, Value::String(hex::encode(hash.finalize()))))
