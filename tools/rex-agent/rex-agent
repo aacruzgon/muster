@@ -29,9 +29,11 @@ if _LIB is None:
     sys.stderr.write(_msg + "\n")
     _ev = sys.argv[2] if len(sys.argv) >= 3 and sys.argv[1] == "hook" else None
     if _ev in ("agy-guard", "agy-subagent"):
+        # agy blocks only on exit 0 with this JSON: any other exit code lets the call run.
         import json
         sys.stdout.write(json.dumps({"decision": "deny", "reason": _msg}) + "\n")
-    sys.exit(2 if _ev in ("guard", "subagent", "agy-guard", "agy-subagent") else 1)
+        sys.exit(0)
+    sys.exit(2 if _ev in ("guard", "subagent") else 1)  # Claude Code blocks on exit 2
 
 sys.path.insert(0, _LIB)
 import rex_agent  # noqa: E402

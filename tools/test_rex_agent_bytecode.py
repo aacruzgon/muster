@@ -396,7 +396,8 @@ class BytecodeTest(unittest.TestCase):
             with self.subTest(event=event):
                 p = subprocess.run([sys.executable, lonely, "hook", event],
                                    capture_output=True, text=True, env=env)
-                self.assertEqual(p.returncode, 2, p.stderr)
+                # Claude Code blocks on exit 2; agy only on exit 0 with a deny on stdout.
+                self.assertEqual(p.returncode, 0 if event.startswith("agy-") else 2, p.stderr)
                 self.assertIn("rex_agent.py", p.stderr)
                 self.assertIn("install.sh", p.stderr)
                 self.assertNotIn("Traceback", p.stderr)
