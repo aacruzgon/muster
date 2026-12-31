@@ -26,8 +26,9 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use muster_api::{
-    HistoryView, InboxPage, InboxPosition, MarkReadBody, ProcedureView, RepoView, ReportStepBody,
-    RunList, RunSummary, SubscribeBody, SubscriptionView, TaskView,
+    Growing, HistoryView, InboxPage, InboxPosition, MarkReadBody, ProcedureView, RepoView,
+    ReportStepBody, RunList, RunSummary, SubscribeBody, SubscriptionList, SubscriptionView,
+    TaskView,
 };
 use muster_core::{ExitCode, InboxWait, NoticeKind, NoticeNumber, ProjectKey, TaskId};
 use serde_json::json;
@@ -702,6 +703,20 @@ impl Muster for Server {
                 .write(muster_api::Method::Post, "/subscriptions", &body)?;
         Ok(())
     }
+
+    fn is_subscribed(&self) -> Result<bool, CliError> {
+        let list: SubscriptionList = self.client().read("/subscriptions", &[])?;
+        Ok(brings_steps(&list, &self.project))
+    }
+}
+
+/// Whether one of the agent's live subscriptions brings the project's `step` notices: its own, or
+/// one to every project. Somebody may have replaced its kinds instead of removing it.
+fn brings_steps(list: &SubscriptionList, project: &ProjectKey) -> bool {
+    list.subscriptions.iter().any(|s| {
+        s.project.as_ref().is_none_or(|p| p == project)
+            && s.notices.contains(&Growing::Known(NoticeKind::Step))
+    })
 }
 
 /// The thread that waits at the reporter's inbox.

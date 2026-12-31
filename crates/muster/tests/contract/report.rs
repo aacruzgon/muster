@@ -1185,6 +1185,37 @@ fn a_new_head_is_reported_and_then_judged() {
     assert_eq!(run["authors"], json!(["mac:w-1"]));
 }
 
+/// The server says nothing when a subscription is removed, or loses the kind it is for: the
+/// reporter finds out by itself.
+#[test]
+fn a_subscription_that_is_gone_from_the_server_is_made_again() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    let watch = |args: &[&str]| {
+        let mut all = vec!["--agent", "ci-reporter", "--project", "uwb", "watch"];
+        all.extend_from_slice(args);
+        r.json(&all)
+    };
+    let hears_steps = || {
+        let shown = watch(&["--show"]);
+        let of = shown["subscriptions"].as_array().unwrap();
+        of.iter()
+            .any(|s| s["notices"].as_array().unwrap().contains(&json!("step")))
+    };
+    Jumping { rig: &r }.report(&hub, |reporter| {
+        until("its subscription", hears_steps);
+        watch(&["--off"]);
+        assert!(!hears_steps());
+        reporter.let_time_run();
+        until("another", hears_steps);
+        assert_eq!(reporter.logged("subscription_lost"), 1);
+        watch(&["--notice", "ready"]);
+        until("its kind again", hears_steps);
+        assert_eq!(reporter.logged("subscription_lost"), 2);
+    });
+}
+
 /// While GitHub can't be read the reporter only makes passive reads, so nothing makes it look
 /// alive: not its polls, and not a notice. After a good read it subscribes, is seen, and moves
 /// its inbox on.

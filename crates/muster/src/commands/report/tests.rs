@@ -168,6 +168,30 @@ fn the_log_is_json_lines_without_the_token() {
 }
 
 #[test]
+fn only_a_subscription_that_names_step_brings_the_projects_steps() {
+    let project: ProjectKey = "uwb".parse().unwrap();
+    let brings = |subscriptions: serde_json::Value| {
+        let list = serde_json::from_value(json!({"subscriptions": subscriptions})).unwrap();
+        brings_steps(&list, &project)
+    };
+    let one = |project: Option<&str>, notices: &[&str]| {
+        let mut one = json!({"agent": "pc:ci-reporter", "notices": notices});
+        if let Some(project) = project {
+            one["project"] = json!(project);
+        }
+        one
+    };
+    assert!(!brings(json!([])));
+    assert!(brings(json!([one(Some("uwb"), &["ready", "step"])])));
+    assert!(brings(json!([one(None, &["step"])])));
+    assert!(!brings(json!([one(Some("uwb"), &["ready", "later"])])));
+    assert!(!brings(json!([
+        one(None, &["health"]),
+        one(Some("app"), &["step"])
+    ])));
+}
+
+#[test]
 fn a_second_reporter_of_a_project_is_refused_while_the_first_runs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("uwb.lock");
