@@ -135,7 +135,45 @@ jobs:
         if: always()
         run: df -h / && du -sh target
 
-  # The required check for the jobs above.
+  # The Mac's musterd, for `cargo xtask deploy` (docs/operations.md, "The Mac's musterd"): that Mac
+  # builds nothing that links SurrealDB. Only a push to main builds it, never a pull request, whose
+  # code is anyone's; the deploy also checks that itself. It has no cache: built from nothing it is
+  # still done long before the tests beside it, and the repository's 10 GB of caches are full. It
+  # waits for `lint` and `tools`, so that a run still takes at most 4 of the account's 5 macOS jobs.
+  # `check-macos` doesn't wait for it, since a pull request skips it: when it fails, main's run is
+  # red and the deploy refuses it.
+  musterd:
+    needs: [lint, tools]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: macos-26
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: .github/scripts/retry-network.sh rustup toolchain install
+      - name: Build musterd
+        run: cargo build --release --locked -p musterd
+      - name: Checksum
+        run: |
+          mkdir "$RUNNER_TEMP/musterd"
+          cp target/release/musterd "$RUNNER_TEMP/musterd/"
+          cd "$RUNNER_TEMP/musterd"
+          ./musterd --version
+          shasum -a 256 musterd | tee musterd.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: musterd-aarch64-apple-darwin-${{ github.sha }}
+          path: ${{ runner.temp }}/musterd/
+          if-no-files-found: error
+          overwrite: true # by a run started again
+          retention-days: 90
+      - name: Disk
+        if: always()
+        run: df -h / && du -sh target
+
+  # The required check for the jobs above, less `musterd`.
   check-macos:
     needs: [scope, lint, test, tools]
     if: ${{ always() && !github.event.pull_request.draft }}

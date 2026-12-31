@@ -58,7 +58,8 @@ class RequiredJobs(unittest.TestCase):
 
 
 class Workflows(unittest.TestCase):
-    """The checks wait for every job, less the ones that are required checks of their own."""
+    """The checks wait for every job, less the ones that are required checks of their own and the
+    build of the Mac's musterd, which no pull request runs."""
 
     def jobs(self, workflow):
         text = (WORKFLOWS / workflow).read_text(encoding="utf-8").split("\njobs:\n")[1]
@@ -66,13 +67,20 @@ class Workflows(unittest.TestCase):
 
     def test_a_job_added_to_a_workflow_is_added_to_its_check(self):
         for workflow, check, others in (
-            ("ci.yml", "check", {"deny", "links", "openapi"}), ("macos.yml", "check-macos", set()),
+            ("ci.yml", "check", {"deny", "links", "openapi"}), ("macos.yml", "check-macos", {"musterd"}),
         ):
             with self.subTest(workflow):
                 jobs = self.jobs(workflow)
                 waits_for = re.search(r"^    needs: \[(.+)\]$", jobs[check], re.M)[1].split(", ")
                 self.assertEqual(set(waits_for), set(jobs) - {check} - others)
                 self.assertIn("always()", jobs[check])
+
+    def test_only_a_push_to_main_builds_the_macs_musterd(self):
+        """`cargo xtask deploy` installs what this job uploads."""
+        job = self.jobs("macos.yml")["musterd"]
+        condition = "    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}\n"
+        self.assertEqual(re.findall(r"^    if: .*\n", job, re.M), [condition])
+        self.assertIn("name: musterd-aarch64-apple-darwin-${{ github.sha }}\n", job)
 
 
 if __name__ == "__main__":
