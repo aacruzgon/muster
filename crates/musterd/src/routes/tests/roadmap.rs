@@ -265,6 +265,28 @@ async fn an_export_carries_the_plan_and_an_import_brings_it_back() {
     let first: Value = serde_json::from_str(copy.lines().nth(1).unwrap()).unwrap();
     assert_eq!((&first["id"], first.get("rank")), (&json!("uwb-1"), None));
 
+    // Nor does a root that is here already get a parent from another file.
+    let into = |child: &str| {
+        let mut project = lines[0].clone();
+        project["key"] = json!("lib");
+        project["repos"] = json!([]);
+        project.as_object_mut().unwrap().remove("roadmap");
+        let mut over = lines[1].clone();
+        over["id"] = json!("lib-1");
+        over.as_object_mut().unwrap().remove("rank");
+        let link = json!({"record": "link", "kind": "parent_of", "from": "lib-1", "to": child});
+        let file = [project, over, link].map(|line| line.to_string());
+        Req::new(Method::Post, "/import")
+            .key(&format!("\"lib over {child}\""))
+            .raw(&file.join("\n"))
+            .header("content-type", "application/x-ndjson")
+    };
+    let detail = refused(&other, into("uwb-3"), ExitCode::BadInput).await;
+    assert!(
+        detail.contains("line 3") && detail.contains("is a roadmap's root"),
+        "{detail}"
+    );
+
     let other = App::new();
 
     // As a server from before it reads the same file: by names it doesn't know.
