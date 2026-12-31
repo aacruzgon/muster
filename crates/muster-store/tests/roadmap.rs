@@ -323,6 +323,31 @@ fn a_change_too_large_for_one_commit_is_refused_and_writes_nothing() {
     });
 }
 
+/// A change that names a task that doesn't exist says so, whatever else it names.
+#[test]
+fn a_change_that_names_no_task_is_refused_as_that() {
+    run(|| async {
+        let Some((_server, store)) = setup_on(Storage::Memory).await else {
+            return;
+        };
+        let (top, phase) = (epic(&store, "UWB").await, epic(&store, "Phase 1").await);
+        let _ = fresh(change(&store, vec![root(&top, &[&phase])]).await.unwrap());
+        let gone = id(999);
+        for changes in [
+            vec![under(&phase, &gone)],
+            vec![under(&gone, &phase)],
+            vec![replace(&[&phase], &[&gone])],
+            vec![replace(&[&gone], &[&phase])],
+        ] {
+            let refused = change(&store, changes).await;
+            assert!(
+                matches!(&refused, Err(StoreError::Roadmap(RoadmapError::NoTask(t))) if *t == gone),
+                "{refused:?}"
+            );
+        }
+    });
+}
+
 /// The largest change there can be, 500 tasks that come to just under the 32 MiB a commit may
 /// hold, is one the feed can be read past: a task is in its change set once, whatever was done to
 /// it. How long the change takes is printed, against the 2 seconds a call has.
