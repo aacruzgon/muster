@@ -23,6 +23,7 @@ fn file(key: &str, count: u32) -> ImportFile {
         name: ProjectName::new("Example").unwrap(),
         repos: vec![],
         next_number: TaskNumber::new((count + 1).try_into().unwrap()),
+        roadmap: None,
         created_at: now,
     };
     let mut file = ImportFile::default();

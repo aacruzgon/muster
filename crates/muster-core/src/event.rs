@@ -62,11 +62,14 @@ pub enum EventVerb {
     DecisionRaised,
     /// A decision was answered.
     DecisionAnswered,
+    /// A task got another place in the plan, or the root another epic
+    /// (docs/living-roadmap.md, "What happens to a plan").
+    Placed,
 }
 
 impl EventVerb {
     /// Every verb, in the order the enum declares them.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Created,
         Self::Edited,
         Self::Claimed,
@@ -91,6 +94,7 @@ impl EventVerb {
         Self::ProcedureEnded,
         Self::DecisionRaised,
         Self::DecisionAnswered,
+        Self::Placed,
     ];
 
     /// The verb as the wire and the schema spell it: its serde name.
@@ -121,6 +125,7 @@ impl EventVerb {
             Self::ProcedureEnded => "procedure_ended",
             Self::DecisionRaised => "decision_raised",
             Self::DecisionAnswered => "decision_answered",
+            Self::Placed => "placed",
         }
     }
 
@@ -146,9 +151,12 @@ impl EventVerb {
             | Self::ProcedureDetached
             | Self::ProcedureEnded => Records::Run,
             Self::DecisionRaised | Self::DecisionAnswered => Records::Decisions,
-            Self::Edited | Self::Deferred | Self::Linked | Self::Unlinked | Self::NoteAdded => {
-                Records::Nothing
-            }
+            Self::Edited
+            | Self::Deferred
+            | Self::Linked
+            | Self::Unlinked
+            | Self::NoteAdded
+            | Self::Placed => Records::Nothing,
         }
     }
 

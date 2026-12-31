@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use muster_core::{
     Actor, Agent, AgentId, AgentKind, BlockedOn, ClaimEnd, ClaimEpoch, EventId, EventVerb,
     HealthChange, HealthLevel, HistoryEntry, Lease, Link, LinkKind, Machine, Note, NoteKind,
-    Notice, NoticeKind, NoticeNumber, Outcome, Priority, Project, ProjectKey, ProjectName,
+    Notice, NoticeKind, NoticeNumber, Outcome, Priority, Project, ProjectKey, ProjectName, Rank,
     RepoMatch, RepoRemote, Revision, Status, Subscription, SystemActor, Task, TaskId, TaskKind,
     TaskNumber, Title,
 };
@@ -144,6 +144,11 @@ pub struct TaskView {
     /// The closing report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
+    /// In an export's line only, its place among the tasks under the same epic, if it has one.
+    /// Every other answer leaves it out: it says nothing but the order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::rank, required = false)]
+    pub rank: Option<Rank>,
     /// The record's revision.
     #[schema(value_type = u32)]
     pub rev: Revision,
@@ -197,10 +202,21 @@ impl From<&Task> for TaskView {
             defer_until: t.defer_until,
             outcome: state.closure().map(|c| c.outcome.into()),
             report: state.closure().and_then(|c| c.report.clone()),
+            rank: None,
             rev: t.rev,
             created_by: t.created_by.clone(),
             created_at: t.created_at,
             updated_at: t.updated_at,
+        }
+    }
+}
+
+impl TaskView {
+    /// The task as an export's line carries it: with its rank, which no other answer shows.
+    pub fn exported(t: &Task) -> Self {
+        Self {
+            rank: t.rank.clone(),
+            ..Self::from(t)
         }
     }
 }
@@ -517,6 +533,10 @@ pub struct ProjectView {
     /// The number the next task will get.
     #[schema(value_type = u32)]
     pub next_number: TaskNumber,
+    /// The root epic of its roadmap; absent when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::task_id, required = false)]
+    pub roadmap: Option<TaskId>,
     /// When it was created.
     #[schema(schema_with = schema::timestamp)]
     pub created_at: Timestamp,
@@ -529,6 +549,7 @@ impl From<&Project> for ProjectView {
             name: p.name.clone(),
             repos: p.repos.iter().filter_map(RepoView::of).collect(),
             next_number: p.next_number,
+            roadmap: p.roadmap.clone(),
             created_at: p.created_at,
         }
     }

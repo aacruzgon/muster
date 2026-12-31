@@ -1873,6 +1873,7 @@ pub(crate) async fn show(
                     notes_next,
                     events,
                     events_next,
+                    place: None,
                 })
             }
             .await;

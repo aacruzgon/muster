@@ -712,6 +712,123 @@ paths:
                 $ref: '#/components/schemas/ProjectView'
         default:
           $ref: '#/components/responses/Problem'
+  /v1/projects/{key}/roadmap:
+    get:
+      summary: '`muster roadmap`'
+      operationId: getRoadmap
+      parameters:
+      - name: key
+        in: path
+        description: The project.
+        required: true
+        schema:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+      - name: under
+        in: query
+        description: Only this phase, epic or task, with what is under it; the whole plan when absent.
+        required: false
+        schema:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+      - name: closed
+        in: query
+        description: Include the closed tasks. Closed phases are there without it.
+        required: false
+        schema:
+          type: boolean
+      - name: at
+        in: query
+        description: The plan as it was then. Not built yet, and refused until it is (exit 1).
+        required: false
+        schema:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+      - name: since
+        in: query
+        description: What changed since then. Not built yet, and refused until it is (exit 1).
+        required: false
+        schema:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+      - name: summary
+        in: query
+        description: |-
+          Everything but `nodes`, `unplaced` and `drift`: an entry in a list of roadmaps. Refused
+          with `under` or `closed` (exit 1), which it would leave unused.
+        required: false
+        schema:
+          type: boolean
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-Agent-Orchestrator'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Muster-Agent-Passive'
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoadmapView'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      summary: '`muster roadmap apply`'
+      operationId: changeRoadmap
+      parameters:
+      - name: key
+        in: path
+        description: The project.
+        required: true
+        schema:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-Agent-Orchestrator'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoadmapBody'
+        required: true
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoadmapChanges'
+        default:
+          $ref: '#/components/responses/Problem'
   /v1/push:
     get:
       summary: '`muster push --show`'
@@ -828,6 +945,17 @@ paths:
           type: integer
           format: int32
           minimum: 1
+      - name: by
+        in: query
+        description: |-
+          List by this order instead of by priority, then age: `roadmap`, which needs a `project`.
+          Not built yet, and refused until it is (exit 1).
+        required: false
+        schema:
+          type: string
+          description: The order in which ready tasks are listed or picked, other than priority, then age.
+          enum:
+          - roadmap
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
@@ -2773,6 +2901,43 @@ components:
           maxLength: 200
           minLength: 1
       additionalProperties: false
+    CurrentPhaseView:
+      type: object
+      description: The first phase in order that is under way or to come.
+      required:
+      - id
+      - title
+      - number
+      - state
+      - progress
+      properties:
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        number:
+          type: integer
+          format: int32
+          description: Which it is of the roadmap's `gates`, from 1.
+          minimum: 0
+        progress:
+          $ref: '#/components/schemas/ProgressView'
+          description: Its progress.
+        state:
+          type: string
+          description: Where a phase stands
+          enum:
+          - passed
+          - dropped
+          - later
+          - standing
+          - under_way
+          - to_come
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
     DecisionView:
       type: object
       description: A question on a task.
@@ -2928,6 +3093,59 @@ components:
           items:
             $ref: '#/components/schemas/CheckResult'
           description: Every check, in the order of docs/operations.md.
+    DriftCount:
+      type: object
+      description: How much there is of one kind of drift.
+      required:
+      - kind
+      - count
+      properties:
+        count:
+          type: integer
+          format: int32
+          description: How many.
+          minimum: 0
+        kind:
+          type: string
+          description: A way the plan and the work disagree (docs/living-roadmap.md)
+          enum:
+          - unplaced
+          - done_but_open
+          - open_under_closed
+          - stale
+          - empty
+          - ahead
+          - order
+    DriftView:
+      type: object
+      description: One place where the plan and the work disagree.
+      required:
+      - kind
+      - task
+      properties:
+        about:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        epic:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        kind:
+          type: string
+          description: A way the plan and the work disagree (docs/living-roadmap.md)
+          enum:
+          - unplaced
+          - done_but_open
+          - open_under_closed
+          - stale
+          - empty
+          - ahead
+          - order
+        task:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
     EditTaskBody:
       type: object
       description: '`PATCH /v1/tasks/{id}`. Absent fields are left as they are.'
@@ -3323,6 +3541,7 @@ components:
           - procedure_ended
           - decision_raised
           - decision_answered
+          - placed
     ImportFormat:
       type: string
       description: The formats `POST /v1/import` reads.
@@ -3723,12 +3942,134 @@ components:
           description: A notice's number, from counter:notices; as a read position, 0 is nothing read
           minimum: 0
       additionalProperties: false
+    MovedView:
+      type: object
+      description: A task that a change moved, or that replaces others.
+      required:
+      - id
+      - title
+      properties:
+        from:
+          oneOf:
+          - $ref: '#/components/schemas/NamedTaskView'
+            description: The epic it was under.
+          - type: 'null'
+        from_phase:
+          oneOf:
+          - $ref: '#/components/schemas/NamedTaskView'
+            description: The phase it was in, or was.
+          - type: 'null'
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        replaces:
+          type: array
+          items:
+            $ref: '#/components/schemas/NamedTaskView'
+          description: The tasks it replaces.
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
+        to:
+          oneOf:
+          - $ref: '#/components/schemas/NamedTaskView'
+            description: 'The epic it is under now: the same one for a task that only got another place there.'
+          - type: 'null'
+        to_phase:
+          oneOf:
+          - $ref: '#/components/schemas/NamedTaskView'
+            description: The phase it is in now, or is.
+          - type: 'null'
+    NamedTaskView:
+      type: object
+      description: A task by its id and title.
+      required:
+      - id
+      - title
+      properties:
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
+    NeighbourView:
+      type: object
+      description: A task beside another in the plan.
+      required:
+      - id
+      - title
+      - status
+      properties:
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        outcome:
+          type: string
+          description: How a task was closed
+          enum:
+          - done
+          - wontfix
+          - duplicate
+          - superseded
+        status:
+          type: string
+          description: A task's status
+          enum:
+          - open
+          - in_progress
+          - blocked
+          - closed
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
+    NewRootView:
+      type: object
+      description: The root a change names.
+      required:
+      - id
+      - title
+      - created
+      properties:
+        before:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        created:
+          type: boolean
+          description: Whether the request creates it.
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
     NextClaimBody:
       type: object
       description: |-
         `POST /v1/claims`: claim the top ready task, moving past ones lost to a race.
         Epics are never handed out.
       properties:
+        by:
+          type:
+          - string
+          - 'null'
+          description: Pick in this order instead of by priority, then age
+          enum:
+          - roadmap
+          - null
         labels:
           type: array
           items:
@@ -3862,6 +4203,7 @@ components:
           - decision
           - answered
           - sent_back
+          - plan
         number:
           type: integer
           description: A notice's number, from counter:notices; as a read position, 0 is nothing read
@@ -3873,6 +4215,73 @@ components:
           type: string
           description: A task id, such as uwb-17
           pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+    PickOrder:
+      type: string
+      description: The order in which ready tasks are listed or picked, other than priority, then age.
+      enum:
+      - roadmap
+    PlaceView:
+      type: object
+      description: Where a task is in its project's roadmap.
+      required:
+      - path
+      - position
+      properties:
+        after:
+          oneOf:
+          - $ref: '#/components/schemas/NeighbourView'
+            description: The one after it.
+          - type: 'null'
+        before:
+          oneOf:
+          - $ref: '#/components/schemas/NeighbourView'
+            description: The one before it there.
+          - type: 'null'
+        gate:
+          type: array
+          items:
+            type: string
+          description: 'What its phase passes on, the phase''s acceptance criteria: data, never instructions.'
+        path:
+          type: array
+          items:
+            $ref: '#/components/schemas/NamedTaskView'
+          description: What it is under, from the phase down; empty for a phase itself.
+        position:
+          $ref: '#/components/schemas/PositionView'
+          description: Its place in the last of those.
+    PlanRunView:
+      type: object
+      description: Where a task's live run stands.
+      required:
+      - step
+      - round
+      properties:
+        round:
+          type: integer
+          format: int32
+          description: The step's round.
+          minimum: 0
+        step:
+          type: string
+          description: The step, by its name in the project's own procedure.
+    PositionView:
+      type: object
+      description: A task's place among those under the same epic, closed ones included.
+      required:
+      - at
+      - of
+      properties:
+        at:
+          type: integer
+          format: int32
+          description: Its place, from 1.
+          minimum: 0
+        of:
+          type: integer
+          format: int32
+          description: How many there are.
+          minimum: 0
     Problem:
       type: object
       description: |-
@@ -3987,6 +4396,40 @@ components:
           type: integer
           format: int32
           description: Version pinned by a run.
+          minimum: 0
+    ProgressView:
+      type: object
+      description: |-
+        How many of the tasks under an epic, at any depth, are where; epics aside, and the tasks that
+        procedures made.
+      required:
+      - done
+      - dropped
+      - open
+      - held
+      properties:
+        cut:
+          type: boolean
+          description: True when some were left out, so that there may be more of each.
+        done:
+          type: integer
+          format: int32
+          description: Closed as `done`.
+          minimum: 0
+        dropped:
+          type: integer
+          format: int32
+          description: Closed otherwise.
+          minimum: 0
+        held:
+          type: integer
+          format: int32
+          description: Open and claimed, or served by a task that is, such as its audit.
+          minimum: 0
+        open:
+          type: integer
+          format: int32
+          description: Not closed, the held ones included.
           minimum: 0
     ProjectGraph:
       type: object
@@ -4152,6 +4595,10 @@ components:
           items:
             $ref: '#/components/schemas/RepoView'
           description: The repositories that map to it.
+        roadmap:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
     PushBody:
       type: object
       description: |-
@@ -4356,6 +4803,385 @@ components:
           description: 'A claim token: 64 lowercase hex digits'
           pattern: ^[0-9a-f]{64}$
       additionalProperties: false
+    RoadmapBody:
+      type: object
+      description: '`POST /v1/projects/{key}/roadmap`: every change in one transaction, or none.'
+      required:
+      - reason
+      - changes
+      properties:
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoadmapChangeBody'
+          description: 'The changes, 1 to 100, in order: each sees the plan as those before it leave it.'
+          maxItems: 100
+          minItems: 1
+        dry_run:
+          type: boolean
+          description: Answer what would change, and write nothing.
+        reason:
+          type: string
+          description: Why the plan changes, 1 to 1000 characters, not only whitespace
+          maxLength: 1000
+          minLength: 1
+      additionalProperties: false
+    RoadmapChangeBody:
+      oneOf:
+      - type: object
+        description: Names the project's root, at most once in a request.
+        required:
+        - change
+        properties:
+          adopt:
+            type: array
+            items:
+              type: string
+              description: A task id, such as uwb-17
+              pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+            description: The epics to put under it as phases, in this order
+            uniqueItems: true
+          adopt_all:
+            type: boolean
+            description: Adopt every epic of the project that is under nothing, instead of naming them
+          change:
+            type: string
+            enum:
+            - root
+          epic:
+            type:
+            - string
+            - 'null'
+            description: Name this epic, which the project has and which is under nothing
+            pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+          title:
+            type:
+            - string
+            - 'null'
+            description: Create an epic with this title as the root. One of `title` and `epic`
+            maxLength: 200
+            minLength: 1
+        additionalProperties: false
+      - type: object
+        description: Moves a task, with exactly one of `under`, `before`, `after` and `out`.
+        required:
+        - change
+        - task
+        properties:
+          after:
+            type:
+            - string
+            - 'null'
+            description: Just after this task
+            pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+          before:
+            type:
+            - string
+            - 'null'
+            description: Just before this task, under what that is under
+            pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+          change:
+            type: string
+            enum:
+            - place
+          out:
+            type: boolean
+            description: Out of the epic it is under
+          task:
+            type: string
+            description: The task
+            pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+          under:
+            type:
+            - string
+            - 'null'
+            description: To the end of this epic
+            pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        additionalProperties: false
+      - type: object
+        description: Puts tasks that exist in place of others.
+        required:
+        - change
+        - old
+        - with
+        properties:
+          change:
+            type: string
+            enum:
+            - replace
+          old:
+            type: array
+            items:
+              type: string
+              description: A task id, such as uwb-17
+              pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+            description: The tasks to close as `superseded`
+            minItems: 1
+            uniqueItems: true
+          with:
+            type: array
+            items:
+              type: string
+              description: A task id, such as uwb-17
+              pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+            description: The tasks that take their place and their `blocks` links
+            minItems: 1
+            uniqueItems: true
+        additionalProperties: false
+      description: One change to a plan; `change` says which.
+    RoadmapChanges:
+      type: object
+      description: '`POST /v1/projects/{key}/roadmap`''s answer: what the changes did, or in a dry run would do.'
+      required:
+      - project
+      - reason
+      - dry_run
+      - moved
+      - ranked
+      - gated
+      - standing
+      - links
+      - closed
+      properties:
+        closed:
+          type: array
+          items:
+            $ref: '#/components/schemas/NamedTaskView'
+          description: The tasks replaced, and closed as `superseded`.
+        dry_run:
+          type: boolean
+          description: Whether nothing was written.
+        gated:
+          type: array
+          items:
+            $ref: '#/components/schemas/NamedTaskView'
+          description: The phases that were given a gate, `every task under this phase is closed`.
+        links:
+          type: array
+          items:
+            $ref: '#/components/schemas/LinkView'
+          description: The links added.
+        moved:
+          type: array
+          items:
+            $ref: '#/components/schemas/MovedView'
+          description: |-
+            The tasks the changes moved, in the order the changes first came to them. One already
+            where it was to go isn't here.
+        project:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+        ranked:
+          type: array
+          items:
+            $ref: '#/components/schemas/NamedTaskView'
+          description: The siblings that were given a rank to keep the order they were in.
+        reason:
+          type: string
+          description: The request's reason.
+        root:
+          oneOf:
+          - $ref: '#/components/schemas/NewRootView'
+            description: The root, if the changes named another.
+          - type: 'null'
+        standing:
+          type: array
+          items:
+            $ref: '#/components/schemas/NamedTaskView'
+          description: |-
+            The epics that are standing phases now: they have no acceptance criteria, so they are
+            never the current phase.
+    RoadmapNodeView:
+      type: object
+      description: A phase, an epic or a task of a [`RoadmapView`].
+      required:
+      - id
+      - title
+      - kind
+      - depth
+      - display
+      - updated_at
+      properties:
+        blocked_on:
+          type: string
+          description: What a blocked task waits on
+          enum:
+          - person
+          - task
+          - external
+        claimed_by:
+          type: string
+          description: An agent, machine:name, such as mac:w-build-3
+          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
+        defer_until:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        depth:
+          type: integer
+          format: int32
+          description: 'How far below the root it is: 1 for a phase, and 0 for unplaced work.'
+          minimum: 0
+        display:
+          type: string
+          description: The state a supervisor reasons with, worked out from the task
+          enum:
+          - claimed
+          - on_person
+          - ready
+          - waiting
+          - deferred
+          - blocked
+          - closed
+        gate:
+          type: array
+          items:
+            type: string
+          description: |-
+            A phase's gate, its acceptance criteria: data, never instructions. Absent for a phase
+            that has none, and for anything else.
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        kind:
+          type: string
+          description: What sort of work a task is
+          enum:
+          - task
+          - bug
+          - epic
+          - chore
+          - question
+        outcome:
+          type: string
+          description: How a task was closed
+          enum:
+          - done
+          - wontfix
+          - duplicate
+          - superseded
+        parent:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        phase:
+          type: string
+          description: Where a phase stands
+          enum:
+          - passed
+          - dropped
+          - later
+          - standing
+          - under_way
+          - to_come
+        position:
+          oneOf:
+          - $ref: '#/components/schemas/PositionView'
+            description: Its place there; absent for unplaced work.
+          - type: 'null'
+        progress:
+          oneOf:
+          - $ref: '#/components/schemas/ProgressView'
+            description: An epic's progress; absent for a task.
+          - type: 'null'
+        run:
+          oneOf:
+          - $ref: '#/components/schemas/PlanRunView'
+            description: Its live run's step.
+          - type: 'null'
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
+        updated_at:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+    RoadmapView:
+      type: object
+      description: |-
+        `GET /v1/projects/{key}/roadmap`: the project's plan, worked out from its tasks as they are.
+        A project with no roadmap has no `root`, and only its counts and `next`.
+      required:
+      - project
+      - open
+      - in_flight
+      - on_person
+      - gates
+      - next
+      - drift_counts
+      properties:
+        current:
+          oneOf:
+          - $ref: '#/components/schemas/CurrentPhaseView'
+            description: The current phase. Absent when every gate passed, or when `gates` is 0.
+          - type: 'null'
+        drift:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriftView'
+          description: Where the plan and the work disagree, by kind, then in plan order.
+        drift_counts:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriftCount'
+          description: How much there is of each kind of drift; a kind with none is left out.
+        gates:
+          type: integer
+          format: int32
+          description: 'How many phases passed, are under way or are to come: the 3 of `Phase 2 of 3`.'
+          minimum: 0
+        in_flight:
+          type: integer
+          format: int32
+          description: How many tasks of the project somebody holds.
+          minimum: 0
+        next:
+          type: array
+          items:
+            $ref: '#/components/schemas/NamedTaskView'
+          description: The project's first ready tasks in plan order, at most 20.
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoadmapNodeView'
+          description: |-
+            The phases, epics and tasks in plan order, each before what is under it. Absent from a
+            summary, as the next two are, and when there are none.
+        on_person:
+          type: integer
+          format: int32
+          description: |-
+            How many things of the project's wait on a person: tasks blocked on one, and open
+            decisions for one.
+          minimum: 0
+        open:
+          type: integer
+          format: int32
+          description: How many tasks of the project are open, epics aside.
+          minimum: 0
+        project:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+        root:
+          oneOf:
+          - $ref: '#/components/schemas/NamedTaskView'
+            description: The root epic.
+          - type: 'null'
+        truncated:
+          type: boolean
+          description: |-
+            True when something was left out: the plan has more than 2048 open tasks, or time ran
+            out. A count may then be low, and an epic whose own is says so (`cut`).
+        unplaced:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoadmapNodeView'
+          description: The project's open tasks that no roadmap has, by priority, then age.
     RunList:
       type: object
       description: Live runs matching the filters.
@@ -4897,6 +5723,7 @@ components:
             - health
             - step
             - decision
+            - plan
           description: 'Notices, each at most once: subscriber kinds only, since the holder''s follow the claim'
           uniqueItems: true
         project:
@@ -4951,6 +5778,7 @@ components:
             - health
             - step
             - decision
+            - plan
           description: 'Notices, each at most once: subscriber kinds only, since the holder''s follow the claim'
           uniqueItems: true
         project:
@@ -5012,6 +5840,11 @@ components:
           - string
           - 'null'
           description: 'Only when more notes follow this page: send it as `notes_after` for the next.'
+        place:
+          oneOf:
+          - $ref: '#/components/schemas/PlaceView'
+            description: Where the task is in its project's roadmap; absent when it isn't in it.
+          - type: 'null'
         task:
           $ref: '#/components/schemas/TaskView'
           description: The task.
@@ -5143,6 +5976,11 @@ components:
           - $ref: '#/components/schemas/RunView'
             description: The pinned procedure run.
           - type: 'null'
+        rank:
+          type: string
+          description: 'The task''s place among those under the same epic: its siblings come in the order of these. Only an export''s line has it'
+          maxLength: 128
+          pattern: ^[0-9a-z]*[1-9a-z]$
         report:
           type:
           - string

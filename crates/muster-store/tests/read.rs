@@ -51,6 +51,7 @@ fn parts(id: &str) -> muster_core::TaskParts {
         last_claim: None,
         claim_epoch: ClaimEpoch::NEVER,
         defer_until: None,
+        rank: None,
         rev: Revision::FIRST,
         created_by: None,
         created_at: t,
@@ -2467,7 +2468,7 @@ fn status_reports_the_servers_version_and_the_newest_schema_version() {
         let status = store.status().await.unwrap();
         let want = std::env::var("MUSTER_SURREAL_VERSION").unwrap_or_else(|_| "4.0.1".to_owned());
         assert_eq!(status.surrealdb_version, want);
-        assert_eq!(status.schema_version, SchemaVersion(19));
+        assert_eq!(status.schema_version, SchemaVersion(20));
     });
 }
 

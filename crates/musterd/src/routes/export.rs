@@ -74,7 +74,7 @@ pub(crate) fn lines(page: &ExportPage) -> Result<Bytes, serde_json::Error> {
         }
         ExportPage::Tasks(tasks) => {
             for task in tasks {
-                push(&ExportLine::Task(Box::new(TaskView::from(task))))?;
+                push(&ExportLine::Task(Box::new(TaskView::exported(task))))?;
             }
         }
         ExportPage::Links(links) => {

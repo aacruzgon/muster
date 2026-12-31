@@ -27,10 +27,12 @@ StateDirectoryMode=0700
 # is readable by every local user in /proc/<pid>/cmdline (docs/security.md).
 LoadCredential=root.pass:/etc/muster/root.pass
 # N9: SurrealDB's share of the server's 2 GB; musterd.service's 368M is the rest of the two
-# units' 1,904 MiB (issues #106 and #151). At N4's scale SurrealDB needs about 1.3 GiB that the
-# kernel can't reclaim, and its working set reaches 1.7 GiB, so under this limit it still runs
-# a little on swap: 50 to 147 MiB under N4's mixed load (315 MiB under the 1152M before), until
-# the search method is decided (S7; docs/operations.md, "Memory").
+# units' 1,904 MiB (issues #106 and #151). At N4's scale, measured on 2026-12-13 while SurrealDB
+# still answered searches, it needed about 1.3 GiB that the kernel can't reclaim, and its working
+# set reached 1.7 GiB, so under this limit it still ran a little on swap: 50 to 147 MiB under
+# N4's mixed load (315 MiB under the 1152M before). musterd now answers searches from its own
+# index (docs/search-index.md); the split stays until Phase 4 measures SurrealDB without search
+# (docs/operations.md, "Memory").
 # At the limit the kernel reclaims the unit's page cache and swaps; with no swap left it
 # kills SurrealDB, a crash SurrealKV's log survives (N5), and Restart= starts it again.
 # The cache and the memtable are set on the data path below, so they don't depend on how 4.0

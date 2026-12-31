@@ -52,8 +52,10 @@ const ORCHESTRATOR: Param = Param::new("orchestrator");
 const UNSEEN_SINCE: Param = Param::new("unseen_since");
 
 // A project's key is its record id, projected as `key`.
-const PROJECTS: &str = "SELECT *, record::id(id) AS key FROM project ORDER BY id";
-const ONE_PROJECT: &str = "SELECT *, record::id(id) AS key FROM $id";
+const PROJECTS: &str = "SELECT *, record::id(id) AS key, \
+    (IF roadmap != NONE THEN record::id(roadmap) END) AS roadmap_key FROM project ORDER BY id";
+const ONE_PROJECT: &str = "SELECT *, record::id(id) AS key, \
+    (IF roadmap != NONE THEN record::id(roadmap) END) AS roadmap_key FROM $id";
 const EXISTS: &str = "SELECT VALUE id FROM $id";
 // `next_number` starts at 1 and `repos` empty, the schema's defaults: the first task a create
 // numbers from it is 1.
@@ -114,6 +116,9 @@ pub(crate) enum BadMeta {
         #[source]
         source: RemoteError,
     },
+    /// A roadmap's root whose record id isn't a task's.
+    #[error("project {0} stores a roadmap whose root isn't a task")]
+    Roadmap(ProjectKey),
     /// A stored repository mapping that is neither a remote's nor a path's.
     #[error("project {project} stores a repository mapping that doesn't decode")]
     Repo {
@@ -194,6 +199,9 @@ struct ProjectRow {
     name: String,
     repos: Vec<serde_json::Value>,
     next_number: TaskNumber,
+    /// The root of its roadmap, as a task's record key.
+    #[serde(default)]
+    roadmap_key: Option<(String, u32)>,
     created_at: Timestamp,
 }
 
@@ -250,11 +258,17 @@ impl ProjectRow {
             project: key.clone(),
             source,
         })?;
+        let roadmap = self
+            .roadmap_key
+            .map(crate::read::task_id)
+            .transpose()
+            .map_err(|_| BadMeta::Roadmap(key.clone()))?;
         Ok(Project {
             key,
             name,
             repos,
             next_number: self.next_number,
+            roadmap,
             created_at: self.created_at,
         })
     }

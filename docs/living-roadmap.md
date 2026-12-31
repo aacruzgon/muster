@@ -1,6 +1,6 @@
 # The living roadmap
 
-**Status: accepted, not built** ([ADR 0013](decisions/0013-living-roadmap.md)). The user asked for it on 2026-12-30 and answered its nine questions the same day ([Decisions taken](#decisions-taken)). The screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
+**Status: accepted; slice 1, the contract, is built** ([ADR 0013](decisions/0013-living-roadmap.md), [Building it](#building-it)): the rules, the types and the schema are there, and no server reads or changes a roadmap yet. The user asked for it on 2026-12-30 and answered its nine questions the same day ([Decisions taken](#decisions-taken)). The screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
 
 The graph shows what waits on what, and the by-step board shows where each run is. Nothing shows the plan: where the project is, what comes next, and where a task fits. This design adds that, for people and for agents, and it lets the plan change without anyone rewriting a document.
 
@@ -23,6 +23,7 @@ The graph shows what waits on what, and the by-step board shows where each run i
 - [Contract and schema](#contract-and-schema)
 - [What other tools do](#what-other-tools-do)
 - [Building it](#building-it)
+  - [What the contract settled](#what-the-contract-settled)
 - [Decisions taken](#decisions-taken)
 
 ## Why the plan went stale
@@ -118,6 +119,20 @@ A `place` has one of `under`, `before`, `after` or `"out": true`. A field that i
 
 A phase is a promise, so [the user sees the dry run first](#who-may-change-it).
 
+In the request, starting a roadmap is a change too, `root`, so the epic, its phases and their gates come in one write:
+
+```json
+{"change": "root", "title": "App", "adopt": ["app-2", "app-3"]}
+```
+
+| Field | Says |
+| --- | --- |
+| `title` or `epic` | the title of a new epic, created as the root, or the id of one the project has. Exactly one of them. The epic named must be the project's own, with no parent; naming the present root is how a roadmap adopts more epics later |
+| `adopt` | the epics to put under it, in this order, after the phases it has. Each is moved there from wherever it was |
+| `adopt_all` | `true` for every epic of the project that has no parent. Not together with `adopt`. The root isn't one of them, nor is the root it takes over from: adopting that would put the whole old plan one level down. To bring the old phases along, name them |
+
+A request has at most one `root`. Its other changes see the plan as it leaves it.
+
 ### What happens to a plan
 
 | What happens to a plan | How |
@@ -131,11 +146,20 @@ A phase is a promise, so [the user sees the dry run first](#who-may-change-it).
 | Gate changed | `muster edit PHASE --acceptance`, which the API has and the CLI doesn't yet |
 | Gate passed | `muster close PHASE --force --outcome done --report -` |
 
-**`replace` in full.** Each new task gets the old ones' open `blocks` links, both ways, so what waited still waits. Without this, closing the old task would release its dependants, since [a blocker counts as cleared whatever its outcome](data-model.md). A new task with no parent takes the place of the first old one, and one that has a parent stays there. The old tasks are linked to the new ones with `relates_to` and closed as `superseded`. It is refused if somebody holds an old task (exit 3), if an old task has a live run past its first step, if an old epic still has open tasks, or if a link would close a cycle (exit 1).
+**`replace` in full.** Each new task gets the old ones' open `blocks` links, both ways, so what waited still waits. Without this, closing the old task would release its dependants, since [a blocker counts as cleared whatever its outcome](data-model.md). A new task with no parent takes the place of the first old one, and one that has a parent stays there. The old tasks are linked to the new ones with `relates_to` and closed as `superseded`. It is refused if somebody holds an old task (exit 3), if an old task has a live run past its first step, if an old task still has open tasks under it, epic or not, or if a link would close a cycle (exit 1).
 
 It takes tasks that exist, not titles to create. A part needs a brief, acceptance criteria and often a procedure, and a title alone would start a worker on none of them.
 
-**Every change is an event.** `placed` is a new event verb. It is written on each task whose place or rank changed, with the parent and rank before and after, and the reason. A `replace` writes it on each new task, even one that stays where it was, with the ids it replaces. A replaced task has its usual `closed` and `linked` events, with the reason too. Naming another root writes it on the new root, with the root before. A root can be changed for another and never cleared.
+**Every change is an event.** `placed` is a new event verb ([what it holds](#the-placed-event)). It is written on each task whose place or rank changed, with the parent and rank before and after, and the reason. A `replace` writes it on each new task, even one that stays where it was, with the ids it replaces. A replaced task has its usual `closed` and `linked` events, with the reason too. Naming another root writes it on the new root, with the root before. A root can be changed for another and never cleared.
+
+#### The `placed` event
+
+| Of | `before` | `after` |
+| --- | --- | --- |
+| a task | `{"parent": "app-3", "rank": "i"}` | `{"parent": "app-5", "rank": "i002", "reason": "…"}`, with `"replaces": ["app-38"]` where it replaces others |
+| the root | `{"root": "app-1"}` | `{"root": "app-9", "reason": "…"}` |
+
+A side that has no parent, rank or root holds `null`. One write gives each task one such event, from where it was to where it is, however many of the request's changes moved it. A move writes no `linked` or `unlinked` event beside it. The siblings that only [got a rank](#order) have one too, since their record changed.
 
 ### Create, link and unlink
 
@@ -356,12 +380,13 @@ All of it is additive to `/v1` ([Versioning](versioning.md#cli-and-server-compat
 
 | Operation | Request |
 | --- | --- |
-| `getRoadmap` | `GET /v1/projects/{key}/roadmap?under=ID&closed=true&at=T&since=T`, or `?summary=true` for [the list's fields](#every-projects-roadmap) alone, without the nodes |
-| `changeRoadmap` | `POST /v1/projects/{key}/roadmap`: `{"reason", "dry_run", "changes": [...]}`, each a `root` (with the epics it adopts), a `place` or a `replace` ([the form](#changing-the-plan)), at most 100 changes that write at most 500 tasks, with an idempotency key as every write has |
+| `getRoadmap` | `GET /v1/projects/{key}/roadmap?under=ID&closed=true&at=T&since=T`, or `?summary=true` for [the list's fields](#every-projects-roadmap) alone, without the nodes. A summary with `under` or `closed` is refused |
+| `changeRoadmap` | `POST /v1/projects/{key}/roadmap`: `{"reason", "dry_run", "changes": [...]}`, each a `root` ([its fields](#starting-a-roadmap)), a `place` or a `replace` ([the form](#changing-the-plan)), at most 100 changes that write at most 500 tasks and add at most 500 links, with an idempotency key as every write has |
 | `readyTasks`, `claimNext` (today's) | gain an optional `by`: `roadmap`. An older server refuses it (exit 1), as it does any field it doesn't know |
 | `showTask`, `listProjects` (today's) | gain an optional `place`, and an optional `roadmap` |
 
 - **`RoadmapView`:** the project, the root, the current phase, the nodes in plan order (each with its parent, depth, position, [display status](cli-and-api.md#a-projects-graph), holder, what it is blocked on, run step and round, and an epic's counts), `next`, `drift`, `unplaced`, and `truncated`.
+- **`RoadmapChanges`,** what `changeRoadmap` answers, dry run or not: the root if it changed, the tasks that moved with the epic and the phase on each side, the siblings that got a rank, the phases given a gate, the epics that are standing phases now, the links added and the tasks closed.
 - **It is bounded as [the project's graph](cli-and-api.md#a-projects-graph) is:** one snapshot, one of the same four turns, at most 2,048 open tasks, and `truncated` when something is left out. A phase cut short says its counts aren't whole.
 - **Growing sets:** the drift kinds and a phase's state grow from their first release, and join the list in Versioning. The event verb `placed` and the notice kind `plan` join sets that grow already.
 - **No new exit code.** An unknown project or task is exit 2, a held task exit 3, a refused rule exit 1.
@@ -391,7 +416,7 @@ DEFINE FIELD IF NOT EXISTS rank ON task TYPE option<string>               -- its
 
 Each row is raced beside a control without the shared write, as [every such rule is](procedures.md#concurrency).
 
-**Export, import and restore.** The project line carries `roadmap`, and each task line its `rank`. An import names the root after it has written the tasks, and refuses a file whose root isn't one of its epics. An older server's import would leave both out or refuse them, and the contract slice pins which. `musterd admin verify` checks that a root is an epic of its project with no parent, and that a task with a rank has a parent. A restore needs no step of its own.
+**Export, import and restore.** The project line carries `roadmap`, and each task line its `rank`. An import names the root after it has written the tasks, and refuses a file whose root isn't one of its epics. An older server's import leaves both out without a word, since an import's lines are open views ([Versioning](versioning.md#cli-and-server-compatibility)), so a plan is imported by a server that has slice 2. A server with slice 1 alone refuses a file that has either (exit 1). `musterd admin verify` checks that a root is an epic of its project with no parent, and that a task with a rank has a parent. A restore needs no step of its own.
 
 ## What other tools do
 
@@ -415,8 +440,8 @@ Each slice is one pull request, with its docs and tests. They are in an order th
 
 | Slice | What | Needs | Lane |
 | --- | --- | --- | --- |
-| 1. Contract | `muster-core`: the tree, its order, a phase's state, drift, `decide_roadmap` for `place` and `replace`, and rank arithmetic, with a fixed-seed property test: no sequence of changes loses a task, gives one two parents or changes the order of tasks it didn't name. The `Store` methods and `MemStore`, the `muster-api` types, `openapi.yaml`, and the migration checked on 4.0.1 with rows. A parameter whose slice isn't built yet is refused (exit 1) | — | `contract` |
-| 2. Store and server | The two operations and `showTask`'s `place`; the `placed` event of `create`, `link` and `unlink`; the raced rows above; the refusal of a launched agent's change; export, import and `verify`; the read measured at N4's scale | 1 | store, server |
+| 1. Contract (built) | `muster-core`: the tree, its order, a phase's state, drift, `decide_roadmap` for `place` and `replace`, and rank arithmetic, with a fixed-seed property test: no sequence of changes loses a task, gives one two parents or changes the order of tasks it didn't name. The `Store` methods and `MemStore`, the `muster-api` types, `openapi.yaml`, and the migration checked on 4.0.1 with rows. A parameter whose slice isn't built yet is refused (exit 1) | — | `contract` |
+| 2. Store and server | The two operations and `showTask`'s `place`; the `placed` event of `create`, `link` and `unlink`; the raced rows above; the refusal of a launched agent's change, and of one whose tasks are [too large for one commit](#what-the-contract-settled); export, import and `verify`; the read measured at N4's scale | 1 | store, server |
 | 3. CLI | `muster roadmap` with `init`, `place`, `replace` and `apply`, and `--all` with the first responder's rule in `muster-core`; the run step on each node; the place in `show`; the brief's section; `edit --acceptance`; `--markdown --into`; goldens and `muster schema` | 2 | cli |
 | 4. Picking work | `--by roadmap` in `ready`, `claim`, `muster run`, `rex-agent spawn --next` and `fanout` | 3 | server, cli, rex-agent |
 | 5. Notices | The `plan` kind, one for each write, and `muster watch --notice plan` | 3 | server, cli |
@@ -426,6 +451,27 @@ Each slice is one pull request, with its docs and tests. They are in an order th
 | 9. `GET /v1/events` | The missing endpoint, with `since` and `project`: a contract change, then the server's part, bounded as `muster-250` says. It gives the log of plan changes, and the scrubber can be built on it | 2 | contract, server |
 
 After slice 3 agents can read a plan, and after slice 6 this project's own plan is in Muster. If anything has to wait, it is 7 and 9. If 7 waits, the UI can be built without *Changed* and time stepping, which then come with 7.
+
+### What the contract settled
+
+Slice 1 decided these where the design was silent, or said two things:
+
+- **A rank** is 1 to 128 digits and lowercase letters that don't end in `0`, since nothing sorts between `a` and `a0`. Between two neighbours it halves, which gives one gap over 500 moves in the worst case. Before the first and after the last it counts instead, four digits at a time, so moves to the end of an epic don't use the length up.
+- **Closed siblings get no rank** when a move ranks the ones before it, as [Order](#order) says, so a closed task with none goes on following those that have one. The one exception is a closed task that `--before` or `--after` names. A move to the end is a move after the last open or ranked sibling.
+- **A move that changes nothing writes nothing.** A task that has a rank and is already at the spot has no event.
+- **`place` takes any epic of the project,** in the roadmap or not, closed or not, and any task, held or not. Only these are refused (exit 1, or 2 for a task that doesn't exist): an `--under` that isn't an epic, a cycle, a task beside itself or beside one that is under nothing, moving a root, no room left, a request in which neither the task nor its new epic is the project's, and taking out a task when neither it nor the epic it is under is the project's. `--before` and `--after` put it under whatever `T` is under: `link` allows a parent that isn't an epic, and what is under one has an order too.
+- **`replace` is refused** also for an old task that is neither the project's nor under an epic of it, and for a task that is closed, on either side: the closed one's dependants are released already, and a closed replacement would release the old one's. `blocks` links between the tasks a replace names aren't carried over. A new task that takes the old one's place goes just before it.
+- **A request adds at most 500 links,** beside the 500 tasks it writes. A replace adds a `relates_to` for each pair of old and new, and each new task gets each `blocks` link of each old one, so 250 tasks replaced by 250 would write 62,500 edges. With the limit a transaction writes at most 500 edges and their 1,000 `linked` events, however large the project is, and one task can still be split into 20 with 24 dependants. That is far below [an import's 60,000 events](concurrency.md#how-muster-store-talks-to-surrealdb). Checking for a cycle reads each `blocks` link at most once for each one added.
+- **A place after 500 or more open tasks that have no rank is refused,** since each of them would get one in the same write. The refusal names the first task there: `--before` that one writes only the task that moves.
+- **A link to a task that wasn't read is carried over** by a replace, as one to an open task is. Dropping it could release work that still has to wait.
+- **Neither limit counts bytes.** A commit's change set holds each task it writes whole, and one over 64 MiB [can't be read from the feed](concurrency.md#how-muster-store-talks-to-surrealdb). `muster-core` doesn't see how long a task's text is, so slice 2's store refuses a change whose tasks are too large together, and measures the largest one against the call's 2 seconds.
+- **Progress leaves out what runs made.** An audit is part of the work on the task it serves, so it is placed, held and fresh where that task is, and isn't one more task done. `held` counts the open tasks that are claimed, or that such a task holds, and is part of `open`.
+- **Priority 0 comes first in plan order wherever it is,** under Later too, if `ready` lists it at all. Among those, the plan's come first.
+- **`unplaced` names every open task and epic** with no path to a root, one under an unplaced epic too, so placing the epic clears them all. An audit of an unplaced task is unplaced with it.
+- **The other kinds of drift are said of open tasks and epics in the roadmap.** Of the root itself nothing is said. `done_but_open` needs everything under the epic closed, epics included, so an inner epic is named before the one around it. `open_under_closed` looks at the direct parent. A task's own audits count for whether it is `stale`, as an epic's do. `ahead` names the task, not its audit. Nothing is `order` between an epic and what is under it.
+- **A reason** is 1 to 1,000 characters.
+- **A request that names a launcher is refused** ([Who may change it](#who-may-change-it)), a dry run too.
+- **What isn't built is refused, not ignored:** `at`, `since`, `by=roadmap`, and a subscription to `plan` are bad input (exit 1) until their slice, and so is an import that has a roadmap or a rank. The two operations answer that they aren't built (exit 6), as `GET /v1/events` does.
 
 ### The tab keys move
 
