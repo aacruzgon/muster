@@ -119,6 +119,16 @@ Such a process, on either machine, can:
 
 What a result from GitHub may do in Muster is in [CI results as events](ci-events.md#security): a report is evidence under the reporter's own name, and no text from GitHub goes into it.
 
+## The GitHub App's key
+
+Where [agents post on GitHub through an App](operations.md#how-agents-post-on-github), each such machine holds a private key of that App, `~/.config/muster-agent/app.pem`, mode 600 in a folder of mode 700. Muster itself never uses it: only `rex-agent comment` does.
+
+- **What it can do:** comment as the App, and more: approve a pull request, change or close pull requests and issues, and probably edit other people's comments ([what the App may do](ci-events.md#what-the-app-may-do)). It can't push, merge, set a status or approve a CI run.
+- **Who reads it:** `openssl` alone, to sign a token that is valid for 5 minutes. For each post GitHub gives a token for one repository and the permission that the post needs, which only `gh` gets, in its environment, and which is revoked afterwards. Neither is in an argument, a file or the output.
+- **What keeps a worker from it:** the guard hook and the worker's settings, against a mistake. Every process of the same user can read the file, as [everything else that user has](#what-your-own-processes-can-do).
+- **What a post may hold:** only a file of the task, without text that looks like a token or a private key and without any Muster token this machine holds. A password in an ordinary sentence gets through.
+- **If it leaks:** delete it in the App's settings on GitHub and make another.
+
 ## The P7 copy job
 
 **This deployment's.** The Mac's [copy to the P7](backup-and-recovery.md#the-copy-to-the-p7) and its weekly drill run unattended, so the two keys they use ask no one first.
