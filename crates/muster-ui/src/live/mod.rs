@@ -4315,6 +4315,97 @@ mod tests {
         assert_eq!(view.snapshot.samples.len(), sampled, "the history is gone");
     }
 
+    /// FORCING, to be reverted. Another test's server comes for `addr`, without
+    /// `SO_REUSEADDR`. It answers 401 and counts.
+    fn comes_for(
+        addr: std::net::SocketAddr,
+    ) -> std::io::Result<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        let listener = {
+            let _entered = runtime.enter();
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.bind(addr)?;
+            socket.listen(16)?.into_std()?
+        };
+        listener.set_nonblocking(false)?;
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        Ok(asked)
+    }
+
+    #[test]
+    fn forcing_old_the_poll_reader_stops_once_the_view_is_gone() {
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::thread;
+        use std::time::Duration;
+
+        use muster::client::{Client, Policy};
+        use muster::config::{Environment, Settings};
+
+        // A server that isn't there: a port nothing listens on.
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|l| l.local_addr())
+            .expect("a port")
+            .port();
+        let other = comes_for((Ipv4Addr::LOCALHOST, port).into()).expect("the freed port");
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let conf = dir.path().join("muster");
+        std::fs::create_dir(&conf).expect("made");
+        let config = format!("server = \"http://127.0.0.1:{port}\"\nmachine = \"mac\"\n");
+        std::fs::write(conf.join("config.toml"), config).expect("written");
+        let token = conf.join("token");
+        std::fs::write(&token, "stub-token\n").expect("written");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("set");
+        let settings = Settings::load(&Environment {
+            xdg_config_home: Some(dir.path().to_owned()),
+            ..Environment::default()
+        })
+        .expect("settings");
+        let client = || {
+            let policy = Policy {
+                unreachable: Duration::ZERO,
+                ..Policy::default()
+            };
+            Client::with_policy(
+                settings.server.clone(),
+                settings.token.clone(),
+                "mac:muster-ui".parse().expect("an agent"),
+                None,
+                policy,
+            )
+        };
+        let (waiting, ask) = super::spawn_reads(client(), client(), Duration::from_secs(600));
+        let end = Instant::now() + Duration::from_secs(30);
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < end, "{what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until("no poll", &|| super::take(&waiting).is_some());
+        drop(waiting);
+        // The next poll finds no one to leave it for, and the reader's end of `ask` goes
+        // with its thread.
+        until("the reader still reads", &|| ask.send(()).is_err());
+        let asked = other.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(asked, 0, "another test's server got this reader's reads");
+    }
+
     /// The poll's thread ends once the view is gone, rather than reading the server on for
     /// no one.
     #[test]
@@ -4330,6 +4421,11 @@ mod tests {
         // A server that isn't there: a port that refuses, held to the end of the test, so
         // that no other test's server is given it and gets these reads.
         let port = RefusingPort::hold();
+        // FORCING, to be reverted.
+        assert_eq!(
+            comes_for(port.addr()).map(drop).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::AddrInUse)
+        );
         let dir = tempfile::tempdir().expect("a temporary directory");
         let conf = dir.path().join("muster");
         std::fs::create_dir(&conf).expect("made");

@@ -259,6 +259,11 @@ async fn serve_api_ends_the_streams_on_both_listeners_when_it_stops() {
     let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
     // Both listen once it says where.
     let (addr, stop, server) = served_api(state, auth).await;
+    // FORCING, to be reverted.
+    assert_eq!(
+        comes_for(addr).map(drop).map_err(|e| e.kind()),
+        Err(io::ErrorKind::AddrInUse)
+    );
 
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let unix = tokio::net::UnixStream::connect(&socket).await.unwrap();
@@ -301,4 +306,70 @@ async fn a_stream_opened_after_the_stop_ends_at_once() {
         .expect("the stream ends cleanly");
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn forcing_old_serve_api_ends_the_streams_on_both_listeners_when_it_stops() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let directory = temp.path().join("api");
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&directory)
+        .unwrap();
+    let socket = directory.join("http.sock");
+    let port = std::net::TcpListener::bind(loopback(0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = SocketAddr::from(loopback(port));
+    let _other = comes_for(addr).expect("the freed port");
+    let config = peer_check_config(&format!(
+        "peer_check = \"local\"\nsocket = \"{}\"\nbind = \"{addr}\"",
+        socket.display()
+    ));
+    let auth = Arc::new(Auth::for_config(
+        FixedPeers::new(),
+        &config,
+        Arc::new(tokens()),
+    ));
+    // Every read of the feed fails, so neither stream ends on its own.
+    let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_api(state, auth, |_| (), async move {
+        let _ = stopped.await;
+    }));
+
+    let (tcp, unix) = tokio::time::timeout(HANG, async {
+        loop {
+            if let (Ok(tcp), Ok(unix)) = (
+                tokio::net::TcpStream::connect(addr).await,
+                tokio::net::UnixStream::connect(&socket).await,
+            ) {
+                break (tcp, unix);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the server binds both: {server:?}"));
+    let bodies = [
+        tokio::spawn(open_stream(tcp, None).await.collect()),
+        tokio::spawn(open_stream(unix, None).await.collect()),
+    ];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(bodies.iter().all(|body| !body.is_finished()));
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(HANG, server)
+        .await
+        .expect("the server stops with streams open")
+        .unwrap()
+        .unwrap();
+    for body in bodies {
+        tokio::time::timeout(HANG, body)
+            .await
+            .expect("the stream ends when the server stops")
+            .unwrap()
+            .expect("the stream ends cleanly, not cut off");
+    }
 }
