@@ -1,0 +1,13 @@
+diff --git a/crates/musterd/src/admin/socket.rs b/crates/musterd/src/admin/socket.rs
+index a6edce4..b166c0e 100644
+--- a/crates/musterd/src/admin/socket.rs
++++ b/crates/musterd/src/admin/socket.rs
+@@ -782,7 +782,7 @@ async fn answer<S: Store + 'static>(
+             }
+         }
+         Request::ArchivableEvents { limit, from } => {
+-            archivable_events(state, from.as_ref(), limit).await
++            archivable_events(state, from.as_ref().filter(|_| false), limit).await
+         }
+         Request::DeleteArchivedEvents { ids } => delete_archived_events(state, &ids).await,
+     }

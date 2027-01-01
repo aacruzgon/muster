@@ -1,0 +1,13 @@
+diff --git a/crates/musterd/src/admin/archive.rs b/crates/musterd/src/admin/archive.rs
+index 26d8e23..0ccf764 100644
+--- a/crates/musterd/src/admin/archive.rs
++++ b/crates/musterd/src/admin/archive.rs
+@@ -103,7 +103,7 @@ pub(crate) async fn select_over_socket(
+ /// Whether a selection ends with `batch`. One that found nothing in its time goes on, so that
+ /// `select` answers no events only when none is left.
+ const fn ends(batch: &ArchivableEvents) -> bool {
+-    !batch.events.is_empty() || batch.next.is_none()
++    !batch.events.is_empty() || batch.next.is_none() || batch.has_more
+ }
+ 
+ /// `archive-events select --direct`, while `musterd` is stopped.

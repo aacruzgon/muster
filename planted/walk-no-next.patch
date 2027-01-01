@@ -1,0 +1,13 @@
+diff --git a/crates/muster-store/src/archive.rs b/crates/muster-store/src/archive.rs
+index 52e55c5..c48c05d 100644
+--- a/crates/muster-store/src/archive.rs
++++ b/crates/muster-store/src/archive.rs
+@@ -426,7 +426,7 @@ async fn select(
+                 // The next batch starts with the task of the first event this one leaves.
+                 let (has_more, next) = match found.events.get(keep) {
+                     Some(left) => (true, left.task_id().cloned()),
+-                    None => (found.unread.is_some(), found.unread),
++                    None => (false, None),
+                 };
+                 ids.truncate(keep);
+                 let events = if ids.is_empty() {

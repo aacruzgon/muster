@@ -1,0 +1,13 @@
+diff --git a/deploy/backup/archive-events b/deploy/backup/archive-events
+index 22776a2..3159471 100644
+--- a/deploy/backup/archive-events
++++ b/deploy/backup/archive-events
+@@ -1146,7 +1146,7 @@ def run_archive(
+ 
+             while True:
+                 raw_jsonl = work_dir / "selected.jsonl"
+-                cutoff, count, has_more, start = run_select(cfg, raw_jsonl, start)
++                cutoff, count, has_more, start = run_select(cfg, raw_jsonl)
+                 if count == 0:
+                     break
+ 

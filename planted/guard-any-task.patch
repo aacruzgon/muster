@@ -1,0 +1,44 @@
+diff --git a/schema/migrations/0021_event_archive_later.surql b/schema/migrations/0021_event_archive_later.surql
+index 8c1da00..12451e3 100644
+--- a/schema/migrations/0021_event_archive_later.surql
++++ b/schema/migrations/0021_event_archive_later.surql
+@@ -24,13 +24,13 @@ DEFINE EVENT OVERWRITE append_only ON event
+     AND event_archive:run.cutoff > time::now() - 365d - 1m
+     AND ($before.task = NONE OR (
+       (SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later
+-        WHERE task = $before.task
++        WHERE task != NONE
+         AND (task_rev > $before.task_rev
+           OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != []
+       AND ($before.verb NOT IN ['created', 'claimed', 'revived', 'released', 'expired',
+           'closed', 'blocked', 'unblocked', 'reopened']
+         OR (SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later
+-          WHERE task = $before.task
++          WHERE task != NONE
+           AND verb IN ['created', 'claimed', 'revived', 'released', 'expired', 'closed',
+             'blocked', 'unblocked', 'reopened']
+           AND (task_rev > $before.task_rev
+@@ -38,20 +38,20 @@ DEFINE EVENT OVERWRITE append_only ON event
+       AND ($before.verb NOT IN ['procedure_started', 'step_reported', 'step_passed',
+           'step_failed', 'step_reset', 'step_breached', 'procedure_detached', 'procedure_ended']
+         OR (SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later
+-          WHERE task = $before.task
++          WHERE task != NONE
+           AND verb IN ['procedure_started', 'step_reported', 'step_passed', 'step_failed',
+             'step_reset', 'step_breached', 'procedure_detached', 'procedure_ended']
+           AND (task_rev > $before.task_rev
+             OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != [])
+       AND ($before.verb NOT IN ['decision_raised', 'decision_answered']
+         OR (SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later
+-          WHERE task = $before.task
++          WHERE task != NONE
+           AND verb IN ['decision_raised', 'decision_answered']
+           AND (task_rev > $before.task_rev
+             OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != [])
+       AND ($before.verb NOT IN ['placed']
+         OR (SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later
+-          WHERE task = $before.task
++          WHERE task != NONE
+           AND verb IN ['placed']
+           AND (task_rev > $before.task_rev
+             OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != [])

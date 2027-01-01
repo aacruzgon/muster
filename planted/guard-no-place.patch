@@ -1,0 +1,17 @@
+diff --git a/schema/migrations/0021_event_archive_later.surql b/schema/migrations/0021_event_archive_later.surql
+index 8c1da00..807c852 100644
+--- a/schema/migrations/0021_event_archive_later.surql
++++ b/schema/migrations/0021_event_archive_later.surql
+@@ -49,12 +49,6 @@ DEFINE EVENT OVERWRITE append_only ON event
+           AND verb IN ['decision_raised', 'decision_answered']
+           AND (task_rev > $before.task_rev
+             OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != [])
+-      AND ($before.verb NOT IN ['placed']
+-        OR (SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later
+-          WHERE task = $before.task
+-          AND verb IN ['placed']
+-          AND (task_rev > $before.task_rev
+-            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != [])
+     ))
+   ))
+   THEN { THROW 'events are append-only' };

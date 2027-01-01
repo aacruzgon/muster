@@ -1,0 +1,13 @@
+diff --git a/crates/muster-testkit/src/mem.rs b/crates/muster-testkit/src/mem.rs
+index cf337a9..0a3e384 100644
+--- a/crates/muster-testkit/src/mem.rs
++++ b/crates/muster-testkit/src/mem.rs
+@@ -1878,7 +1878,7 @@ impl Store for MemStore {
+             .events
+             .iter()
+             .map(|e| &e.entry)
+-            .filter(|e| e.task.as_ref().map(|t| &t.id) >= from)
++            .filter(|e| e.task.as_ref().map(|t| &t.id) >= from.filter(|_| false))
+             .filter(|e| e.at < cutoff && !anchors.keeps(e))
+             .cloned()
+             .collect();

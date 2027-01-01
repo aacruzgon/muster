@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: measure-${{ github.ref }}
+  group: planted-${{ github.ref }}
   cancel-in-progress: true
 env:
   CARGO_TERM_COLOR: never
@@ -18,7 +18,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [clippy, store, musterd, measure]
+        run:
+          - clippy
+          - guard-no-place guard-any-task guard-itself
+          - walk-no-skip walk-no-next walk-sorts
+          - kept-no-place marker-only-run script-starts-over
+          - reply-old-next select-stops-empty socket-drops-from mem-ignores-from
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -38,12 +43,18 @@ jobs:
         run: |
           case "$RUN" in
             clippy) cargo clippy -p muster-store -p muster-testkit -p musterd --all-targets --all-features --locked -- -D warnings ;;
-            store) cargo nextest run --profile ci -p muster-store --all-features --locked --no-fail-fast \
-              -E 'test(archiv) | test(guard) | test(walk) | test(selection) | test(migrat) | test(marker) | test(schema) | binary(server) | binary(store)' ;;
-            musterd) cargo nextest run --profile ci -p musterd --all-features --locked --no-fail-fast \
-              -E 'test(archiv) | test(migrat) | test(reply) | test(marker) | test(direct) | test(socket)' ;;
-            measure)
-              export CARGO_PROFILE_DEV_OPT_LEVEL=3
-              cargo nextest run --profile ci -p muster-store --test archive --all-features --locked --run-ignored only \
-                --no-capture -E 'test(measure_the_archive_at_n4s_scale)' ;;
+            *)
+              for mistake in $RUN; do
+                echo "== planted: $mistake"
+                git apply "planted/$mistake.patch"
+                case "$mistake" in
+                  script-*) python3 -I -B -m unittest discover -s deploy/backup -p test_archive.py -k goes_on ;;
+                  reply-* | select-* | socket-* | mem-*) cargo nextest run --profile ci -p musterd --lib --all-features --locked \
+                    --no-fail-fast -E 'test(archiv) | test(reply) | test(selection)' ;;
+                  *) cargo nextest run --profile ci -p muster-store --lib --test archive --all-features --locked --no-fail-fast \
+                    -E 'test(/^archive::/) | binary(archive)' ;;
+                esac && { echo "== $mistake WASN'T CAUGHT"; missed=1; } || echo "== $mistake was caught"
+                git apply -R "planted/$mistake.patch"
+              done
+              exit "${missed:-0}" ;;
           esac
