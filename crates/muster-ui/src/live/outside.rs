@@ -94,7 +94,7 @@ impl Outside {
 
     /// The sheet is closed: its text goes.
     pub(crate) fn close(&mut self) {
-        self.shown = self.shown.take();
+        self.shown = None;
     }
 
     /// Whether the open sheet's text is still to come.

@@ -5277,7 +5277,7 @@ def muster_outside(command):
     for program, args in _muster_calls(command):
         if program and "--" in args:
             args = args[:args.index("--")]
-        if "--outsides" in args and "show" in _positionals(args, {"--agent", "--project"})[:1]:
+        if "--outside" in args and "show" in _positionals(args, {"--agent", "--project"})[:1]:
             return True
     return False
 

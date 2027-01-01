@@ -419,7 +419,6 @@ impl ImportFile {
             }
             if let Some(source) = &note.source
                 && !sources.insert((&note.task, source))
-                && *line == 0
             {
                 return Err(ImportError::RepeatedSource(note.task.clone()).at(*line));
             }

@@ -424,7 +424,7 @@ impl Client {
             detail.events_next = page.events_next;
         }
         while let Some(after) = detail.notes_next.take() {
-            let mut query = of_notes[..1].to_vec();
+            let mut query = of_notes.to_vec();
             query.push(("notes_after", after.as_str()));
             let page: TaskDetail = self.read(&path, &query)?;
             detail
