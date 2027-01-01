@@ -510,7 +510,9 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   musterd, never `run` or `--force`). It is one plain command, but a Claude worker spawned by an
   older rex-agent with Claude Code's sandbox on has no exclusion for it, and an agy worker
   spawned by one has no rule for it. The token is never in the message. A worker in a turn is
-  refused (`wait` for it first): the turn's end would act on the new task. Spawn an auditor
+  refused (`wait` for it first): the turn's end would act on the new task. It also waits while an
+  ended turn's report, `DONE` or `BLOCKED` is still being acted on, and for a Codex worker asks
+  its daemon whether a turn runs (exit 6 if it gives no answer). Spawn an auditor
   rather than retasking a worker onto an audit: a retasked one keeps its worktree and push grant,
   and its pushes aren't reported for it. If a retask was cut off before the worker was told,
   `send` it the new task. A task that can't be claimed

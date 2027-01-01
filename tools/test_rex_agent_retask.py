@@ -132,7 +132,26 @@ class Base(launch.Base):
         if self.undeliverable:
             raise self.ra.DeliverError("no inbox")
         self.sent.append(text)
+        self.asked_before_delivery = self.muster.verbs()
         return "%s: delivered" % target
+
+    def no_lock(self):
+        """As when the turn lock can't be had: what is left is the claim a turn's end read."""
+        return mock.patch.object(self.ra, "turn_lock", lambda d: contextlib.nullcontext(True))
+
+    def refused_meanwhile(self, act):
+        """Runs ACT (a turn's end) with a retask tried inside it, which has to wait for the
+        turn's end: (a stand-in that tries it once, the exit codes it got)."""
+        got = []
+
+        def during(*a, **k):
+            if not got:
+                got.append(None)
+                got[0] = self.retask()[1]
+
+        with mock.patch.object(self.ra, "TURN_LOCK_SECONDS", 0.2):
+            act(during)
+        return got
 
     def claim(self):
         return self.ra.read_json(os.path.join(self.d, "muster.json"))
@@ -195,7 +214,8 @@ class RetaskTest(Base):
         self.assertEqual(self.setups, ["p-2"])
         self.assertEqual(self.ra.load_status(self.d)["state"], "working")
         [message] = self.sent
-        self.assertIn("you now hold Muster task p-2 in place of p-1", message)
+        self.assertIn("you now hold Muster task p-2 in place of p-1 (your claim on it was "
+                      "already over)", message)
         self.assertIn("rex-agent muster show p-2 --json", message)
         self.assertNotIn("muster.env", message, "no compound command to source it")
         self.assertNotIn("token-of-p-2", message)
@@ -238,6 +258,9 @@ class RetaskTest(Base):
         self.assertEqual(self.muster.tasks["p-2"]["holder"], NAME)
         verbs = self.muster.verbs()
         self.assertLess(verbs.index("claim"), verbs.index("release"))
+        self.assertNotIn("release", self.asked_before_delivery,
+                         "nothing slow between the swap and the message")
+        self.assertIn("your claim on it is being given back", self.sent[0])
         release = self.muster.calls[verbs.index("release")]
         self.assertEqual((release[1], release[3]), ("p-1", "token-one"))
         self.assertIn("retasked to p-2", release[4])
@@ -318,6 +341,18 @@ class RetaskTest(Base):
         self.assertEqual(self.claim()["task"], "p-1")
         self.assertEqual(self.muster.tasks["p-2"]["status"], "open")
         self.assertEqual(self.sent, [])
+
+    def test_a_turn_that_ends_during_the_notices_setup_leaves_the_worker_done(self):
+        self.muster.close("p-1")
+        states = []
+
+        def setup(*a):
+            states.append(self.ra.load_status(self.d)["state"])
+            self.ra.set_status(self.d, "done", bump_turn=True)  # the new task's first turn ended
+
+        with mock.patch.object(self.ra, "muster_notices_setup", setup):
+            self.assertEqual(self.retask()[1], 0)
+        self.assertEqual((states, self.ra.load_status(self.d)["state"]), (["working"], "done"))
 
     def test_a_worker_moved_while_muster_is_asked_keeps_its_new_pane(self):
         self.muster.close("p-1")
@@ -425,6 +460,32 @@ class PlainCommandTest(Base):
 class CodexRetaskTest(Base):
     agent = "codex"
 
+    def setUp(self):
+        super().setUp()
+        self.turns, self.down = [], False  # the worker's thread on the daemon, newest first
+        test, ra = self, self.ra
+
+        class Daemon:
+            def __init__(self, **kw):
+                if test.down:
+                    raise ra.CodexError("no answer")
+
+            def result(self, method, params):
+                return {"data": [{"id": i, "status": s} for i, s in test.turns]}
+
+            def close(self):
+                pass
+
+        patch = mock.patch.object(ra, "Codex", Daemon)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def thread(self, *turns):
+        """The worker's recorded thread, holding TURNS, (id, status) newest first."""
+        self.turns = turns
+        self.meta["codex_thread"] = "th"
+        self.ra.write_json(os.path.join(self.d, "meta.json"), self.meta)
+
     def test_a_codex_worker_gets_its_config_rewritten_and_is_told_to_source_the_claim(self):
         repo, wt = self.worktree()
         self.meta.update(worktree=wt, repo=repo, launch=["env", "/bin/codex", "-C", wt])
@@ -460,6 +521,138 @@ class CodexRetaskTest(Base):
         self.assertNotIn(("close", "p-2"), [c[:2] for c in self.muster.calls])
         self.assertEqual(code, 1)
         self.assertIn("turn", err)
+
+    def end(self, turn, text):
+        self.ra.finish_codex_turn(
+            self.d, self.meta, {"thread": "th"}, os.path.join(self.d, "codex.json"),
+            {"id": turn, "status": "completed", "items": [{"type": "agentMessage", "text": text}]})
+
+    def acted_on(self, task):
+        return [c[0] for c in self.muster.calls
+                if c[1] == task and c[0] in ("close", "block", "note")]
+
+    def working_on_p1(self):
+        self.muster.__init__()
+        self.ra.write_claim(self.d, dict(self.claim(), task="p-1", token="token-one", ended=None))
+        self.muster.close("p-1")
+        self.ra.set_status(self.d, "working")
+
+    def test_a_retask_while_an_ended_turn_is_acted_on_leaves_the_new_task_alone(self):
+        """The status says `done` before the turn's DONE or BLOCKED is acted on, so a retask
+        after a `wait` can land between the two."""
+        for n, text in enumerate(("DONE\n\np-1 is finished.", "BLOCKED: no key")):
+            with self.subTest(text):
+                self.working_on_p1()
+                got = []
+                self.muster.during = lambda: got.append(self.retask()[1])  # as the turn end renews
+                with self.no_lock():
+                    self.end("u%d" % n, text)
+                self.assertEqual((got, self.acted_on("p-2")), ([0], []))
+                self.assertEqual(self.claim()["task"], "p-2")
+                self.assertIsNone(self.claim().get("ended"))
+                self.assertIn("a retask has taken it off since", self.told[-1])
+
+    def test_a_retask_waits_for_the_end_of_a_turn(self):
+        self.working_on_p1()
+
+        def act(during):
+            self.muster.during = during
+            self.end("u1", "DONE\n\np-1 is finished.")
+
+        self.assertEqual(self.refused_meanwhile(act), [3])
+        self.assertEqual((self.claim()["task"], self.acted_on("p-2")), ("p-1", []))
+        self.assertEqual(self.retask()[1], 0, "once the turn's end is done with")
+
+    def test_a_worker_with_no_task_at_the_turns_end_has_none_to_close(self):
+        os.remove(os.path.join(self.d, "muster.json"))
+        self.ra.set_status(self.d, "working")
+        real, got = self.ra.set_status, []
+
+        def done_then_retask(d, state, **kw):
+            st = real(d, state, **kw)
+            if state == "done" and not got:
+                got.append(None)
+                got[0] = self.retask()[1]
+            return st
+
+        with self.no_lock(), mock.patch.object(self.ra, "set_status", done_then_retask):
+            self.end("u1", "DONE\n\nthe brief is done.")
+        self.assertEqual((got, self.acted_on("p-2")), ([0], []))
+
+    def test_a_turn_the_watcher_hasnt_seen_refuses_the_retask(self):
+        self.muster.close("p-1")  # the status says done: the watcher lags
+        self.thread(("u2", "inProgress"), ("u1", "completed"))
+        _, code, err = self.retask()
+        self.assertEqual((code, self.muster.calls), (1, []), err)
+        self.down = True
+        _, code, err = self.retask()
+        self.assertEqual((code, self.muster.calls), (6, []), err)
+
+    def test_a_turn_that_begins_on_the_daemon_while_muster_is_asked_stops_the_swap(self):
+        self.muster.close("p-1")
+        self.thread(("u1", "completed"))
+
+        def brief(*a):
+            self.turns = (("u2", "inProgress"), ("u1", "completed"))
+            return "# brief\n"
+
+        with mock.patch.object(self.ra, "muster_brief", brief):
+            _, code, err = self.retask()
+        self.assertEqual((code, self.claim()["task"]), (1, "p-1"), err)
+        self.assertEqual(self.muster.tasks["p-2"]["status"], "open")
+
+    def test_a_turn_that_ended_before_the_retask_and_is_read_after_it_does_nothing(self):
+        self.muster.close("p-1")
+        self.thread(("u1", "completed"))
+        self.assertEqual(self.retask()[1], 0)
+        self.end("u1", "DONE\n\np-1 is finished.")  # the watcher caught up only now
+        self.assertEqual(self.acted_on("p-2"), [])
+        self.assertIn("about Muster task p-1, which a retask has taken it off", self.told[-1])
+        self.end("u2", "DONE\n\np-2 is finished.")  # the new task's own turn
+        self.assertEqual(self.acted_on("p-2"), ["close"])
+
+
+class AgyRetaskTest(Base):
+    agent = "agy"
+
+    def stop(self, during):
+        with mock.patch.object(self.ra, "agy_last_reply", lambda t: "p-1's report"), \
+                mock.patch.object(self.ra, "push_to_orchestrator", during):
+            self.hook("agy-stop")
+
+    def test_a_report_isnt_noted_on_the_task_of_a_retask_that_its_push_let_in(self):
+        self.muster.close("p-1")
+        self.ra.set_status(self.d, "working")
+        got = []
+        with self.no_lock():
+            self.stop(lambda *a: got.append(self.retask()[1]))
+        self.assertEqual(got, [0])
+        self.assertNotIn(("note", "p-2"), [c[:2] for c in self.muster.calls])
+
+    def test_a_retask_waits_for_the_report_to_be_noted(self):
+        self.ra.set_status(self.d, "working")
+        self.assertEqual(self.refused_meanwhile(self.stop), [3])
+        self.assertIn(("note", "p-1"), [c[:2] for c in self.muster.calls])
+
+
+class ClaudeTurnEndTest(Base):
+    def stop(self, during):
+        """The Stop hook, with DURING run as its report's renewal is out."""
+        self.muster.during = during
+        self.hook("stop", last_assistant_message="p-1's report")
+
+    def test_a_report_isnt_noted_on_the_task_of_a_retask_made_meanwhile(self):
+        self.ra.set_status(self.d, "working")
+        got = []
+        with self.no_lock():
+            self.stop(lambda: got.append(self.retask(release=True)[1]))
+        self.assertEqual(got, [0])
+        self.assertEqual([c[:2] for c in self.muster.calls if c[0] == "note"], [])
+
+    def test_a_retask_waits_for_the_report_to_be_noted(self):
+        self.ra.set_status(self.d, "working")
+        self.assertEqual(self.refused_meanwhile(self.stop), [3])
+        self.assertIn(("note", "p-1"), [c[:2] for c in self.muster.calls])
 
 
 class NoLongerYoursTest(Base):

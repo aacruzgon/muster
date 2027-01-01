@@ -180,7 +180,7 @@ class FailOpenTest(Base):
         pushed = []
         with mock.patch.object(self.ra, "push_to_orchestrator",
                                lambda d, meta, text: pushed.append(text)), \
-                mock.patch.object(self.ra, "muster_turn_report", lambda d, text: None):
+                mock.patch.object(self.ra, "muster_turn_report", lambda d, text, held: None):
             code, _ = self.hook("stop", last_assistant_message="the report", **data)
         self.assertEqual(code, 0)
         return pushed

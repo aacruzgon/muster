@@ -2420,6 +2420,34 @@ def live_claim(d):
     return m
 
 
+def same_claim(a, b):
+    """Whether A and B, each a run's claim as read at some time, are one claim."""
+    return bool(a and b) and (a.get("task"), a.get("token")) == (b.get("task"), b.get("token"))
+
+
+# A turn's end and a retask. The end acts on the claim the turn worked under (turn_claim, read
+# before the status says `done`, which is what lets a retask in), never on one a retask has put
+# there since; and the two are serialised on turn_lock, so a retask waits for an end that is
+# still being acted on, and no end is acted on halfway through a swap.
+TURN_LOCK_SECONDS = 120  # how long a turn's end or a retask waits for the other
+
+
+def turn_lock(d):
+    """held_lock for a turn's end being acted on, or a retask. A turn's end that can't have it
+    goes on: it acts on its own turn_claim only."""
+    return held_lock(os.path.join(d, "turn.lock"), TURN_LOCK_SECONDS)
+
+
+def turn_claim(d, turn=None):
+    """The claim that a turn that has just ended acts on, {} for none. TURN is a Codex turn's id:
+    a turn that was there before a retask (`before_turns`), whenever its end is read, worked
+    under the task the retask took the worker off."""
+    m = read_json(os.path.join(d, "muster.json")) or {}
+    if turn and turn in (m.get("before_turns") or ()):
+        return {"task": m.get("previous")}
+    return m
+
+
 def claim_lock(d):
     """held_lock for a change of the run's claim files, so a renewal of one claim can't write over
     the claim a retask has just put there."""
@@ -2431,8 +2459,7 @@ def update_claim(d, only=None, **fields):
     the run holds another one: a retask may come while ONLY's `muster` call is out."""
     with claim_lock(d):
         m = read_json(os.path.join(d, "muster.json"))
-        if not m or (only and (m.get("task"), m.get("token")) != (only.get("task"),
-                                                                  only.get("token"))):
+        if not m or (only and not same_claim(m, only)):
             return None
         m.update(fields)
         write_claim(d, m)
@@ -3134,14 +3161,16 @@ def task_column(d):
     return "%s %s" % (m["task"], status)
 
 
-def muster_turn_report(d, text):
+def muster_turn_report(d, text, held=None):
     """A worker's turn ended: renew, then leave its report as a `report` note on the task while
-    the worker still holds it (a worker that closed its task already gave its report)."""
+    the worker still holds it (a worker that closed its task already gave its report). HELD is the
+    claim the run had as the turn ended: none is left on the task of a retask made since."""
+    held = turn_claim(d) if held is None else held
     if muster_renew(d, "turn ended") != 0:
         return
     claim = live_claim(d)
     body = (text or "").strip()
-    if not claim or not body:
+    if not claim or not body or not same_claim(claim, held):
         return
     if len(body) > PUSH_LIMIT:
         body = body[:PUSH_LIMIT] + "\n\n[... cut at %d characters]" % PUSH_LIMIT
@@ -3159,11 +3188,12 @@ def report_digest(text):
     return hashlib.sha256((text or "").strip().encode()).hexdigest()[:16]
 
 
-def muster_give_back(d, how, note=None, note_kind=None, reason=None, report=None):
+def muster_give_back(d, how, note=None, note_kind=None, reason=None, report=None, only=None):
     """Ends the run's claim as HOW: release (with NOTE, of NOTE_KIND), close (with REPORT) or
-    block --on person (with REASON). Returns a line saying what happened, or '' with no claim."""
+    block --on person (with REASON). Returns a line saying what happened, or '' with no claim, or
+    with another one than ONLY, a claim read earlier."""
     claim = live_claim(d)
-    if not claim:
+    if not claim or (only and not same_claim(claim, only)):
         return ""
     t = claim["task"]
     if how == "close":
@@ -4111,13 +4141,39 @@ def stop_lease_keeper(d, name):
         os.unlink(os.path.join(d, "lease-keeper.pid"))
 
 
+def codex_turns_before(d, meta, refusal):
+    """The ids of the latest turns of a Codex worker's thread, [] with no thread recorded. Its
+    status is the watcher's, which may lag or be gone, so the daemon is asked: dies with REFUSAL
+    while a turn runs, and when the daemon gives no answer."""
+    thread = codex_thread_of(d, meta)
+    if meta.get("agent") != "codex" or not thread:
+        return []
+    try:
+        c = Codex(timeout=CODEX_STOP_TIMEOUT, sock=meta.get("codex_sock"),
+                  call_timeout=CODEX_STOP_TIMEOUT)
+        try:
+            turns = c.result("thread/turns/list", {"threadId": thread, "limit": CODEX_CATCH_UP,
+                                                   "itemsView": "notLoaded"}).get("data") or []
+        finally:
+            c.close()
+    except (CodexError, OSError, EOFError) as e:
+        die("couldn't ask Codex whether %s is in a turn (%s): nothing changed"
+            % (meta.get("name") or os.path.basename(d), e), code=6)
+    if turns and turns[0].get("status") == "inProgress":
+        die(refusal)
+    return [t["id"] for t in turns if t.get("id")]
+
+
 def cmd_retask(a):
     d = need_run(a.name)
     extra = sys.stdin.read() if a.brief == "-" else a.brief or ""
     with spawn_lock(a.name, wait=SPAWN_NAME_SECONDS) as mine:
         if not mine:
             die("another spawn or retask of %s is under way" % a.name, code=3)
-        _retask(a, d, extra)
+        with turn_lock(d) as free:
+            if not free:
+                die("the end of %s's turn is still being acted on: try again" % a.name, code=3)
+            _retask(a, d, extra)
 
 
 def _retask(a, d, extra):
@@ -4139,6 +4195,7 @@ def _retask(a, d, extra):
         % (name, a.task_id)
     if in_turn():
         die(turn)
+    codex_turns_before(d, meta, turn)
     old = read_json(os.path.join(d, "muster.json"))
     held = False
     if live_claim(d):
@@ -4167,6 +4224,10 @@ def _retask(a, d, extra):
         brief = muster_brief(claim["task"], name)
         if in_turn():  # one began while Muster was asked
             die(turn)
+        # No end of a turn that is there now acts on the new claim, however late it is read.
+        before = codex_turns_before(d, meta, turn)
+        if before:
+            claim.update(before_turns=before, previous=(old or {}).get("task"))
     except BaseException as e:
         if claim["repeat"] != "already_yours":  # not one the worker had claimed itself
             why = _last_die[0] if isinstance(e, SystemExit) and _last_die else repr(e)
@@ -4193,6 +4254,32 @@ def _retask(a, d, extra):
     claim_log(d, "retask: claimed %s%s" % (claim["task"],
                                            " in place of %s" % old["task"] if swapped else ""))
 
+    wt = meta.get("worktree")
+    launch = meta.get("launch") or []
+    i = next((k for k, x in enumerate(launch) if os.path.basename(x) == "codex"), None)
+    if meta.get("agent") == "codex" and wt and i is not None and codex_config_is_ours(wt):
+        codex_extra_roots(d, meta, launch[i + 1:])
+
+    fields = {"task": claim["task"], "brief": task_file,
+              "old": " in place of %s (your claim on it %s)"
+                     % (old["task"], "is being given back" if held else "was already over")
+                     if swapped else ""}
+    fields["plain"] = RETASK_PLAIN % fields
+    env = RETASK_ENV_MARKERS if meta.get("muster_fallback") else \
+        RETASK_ENV_CLAUDE if meta.get("agent", "claude") == "claude" else RETASK_ENV_OTHER
+    message = RETASK_MESSAGE % dict(fields, env=env % fields)
+    out = {"name": name, "task": claim["task"], "lease_until": claim["lease_until"],
+           "brief": task_file}
+    note = error = None
+    try:
+        note = deliver(name, message, raise_on_error=True)
+    except DeliverError as e:
+        error = e
+    # Before the notices' setup, whose `muster` calls a short turn can end within: `working` written
+    # after its `done` would stay, and refuse the next retask.
+    if not error and meta.get("agent") != "agy" and load_status(d).get("state") != "working":
+        set_status(d, "working")  # so a following `wait` doesn't return the old report
+    # The muster calls come after the delivery, which must follow the swap as closely as it can.
     gave = ""
     if held:
         p = muster_as(old, ["release", old["task"], "--note", "-"],
@@ -4205,28 +4292,9 @@ def _retask(a, d, extra):
         claim_log(d, "retask: %s: %s" % (old["task"], gave))
     elif swapped:
         gave = "its claim was already over"
-    wt = meta.get("worktree")
-    launch = meta.get("launch") or []
-    i = next((k for k, x in enumerate(launch) if os.path.basename(x) == "codex"), None)
-    if meta.get("agent") == "codex" and wt and i is not None and codex_config_is_ours(wt):
-        codex_extra_roots(d, meta, launch[i + 1:])
-
-    fields = {"task": claim["task"], "brief": task_file,
-              "old": " in place of %s (%s)" % (old["task"], gave) if swapped else ""}
-    fields["plain"] = RETASK_PLAIN % fields
-    env = RETASK_ENV_MARKERS if meta.get("muster_fallback") else \
-        RETASK_ENV_CLAUDE if meta.get("agent", "claude") == "claude" else RETASK_ENV_OTHER
-    message = RETASK_MESSAGE % dict(fields, env=env % fields)
-    out = {"name": name, "task": claim["task"], "lease_until": claim["lease_until"],
-           "brief": task_file}
     if swapped:
         out["previous"] = {"task": old["task"], "claim": gave}
-    note = error = None
     try:
-        note = deliver(name, message, raise_on_error=True)
-    except DeliverError as e:
-        error = e
-    try:  # after the delivery, which must follow the swap as closely as it can
         muster_notices_setup(d, name, claim, meta)
     except Exception as e:  # never the reason a claimed retask fails
         claim_log(d, "notice setup failed: %r" % e)
@@ -4234,8 +4302,6 @@ def _retask(a, d, extra):
         print(json.dumps(out, indent=2))
         die("%s holds %s now, but couldn't be told (%s): send it this with `rex-agent send %s`:\n%s"
             % (name, claim["task"], error, name, message))
-    if meta.get("agent") != "agy" and load_status(d).get("state") != "working":
-        set_status(d, "working")  # so a following `wait` doesn't return the old report
     out["told"] = note
     print(json.dumps(out, indent=2))
 
@@ -6664,10 +6730,13 @@ def cmd_hook(a):
                                              scope=agy_scope(data.get("modelName") or meta.get("model"))) \
                 if data.get("error") else ""
             write_atomic(os.path.join(d, "result.md"), (text or "(no reply text)") + "\n")
-            st = set_status(d, "done", bump_turn=True)
-            # The orchestrator first: a slow muster mustn't hold the report up.
-            push_to_orchestrator(d, meta, report_message(os.path.basename(d), meta, st.get("turn"), text) + note)
-            muster_turn_report(d, text)
+            held = turn_claim(d)
+            with turn_lock(d):
+                st = set_status(d, "done", bump_turn=True)
+                # The orchestrator first: a slow muster mustn't hold the report up.
+                push_to_orchestrator(d, meta, report_message(os.path.basename(d), meta,
+                                                             st.get("turn"), text) + note)
+                muster_turn_report(d, text, held)
             queued = agy_inbox_drain(d)  # what came for a turn that still looked like running
             if queued:
                 set_status(d, "working")
@@ -6713,10 +6782,13 @@ def cmd_hook(a):
         if not isinstance(text, str) or not text.strip():
             text = last_reply(data.get("transcript_path", ""))
         write_atomic(os.path.join(d, "result.md"), (text or "(no reply text)") + "\n")
-        st = set_status(d, "done", bump_turn=True)
-        meta = read_json(os.path.join(d, "meta.json"), {})
-        note = record_worker_quota_error(d, meta, "claude", text) if claude_limit_message(text) else ""
-        muster_turn_report(d, text)
+        held = turn_claim(d)
+        with turn_lock(d):
+            st = set_status(d, "done", bump_turn=True)
+            meta = read_json(os.path.join(d, "meta.json"), {})
+            note = record_worker_quota_error(d, meta, "claude", text) \
+                if claude_limit_message(text) else ""
+            muster_turn_report(d, text, held)
         push_to_orchestrator(d, meta, report_message(os.path.basename(d), meta, st.get("turn"), text) + note)
     elif a.event == "stop-failure":
         # The turn ended on an API error (Claude Code fires StopFailure instead of Stop).
@@ -8394,20 +8466,27 @@ def codex_turn_started(d, name, meta, thread):
         claim_log(d, "steered %d notice(s) into the worker's turn" % len(waiting))
 
 
-def codex_turn_muster(d, status, text):
-    """A Codex worker's turn ended with STATUS and final message TEXT: act on its claim. Returns
+def codex_turn_muster(d, status, text, held=None):
+    """A Codex worker's turn ended with STATUS and final message TEXT: act on its claim, HELD, the
+    one the run had as the turn ended, and never on the claim of a retask made since. Returns
     a line for the orchestrator's report message ('' when there is nothing to add)."""
-    if not read_json(os.path.join(d, "muster.json")):
+    held = turn_claim(d) if held is None else held
+    if not held or not read_json(os.path.join(d, "muster.json")):
         return ""
     if status != "completed":
         muster_renew(d, "turn ended")
         return ""
     how, reason = codex_marker(text)
     if not how:
-        muster_turn_report(d, text)
+        muster_turn_report(d, text, held)
         return ""
     marker = "DONE" if how == "done" else "BLOCKED"
+    retasked = "\n\n[rex-agent] Its final message began with %s, about Muster task %s, which a " \
+               "retask has taken it off since: nothing was done." % (marker, held.get("task") or "an "
+                                                              "earlier one")
     muster_renew(d, "turn ended")
+    if not same_claim(read_json(os.path.join(d, "muster.json")), held):
+        return retasked
     claim = live_claim(d)
     if not claim:
         m = read_json(os.path.join(d, "muster.json")) or {}
@@ -8419,7 +8498,7 @@ def codex_turn_muster(d, status, text):
                                                     e.get("how") or "ended"))
     body = text.strip() + "\n"
     if how == "done":
-        msg = muster_give_back(d, "close", report=body)
+        msg = muster_give_back(d, "close", report=body, only=claim)
     else:
         p = muster_as(claim, ["note", claim["task"], "--kind", "report"], stdin=body, timeout=30)
         if p.returncode == 0:
@@ -8428,7 +8507,9 @@ def codex_turn_muster(d, status, text):
             claim_log(d, "%s: report note failed: %s (exit %d)" % (claim["task"],
                                                                   muster_problem(p), p.returncode))
         msg = muster_give_back(d, "block", reason=(reason or "the worker gave no reason: see its "
-                                                   "report note")[:1000])
+                                                   "report note")[:1000], only=claim)
+    if not msg:
+        return retasked
     if msg.startswith("couldn't"):
         # Not retried, and its lease keeper keeps renewing it, so no reaper ends it either.
         msg = "%s; the task stays in progress: finish it with `rex-agent close %s %s`" % (
@@ -8518,12 +8599,15 @@ def finish_codex_turn(d, meta, state, cx_file, turn, newest=True):
         state["reported"] = ((state.get("reported") or []) + [tid])[-CODEX_REPORTED_KEPT:]
     write_json(cx_file, state)
     write_atomic(os.path.join(d, "result.md"), (text or "(no reply text)") + "\n")
-    # A later turn is running or is reported next: a `wait` mustn't take this one for its answer.
-    st = set_status(d, "done" if newest else "working", bump_turn=True)
+    held = turn_claim(d, tid)
     name = os.path.basename(d)
-    note += codex_turn_muster(d, turn.get("status"), text)
-    if read_json(os.path.join(d, "muster.json")):
-        codex_fetch_inbox(d)
+    with turn_lock(d):
+        # A later turn is running or is reported next: a `wait` mustn't take this one for its
+        # answer.
+        st = set_status(d, "done" if newest else "working", bump_turn=True)
+        note += codex_turn_muster(d, turn.get("status"), text, held)
+        if read_json(os.path.join(d, "muster.json")):
+            codex_fetch_inbox(d)
     push_to_orchestrator(d, meta, report_message(name, meta, st.get("turn"), text) + note)
     # Agents other than the orchestrator that messaged this worker get its reply too.
     rt_file = os.path.join(d, "reply-to.json")
