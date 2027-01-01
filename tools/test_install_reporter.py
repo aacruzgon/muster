@@ -415,7 +415,9 @@ class MacTest(Base):
             "--token-file", self.path(".config/muster/github.token")])
         self.assertEqual(agent["EnvironmentVariables"]["MUSTER_AGENT"], "ci-reporter")
         self.assertIs(agent["KeepAlive"], True)
-        self.assertNotIn("__", json.dumps(agent))
+        # No placeholder is left unfilled. A `__` alone is no sign of one: the temporary HOME's
+        # random name can hold it.
+        self.assertNotRegex(json.dumps(agent), r"__[A-Z][A-Z0-9_]*__")
 
         self.assertEqual(self.jobs(self.install()[1]), [])
         # It reads the token when it starts.
