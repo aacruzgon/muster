@@ -296,6 +296,13 @@ pub(crate) fn task_ids() -> ArrayBuilder {
         .items(task_id())
         .description(Some("Task ids, in id order"))
 }
+pub(crate) fn skipped_ranks() -> ArrayBuilder {
+    ArrayBuilder::new().items(task_id()).description(Some(
+        "Tasks whose rank, their place among their siblings, was left out because no task they \
+         are under was imported or is here, in id order. The other project's file doesn't bring \
+         it back. Absent when there is none",
+    ))
+}
 pub(crate) fn project_key() -> Object {
     text("A project key, such as uwb", Some("^[a-z][a-z0-9-]{0,15}$"))
 }

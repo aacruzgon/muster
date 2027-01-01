@@ -1538,25 +1538,27 @@ fn newest_positions(
 }
 
 /// The events the archive keeps whatever their age: each task's newest, and its newest that
-/// records its status.
-struct Anchors<'a> {
-    newest: BTreeMap<&'a TaskId, HistoryPosition>,
-    status: BTreeMap<&'a TaskId, HistoryPosition>,
-}
+/// records its status, its run, its decisions and its place, as the SurrealDB store keeps them.
+struct Anchors<'a>([BTreeMap<&'a TaskId, HistoryPosition>; 5]);
 
 impl<'a> Anchors<'a> {
     fn of(events: &'a [StoredEvent]) -> Self {
-        Self {
-            newest: newest_positions(events, |_| true),
-            status: newest_positions(events, EventVerb::records_status),
-        }
+        let sets: [fn(EventVerb) -> bool; 5] = [
+            |_| true,
+            EventVerb::records_status,
+            EventVerb::records_run,
+            EventVerb::records_decisions,
+            EventVerb::records_place,
+        ];
+        Self(sets.map(|counts| newest_positions(events, counts)))
     }
 
     fn keeps(&self, entry: &HistoryEntry) -> bool {
-        entry.task.as_ref().is_some_and(|t| {
-            self.newest.get(&t.id) == Some(&t.position)
-                || self.status.get(&t.id) == Some(&t.position)
-        })
+        let kept = |t: &EventTask| {
+            let mut sets = self.0.iter();
+            sets.any(|newest| newest.get(&t.id) == Some(&t.position))
+        };
+        entry.task.as_ref().is_some_and(kept)
     }
 }
 

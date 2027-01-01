@@ -46,9 +46,10 @@ const MAX_TASKS: usize = 10_000;
 pub(super) const MAX_PROJECTS: usize = 1_000;
 /// One task or note writes one history entry, a link two, and a task's run and its decisions
 /// one each. A link that puts a task already in the database under one of the file's writes three,
-/// so any that puts another project's task under one counts as that: only the transaction knows
-/// whether the task is there. A file writes no more than it counts. Background readers use the
-/// compact feed, so a large import's quiet history is read only by an explicit stream.
+/// so any that puts a task of a project that isn't in the file under one counts as that: only the
+/// transaction knows whether the task is there. A file writes no more than it counts. Background
+/// readers use the compact feed, so a large import's quiet history is read only by an explicit
+/// stream.
 const MAX_EVENTS: usize = 60_000;
 /// The most bytes of a `procedure` line: a definition as large as `define` takes ([`MAX_BODY`]),
 /// and room for what its export adds. That is the fields around it (its project, name, version,
@@ -192,7 +193,8 @@ impl Room {
                 format!(
                     "an import writes at most {MAX_EVENTS} history entries, one for each task \
                      and note, one more for a task's run and for its decisions, and two for \
-                     each link, or three if it puts another project's task under one of the file's"
+                     each link, or three if it puts a task of a project that isn't in the file \
+                     under one of the file's"
                 ),
             ));
         }
