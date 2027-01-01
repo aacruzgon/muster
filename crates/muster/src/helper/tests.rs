@@ -3,7 +3,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-use std::io::{BufReader, Read as _};
+use std::io::{BufReader, ErrorKind, Read as _};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::symlink;
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex};
@@ -11,7 +12,9 @@ use std::thread::{JoinHandle, sleep};
 use std::time::Instant;
 
 use muster_api::Method;
+use muster_testkit::net::RefusingPort;
 use serde_json::{Value, json};
+use socket2::SockRef;
 
 use self::keeping::{Keeping, Reply, Seen, ok};
 use super::ipc::{Call, Failure, Hello, Waited, Welcome};
@@ -474,8 +477,18 @@ fn only_a_dead_kept_connection_outlasts_the_limit_for_an_unreachable_server() {
         (Kept::Closed, policy.unreachable),
         (Kept::None, policy.unreachable),
     ] {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
+        // A second connection, open to the end of the case, holds the port once the listener
+        // is gone: it refuses connections, and no other test's server can be given it and
+        // answer in this one's place.
+        let held = (
+            TcpStream::connect(address).unwrap(),
+            listener.accept().unwrap().0,
+        );
+        // Not even one that names it, as std's `SO_REUSEADDR` would otherwise let it.
+        SockRef::from(&held.1).set_reuse_address(false).unwrap();
         // Answers one request, and takes no other connection.
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -499,6 +512,12 @@ fn only_a_dead_kept_connection_outlasts_the_limit_for_an_unreachable_server() {
         read(&client(patient()));
         let stream = server.join().unwrap();
         let _open = (kept == Kept::Dead).then_some(stream);
+        let refused = TcpStream::connect(address).map_err(|e| e.kind());
+        assert_eq!(
+            refused.unwrap_err(),
+            ErrorKind::ConnectionRefused,
+            "{kept:?}"
+        );
         let began = Instant::now();
         let e = note(&client(policy)).unwrap_err();
         let took = began.elapsed();
@@ -1027,9 +1046,9 @@ fn a_replaced_program_ends_the_helper() {
 
 #[test]
 fn a_helper_that_cant_connect_leaves_it_to_the_command_and_ends() {
-    let mut server = Keeping::start(|_, _| ok(r#"{"a":1}"#));
-    let home = Home::new(&server.url());
-    server.stop();
+    // Held, so that no other test's server answers there.
+    let port = RefusingPort::hold();
+    let home = Home::new(&port.url());
     let running = home.serve(options());
     let policy = Policy {
         deadline: Duration::from_millis(400),
@@ -1040,8 +1059,8 @@ fn a_helper_that_cant_connect_leaves_it_to_the_command_and_ends() {
         let e = client.read::<Value>("/ready", &[]).unwrap_err();
         crate::error::CliError::from(e).problem()
     };
-    let through = error(home.client(&server.url(), policy));
-    assert_eq!(through, error(direct(&server.url(), policy)));
+    let through = error(home.client(&port.url(), policy));
+    assert_eq!(through, error(direct(&port.url(), policy)));
     ends(running);
 }
 
