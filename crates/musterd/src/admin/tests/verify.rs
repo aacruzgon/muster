@@ -1466,6 +1466,39 @@ async fn a_move_torn_between_two_phases_under_a_root_is_a_finding() {
     );
 }
 
+/// Two torn changes of one task's place that end where its newest event left it still pass, here an
+/// unlink and a link back of a child with no rank: the task is where that event says, and the one
+/// it is under was claimed, which excuses its revision. Only the backup's export guard refuses
+/// such an export (docs/backup-and-recovery.md, "What catches a torn export").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torn_unlink_and_link_back_still_pass() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let key = project(&store, "uwb").await;
+    let over = task(&store, new_task(&key, "a parent")).await;
+    let _ = granted(&store, "mac:w1", &over).await;
+    let mut child = new_task(&key, "a child");
+    child.parent = Some(over.clone());
+    let child = task(&store, child).await;
+    let (tasks, events) = counts(&server).await;
+
+    let edge = Link::new(LinkKind::ParentOf, over, child).unwrap();
+    let orch = by("mac:orch");
+    fresh(store.unlink(&orch, edge.clone(), &answered).await.unwrap());
+    let orch = by("mac:orch");
+    let _ = fresh(store.link(&orch, edge, &answered).await.unwrap());
+    // Each wrote an event on both ends, and a `placed` event on the child.
+    assert_eq!(counts(&server).await, (tasks, events + 6));
+    // The parent was created, claimed and given its child, at revisions 1 to 3.
+    let torn = "OPTION IMPORT; DELETE event WHERE (task = task:['uwb', 1] AND task_rev > 3) \
+                OR (task = task:['uwb', 2] AND task_rev > 1);";
+    server.sql(torn).await.unwrap();
+    assert_eq!(counts(&server).await, (tasks, events));
+    rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+}
+
 /// An import may put a task that is here under one of its own. Its event of that is what keeps the
 /// database sound: before it, the task's newest one says that it was taken out from under another.
 #[tokio::test(flavor = "multi_thread")]
@@ -1855,8 +1888,8 @@ async fn a_database_with_every_change_of_state_agrees_with_its_status_events() {
 
 /// A database with every change of state the store makes, archived as the archive job
 /// would a year and more on, still passes `verify`: the archive keeps each task's newest
-/// event and its newest status event, which is all the revision and state checks read
-/// (docs/backup-and-recovery.md, "Event retention").
+/// event, its newest status event and its newest `placed` event, which is all the revision, state
+/// and place checks read (docs/backup-and-recovery.md, "Event retention").
 ///
 /// The events were written now, and the `append_only` guard allows a delete only below a
 /// cut-off within a minute of SurrealDB's clock less 365 days, so the store's own delete
@@ -1866,6 +1899,8 @@ async fn a_database_with_every_change_of_state_agrees_with_its_status_events() {
 /// `muster-store`'s `tests/archive.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_with_every_change_of_state_passes_after_the_archive() {
+    // The tasks with a `placed` event, which the archive leaves each of them.
+    const PLACED: &str = "SELECT task FROM event WHERE verb = 'placed' GROUP BY task ORDER BY task";
     let Some((server, rig)) = migrated().await else {
         return;
     };
@@ -1873,6 +1908,8 @@ async fn a_database_with_every_change_of_state_passes_after_the_archive() {
     everything(&store).await;
     Box::pin(every_change_of_state(&store, &"uwb".parse().unwrap())).await;
     let (_, before) = counts(&server).await;
+    let placed = json!([{"task": "task:['uwb', 2]"}, {"task": "task:['uwb', 13]"}]);
+    assert_eq!(rows(&server, PLACED).await, placed);
 
     let later = Timestamp::now() + SignedDuration::from_hours(24 * 800);
     let selected = store
@@ -1900,8 +1937,8 @@ async fn a_database_with_every_change_of_state_passes_after_the_archive() {
         .await
         .unwrap();
 
-    // Most of the history went, and each task kept one or two events: its newest and its
-    // newest status event, which may be the same.
+    // Most of the history went, and each task kept one to three events: its newest, its newest
+    // status event and its newest `placed` event, if it has one. They may be the same.
     let (tasks, events) = counts(&server).await;
     assert_eq!(events + u64::try_from(ids.len()).unwrap(), before);
     assert!(events < before / 2, "{events} of {before} kept");
@@ -1913,7 +1950,8 @@ async fn a_database_with_every_change_of_state_passes_after_the_archive() {
     .await;
     let kept: Vec<u64> = serde_json::from_value(kept).unwrap();
     assert_eq!(u64::try_from(kept.len()).unwrap(), tasks);
-    assert!(kept.iter().all(|n| (1..=2).contains(n)), "{kept:?}");
+    assert!(kept.iter().all(|n| (1..=3).contains(n)), "{kept:?}");
+    assert_eq!(rows(&server, PLACED).await, placed);
     let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
     assert_eq!(
         out,

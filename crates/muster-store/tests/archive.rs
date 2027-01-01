@@ -20,14 +20,15 @@ use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    Credential, EventId, EventVerb, ExitCode, HistoryEntry, IdempotencyKey, Lease, Outcome,
-    Priority, ProjectKey, ProjectName, TaskId, TaskKind, Title,
+    Credential, EventId, EventVerb, ExitCode, HistoryEntry, IdempotencyKey, Lease, Link, LinkKind,
+    Outcome, Priority, Project, ProjectKey, ProjectName, TaskId, TaskKind, TaskNumber, Title,
 };
 use muster_store::{
     ArchivableEvents, CloseRequest, ConnectOptions, Connection, Credentials, DecisionAnswer,
-    DecisionQuestion, EVENT_RETENTION, MAX_REPLY, NewTask, Password, ProcedureStart, RequestHash,
-    StepOutcome, StepRequest, Store, StoreError, StoredResponse, SurrealStore, TaskPatch,
-    TransactionTimedOut, WriteContext, Written, event_archive_cutoff, migrate,
+    DecisionQuestion, EVENT_RETENTION, ImportFile, MAX_REPLY, NewTask, Password, ProcedureStart,
+    ProcedureVersion, RequestHash, StepOutcome, StepRequest, Store, StoreError, StoredResponse,
+    SurrealStore, TaskPatch, TransactionTimedOut, WriteContext, Written, event_archive_cutoff,
+    migrate,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::proxy::{FaultProxy, Request};
@@ -636,6 +637,172 @@ fn the_archive_keeps_a_tasks_newest_run_and_decision_events() {
         let ids = ids(&old.events);
         assert_eq!(delete_now(&store, &ids).await, 3);
         assert_eq!(verbs().await, kept);
+    });
+}
+
+/// A file of project `uwb`, whose task 1 follows a run and has a decision. `MemStore` writes the
+/// events of either only from an import.
+fn file_with_a_run(at: Timestamp) -> ImportFile {
+    let definition = serde_json::from_value(json!({
+        "name": "pr", "step": [{"name": "build", "kind": "work"}]
+    }))
+    .unwrap();
+    let task = serde_json::from_value(json!({
+        "id": "uwb-1", "title": "asked while it ran", "status": "open", "claim_epoch": 0,
+        "rev": 1, "created_at": at, "updated_at": at,
+        "procedure": {
+            "name": "pr", "version": 1, "step": "build", "since": at, "round": 1,
+            "rounds": {"build": 1}, "heads": [], "start": {}, "evidence": {}, "authors": [],
+            "breaches": 0
+        },
+        "decisions": [{
+            "n": 1, "question": "Which?", "options": [], "to": "person", "by": "mac:orch", "at": at
+        }]
+    }))
+    .unwrap();
+    let project = Project {
+        key: key("uwb"),
+        name: ProjectName::new("UWB").unwrap(),
+        repos: Vec::new(),
+        next_number: TaskNumber::new(NonZeroU32::new(2).unwrap()),
+        roadmap: None,
+        created_at: at,
+    };
+    let definition = ProcedureVersion {
+        project: key("uwb"),
+        version: 1,
+        definition,
+        defined_by: "mac:orch".parse().unwrap(),
+        defined_at: at,
+    };
+    ImportFile {
+        projects: vec![(1, project)],
+        procedures: vec![(2, definition)],
+        tasks: vec![(3, task)],
+        ..ImportFile::default()
+    }
+}
+
+/// The verbs of `id`'s events that the archive leaves, once it has taken all it may.
+async fn left_after_the_archive<S: Store>(
+    store: &S,
+    now: Timestamp,
+    id: &TaskId,
+) -> Vec<EventVerb> {
+    let taken = ids(&all_archivable(store, now).await.events);
+    let deleted = delete_now(store, &taken).await;
+    assert_eq!(deleted, u64::try_from(taken.len()).unwrap());
+    let left = store.events(id).await.unwrap();
+    left.iter().map(|e| e.verb).collect()
+}
+
+/// An imported task's events say how its status, its run and its decisions stand, and both
+/// stores keep all three through the edits after them.
+#[test]
+fn both_stores_keep_an_imported_tasks_run_and_decision_events() {
+    async fn check<S: Store>(store: &S) {
+        let now = Timestamp::now();
+        let ago = |days: i64| now - SignedDuration::from_hours(days * 24);
+        let mut w = Writer::new();
+        let id: TaskId = "uwb-1".parse().unwrap();
+        let ctx = w.at("mac:orch", ago(400));
+        let file = file_with_a_run(ago(400));
+        fresh(store.import(&ctx, &file, &rsp).await.unwrap());
+        for (body, days) in [("edited", 395), ("edited again", 394)] {
+            edit_body_at(store, &mut w, &id, body, ago(days)).await;
+        }
+        for event in &store.events(&id).await.unwrap()[1..3] {
+            assert_retained(store, now, slice::from_ref(&event.id), &event.id).await;
+        }
+        assert_eq!(
+            left_after_the_archive(store, now, &id).await,
+            [
+                EventVerb::Created,
+                EventVerb::ProcedureStarted,
+                EventVerb::DecisionRaised,
+                EventVerb::Edited
+            ]
+        );
+    }
+    run(|| async {
+        check(&MemStore::new(MemClock::new(Timestamp::now()))).await;
+        check(&embedded_store().await).await;
+    });
+}
+
+/// A task linked under another and unlinked again, `linked` and `unlinked` days ago, then
+/// edited lately. Gives its id and its two `placed` events, in the task's order.
+async fn moved<S: Store>(
+    store: &S,
+    w: &mut Writer,
+    now: Timestamp,
+    [linked, unlinked]: [i64; 2],
+) -> (TaskId, [HistoryEntry; 2]) {
+    let ago = |days: i64| now - SignedDuration::from_hours(days * 24);
+    let p = key("uwb");
+    let over = create_at(store, w, &p, "over", ago(400)).await;
+    let id = create_at(store, w, &p, "moved", ago(400)).await;
+    let link = Link::new(LinkKind::ParentOf, over, id.clone()).unwrap();
+    let ctx = w.at("mac:orch", ago(linked));
+    fresh(store.link(&ctx, link.clone(), &rsp).await.unwrap());
+    let ctx = w.at("mac:orch", ago(unlinked));
+    fresh(store.unlink(&ctx, link, &rsp).await.unwrap());
+    edit_body_at(store, w, &id, "edited", ago(10)).await;
+    let mut events = store.events(&id).await.unwrap();
+    events.retain(|e| e.verb == EventVerb::Placed);
+    let placed: [HistoryEntry; 2] = events.try_into().unwrap();
+    assert_eq!([placed[0].at, placed[1].at], [ago(linked), ago(unlinked)]);
+    (id, placed)
+}
+
+/// A task's newest `placed` event stays, newest by its place in the task's history. Of two moves
+/// that overlap, or with a clock stepped back between them, the later may have the older time,
+/// and would go first: `verify` would then hold the task to the move before it, and name a sound
+/// task (docs/backup-and-recovery.md, "Event retention").
+async fn keeps_the_newest_placed_event<S: Store>(store: &S) {
+    let now = Timestamp::now();
+    let mut w = Writer::new();
+    let ctx = w.at("mac:orch", now - SignedDuration::from_hours(500 * 24));
+    let name = ProjectName::new("UWB").unwrap();
+    fresh(
+        store
+            .create_project(&ctx, key("uwb"), name, &rsp)
+            .await
+            .unwrap(),
+    );
+    // The cut-off is between the two moves of the first, and after both of the second.
+    let split = moved(store, &mut w, now, [360, 370]).await;
+    let both_old = moved(store, &mut w, now, [370, 380]).await;
+
+    for (_, [_, newest]) in [&split, &both_old] {
+        assert_retained(store, now, slice::from_ref(&newest.id), &newest.id).await;
+    }
+    let taken = all_archivable(store, now).await.events;
+    let placed: Vec<&EventId> = taken
+        .iter()
+        .filter(|e| e.verb == EventVerb::Placed)
+        .map(|e| &e.id)
+        .collect();
+    assert_eq!(placed, [&both_old.1[0].id]);
+    let _ = delete_now(store, &ids(&taken)).await;
+    for (id, [_, newest]) in [&split, &both_old] {
+        let left = store.events(id).await.unwrap();
+        let last = left.iter().rfind(|e| e.verb == EventVerb::Placed);
+        assert_eq!(last, Some(newest), "{id}");
+        assert_eq!(newest.after.as_ref().unwrap()["parent"], json!(null));
+    }
+}
+
+#[test]
+fn the_archive_keeps_a_tasks_newest_placed_event_though_an_older_one_has_a_later_time() {
+    run(|| async { keeps_the_newest_placed_event(&embedded_store().await).await });
+}
+
+#[test]
+fn memstores_archive_keeps_a_tasks_newest_placed_event_too() {
+    run(|| async {
+        let store = MemStore::new(MemClock::new(Timestamp::now()));
+        keeps_the_newest_placed_event(&store).await;
     });
 }
 

@@ -35,10 +35,10 @@
 //! `placed` event on it, whose `after` holds both as the commit left them. So the two are what the
 //! task's newest such event says. That catches what the revision check lets off: a move between
 //! two epics that are under others. A task with no `placed` event is passed over: it was imported
-//! where it is, was put there before the event existed, or has had its events archived. So a tear
-//! of the first move of such a task isn't seen. An event that names a roadmap's root says that the
-//! epic is under nothing, which a root always is. The archive takes events by age, so the newest
-//! isn't gone while an older one is left.
+//! where it is, or was put there before the event existed. So a tear of the first move of such a
+//! task isn't seen. Nor are two torn changes of one task's place that end where its newest event
+//! left it, such as an unlink and a link back of a child with no rank. An event that names a
+//! roadmap's root says that the epic is under nothing, which a root always is.
 //!
 //! **What is read.** The tasks a page at a time, and beside each page only what concerns it: its
 //! events and its parents by the range of its ids, which `event_task` and `one_parent` seek, and
@@ -47,8 +47,9 @@
 //! is kept as one number for each task that work was moved into or out of, so that is all that
 //! grows with the database.
 //!
-//! Every task has an event: its creation records one, and the archive keeps each task's
-//! newest event and its newest of [`status_verbs`].
+//! Every task has an event: its creation records one. The archive keeps each task's newest
+//! event, its newest of [`status_verbs`] and its newest `placed` event, newest by their place in
+//! the task's history and not by their time, so what it takes changes none of the three checks.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};

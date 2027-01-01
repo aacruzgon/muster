@@ -326,9 +326,11 @@ async fn import_counts_three_history_entries_for_a_link_over_another_projects_ta
     };
     let over = |count| links(count, "uwb-1", "web-1");
     let missing = "missing task uwb-1";
+    let three =
+        "three if it puts a task of a project that isn't in the file under one of the file's";
     for (file, why) in [
-        (format!("{project}\n{}", over(20_001)), "history entries"),
-        (format!("{}{project}", over(20_001)), "history entries"),
+        (format!("{project}\n{}", over(20_001)), three),
+        (format!("{}{project}", over(20_001)), three),
         // At the limit it is refused for the tasks it lacks.
         (format!("{project}\n{}", over(20_000)), missing),
         // The file's own task under another project's writes two.
