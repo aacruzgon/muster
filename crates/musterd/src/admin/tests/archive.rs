@@ -132,6 +132,7 @@ async fn over_the_socket_uses_musterds_clock_writes_mode_600_jsonl_and_deletes_i
         .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_jsonl.clone(),
             limit: NonZeroU32::new(1000).unwrap(),
+            from: None,
             direct: false,
         }))
         .await
@@ -227,6 +228,7 @@ async fn assert_clock_guard_refuses(
         .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_jsonl.to_owned(),
             limit: NonZeroU32::new(1000).unwrap(),
+            from: None,
             direct: false,
         }))
         .await
@@ -294,6 +296,7 @@ async fn over_the_socket_chunks_large_delete_id_lists() {
         .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_jsonl.clone(),
             limit: NonZeroU32::new(500).unwrap(),
+            from: None,
             direct: false,
         }))
         .await
@@ -397,6 +400,7 @@ async fn direct_select_and_delete_work_when_stopped_and_refuse_while_running() {
         .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_jsonl.clone(),
             limit: NonZeroU32::new(1000).unwrap(),
+            from: None,
             direct: true,
         }))
         .await
@@ -431,6 +435,7 @@ async fn direct_select_and_delete_work_when_stopped_and_refuse_while_running() {
         ArchiveEventsCommand::Select {
             out: out_jsonl,
             limit: NonZeroU32::new(1000).unwrap(),
+            from: None,
             direct: true,
         },
         ArchiveEventsCommand::Delete {
@@ -496,6 +501,7 @@ async fn over_the_socket_a_large_event_goes_alone() {
             .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
                 out: out_jsonl.clone(),
                 limit: NonZeroU32::new(1000).unwrap(),
+                from: None,
                 direct: false,
             }))
             .await

@@ -45,7 +45,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Subcommand;
-use muster_core::{ExitCode as Exit, Machine};
+use muster_core::{ExitCode as Exit, Machine, TaskId};
 use muster_store::{ConnectOptions, Credentials, Password, Store};
 
 pub use tokens::load_machine_tokens;
@@ -126,9 +126,9 @@ pub enum Admin {
 /// `musterd admin archive-events` (docs/backup-and-recovery.md, "Event retention").
 #[derive(Debug, Subcommand)]
 pub enum ArchiveEventsCommand {
-    /// Writes the oldest archivable events, by `musterd`'s clock, as JSON Lines to `--out`
-    /// (mode 0600), and prints a JSON summary: the cut-off, how many, and whether more are
-    /// left. Changes nothing.
+    /// Writes archivable events, by `musterd`'s clock, as JSON Lines to `--out` (mode 0600),
+    /// and prints a JSON summary: the cut-off, how many, whether more may be left, and the
+    /// task they start from. Changes nothing.
     Select {
         /// Where to write the events.
         #[arg(long)]
@@ -136,6 +136,9 @@ pub enum ArchiveEventsCommand {
         /// The most events to select, capped at 1000; fewer if they don't fit in one reply.
         #[arg(long, default_value = "1000")]
         limit: NonZeroU32,
+        /// The task to go on from: the `next` of the summary before. Without it, from the start.
+        #[arg(long, value_name = "TASK")]
+        from: Option<TaskId>,
         /// Connect to SurrealDB directly while `musterd` is stopped.
         #[arg(long)]
         direct: bool,
@@ -242,13 +245,15 @@ async fn execute(
         Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_path,
             limit,
+            from,
             direct: true,
-        }) => archive::select_direct(&setup()?, env, out_path, *limit, out).await,
+        }) => archive::select_direct(&setup()?, env, out_path, from.clone(), *limit, out).await,
         Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_path,
             limit,
+            from,
             direct: false,
-        }) => archive::select_over_socket(env, out_path, *limit, out).await,
+        }) => archive::select_over_socket(env, out_path, from.clone(), *limit, out).await,
         Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
             ids_file,
             direct: true,

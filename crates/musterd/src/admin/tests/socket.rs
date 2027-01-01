@@ -114,6 +114,7 @@ async fn the_direct_commands_hold_the_lock_while_they_reach_the_database() {
         Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: rig.dir.path().join("selected.jsonl"),
             limit: NonZeroU32::new(1).unwrap(),
+            from: None,
             direct: true,
         }),
         Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
@@ -165,6 +166,7 @@ async fn a_live_socket_is_refused_even_when_the_lock_is_free() {
         Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: rig.dir.path().join("selected.jsonl"),
             limit: NonZeroU32::new(1).unwrap(),
+            from: None,
             direct: true,
         }),
         Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
@@ -445,6 +447,7 @@ fn direct_commands(rig: &Rig) -> [Admin; 4] {
         Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: rig.dir.path().join("archive.jsonl"),
             limit: NonZeroU32::MIN,
+            from: None,
             direct: true,
         }),
         Admin::ArchiveEvents(ArchiveEventsCommand::Delete {

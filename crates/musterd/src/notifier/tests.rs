@@ -391,9 +391,10 @@ impl Store for Hooked {
     async fn archivable_events(
         &self,
         now: Timestamp,
+        from: Option<&TaskId>,
         limit: NonZeroU32,
     ) -> StoreResult<ArchivableEvents> {
-        self.inner.archivable_events(now, limit).await
+        self.inner.archivable_events(now, from, limit).await
     }
     async fn delete_archived_events(&self, now: Timestamp, ids: &[EventId]) -> StoreResult<u64> {
         self.inner.delete_archived_events(now, ids).await
