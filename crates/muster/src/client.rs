@@ -379,11 +379,41 @@ impl Client {
         notes: bool,
         events: bool,
     ) -> Result<TaskDetail, ClientError> {
+        self.task_pages(id, notes, events, false)
+    }
+
+    /// [`Client::task_detail`] with its notes, those from outside with their text, which
+    /// `musterd` gives only to a person (docs/security.md, "What people write on a pull
+    /// request"). Nothing may ask for this by itself: only what a person just asked for.
+    ///
+    /// # Errors
+    /// As [`Client::task_detail`], and exit 1 for anybody but a person.
+    pub fn task_detail_with_outside(
+        &self,
+        id: &TaskId,
+        events: bool,
+    ) -> Result<TaskDetail, ClientError> {
+        self.task_pages(id, true, events, true)
+    }
+
+    fn task_pages(
+        &self,
+        id: &TaskId,
+        notes: bool,
+        events: bool,
+        outside: bool,
+    ) -> Result<TaskDetail, ClientError> {
         let path = format!("/tasks/{id}");
+        // What each page of the notes asks for.
+        let of_notes: &[_] = if outside {
+            &[("notes", "true"), ("outside", "true")]
+        } else {
+            &[("notes", "true")]
+        };
         // One list an answer, so it holds one page and stays under `MAX_ANSWER`: the server
         // cuts a page by characters, and text of three or four bytes each is that much larger.
         let first: &[_] = match (notes, events) {
-            (true, _) => &[("notes", "true")],
+            (true, _) => of_notes,
             (false, true) => &[("events", "true")],
             (false, false) => &[],
         };
@@ -394,7 +424,8 @@ impl Client {
             detail.events_next = page.events_next;
         }
         while let Some(after) = detail.notes_next.take() {
-            let query = [("notes", "true"), ("notes_after", after.as_str())];
+            let mut query = of_notes.to_vec();
+            query.push(("notes_after", after.as_str()));
             let page: TaskDetail = self.read(&path, &query)?;
             detail
                 .notes

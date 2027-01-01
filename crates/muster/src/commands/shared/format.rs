@@ -16,7 +16,10 @@ use muster_api::{
     ProjectView, RenewResponse, RepoView, RunSummary, RunView, SearchHitView, ServerStatus,
     TaskDetail, TaskView,
 };
-use muster_core::{ClaimEnd, ClaimMode, RenewMode, Repeat, SearchField, Status, TaskId};
+use muster_core::{
+    ClaimEnd, ClaimMode, NoteKind, RenewMode, Repeat, SearchField, Status, TaskId, quoted,
+    written_out,
+};
 
 /// The longest status name, `in_progress`, so lists line up.
 const STATUS_WIDTH: usize = 11;
@@ -216,6 +219,15 @@ fn list_section(out: &mut dyn Write, title: &str, items: &[String]) -> io::Resul
 
 fn note_block(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {
     writeln!(out, "  {} {} ({}):", n.created_at, n.author, n.kind)?;
+    if n.kind.known() == Some(&NoteKind::Outside) {
+        // Where it was written: the link, which the withheld text would have had.
+        if let Some(source) = &n.source {
+            writeln!(out, "    {}", written_out(source.as_str()))?;
+        }
+        if !n.withheld {
+            return quoted(&n.body).try_for_each(|l| writeln!(out, "    {l}"));
+        }
+    }
     n.body.lines().try_for_each(|l| writeln!(out, "    {l}"))
 }
 
