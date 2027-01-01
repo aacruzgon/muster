@@ -10,8 +10,10 @@
 -- these records are written and removed in the delete's own transaction.
 --
 -- It filters the list, [WHERE ...], and doesn't SELECT from it: with a SELECT from a list in a
--- table's event, a large transaction on 4.0.1 keeps 12 MiB reserved for each of its statements, a
--- create too, until it ends. An import at its limits then passed the 2 GiB that all queries share,
+-- table's event, a large transaction on 4.0.1 keeps memory reserved for each of its statements, a
+-- create too, until it ends: about 13.6 MiB each, the least its source reserves for a query that
+-- needs any (4 MiB, and nine spill buffers of 1 MiB and 64 KiB). That it keeps it so long was
+-- seen and not explained. An import at its limits then passed the 2 GiB that all queries share,
 -- and waited a second at each statement after. Without the record the list is NONE, which a
 -- filter would leave NONE, so it is read as empty.
 DEFINE FIELD IF NOT EXISTS later ON event_archive TYPE option<array<record<event>>>;
