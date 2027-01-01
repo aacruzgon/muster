@@ -551,8 +551,23 @@ class PostTest(CommentBase):
         self.git(self.wt, "remote", "set-url", "origin", "git@gh.work:acme/other.git")
         self.assertIsNone(self.ra.comment_rule(command, self.wt))
 
+    def test_a_percent_encoded_path(self):
+        """gh decodes it, so the guard does too; the poster refuses it."""
+        command = "gh pr comment 5 --body hi"
+        for url in ("https://github.com/acme/wid%67ets", "git@gh.work:%61cme/widgets.git",
+                    "https://example.org/acme%2Fwidgets"):
+            self.git(self.wt, "remote", "set-url", "origin", url)
+            self.assertIn("The remote `origin`", self.ra.comment_rule(command, self.wt) or "", url)
+            self.assertIsNone(self.ra.github_origin(self.wt), url)
+        self.git(self.wt, "remote", "set-url", "origin", "https://github.com/acme/wid%67ets")
+        self.refused("has no github.com URL", "5", "--body-file", "body.md")
+        self.git(self.wt, "remote", "set-url", "origin", "https://github.com/acme/other")
+        self.git(self.wt, "config", "remote.origin.gh-resolved", "acme/wid%67ets")
+        self.assertIn("on the remote `origin`", self.ra.comment_rule(command, self.wt) or "")
+
     def test_only_a_github_url_names_the_repository(self):
         for url, good in (("https://github.com/acme/widgets", 1), ("https://git@GitHub.com/Acme/Widgets.git", 1),
+                          ("https://x%40y:git@github.com/acme/widgets", 1),
                           ("ssh://git@ssh.github.com:443/acme/widgets.git", 1), ("github.com:acme/widgets", 1),
                           ("/acme/widgets", 0), ("../acme/widgets", 0), ("file:///acme/widgets", 0),
                           ("github.com/acme/widgets", 0), ("file://github.com/acme/widgets", 0),

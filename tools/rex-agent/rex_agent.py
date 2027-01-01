@@ -5362,8 +5362,9 @@ def guarded_comments():
 def github_repository(text, any_host=False):
     """The repository that a gh argument, a URL or a git remote names: "owner/name" in lower case;
     "" for one on another host than github.com, unless `any_host`, which reads the path whatever the
-    host; None if it names none, or one that can't be read."""
-    from urllib.parse import urlsplit
+    host; None if it names none, or one that can't be read. The path is percent-decoded, as gh
+    decodes a URL's."""
+    from urllib.parse import unquote, urlsplit
     if re.search(r"[$`{]", text):
         return None
     host, path = "github.com", text
@@ -5376,7 +5377,7 @@ def github_repository(text, any_host=False):
     elif re.match(r"[^/]+:", text):  # git@github.com:owner/name.git, or an ssh alias
         host, _, path = text.partition(":")
         host = host.rpartition("@")[2].lower()
-    parts = [x for x in path.split("/") if x]
+    parts = [x for x in unquote(path).split("/") if x]
     if "://" not in text and len(parts) > 2 and "." in parts[0]:  # gh's HOST/OWNER/REPO
         host = parts.pop(0).lower()
     if not any_host and "." in host and host != "github.com" and not host.endswith(".github.com"):
@@ -5452,10 +5453,11 @@ _GITHUB_URL = re.compile(r"(?:https?|ssh|git)://(?:[^/@\s]+@)?(?:www\.|ssh\.)?gi
 def github_origin(place, git="git", env=None):
     """The repository that `rex-agent comment` posts on from the git checkout at `place`: its origin's,
     "owner/name" in lower case, or None. Unlike github_repository, which the guard uses, it takes
-    only a URL that says github.com: a local path or an ssh alias could be any repository. Of several
-    URLs git fetches from the first; newer gits drop those before an empty one and older ones don't,
-    so with an empty one it takes none. Without `env`, git gets this process's environment but for
-    GIT_*, which could name another repository."""
+    only a URL that says github.com: a local path or an ssh alias could be any repository. Its path
+    may hold no `%`, since it must say the repository plainly. Of several URLs git fetches from the
+    first; newer gits drop those before an empty one and older ones don't, so with an empty one it
+    takes none. Without `env`, git gets this process's environment but for GIT_*, which could name
+    another repository."""
     if env is None:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
@@ -5465,7 +5467,8 @@ def github_origin(place, git="git", env=None):
         return None
     urls = p.stdout.splitlines()
     url = urls[0] if urls and "" not in urls else ""
-    return github_repository(url) if _GITHUB_URL.match(url) else None
+    says = _GITHUB_URL.match(url)
+    return github_repository(url) if says and "%" not in url[says.end():] else None
 
 
 def _flags(args, shorts, longs):
