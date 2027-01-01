@@ -349,9 +349,11 @@ fn a_burst_of_resumes_is_one_poll() {
         thread::sleep(Duration::from_millis(5));
     }
     run.until_quiet();
-    let told = run.count(CLEAR_ALL);
-    assert!((2..=most).contains(&told), "{told}: {:?}", run.sent());
-    assert_eq!(run.count(waits), told, "{:?}", run.sent());
+    // Both counted in one read of the output, so that no report comes between them.
+    let sent = run.sent();
+    let told = sent.matches(CLEAR_ALL).count();
+    assert!((2..=most).contains(&told), "{told}: {sent:?}");
+    assert_eq!(sent.matches(waits).count(), told, "{sent:?}");
 }
 
 /// A resume that comes during a poll gets one of its own: the prompt before it may have dropped

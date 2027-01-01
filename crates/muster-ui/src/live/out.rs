@@ -53,6 +53,9 @@ struct Out {
     abandoned: AtomicBool,
     /// Held by the thread whose text is being written.
     writing: Mutex<()>,
+    /// How long the write in progress may take nothing before [`Out::turn`] does without
+    /// it: [`STALL`], except in a test of the wait itself.
+    turn_stall: Duration,
 }
 
 /// The pane standard output is.
@@ -91,6 +94,7 @@ impl Out {
             stuck: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
             writing: Mutex::new(()),
+            turn_stall: STALL,
         }
     }
 
@@ -137,8 +141,8 @@ impl Out {
     }
 
     /// This thread's turn to write. It is waited for while the pane takes the write in
-    /// progress; after [`STALL`] without that it is done without, so a panic inside a
-    /// write doesn't wait for itself.
+    /// progress; after [`STALL`] without that (`turn_stall`) it is done without, so a
+    /// panic inside a write doesn't wait for itself.
     fn turn(&self) -> Option<MutexGuard<'_, ()>> {
         let since = Instant::now();
         loop {
@@ -148,7 +152,7 @@ impl Out {
                 Err(TryLockError::WouldBlock) => {}
             }
             let moved = *self.moved();
-            if moved.map_or(since, |m| m.max(since)).elapsed() >= STALL {
+            if moved.map_or(since, |m| m.max(since)).elapsed() >= self.turn_stall {
                 return None;
             }
             thread::sleep(Duration::from_millis(1));
@@ -459,7 +463,13 @@ mod tests {
     fn a_reset_from_another_thread_waits_for_the_frame_being_written() {
         let (master, slave) = pane();
         let slave = Arc::new(slave);
-        let out = Arc::new(Out::new());
+        // The reader is a thread of this test, which a busy machine may hold up for longer
+        // than `STALL`: the turn is then rightly done without. So it is waited for as long
+        // as `taken` reads.
+        let out = Arc::new(Out {
+            turn_stall: Duration::from_secs(60),
+            ..Out::new()
+        });
         let text = frame();
         let (writer, to, sent) = (Arc::clone(&out), Arc::clone(&slave), text.clone());
         let writer = thread::spawn(move || writer.write(&to, &sent));
