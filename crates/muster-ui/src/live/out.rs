@@ -94,7 +94,7 @@ impl Out {
             stuck: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
             writing: Mutex::new(()),
-            turn_stall: STALL,
+            turn_stall: Duration::ZERO,
         }
     }
 
