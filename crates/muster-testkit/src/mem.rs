@@ -1868,6 +1868,7 @@ impl Store for MemStore {
     async fn archivable_events(
         &self,
         now: Timestamp,
+        from: Option<&TaskId>,
         limit: NonZeroU32,
     ) -> StoreResult<ArchivableEvents> {
         let cutoff = event_archive_cutoff(now);
@@ -1877,17 +1878,23 @@ impl Store for MemStore {
             .events
             .iter()
             .map(|e| &e.entry)
+            .filter(|e| e.task.as_ref().map(|t| &t.id) >= from)
             .filter(|e| e.at < cutoff && !anchors.keeps(e))
             .cloned()
             .collect();
-        events.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+        let by_age = |a: &HistoryEntry, b: &HistoryEntry| (a.at, &a.id).cmp(&(b.at, &b.id));
+        let place = |e: &HistoryEntry| e.task.as_ref().map(|t| (t.id.clone(), t.position));
+        // The events of no task first, by age, then each task's in its own order.
+        events.sort_by(|a, b| place(a).cmp(&place(b)).then_with(|| by_age(a, b)));
         let wanted = count(limit.get())?;
-        let has_more = events.len() > wanted;
+        let left = events.get(wanted).map(|e| place(e).map(|(task, _)| task));
         events.truncate(wanted);
+        events.sort_by(by_age);
         Ok(ArchivableEvents {
             cutoff,
             events,
-            has_more,
+            has_more: left.is_some(),
+            next: left.flatten(),
         })
     }
 

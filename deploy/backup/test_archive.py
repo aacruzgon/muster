@@ -134,8 +134,17 @@ def decode_fake_archive(path: Path, *, zstd_bin: str, fake_age: bool = True) -> 
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
-def make_fake_musterd(directory: Path, db_path: Path, *, kill_parent_on_delete_flag: Path | None = None) -> str:
-    """Fake `musterd` implementing `admin archive-events select/delete` against a JSON DB file."""
+def make_fake_musterd(
+    directory: Path,
+    db_path: Path,
+    *,
+    kill_parent_on_delete_flag: Path | None = None,
+    names_next: bool = True,
+) -> str:
+    """Fake `musterd` implementing `admin archive-events select/delete` against a JSON DB file.
+
+    It writes down the `--from` of each `select` beside the database, in `.starts`. Without
+    `names_next` its summary has no `next`, as an older `musterd`'s."""
     flag_literal = repr(str(kill_parent_on_delete_flag)) if kill_parent_on_delete_flag else "None"
     script = write_executable(
         directory / "fake-musterd",
@@ -176,6 +185,9 @@ def newest_by_task(events):
 if sub == "select":
     out_path = Path(rest[rest.index("--out") + 1])
     limit = int(rest[rest.index("--limit") + 1]) if "--limit" in rest else None
+    start = rest[rest.index("--from") + 1] if "--from" in rest else None
+    with open(DB_PATH.with_suffix(".starts"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(start) + "\\n")
     db = load_db()
     cutoff = db["cutoff"]
     events = db["events"]
@@ -190,16 +202,30 @@ if sub == "select":
                 pos = (t["position"]["task_rev"], t["position"]["seq"])
                 if pos < newest[t["id"]]:
                     archivable.append(ev)
-    archivable.sort(key=lambda e: (e["at"], e["id"]))
-    has_more = False
+    # Task by task from the one asked for, those of no task first; a batch is in time's order.
+    def task_of(ev):
+        t = ev.get("task")
+        if t is None:
+            return ("", 0)
+        project, number = t["id"].rsplit("-", 1)
+        return (project, int(number))
+    if start is not None:
+        project, number = start.rsplit("-", 1)
+        archivable = [e for e in archivable if task_of(e) >= (project, int(number))]
+    archivable.sort(key=lambda e: (task_of(e), e["at"], e["id"]))
+    more = {{"has_more": False}}
     if limit is not None and len(archivable) > limit:
+        left = archivable[limit].get("task")
+        more = {{"has_more": True}}
+        if left is not None and {names_next!r}:
+            more["next"] = left["id"]
         archivable = archivable[:limit]
-        has_more = True
+    archivable.sort(key=lambda e: (e["at"], e["id"]))
     with open(out_path, "w", encoding="utf-8") as fh:
         for ev in archivable:
             fh.write(json.dumps(ev, separators=(",", ":")) + "\\n")
     os.chmod(out_path, 0o600)
-    print(json.dumps({{"cutoff": cutoff, "count": len(archivable), "has_more": has_more}}))
+    print(json.dumps({{"cutoff": cutoff, "count": len(archivable), **more}}))
 elif sub == "delete":
     if KILL_FLAG and Path(KILL_FLAG).exists():
         Path(KILL_FLAG).unlink()
@@ -1040,6 +1066,33 @@ class CrashSafetyTests(unittest.TestCase):
             self.assertEqual(len(res["archives"]), 2)
             archived = collect_all_archived_events(export_dir, zstd_bin=zstd_bin)
             self.assertEqual([ev["id"] for ev in archived], ["ev_old_1", "ev_old_2", "ev_old_3"])
+
+    def test_each_batch_goes_on_from_where_the_last_one_ended(self) -> None:
+        # An older musterd's summary names no task, and then each batch starts over.
+        for names_next, starts in ((True, [None, "uwb-1", "uwb-2"]), (False, [None] * 3)):
+            with self.subTest(names_next=names_next), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                db_path = root / "db.json"
+                db_path.write_text(json.dumps(sample_events()), encoding="utf-8")
+                zstd_bin = make_fake_zstd(root)
+                cfg = ma.Config(
+                    export_dir=root / "exports",
+                    age_recipient=FAKE_RECIPIENT,
+                    musterd_bin=make_fake_musterd(root, db_path, names_next=names_next),
+                    age_bin=make_fake_age(root),
+                    zstd_bin=zstd_bin,
+                    batch_size=1,
+                    musterd_config=None,
+                    direct=False,
+                    compact=False,
+                )
+                res = ma.run_archive(cfg, now=datetime(2026, 12, 9, 2, 0, 0, tzinfo=timezone.utc))
+                self.assertEqual((res["archived_events"], res["deleted_events"]), (3, 3))
+                asked = db_path.with_suffix(".starts").read_text(encoding="utf-8").splitlines()
+                self.assertEqual([json.loads(line) for line in asked], starts)
+                archived = collect_all_archived_events(root / "exports", zstd_bin=zstd_bin)
+                ids = [ev["id"] for ev in archived]
+                self.assertEqual(ids, ["ev_old_1", "ev_old_2", "ev_old_3"])
 
     def test_a_refused_delete_keeps_the_checkpoint_and_fails_until_it_passes(self) -> None:
         """If `musterd` refuses the delete (an id the retention keeps, say after its clock

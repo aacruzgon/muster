@@ -422,6 +422,7 @@ fn direct_commands(rig: &Rig) -> [Admin; 5] {
         Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: rig.dir.path().join("archive.jsonl"),
             limit: NonZeroU32::MIN,
+            from: None,
             direct: true,
         }),
         Admin::ArchiveEvents(ArchiveEventsCommand::Delete {

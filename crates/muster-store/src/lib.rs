@@ -623,12 +623,15 @@ pub fn event_archive_cutoff(now: Timestamp) -> Timestamp {
 pub struct ArchivableEvents {
     /// The cut-off they were selected by: [`event_archive_cutoff`] of `musterd`'s clock.
     pub cutoff: Timestamp,
-    /// The oldest events with `at` before `cutoff`, by `at`, then id, never a task's newest
-    /// event (its highest `(task_rev, task_seq)`) nor its newest that records its status, its
-    /// run, its decisions or its place ([`Store::archivable_events`]), whatever their age.
+    /// Events with `at` before `cutoff`, by `at`, then id, never a task's newest event (its
+    /// highest `(task_rev, task_seq)`) nor its newest that records its status, its run, its
+    /// decisions or its place ([`Store::archivable_events`]), whatever their age.
     pub events: Vec<HistoryEntry>,
-    /// Whether more eligible events remain after this batch.
+    /// Whether more may remain after this batch. Some do, unless the selection ended for its
+    /// time.
     pub has_more: bool,
+    /// The task to select the next batch from, when there is more. None starts over.
+    pub next: Option<TaskId>,
 }
 
 /// What an export holds ([`Store::export_scoped`]).
@@ -1800,17 +1803,24 @@ pub trait Store: Send + Sync {
         respond: Respond<'_, Imported>,
     ) -> impl Future<Output = StoreResult<Written<Imported>>> + Send;
     /// The archive's selection (roadmap B3; docs/backup-and-recovery.md, "Event
-    /// retention"): at most `limit` of the oldest events older than
-    /// [`event_archive_cutoff`]`(now)`, `now` being `musterd`'s clock, by `at`, then id,
-    /// leaving out every task's newest event (its highest `(task_rev, task_seq)`) and its
-    /// newest that records its status ([`muster_core::EventVerb::records_status`]), its
-    /// procedure run (`records_run`), its decisions (`records_decisions`) and its place in the
-    /// plan (`records_place`), whatever their age. The SurrealDB store answers at most 1000 events, and fewer to bound its
-    /// reply's size, but never none while one remains: one too large for any reply is
-    /// [`StoreError::EventTooLarge`]. One read-only snapshot; it changes nothing.
+    /// retention"): at most `limit` of the events older than [`event_archive_cutoff`]`(now)`,
+    /// `now` being `musterd`'s clock, leaving out every task's newest event (its highest
+    /// `(task_rev, task_seq)`) and its newest that records its status
+    /// ([`muster_core::EventVerb::records_status`]), its procedure run (`records_run`), its
+    /// decisions (`records_decisions`) and its place in the plan (`records_place`), whatever
+    /// their age.
+    ///
+    /// It takes them task by task, in the order of the tasks' ids, from `from` on; without it,
+    /// from the start, where the events of no task come first. A batch is in the order of its
+    /// events' times. The SurrealDB store answers at most 1000 events, and fewer to bound its
+    /// reply's size: one too large for any reply is [`StoreError::EventTooLarge`]. It may also
+    /// end for its time, and then with no event at all if it found none, so a batch is the last
+    /// one only when [`ArchivableEvents::has_more`] is false. One read-only snapshot; it changes
+    /// nothing.
     fn archivable_events(
         &self,
         now: Timestamp,
+        from: Option<&TaskId>,
         limit: NonZeroU32,
     ) -> impl Future<Output = StoreResult<ArchivableEvents>> + Send;
     /// The archive's delete, of events already written to an archive: the only delete of an
