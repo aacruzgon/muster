@@ -1594,7 +1594,7 @@ mod tests {
                     e,
                     MigrateError::DatabaseNewer {
                         database: SchemaVersion(22),
-                        binary: SchemaVersion(21),
+                        binary: SchemaVersion(22),
                     }
                 ),
                 "{e:?}"

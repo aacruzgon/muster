@@ -178,12 +178,14 @@
         "author": "DEFINE FIELD author ON note TYPE string PERMISSIONS FULL",
         "body": "DEFINE FIELD body ON note TYPE string PERMISSIONS FULL",
         "created_at": "DEFINE FIELD created_at ON note TYPE datetime PERMISSIONS FULL",
-        "kind": "DEFINE FIELD kind ON note TYPE 'progress' | 'finding' | 'question' | 'report' PERMISSIONS FULL",
+        "kind": "DEFINE FIELD kind ON note TYPE 'progress' | 'finding' | 'question' | 'report' | 'comment' | 'outside' PERMISSIONS FULL",
+        "source": "DEFINE FIELD source ON note TYPE none | string ASSERT $value = NONE OR string::len($value) >= 1 AND string::len($value) <= 300 PERMISSIONS FULL",
         "task": "DEFINE FIELD task ON note TYPE record<task> PERMISSIONS FULL",
         "task_rev": "DEFINE FIELD task_rev ON note TYPE u32 PERMISSIONS FULL",
         "task_seq": "DEFINE FIELD task_seq ON note TYPE u16 PERMISSIONS FULL"
       },
       "indexes": {
+        "note_source": "DEFINE INDEX note_source ON note FIELDS source, task UNIQUE",
         "note_task": "DEFINE INDEX note_task ON note FIELDS task, task_rev, task_seq UNIQUE",
         "note_text": "DEFINE INDEX note_text ON note FIELDS body FULLTEXT ANALYZER words BM25(1.2,0.75)"
       },
@@ -201,7 +203,7 @@
         "health.detail": "DEFINE FIELD health.detail ON notice TYPE string PERMISSIONS FULL",
         "health.level": "DEFINE FIELD health.level ON notice TYPE 'ok' | 'warn' | 'fail' PERMISSIONS FULL",
         "health.was": "DEFINE FIELD health.was ON notice TYPE 'ok' | 'warn' | 'fail' PERMISSIONS FULL",
-        "kind": "DEFINE FIELD kind ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'note_added' | 'ready' | 'blocked' | 'closed' | 'claimed' | 'health' | 'step' | 'decision' | 'answered' | 'sent_back' | 'plan' PERMISSIONS FULL",
+        "kind": "DEFINE FIELD kind ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'note_added' | 'ready' | 'blocked' | 'closed' | 'claimed' | 'health' | 'step' | 'decision' | 'answered' | 'sent_back' | 'plan' | 'comment' PERMISSIONS FULL",
         "push_gave_up": "DEFINE FIELD push_gave_up ON notice TYPE none | datetime PERMISSIONS FULL",
         "push_pending": "DEFINE FIELD push_pending ON notice TYPE bool DEFAULT false PERMISSIONS FULL",
         "push_tries": "DEFINE FIELD push_tries ON notice TYPE int DEFAULT 0 PERMISSIONS FULL",
@@ -300,7 +302,7 @@
       "fields": {
         "agent": "DEFINE FIELD agent ON subscription TYPE string PERMISSIONS FULL",
         "expires_at": "DEFINE FIELD expires_at ON subscription TYPE none | datetime PERMISSIONS FULL",
-        "notices": "DEFINE FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision' | 'plan'> PERMISSIONS FULL",
+        "notices": "DEFINE FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision' | 'plan' | 'comment'> PERMISSIONS FULL",
         "notices.*": "DEFINE FIELD notices.* ON subscription TYPE 'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision' | 'plan' PERMISSIONS FULL",
         "project": "DEFINE FIELD project ON subscription TYPE none | record<project> PERMISSIONS FULL"
       },
