@@ -6,7 +6,8 @@
 //! upstream. The controls take effect during a run, on connections already open as well as new
 //! ones:
 //!
-//! - [`FaultProxy::delay`]: every chunk of traffic, in both directions, waits that long.
+//! - [`FaultProxy::delay`]: every chunk of traffic, in both directions, waits that long, or until
+//!   the delay is removed.
 //! - [`FaultProxy::drop_traffic`]: forwarding stops. What the endpoints send piles up, in the
 //!   proxy and the sockets' buffers, and nothing arrives until [`FaultProxy::forward`]; the
 //!   connections stay open, so both sides see a silent peer, not a closed one.
@@ -18,6 +19,8 @@
 //! - [`FaultProxy::cut_after`]: the connection that sends the [`Request`] is closed as soon as
 //!   the request has been forwarded in full, and nothing it sends after it is: a byte cut keyed
 //!   on the request, so what else the connection sends can't move it.
+//! - [`FaultProxy::cut_short`]: the same, but the request's last byte is kept back, so the
+//!   server never has all of it.
 //! - [`FaultProxy::cut_next_after`]: the next connection to send data is closed after `bytes`
 //!   bytes of what its client sends, counted from the first byte it sends once armed. Those
 //!   bytes reach the server and nothing after them does; the client is closed at once, so a
@@ -56,7 +59,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use wire::{Frame, Frames, rpc_fields};
 
@@ -68,8 +71,9 @@ const CHUNK: usize = 16 * 1024;
 /// split across two reads is still found. Longer needles are refused.
 const WINDOW: usize = 1024;
 
-/// The request a [`FaultProxy::lose_answer`] or a [`FaultProxy::cut_after`] targets: the first
-/// one a connection sends after the arming that matches.
+/// The request a [`FaultProxy::lose_answer`], a [`FaultProxy::cut_after`] or a
+/// [`FaultProxy::cut_short`] targets: the first one a connection sends after the arming that
+/// matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request(Target);
 
@@ -104,8 +108,8 @@ impl Request {
 
     /// A SurrealDB RPC over WebSocket whose method is `method`: `commit`, say, for the commit
     /// of a client-side transaction. Its answer is the server's message carrying the same
-    /// `id`; what the server sends before it, such as the answer to the SDK's own `health`
-    /// ping, is forwarded.
+    /// `id`; what the server sends before it, such as the answer to the SDK's own `ping`,
+    /// is forwarded.
     pub fn surreal_rpc(method: &str) -> Self {
         Self(Target::SurrealRpc {
             method: method.to_owned(),
@@ -147,6 +151,8 @@ enum Cut {
     AfterBytes(usize),
     Answer(Target),
     AfterRequest(Target),
+    /// Before the request's last byte.
+    ShortOf(Target),
 }
 
 /// The armed cut, and the serial of the latest arming or disarming: a connection that claimed a
@@ -292,7 +298,8 @@ impl FaultProxy {
         self.addr.to_string()
     }
 
-    /// Delays every chunk, both ways, by `by`. `Duration::ZERO` removes the delay.
+    /// Delays every chunk, both ways, by `by`. `Duration::ZERO` removes the delay. A chunk that
+    /// already waits goes by the new delay, counted from when it came.
     pub fn delay(&self, by: Duration) {
         self.shared.control.send_modify(|c| c.delay = by);
     }
@@ -332,6 +339,13 @@ impl FaultProxy {
     /// answer. Arming again replaces an armed cut that hasn't fired.
     pub fn cut_after(&self, request: Request) {
         self.shared.arm(Some(Cut::AfterRequest(request.0)));
+    }
+
+    /// Arms a cut inside a request: as [`FaultProxy::cut_after`], but the request's last byte
+    /// is never forwarded, so the server is left with a request that isn't whole, whatever else
+    /// the connection sends before it.
+    pub fn cut_short(&self, request: Request) {
+        self.shared.arm(Some(Cut::ShortOf(request.0)));
     }
 
     /// Arms one cut: the next connection to send data (a new one, or one already open) is
@@ -475,14 +489,34 @@ async fn cut_signalled(cut: &mut watch::Receiver<bool>) {
     cut.wait_for(|c| *c).await.ok();
 }
 
-/// Waits while forwarding is stopped, then for the delay.
+/// Waits while forwarding is stopped, then for the delay, by the controls as they are while it
+/// waits: a delay removed is over at once. A chunk left to wait out a delay that is gone would
+/// hold up everything behind it.
 async fn forwarding_delay(control: &mut watch::Receiver<Control>) {
-    let delay = match control.wait_for(|c| !c.dropping).await {
-        Ok(state) => state.delay,
-        Err(_) => Duration::ZERO,
-    };
-    if !delay.is_zero() {
-        sleep(delay).await;
+    // When the chunk came, or forwarding last went on: what the delay counts from.
+    let mut since = Instant::now();
+    loop {
+        let Control {
+            delay, dropping, ..
+        } = *control.borrow_and_update();
+        // `changed` fails only if the proxy is gone, and then everything is stopping.
+        if dropping {
+            if control.changed().await.is_err() {
+                return;
+            }
+            since = Instant::now();
+        } else {
+            let left = delay.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            tokio::select! {
+                () = sleep(left) => return,
+                changed = control.changed() => if changed.is_err() {
+                    return;
+                },
+            }
+        }
     }
 }
 
@@ -589,13 +623,14 @@ impl Upstream {
                     }
                     found.is_some()
                 }
-                Some(Cut::AfterRequest(target)) => {
+                Some(cut @ (Cut::AfterRequest(target) | Cut::ShortOf(target))) => {
                     let Some(found) = self.find(target, frames, window, seen) else {
                         return all;
                     };
+                    let kept_back = usize::from(matches!(cut, Cut::ShortOf(_)));
                     arming.armed = None;
                     return Plan {
-                        forward: found.through.min(len),
+                        forward: found.through.min(len).saturating_sub(kept_back),
                         cut: true,
                         held: false,
                     };
@@ -862,8 +897,57 @@ async fn close_cut(mut from: OwnedReadHalf, to: OwnedWriteHalf, side: Side, shar
 #[cfg(test)]
 mod tests {
     use super::wire::Frame;
-    use super::{Arming, Awaited, Cut, Plan, Request, Target, Upstream, Verdict, judge};
+    use super::{
+        Arming, Awaited, Control, Cut, Plan, Request, Target, Upstream, Verdict, forwarding_delay,
+        judge,
+    };
+    use std::pin::{Pin, pin};
     use std::sync::Mutex;
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// The controls, with an hour's delay set.
+    fn an_hours_delay() -> (watch::Sender<Control>, watch::Receiver<Control>) {
+        watch::channel(Control {
+            delay: HOUR,
+            dropping: false,
+            epoch: 0,
+        })
+    }
+
+    /// Polls a chunk's wait once: whether it is over.
+    fn over(wait: Pin<&mut impl Future<Output = ()>>) -> bool {
+        wait.poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_waits_goes_when_the_delay_is_removed() {
+        let (controls, mut seen) = an_hours_delay();
+        let mut wait = pin!(forwarding_delay(&mut seen));
+        assert!(!over(wait.as_mut()), "it waits");
+        controls.send_modify(|c| c.epoch += 1);
+        assert!(!over(wait.as_mut()), "another control leaves the delay");
+        controls.send_modify(|c| c.delay = Duration::ZERO);
+        assert!(over(wait.as_mut()), "the delay is gone");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_waits_is_held_when_forwarding_stops() {
+        let (controls, mut seen) = an_hours_delay();
+        let mut wait = pin!(forwarding_delay(&mut seen));
+        assert!(!over(wait.as_mut()), "it waits");
+        controls.send_modify(|c| {
+            c.dropping = true;
+            c.delay = Duration::ZERO;
+        });
+        assert!(!over(wait.as_mut()), "forwarding has stopped");
+        controls.send_modify(|c| c.dropping = false);
+        assert!(over(wait.as_mut()), "forwarding goes on");
+    }
 
     fn armed(cut: Cut) -> Arming {
         Arming {
@@ -1047,6 +1131,27 @@ mod tests {
         assert_eq!(plan(&mut a, &mut up, head), forward(5, false));
         assert_eq!(plan(&mut a, &mut up, tail), forward(query.len() - 5, true));
         assert!(a.armed.is_none(), "claimed");
+    }
+
+    #[test]
+    fn a_cut_short_keeps_back_the_requests_last_byte() {
+        let commit = client_frame(&rpc(2, "commit", ""));
+        // Split anywhere inside the request, its last byte alone in a chunk included.
+        for split in 1..commit.len() {
+            let Request(target) = Request::surreal_rpc("commit");
+            let mut a = armed(Cut::ShortOf(target));
+            let mut up = Upstream::new();
+            let mut before = UPGRADE.to_vec();
+            before.extend(client_frame(&rpc(1, "health", "")));
+            assert_eq!(plan(&mut a, &mut up, &before), forward(before.len(), false));
+            assert!(a.armed.is_some(), "a ping isn't the request");
+            let (head, tail) = commit.split_at(split);
+            assert_eq!(plan(&mut a, &mut up, head), forward(split, false));
+            let mut rest = tail.to_vec();
+            rest.extend(client_frame(&rpc(3, "health", "")));
+            assert_eq!(plan(&mut a, &mut up, &rest), forward(tail.len() - 1, true));
+            assert!(a.armed.is_none(), "claimed");
+        }
     }
 
     #[test]
