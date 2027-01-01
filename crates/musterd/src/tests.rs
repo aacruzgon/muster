@@ -1462,35 +1462,44 @@ async fn peer_check_local_and_token_require_a_token_over_loopback() {
     }
 }
 
+/// Serves `state` with [`serve_api`] until the sender is used, and waits until it listens:
+/// the TCP address it got, for a `bind` that asks for port 0.
+async fn served_api<S: Store + 'static, W: WhoIs + 'static>(
+    state: AppState<S>,
+    auth: Arc<Auth<W>>,
+) -> (
+    SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (bound, listening) = tokio::sync::oneshot::channel();
+    let told = move |addr| {
+        let _ = bound.send(addr);
+    };
+    let server = tokio::spawn(serve_api(state, auth, told, async move {
+        let _ = stopped.await;
+    }));
+    let listening = tokio::time::timeout(HANG, listening)
+        .await
+        .expect("the server binds its address");
+    match listening {
+        Ok(addr) => (addr, stop, server),
+        Err(_) => panic!("the server ended before it listened: {:?}", server.await),
+    }
+}
+
 #[tokio::test]
 async fn peer_check_tailscale_serve_api_hands_the_peer_address_to_whois() {
-    let port = std::net::TcpListener::bind(loopback(0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr = SocketAddr::from(loopback(port));
-    let config = peer_check_config(&format!("bind = \"{addr}\"\nallowed_peers = [\"host-a\"]"));
+    let config = peer_check_config("bind = \"127.0.0.1:0\"\nallowed_peers = [\"host-a\"]");
     // Only a peer address from the connection lets WhoIs name the caller; without one
     // tailscale mode refuses every request, as it always has.
     let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "host-a", Some(OWNER));
     let auth = Arc::new(Auth::for_config(peers, &config, Arc::new(tokens())));
     let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(serve_api(state, auth, async move {
-        let _ = stopped.await;
-    }));
+    let (addr, stop, server) = served_api(state, auth).await;
 
-    let stream = tokio::time::timeout(HANG, async {
-        loop {
-            if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
-                break stream;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the server binds its address");
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (status, body) = get_on_stream(stream, "/v1/status", &AUTH_HEADERS).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = get(addr, "/v1/status").await;
@@ -1538,7 +1547,7 @@ async fn peer_check_local_replaces_a_stale_socket_and_requires_a_token() {
     ));
     let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(serve_api(state, auth, async move {
+    let server = tokio::spawn(serve_api(state, auth, |_| (), async move {
         let _ = stopped.await;
     }));
 
