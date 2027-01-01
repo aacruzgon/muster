@@ -2480,7 +2480,8 @@ def claim_log(d, text):
 
 def task_state(claim):
     """(the task's status, whether the worker itself closed or blocked it, whether it was closed as
-    done: the normal end of a task, whoever closed it), or (None, False, False);
+    done with no other agent having claimed it since: the normal end of a task, whoever closed
+    it), or (None, False, False);
     None when musterd stayed busy (exit 5: its pages wait for a turn, GitHub #464) through every
     read, which leaves the question open, as for `muster run`."""
     for attempt in range(MUSTER_HISTORY_TRIES):
@@ -2495,12 +2496,19 @@ def task_state(claim):
     try:
         got = json.loads(p.stdout) if p.returncode == 0 else {}
         status = got["task"]["status"]
-        done = status == "closed" and got["task"].get("outcome") == "done"
+        outcome = got["task"].get("outcome")
     except (ValueError, KeyError, TypeError, AttributeError):
         return None, False, False
-    ends = [e for e in got.get("events") or [] if e.get("verb") in ("closed", "blocked")]
-    by = ((ends[-1].get("actor") or {}).get("agent") or "") if ends else ""
-    return status, status in ("closed", "blocked") and by.split(":")[-1] == claim["agent"], done
+
+    def last(*verbs):
+        """The worker name of the agent that made the last event of VERBS, or None."""
+        by = [(e.get("actor") or {}).get("agent") or "" for e in got.get("events") or []
+              if e.get("verb") in verbs]
+        return by[-1].split(":")[-1] if by else None
+
+    done = status == "closed" and outcome == "done" and last("claimed") in (None, claim["agent"])
+    return status, status in ("closed", "blocked") and \
+        last("closed", "blocked") == claim["agent"], done
 
 
 def end_claim(d, claim, how, detail=None, state=(None, False, False)):
@@ -2776,7 +2784,8 @@ def muster_inbox(d, why):
             if verdict != "say":
                 claim_log(d, "inbox (%s): #%d %s about %s left out" % (why, n["number"], kind, task))
                 continue
-            if kind == "taken_back" or task == m.get("task"):
+            # Its own claim may still be renewed (Muster didn't answer): not told of a loss yet.
+            if kind == "taken_back" and task != m.get("task"):
                 set_told_lost(d, task)
         lines.append(inbox_line(n))
     return lines
@@ -2917,10 +2926,11 @@ def tell_notices(name, text, send):
         claim = read_json(os.path.join(d, "muster.json")) or {}
         if verdict == "drop" or task in losses:
             stale.append((l, n))
-        elif claim.get("agent") and (kind == "taken_back" or task == claim.get("task")):
+        elif verdict == "lost":
             losses.append(task)
-            if verdict == "lost":
-                lost.append(lost_notice(d))
+            lost.append(lost_notice(d))
+        elif claim.get("agent") and kind == "taken_back" and task != claim.get("task"):
+            losses.append(task)  # its own claim may still be renewed: not told of a loss yet
     if stale:
         claim_log(d, "notice%s %s not delivered: nothing new about a task that is no longer held"
                   % ("s" if len(stale) > 1 else "", ", ".join("#%d" % n for _, n in stale)))
@@ -3252,13 +3262,13 @@ def muster_release_dead(name, d, found_by):
     alive = worker_liveness(name, meta)
     if alive == "alive":
         if claim.get("dead_seen"):
-            update_claim(d, dead_seen=None)
+            update_claim(d, claim, dead_seen=None)
         return False
     if alive != "dead":
         return False
     seen, now = claim.get("dead_seen"), time.time()
     if not seen or now - seen > DEAD_STALE_SECONDS:
-        update_claim(d, dead_seen=now)
+        update_claim(d, claim, dead_seen=now)
         claim_log(d, "%s: %s looks dead (%s); given back if it still is in %ds"
                   % (claim["task"], name, found_by, DEAD_GRACE_SECONDS))
         return False
@@ -3270,7 +3280,7 @@ def muster_release_dead(name, d, found_by):
                                 "%s.\n" % (name, found_by, os.path.join(d, "result.md")))
     m = read_json(os.path.join(d, "muster.json")) or {}
     if (m.get("ended") or {}).get("how") == "released":
-        update_claim(d, ended=dict(m["ended"], dead=True))
+        update_claim(d, m, ended=dict(m["ended"], dead=True))
     if not live_claim(d):
         push_to_orchestrator(d, meta, "[rex-agent] worker %s died (found by %s): %s."
                              % (name, found_by, msg))
@@ -4041,25 +4051,53 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
 # ---- retask: a living worker's claim moves to another task
 #
 # The worker's process keeps the environment it was launched with, so the new claim reaches it
-# through files: muster.json (the hooks, the keeper, the watcher, `close`), muster.env (a Claude
-# worker's shell commands, env_line; the others are told to source it) and, for Codex, its
-# worktree's .codex/config.toml (read when its thread is next loaded).
+# through files: muster.json (the hooks, the keeper, the watcher, `close` and `rex-agent muster`,
+# which the others are told to use), muster.env (a Claude worker's shell commands, env_line) and,
+# for Codex, its worktree's .codex/config.toml (read when its thread is next loaded).
 
 RETASK_MESSAGE = """\
 [rex-agent] You have a new task: you now hold Muster task %(task)s%(old)s. Your brief is in \
 %(brief)s: read it and carry it out.
 %(env)s"""
 RETASK_ENV_CLAUDE = """\
-Your shell commands get the new `MUSTER_TASK` and `MUSTER_TOKEN` from %(file)s, on their own. If \
-`echo "$MUSTER_TASK"` doesn't print %(task)s, start each `muster` command with `. %(source)s && `. \
-Never print that file or the token."""
+Your shell commands get the new `MUSTER_TASK` and `MUSTER_TOKEN` on their own. If \
+`echo "$MUSTER_TASK"` doesn't print %(task)s, %(plain)s If that can't reach the server (Claude \
+Code's sandbox can stop it in a worker this old), say so in your report."""
 RETASK_ENV_OTHER = """\
-Your environment still holds the claim you had before: start each `muster` command with \
-`. %(source)s && `, which sets the new `MUSTER_TASK` and `MUSTER_TOKEN`. Never print that file or \
-the token."""
+Your environment still holds the claim you had before, so %(plain)s"""
+RETASK_PLAIN = """\
+write each `muster` command as `rex-agent muster` with the same words after it, as in `rex-agent \
+muster show %(task)s --json`, and run it as you run `muster`, as one plain command: it sends the \
+claim you hold now."""
 RETASK_ENV_MARKERS = """\
 Finish as before, with DONE or BLOCKED on the first line of your final message: rex-agent acts on \
 %(task)s for you."""
+
+
+def cmd_muster(args):
+    """`rex-agent muster ARGS` in a worker: `muster ARGS` with the claim the run holds now, for a
+    worker whose own environment has an older one (retask). The token goes in the child's
+    environment only. Only the calls to musterd (MUSTER_UNSANDBOXED, never `muster run`, which
+    runs any program), and never --force."""
+    d = os.environ.get("REX_AGENT_RUN")
+    claim = read_json(os.path.join(d, "muster.json")) if d else None
+    if not claim:
+        die("`rex-agent muster` is for a worker that holds a Muster claim (REX_AGENT_RUN)")
+    if (_positionals(args, {"--agent", "--project"}) + [""])[0] not in MUSTER_UNSANDBOXED:
+        die("`rex-agent muster` runs only these: %s" % ", ".join(MUSTER_UNSANDBOXED))
+    if any(x == "--force" or x.startswith("--force=") for x in args):
+        die("`rex-agent muster` takes no --force")
+    env = dict(os.environ)
+    for k in MUSTER_ENV + MUSTER_IDENT:
+        env.pop(k, None)
+    env.update(muster_worker_env(d))
+    name = os.path.basename(d)
+    env.update(run_ident(name, read_json(os.path.join(d, "meta.json"), {}) or {}))
+    program = claim.get("muster_bin") or muster_bin()
+    try:
+        os.execvpe(program, [program] + list(args), env)
+    except OSError as e:
+        die("couldn't run %s: %s" % (program, e), code=6)
 
 
 def stop_lease_keeper(d, name):
@@ -4094,6 +4132,13 @@ def _retask(a, d, extra):
     gone, meta = pane_gone(d, meta)
     if gone:
         die("worker %r is no longer running: spawn a worker for %s" % (name, a.task_id))
+    # The turn's end acts on the claim the run holds by then: its report is noted on it, and a
+    # Codex worker's DONE or BLOCKED closes or blocks it.
+    in_turn = lambda: load_status(d).get("state") in ACTIVE
+    turn = "%s is in a turn, whose end would be taken for %s: retask it once the turn has ended" \
+        % (name, a.task_id)
+    if in_turn():
+        die(turn)
     old = read_json(os.path.join(d, "muster.json"))
     held = False
     if live_claim(d):
@@ -4120,6 +4165,8 @@ def _retask(a, d, extra):
     claim = claim_record(got, name, lease)
     try:
         brief = muster_brief(claim["task"], name)
+        if in_turn():  # one began while Muster was asked
+            die(turn)
     except BaseException as e:
         if claim["repeat"] != "already_yours":  # not one the worker had claimed itself
             why = _last_die[0] if isinstance(e, SystemExit) and _last_die else repr(e)
@@ -4134,6 +4181,8 @@ def _retask(a, d, extra):
     with claim_lock(d):
         write_claim(d, claim)
     os.chmod(d, 0o700)  # it holds the claim's token
+    # Read again: a `resume` may have moved the worker while Muster was asked.
+    meta = read_json(os.path.join(d, "meta.json")) or meta
     meta.update(muster=claim, task=brief)
     meta.pop("audit_run", None)  # the old task's: a push must not be reported on it
     write_meta_keeping_watcher(d, meta)
@@ -4156,20 +4205,15 @@ def _retask(a, d, extra):
         claim_log(d, "retask: %s: %s" % (old["task"], gave))
     elif swapped:
         gave = "its claim was already over"
-    try:
-        muster_notices_setup(d, name, claim, meta)
-    except Exception as e:  # never the reason a claimed retask fails
-        claim_log(d, "notice setup failed: %r" % e)
     wt = meta.get("worktree")
     launch = meta.get("launch") or []
     i = next((k for k, x in enumerate(launch) if os.path.basename(x) == "codex"), None)
     if meta.get("agent") == "codex" and wt and i is not None and codex_config_is_ours(wt):
         codex_extra_roots(d, meta, launch[i + 1:])
 
-    env_file = os.path.join(d, CLAIM_ENV)
-    fields = {"task": claim["task"], "brief": task_file, "file": env_file,
-              "source": shlex.quote(env_file),
+    fields = {"task": claim["task"], "brief": task_file,
               "old": " in place of %s (%s)" % (old["task"], gave) if swapped else ""}
+    fields["plain"] = RETASK_PLAIN % fields
     env = RETASK_ENV_MARKERS if meta.get("muster_fallback") else \
         RETASK_ENV_CLAUDE if meta.get("agent", "claude") == "claude" else RETASK_ENV_OTHER
     message = RETASK_MESSAGE % dict(fields, env=env % fields)
@@ -4177,12 +4221,19 @@ def _retask(a, d, extra):
            "brief": task_file}
     if swapped:
         out["previous"] = {"task": old["task"], "claim": gave}
+    note = error = None
     try:
         note = deliver(name, message, raise_on_error=True)
     except DeliverError as e:
+        error = e
+    try:  # after the delivery, which must follow the swap as closely as it can
+        muster_notices_setup(d, name, claim, meta)
+    except Exception as e:  # never the reason a claimed retask fails
+        claim_log(d, "notice setup failed: %r" % e)
+    if error:
         print(json.dumps(out, indent=2))
         die("%s holds %s now, but couldn't be told (%s): send it this with `rex-agent send %s`:\n%s"
-            % (name, claim["task"], e, name, message))
+            % (name, claim["task"], error, name, message))
     if meta.get("agent") != "agy" and load_status(d).get("state") != "working":
         set_status(d, "working")  # so a following `wait` doesn't return the old report
     out["told"] = note
@@ -5467,7 +5518,8 @@ MUSTER_FORCED = ("block", "close", "edit", "step")
 # show ID --json`; `command(muster *)` matched nothing, not even `muster status`. A pipe into
 # `muster` doesn't match, so the worker's prompt has it give text as an argument
 # (AGY_MUSTER_PROMPT).
-AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
+AGY_ALLOWED_COMMANDS = tuple(p + c for p in ("muster ", "rex-agent muster ")
+                             for c in MUSTER_UNSANDBOXED)
 
 # agy's rule is `kind(target)`, with nothing around it. A worker keeps from the user's own allow
 # rules one kind only, `read_file`, which by agy's docs only reads (#349, the user's decisions of
@@ -10950,6 +11002,8 @@ def main():
         if len(argv) < 2:
             die("--host needs a host name")
         return forward_to_host(argv[1], argv[2:])
+    if argv[:1] == ["muster"] and argv[1:2] not in (["-h"], ["--help"]):
+        return cmd_muster(argv[1:])  # muster's own arguments: argparse would take its flags
     p = argparse.ArgumentParser(prog="rex-agent", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -11038,6 +11092,9 @@ def main():
     m.add_argument("--paste", action="store_true",
                    help="paste into the worker's pane instead of its inbox")
     m.set_defaults(fn=cmd_send)
+
+    sub.add_parser("muster", help="in a worker: run `muster` with the claim the run holds now "
+                   "(after a retask)")
 
     rk = sub.add_parser("retask", help="move a living worker to another Muster task: claim it for "
                         "the worker, swap the claim its hooks and commands use, and tell it")

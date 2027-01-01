@@ -48,6 +48,7 @@ rex-agent spawn --agent agy [--agy-arg=ARG ...] [--model M] [--effort E] ... "<b
 rex-agent wait [NAME...] [--any] [--timeout SECONDS] [--json] # default: every active worker
 rex-agent send NAME "<follow-up>" [--paste]
 rex-agent retask NAME ID [--release] [--lease 15m] ["<extra>"]  # a living worker's next Muster task (see Muster)
+rex-agent muster ...                          # in a worker: `muster` with the claim it holds now (after a retask)
 rex-agent tell TARGET "<message>" [--from NAME] [--no-paste]  # worker, Claude/Agy session or Codex thread id
 rex-agent peers [--json] [--local]                            # who `tell` can reach (both machines)
 rex-agent status [--all] [--json]                             # alias: ls; with each worker's task
@@ -504,8 +505,15 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   `task.md` (with your `"<extra>"` under "From the orchestrator"; `-` reads it from stdin) and
   tells the worker. A Claude worker's shell commands pick the new claim up by themselves (a
   `SessionStart` hook has them source the run's `muster.env`, mode 600); a Codex or agy worker,
-  or a worker spawned by an older rex-agent, is told to start its `muster` commands with
-  `. <run>/muster.env && `. The token is never in the message. A task that can't be claimed
+  or a worker spawned by an older rex-agent, is told to write its `muster` commands as
+  `rex-agent muster ...`, which runs `muster` with the claim the run holds now (only the calls to
+  musterd, never `run` or `--force`). It is one plain command, but a Claude worker spawned by an
+  older rex-agent with Claude Code's sandbox on has no exclusion for it, and an agy worker
+  spawned by one has no rule for it. The token is never in the message. A worker in a turn is
+  refused (`wait` for it first): the turn's end would act on the new task. Spawn an auditor
+  rather than retasking a worker onto an audit: a retasked one keeps its worktree and push grant,
+  and its pushes aren't reported for it. If a retask was cut off before the worker was told,
+  `send` it the new task. A task that can't be claimed
   (exit 3, 2 or 6, as for `spawn`) changes nothing. While the worker still holds its old task,
   retask is refused: close or block that one first, or pass `--release` to give it back once ID
   is claimed (a task waiting in a procedure's run for its audit or merge is still held: a release
@@ -549,7 +557,8 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
 - **Exit 4 on a renewal** ends the claim in `muster.json` (`"ended"`); unless the worker closed
   or blocked the task itself, the orchestrator is told and the worker is told to stop.
 - **"You no longer hold it" is said once, and not for a finished task.** A task closed as `done`
-  (by you, or by its procedure's merge) is its normal end: neither the orchestrator nor the worker
+  (by you, or by its procedure's merge) with no other agent having claimed it since is its normal
+  end: neither the orchestrator nor the worker
   hears of it, and its `taken_back` or `expired` notice is dropped, pushed or fetched. Any other
   loss (taken back, blocked, released, closed otherwise) reaches the worker once: at its next
   prompt, or with the pushed notice. A task a retask took the worker off says nothing more. A task history that stays busy (exit 5, read three times) leaves who

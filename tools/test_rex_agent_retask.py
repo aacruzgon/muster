@@ -9,7 +9,6 @@ import contextlib
 import io
 import json
 import os
-import shlex
 import stat
 import subprocess
 import sys
@@ -71,7 +70,9 @@ class Muster:
         if verb == "show" and "--brief" in a:
             return done(0, "# %s: the brief\n" % tid)
         if verb == "show":
-            events = [{"verb": t["status"], "actor": {"agent": "mac:orchestrator"}}]
+            events = [{"verb": "claimed", "actor": {"agent": "mac:" + who}}
+                      for who in t.get("claimers", [NAME])]
+            events.append({"verb": t["status"], "actor": {"agent": "mac:orchestrator"}})
             return done(0, {"task": {"status": t["status"], "outcome": t["outcome"]},
                             "events": events})
         if verb in ("renew", "release", "close"):
@@ -195,7 +196,8 @@ class RetaskTest(Base):
         self.assertEqual(self.ra.load_status(self.d)["state"], "working")
         [message] = self.sent
         self.assertIn("you now hold Muster task p-2 in place of p-1", message)
-        self.assertIn(os.path.join(self.d, "muster.env"), message)
+        self.assertIn("rex-agent muster show p-2 --json", message)
+        self.assertNotIn("muster.env", message, "no compound command to source it")
         self.assertNotIn("token-of-p-2", message)
         self.assertEqual(self.told, [], "a task closed as done is not news")
 
@@ -299,6 +301,51 @@ class RetaskTest(Base):
             self.assertEqual(self.claim(), new, "held %s" % held)
             self.assertEqual(self.told, [], "held %s" % held)
 
+    def test_a_worker_in_a_turn_is_refused_before_anything_is_asked(self):
+        for state in ("working", "blocked"):
+            self.ra.set_status(self.d, state)
+            _, code, err = self.retask(release=True)
+            self.assertEqual(code, 1, state)
+            self.assertIn("in a turn", err)
+        self.assertEqual(self.muster.calls, [])
+
+    def test_a_turn_that_begins_while_muster_is_asked_stops_the_swap(self):
+        self.muster.close("p-1")
+        with mock.patch.object(self.ra, "muster_brief", lambda *a: (
+                self.ra.set_status(self.d, "working"), "# brief\n")[1]):
+            _, code, err = self.retask()
+        self.assertEqual(code, 1, err)
+        self.assertEqual(self.claim()["task"], "p-1")
+        self.assertEqual(self.muster.tasks["p-2"]["status"], "open")
+        self.assertEqual(self.sent, [])
+
+    def test_a_worker_moved_while_muster_is_asked_keeps_its_new_pane(self):
+        self.muster.close("p-1")
+
+        def moved(*a):
+            self.ra.write_json(os.path.join(self.d, "meta.json"),
+                               dict(self.meta, block="block:new"))
+            return "# brief\n"
+
+        with mock.patch.object(self.ra, "muster_brief", moved):
+            self.assertEqual(self.retask()[1], 0)
+        self.assertEqual(self.ra.read_json(os.path.join(self.d, "meta.json"))["block"], "block:new")
+
+    def test_a_look_for_a_dead_worker_doesnt_write_onto_a_retasked_claim(self):
+        new = dict(self.claim(), task="p-2", token="token-of-p-2")
+
+        def swapped_during(answer):
+            def look(name, meta):
+                self.ra.write_claim(self.d, new)
+                return answer
+            return look
+
+        for answer, seen in (("dead", None), ("alive", 1)):
+            self.ra.write_claim(self.d, dict(new, task="p-1", token="token-one", dead_seen=seen))
+            with mock.patch.object(self.ra, "worker_liveness", swapped_during(answer)):
+                self.ra.muster_release_dead(NAME, self.d, "a test")
+            self.assertEqual(self.claim(), new, answer)
+
     def test_the_command_line(self):
         with mock.patch.object(self.ra, "cmd_retask") as cmd, \
                 mock.patch.object(sys, "argv", ["rex-agent", "retask", NAME, "p-2", "-",
@@ -338,6 +385,43 @@ class EnvTest(Base):
                          ("p-2", "token-of-p-2"))
 
 
+class PlainCommandTest(Base):
+    """`rex-agent muster`, what a worker with an older claim in its environment runs instead."""
+
+    def run_muster(self, *args, **env):
+        ran = []
+        environ = dict({"REX_AGENT_RUN": self.d, "MUSTER_TASK": "p-1",
+                        "MUSTER_TOKEN": "token-one"}, **env)
+        with mock.patch.dict(os.environ, environ), \
+                mock.patch.object(self.ra.os, "execvpe", lambda *a: ran.append(a)), \
+                mock.patch.object(sys, "argv", ["rex-agent", "muster"] + list(args)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                self.ra.main()
+            except SystemExit as e:
+                return e.code, ran
+        return 0, ran
+
+    def test_it_runs_muster_with_the_claim_held_now(self):
+        self.muster.close("p-1")
+        self.assertEqual(self.retask()[1], 0)
+        code, [(program, argv, env)] = self.run_muster("--json", "show", "p-2", "--events")
+        self.assertEqual((code, program), (0, "/bin/muster"))
+        self.assertEqual(argv, ["/bin/muster", "--json", "show", "p-2", "--events"])
+        self.assertEqual((env["MUSTER_AGENT"], env["MUSTER_TASK"], env["MUSTER_TOKEN"],
+                          env["MUSTER_RUN"]), (NAME, "p-2", "token-of-p-2", NAME))
+
+    def test_it_runs_no_program_and_takes_no_force(self):
+        for args in (("run", "p-1", "--", "sh"), ("close", "p-1", "--force"), ("export",), ()):
+            code, ran = self.run_muster(*args)
+            self.assertEqual((code, ran), (1, []), args)
+        self.assertEqual(self.run_muster("show", "p-1", REX_AGENT_RUN="")[0], 1)
+
+    def test_an_agy_worker_runs_it_without_a_prompt_and_the_guard_reads_it(self):
+        self.assertIn("rex-agent muster step", self.ra.AGY_ALLOWED_COMMANDS)
+        self.assertIsNotNone(self.ra.guard_reason("rex-agent muster close p-1 --force", "/"))
+
+
 class CodexRetaskTest(Base):
     agent = "codex"
 
@@ -352,7 +436,8 @@ class CodexRetaskTest(Base):
         self.assertEqual(self.retask()[1], 0)
         self.assertIn("token-of-p-2", self.config(wt))
         self.assertNotIn("token-one", self.config(wt))
-        self.assertIn(". %s && " % shlex.quote(os.path.join(self.d, "muster.env")), self.sent[0])
+        self.assertIn("so write each `muster` command as `rex-agent muster`", self.sent[0])
+        self.assertNotIn("&&", self.sent[0])
 
     def test_one_that_cant_run_muster_is_refused_a_runs_audit(self):
         self.meta["muster_fallback"] = "your sandbox is read-only"
@@ -363,6 +448,18 @@ class CodexRetaskTest(Base):
         self.assertEqual(code, 1)
         self.assertIn("read-only", err)
         self.assertNotIn("claim", self.muster.verbs())
+
+    def test_the_done_of_a_turn_under_way_doesnt_close_the_new_task(self):
+        self.meta["muster_fallback"] = "your sandbox is read-only"
+        self.ra.write_json(os.path.join(self.d, "meta.json"), self.meta)
+        self.ra.set_status(self.d, "working")  # still on p-1's last turn
+        self.muster.close("p-1")
+        ends = lambda *a: self.ra.codex_turn_muster(self.d, "completed", "DONE\n\np-1 is finished.")
+        with mock.patch.object(self.ra, "muster_notices_setup", ends):  # the turn ends meanwhile
+            _, code, err = self.retask()
+        self.assertNotIn(("close", "p-2"), [c[:2] for c in self.muster.calls])
+        self.assertEqual(code, 1)
+        self.assertIn("turn", err)
 
 
 class NoLongerYoursTest(Base):
@@ -385,6 +482,33 @@ class NoLongerYoursTest(Base):
         self.assertEqual(self.ra.muster_inbox(self.d, "prompt"), ["#9 note_added p-1: note_added"])
         self.assertEqual(self.hook("prompt").strip(), "")
         self.assertEqual(self.told, [])
+
+    def test_a_task_another_agent_took_over_and_finished_is_a_loss(self):
+        self.muster.close("p-1")
+        self.muster.tasks["p-1"]["claimers"] = [NAME, "another"]
+        self.assertEqual(self.ra.muster_renew(self.d, "keeper"), 4)
+        self.assertEqual(self.claim()["ended"]["how"], "lost")
+        self.assertEqual(len(self.told), 1)
+        self.push(7, self.TAKEN)
+        self.assertIn("Stop working on it", self.sent[0])
+
+    def test_an_expired_notice_doesnt_hide_the_loss_after_the_claim_is_revived(self):
+        for way in ("push", "inbox"):
+            with self.subTest(way):
+                self.ra.set_told_lost(self.d, "p-1", False)
+                self.ra.update_claim(self.d, ended=None)
+                self.muster.tasks["p-1"] = Muster.task("in_progress", NAME, "token-one")
+                self.muster.down = {"renew"}  # musterd gives no answer just then
+                if way == "push":
+                    self.push(7, "p-1: the claim expired")
+                    self.assertIn("the claim expired", self.sent[-1])
+                else:
+                    self.muster.inbox = [self.notice(8, "expired")]
+                    self.assertIn("#8", self.hook("prompt"))
+                self.muster.down = set()
+                self.assertEqual(self.ra.muster_renew(self.d, "keeper"), 0)  # revived
+                self.muster.block("p-1")  # and taken back later
+                self.assertIn("no longer hold task p-1", self.hook("prompt"))
 
     def test_a_task_closed_otherwise_is_news(self):
         self.muster.close("p-1", "wontfix")
@@ -430,6 +554,7 @@ class NoLongerYoursTest(Base):
         self.assertEqual(self.ra.muster_inbox(self.d, "prompt"), [])
         self.assertEqual(self.sent, [])
         # Given the task again, its loss is news again.
+        self.ra.set_status(self.d, "done")  # the turn the retask started has ended
         self.muster.close("p-2")
         self.assertEqual(self.retask("p-1")[1], 0)
         self.muster.block("p-1")
