@@ -13,6 +13,7 @@
 //! The project is found as for every command. A command that names a task needs none: without
 //! `--project` it is the project of the task or epic named.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
@@ -206,10 +207,26 @@ fn block(
             source,
         })
     })?;
-    std::fs::write(&path, text).map_err(|e| failure(RoadmapFailure::Write(path, e)))?;
+    write_whole(&path, &text).map_err(|e| failure(RoadmapFailure::Write(path, e)))?;
     host.emit(Output::Human, &(), |out| {
         writeln!(out, "wrote {project}'s roadmap into {}", into.display())
     })
+}
+
+/// Writes `text` over the file `path` names, whole or not at all, since most of it is somebody's own
+/// writing: to a file beside it, which then takes its place and its permissions. Where `path` is a
+/// symbolic link, that is the link's target.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    let file = path.canonicalize()?;
+    // Only `/` has no parent, and it is no file.
+    let dir = file.parent().unwrap_or(&file);
+    let mut next = tempfile::NamedTempFile::new_in(dir)?;
+    next.write_all(text.as_bytes())?;
+    next.as_file()
+        .set_permissions(std::fs::metadata(&file)?.permissions())?;
+    next.as_file().sync_all()?;
+    next.persist(&file).map_err(|e| e.error)?;
+    Ok(())
 }
 
 // ---- changing it ------------------------------------------------------------------------------

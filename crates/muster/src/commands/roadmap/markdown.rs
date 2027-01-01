@@ -109,9 +109,10 @@ fn facts(n: &RoadmapNodeView) -> String {
     parts.join(", ")
 }
 
-/// `text` on one line, with nothing in it that Markdown or HTML would read: a title can't close
-/// the block, make a link or open a code span. It is never the first thing on a line, so it can't
-/// start a list or a heading either.
+/// `text` on one line, with what Markdown or HTML would read in it escaped: a title can't close
+/// the block, make a link of its own words or open a code span. It is never the first thing on a
+/// line, so it can't start a list or a heading either. GitHub still links a bare `https://...`.
+/// The repository's privacy check reads Markdown without these backslashes too.
 fn escaped(text: &str) -> String {
     let mut out = String::new();
     for c in one_line(text).chars() {

@@ -672,14 +672,16 @@ fn the_markdown_block_has_the_plan_and_names_nobody() {
     assert_eq!(json.code(), ExitCode::BadInput);
 }
 
+/// A file with something by hand around an old block.
+const WITH_A_BLOCK: &str =
+    "# Plan\n\n<!-- muster roadmap: begin -->\nold\n<!-- muster roadmap: end -->\n\nend\n";
+
 #[test]
 fn into_replaces_the_block_in_a_file_and_leaves_a_file_without_one_alone() {
     let rig = planned();
     let file = rig.work().join("the-plan.md");
     let args = ["roadmap", "--markdown", "--into", "the-plan.md"];
-    let old =
-        "# Plan\n\n<!-- muster roadmap: begin -->\nold\n<!-- muster roadmap: end -->\n\nend\n";
-    std::fs::write(&file, old).unwrap();
+    std::fs::write(&file, WITH_A_BLOCK).unwrap();
     assert_eq!(app(&rig, &args), "wrote app's roadmap into the-plan.md\n");
     let text = std::fs::read_to_string(&file).unwrap();
     let block = app(&rig, &["roadmap", "--markdown"]);
@@ -701,8 +703,54 @@ fn into_replaces_the_block_in_a_file_and_leaves_a_file_without_one_alone() {
 
     // A project with no roadmap would empty the block.
     rig.add_project("web");
-    std::fs::write(&file, old).unwrap();
+    std::fs::write(&file, WITH_A_BLOCK).unwrap();
     words[1] = "web";
     assert_eq!(rig.run(&words).code(), ExitCode::BadInput);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), WITH_A_BLOCK);
+}
+
+#[test]
+fn into_never_writes_in_the_old_file_itself() {
+    let rig = planned();
+    let file = rig.work().join("the-plan.md");
+    std::fs::write(&file, WITH_A_BLOCK).unwrap();
+    // Another name for the same file: a write in it would show here.
+    let old = rig.work().join("old.md");
+    std::fs::hard_link(&file, &old).unwrap();
+    let files = || std::fs::read_dir(rig.work()).unwrap().count();
+    let before = files();
+    app(&rig, &["roadmap", "--markdown", "--into", "the-plan.md"]);
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), WITH_A_BLOCK);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("- `app-1` **Phase 1**"), "{text}");
+    assert_eq!(files(), before, "nothing is left beside it");
+}
+
+#[cfg(unix)]
+#[test]
+fn into_a_link_writes_its_target_and_keeps_the_link() {
+    let rig = planned();
+    let target = rig.work().join("docs/the-plan.md");
+    std::fs::create_dir(rig.work().join("docs")).unwrap();
+    std::fs::write(&target, WITH_A_BLOCK).unwrap();
+    let link = rig.work().join("link.md");
+    std::os::unix::fs::symlink("docs/the-plan.md", &link).unwrap();
+    app(&rig, &["roadmap", "--markdown", "--into", "link.md"]);
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+    let text = std::fs::read_to_string(&target).unwrap();
+    assert!(text.contains("- `app-1` **Phase 1**"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn into_keeps_the_files_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let rig = planned();
+    let file = rig.work().join("shared.md");
+    std::fs::write(&file, WITH_A_BLOCK).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    app(&rig, &["roadmap", "--markdown", "--into", "shared.md"]);
+    let mode = file.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
 }
