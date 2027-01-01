@@ -95,7 +95,7 @@ fn init_adopts_the_epics_it_names_in_their_order_or_every_one_or_none() {
 }
 
 /// The order of [`planned`]'s nodes with these tasks under `app-3`.
-fn all<'a>(tasks: [&'a str; 3]) -> Vec<&'a str> {
+fn all(tasks: [&str; 3]) -> Vec<&str> {
     [&["app-1", "app-3"][..], &tasks, &["app-2"]].concat()
 }
 
@@ -511,6 +511,8 @@ fn each_node_with_a_run_shows_its_step_and_what_is_parked_is_only_counted() {
          drift     4 stale: app-41, app-44, app-45 and 1 more · 1 misfiled (unknown): app-46\n\
          some of the plan was left out, so a count here may be low\n"
     );
+    let drift = text_of(&with_runs(), How::Drift);
+    assert!(drift.ends_with("so a count here may be low\n"), "{drift}");
     let full = text_of(&with_runs(), How::Full);
     for line in ["◌ app-47  Waits", "○ app-50  Idea", "○ app-61  Bump"] {
         assert!(full.contains(line), "{line}: {full}");

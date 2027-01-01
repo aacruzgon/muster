@@ -51,7 +51,8 @@ pub(super) fn plan(out: &mut dyn Write, v: &RoadmapView, how: How) -> io::Result
     };
     writeln!(out, "{}", headline(v))?;
     if how == How::Drift {
-        return drift(out, v);
+        drift(out, v)?;
+        return left_out(out, v);
     }
     if v.gates == 0 {
         let has_phase = v.nodes.iter().any(|n| n.phase.is_some());
@@ -79,6 +80,11 @@ pub(super) fn plan(out: &mut dyn Write, v: &RoadmapView, how: How) -> io::Result
         writeln!(out, "next      {next}")?;
         writeln!(out, "drift     {}", drift_line(v))?;
     }
+    left_out(out, v)
+}
+
+/// A line if the answer isn't whole, so that no count passes for one that is.
+fn left_out(out: &mut dyn Write, v: &RoadmapView) -> io::Result<()> {
     if v.truncated {
         writeln!(
             out,
