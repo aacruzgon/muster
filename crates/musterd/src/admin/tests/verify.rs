@@ -22,6 +22,7 @@ use super::{
     Rig, agent, answered, by, chain, claim, fresh, migrated, new_task, project, rows, store, task,
 };
 use crate::admin::error::AdminError;
+use crate::admin::socket::{self as admin_socket, Probe, SocketError};
 use crate::admin::surreal_cli::{self, Login};
 use crate::admin::verify::{LARGEST_RUN, RUN_PAGE as PAGE, VerifyError, status_verbs};
 use crate::admin::{Admin, sql::Endpoint};
@@ -361,6 +362,57 @@ async fn a_database_the_store_wrote_passes() {
         out,
         format!("verify passed: {tasks} tasks, {events} events\n")
     );
+}
+
+/// A server holds the lock before it listens and while it stops, and keeps it in the runtime
+/// directory it was started with, which may be another than `verify`'s.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_refuses_while_a_server_holds_the_admin_lock() {
+    let Some((_server, mut rig)) = migrated().await else {
+        return;
+    };
+    let manifest = rig.manifest(0, 0);
+    let held = rig.hold_socket_lock();
+    let path = rig.socket();
+    for swapped in [false, true] {
+        if swapped {
+            let other = rig.env.other_runtime_dirs.remove(0);
+            let own = rig.env.runtime_dir.replace(other);
+            rig.env.other_runtime_dirs.extend(own);
+        }
+        let ran = rig.run(verify(&manifest)).await;
+        assert_eq!(
+            ran.out, "",
+            "it says something of a database it didn't check"
+        );
+        let error = ran.err();
+        assert!(
+            matches!(&error, AdminError::Socket(SocketError::LockHeld(at)) if *at == path),
+            "{error}"
+        );
+        assert_eq!(error.exit_code(), ExitCode::BadInput);
+        assert!(chain(error).contains("stop `musterd` first"));
+    }
+    held.unlock().unwrap();
+    rig.run(verify(&manifest)).await.ok();
+}
+
+/// So a server that starts meanwhile waits, as it does for the other direct commands.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_holds_the_admin_lock_while_it_asks_the_database() {
+    // A server that accepts the sign-in and never answers it.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rig = Rig::new(&silent.local_addr().unwrap().to_string());
+    rig.password("admin.pass", "secret");
+    let command = verify(&rig.manifest(0, 0));
+    tokio::select! {
+        ran = rig.run(command) => panic!("ended without an answer: {ran:?}"),
+        connected = silent.accept() => {
+            let _signing_in = connected.unwrap();
+            let probe = admin_socket::probe(&rig.socket()).unwrap();
+            assert_eq!(probe, Probe::Running);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

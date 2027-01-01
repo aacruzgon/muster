@@ -165,7 +165,7 @@ Tests on the PC bind loopback ports beside the live services and other people's 
 
 Anything by hand against a real server (a measurement, trying a migration) runs on the server host beside the live `musterd`, on a scratch SurrealDB and `musterd` of its own; the units, ports, data and build to use are in [muster-dev](../.claude/skills/muster-dev/references/machines.md#scratch-servers). The scratch `musterd` also has to stay clear of the live one's admin socket.
 
-A direct admin command (`migrate`, `expire-all --direct`, `archive-events --direct`) refuses while a server is in any of three runtime directories: `$XDG_RUNTIME_DIR`, `/run/user/<uid>` and `~/.local/run` ([Administration](cli-and-api.md#administration)). The live `musterd` keeps its socket in `/run/user/<uid>`, so a scratch `migrate` answers, with exit 1:
+A direct admin command (`migrate`, `verify`, `expire-all --direct`, `archive-events --direct`) refuses while a server is in any of three runtime directories: `$XDG_RUNTIME_DIR`, `/run/user/<uid>` and `~/.local/run` ([Administration](cli-and-api.md#administration)). The live `musterd` keeps its socket in `/run/user/<uid>`, so a scratch `migrate` answers, with exit 1:
 
 ```text
 musterd: the admin socket lock for /run/user/1000/musterd/admin.sock is held: stop `musterd` first, the one that answers on that socket, or wait for the other admin command to finish; if that is the live `musterd` and yours is a scratch server, leave it running and see docs/testing.md, "A scratch server by hand"

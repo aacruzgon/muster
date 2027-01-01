@@ -45,7 +45,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::admin::define_users::MUSTER_ADMIN;
+use crate::admin::env::Env;
 use crate::admin::error::AdminError;
+use crate::admin::socket;
 use crate::admin::sql::{Sql, SqlError};
 use crate::admin::{DATABASE, NAMESPACE, Setup, write_line};
 
@@ -407,14 +409,19 @@ impl Report {
     }
 }
 
-/// `musterd admin verify`, as `muster_admin`.
+/// `musterd admin verify`, as `muster_admin`. It holds the admin lock, so it refuses while
+/// `musterd` runs, and a `musterd` started meanwhile waits: a write between two pages could make a
+/// sound task look damaged ([`pages`]). `restore-test` calls [`verify`] and takes no lock, since its
+/// server is its own.
 pub(crate) async fn command(
     setup: &Setup,
+    env: &Env,
     manifest: &Path,
     out: &mut impl Write,
 ) -> Result<(), AdminError> {
     let manifest = Manifest::load(manifest).map_err(VerifyError::from)?;
     manifest.check_schema()?;
+    let _lock = socket::lock_for_admin(env).await?;
     let password = setup.password(MUSTER_ADMIN)?;
     let sql = Sql::database(
         &setup.endpoint()?,
