@@ -347,7 +347,7 @@ done
 
 say "2. SurrealDB $SURREAL_VERSION and the shims"
 restarts="" # the agents to restart, each followed by a space
-for kind in backup; do
+for kind in surreal backup; do
   if [[ -e "$(restart_record "$kind")" ]]; then
     note "$(restart_record "$kind") exists: an earlier run didn't finish restarting $PREFIX.$kind"
     restarts+="$kind "
@@ -423,7 +423,7 @@ for kind in surreal musterd backup; do
     note "$AGENTS/$label.plist is up to date"
   else
     # Step 5 restarts musterd on every run.
-    if [[ "$kind" == surreal ]]; then restart_later "$kind"; fi
+    if [[ "$kind" != musterd ]]; then restart_later "$kind"; fi
     change install -m 644 "$tmp" "$AGENTS/$label.plist"
   fi
   rm -f "$tmp"
