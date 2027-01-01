@@ -630,7 +630,6 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             match self.muster.is_subscribed() {
                 Ok(true) => {
                     self.subscription.at = steady + SUBSCRIPTION_LOOK;
-                    self.subscription.failures = 0;
                     return;
                 }
                 Ok(false) => {
