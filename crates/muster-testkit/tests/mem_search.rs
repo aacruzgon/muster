@@ -118,7 +118,7 @@ proptest! {
                 };
                 for bits in &d.notes {
                     let note = NewNote { kind: NoteKind::Finding, body: format!("zzz {}", text_of(*bits)) };
-                    let _ = store.add_note(&ctx(), &t.id, note.kind, note.body, &rsp).await.unwrap();
+                    let _ = store.add_note(&ctx(), &t.id, note.kind, note.body, None, &rsp).await.unwrap();
                 }
                 ids.push(t.id);
             }

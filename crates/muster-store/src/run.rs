@@ -664,7 +664,7 @@ async fn apply(
         if let Some(report) = &change.run.report
             && let Some(author) = &reporter
         {
-            by.note(tx, &mut place, author, NoteKind::Report, report)
+            by.note(tx, &mut place, author, NoteKind::Report, report, None)
                 .await?;
         }
         crate::lifecycle::bump_dependants(tx, &old.id).await?;

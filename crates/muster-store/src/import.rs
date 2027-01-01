@@ -93,6 +93,9 @@ pub enum ImportError {
     /// A duplicate needs its original, possibly in a project to be imported later.
     #[error("closed duplicate {0} lacks a duplicates link")]
     Duplicate(TaskId),
+    /// Two notes of one task made from one source, which no export holds.
+    #[error("two notes of {0} have the same source")]
+    RepeatedSource(TaskId),
     /// A claim must be released before writing the file.
     #[error("task {0} still has a claim")]
     Claim(TaskId),
@@ -314,11 +317,7 @@ impl ImportFile {
                 return Err(ImportError::Duplicate(id.clone()).at(*line));
             }
         }
-        for (line, note) in &self.notes {
-            if !tasks.contains_key(&note.task) {
-                return Err(ImportError::Missing(note.task.clone()).at(*line));
-            }
-        }
+        self.check_notes(&tasks)?;
         let procedures = self.check_runs(existing, &projects, &tasks)?;
         let mut plan = ImportPlan {
             result: Imported {
@@ -405,6 +404,23 @@ impl ImportFile {
                 plan.changed.insert(task.id.clone(), Task::new(parts)?);
                 // The file of the parent's project doesn't hold it, so it is lost for good.
                 plan.result.skipped_ranks.push(task.id.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that each note's task is in the file, and that no two notes of one have a source
+    /// alike, which `note_source` would refuse with no line to name.
+    fn check_notes(&self, tasks: &BTreeMap<&TaskId, &Task>) -> StoreResult<()> {
+        let mut sources = HashSet::new();
+        for (line, note) in &self.notes {
+            if !tasks.contains_key(&note.task) {
+                return Err(ImportError::Missing(note.task.clone()).at(*line));
+            }
+            if let Some(source) = &note.source
+                && !sources.insert((&note.task, source))
+            {
+                return Err(ImportError::RepeatedSource(note.task.clone()).at(*line));
             }
         }
         Ok(())
@@ -841,6 +857,9 @@ impl History {
                 row.insert("kind", wire(&note.kind)?);
                 row.insert("body", note.body.clone());
                 row.insert("created_at", to_datetime(note.created_at)?);
+                if let Some(source) = &note.source {
+                    row.insert("source", source.to_string());
+                }
                 row.insert("task_rev", rev);
                 row.insert("task_seq", seq);
                 rows.push(row);

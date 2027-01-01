@@ -12,8 +12,8 @@ use clap::CommandFactory;
 use http_body_util::BodyExt;
 use muster_api::Problem;
 use muster_core::{
-    AgentId, ClaimToken, ExitCode, HistoryEntry, Lease, Link, Note, NoteKind, Project, ProjectKey,
-    ProjectName, RepoMatch, SearchText, Subscription, Task, TaskId, Versionstamp,
+    AgentId, ClaimToken, ExitCode, HistoryEntry, Lease, Link, Note, NoteKind, NoteSource, Project,
+    ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, Task, TaskId, Versionstamp,
 };
 use muster_store::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, CloseRequest, DatabaseStatus,
@@ -304,6 +304,7 @@ impl Store for StatusOnly {
         _: &TaskId,
         _: NoteKind,
         _: String,
+        _: Option<NoteSource>,
         _: Respond<'_, Note>,
     ) -> StoreResult<Written<Note>> {
         self.other()

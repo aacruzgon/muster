@@ -54,11 +54,15 @@ pub enum NoticeKind {
     /// To subscribers that name it: a write changed the project's plan. Its task is the
     /// roadmap's root, and one write makes one, however many tasks it moved.
     Plan,
+    /// To subscribers that name it: somebody commented on the task's pull request. What it says
+    /// is one of two fixed texts, for a person who can write to the repository and for anybody
+    /// else, never anything that a commenter chose.
+    Comment,
 }
 
 impl NoticeKind {
     /// Every kind, in the order docs/notices.md lists them.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::LeaseExpiring,
         Self::TakenBack,
         Self::Expired,
@@ -73,12 +77,13 @@ impl NoticeKind {
         Self::Answered,
         Self::SentBack,
         Self::Plan,
+        Self::Comment,
     ];
     /// What a subscription asks for when it names no kind: every subscriber kind but
     /// `claimed` and `health`, which a subscription names only on purpose.
     pub const DEFAULT: [Self; 4] = [Self::Ready, Self::Blocked, Self::Closed, Self::Expired];
     /// The kinds a subscription may name.
-    pub const SUBSCRIBER: [Self; 9] = [
+    pub const SUBSCRIBER: [Self; 10] = [
         Self::Ready,
         Self::Blocked,
         Self::Closed,
@@ -88,6 +93,7 @@ impl NoticeKind {
         Self::Step,
         Self::Decision,
         Self::Plan,
+        Self::Comment,
     ];
     /// The kinds the holder of a claim is sent, with no subscription.
     pub const HOLDER: [Self; 5] = [
@@ -120,7 +126,12 @@ impl NoticeKind {
     pub const fn takes_a_detail(self) -> bool {
         matches!(
             self,
-            Self::Step | Self::Decision | Self::Answered | Self::SentBack | Self::Plan
+            Self::Step
+                | Self::Decision
+                | Self::Answered
+                | Self::SentBack
+                | Self::Plan
+                | Self::Comment
         )
     }
 
@@ -141,6 +152,7 @@ impl NoticeKind {
             Self::Answered => "answered",
             Self::SentBack => "sent_back",
             Self::Plan => "plan",
+            Self::Comment => "comment",
         }
     }
 }
@@ -296,7 +308,7 @@ pub struct NewNotice {
     pub created_at: Timestamp,
     /// For `health` only: the change.
     pub health: Option<HealthChange>,
-    /// For `step`, `decision`, `answered`, `sent_back` and `plan` only: what it says.
+    /// For `step`, `decision`, `answered`, `sent_back`, `plan` and `comment` only: what it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<NoticeDetail>,
 }
@@ -314,7 +326,7 @@ pub enum NoticeShape {
     /// A `health` notice has no change, or another kind has one.
     #[error("a {0} notice's health change is missing or out of place")]
     Health(NoticeKind),
-    /// A notice of a kind that isn't a run's, a decision's or a plan's has a detail.
+    /// A notice of a kind that isn't a run's, a decision's, a plan's or a comment's has a detail.
     #[error("a {0} notice has a detail")]
     Detail(NoticeKind),
 }
@@ -322,7 +334,7 @@ pub enum NoticeShape {
 impl NewNotice {
     /// Checks that the fields agree with the kind: a task exactly when the kind names
     /// one, a health change exactly for `health`, and a detail only for a run's, a
-    /// decision's or a plan's kinds.
+    /// decision's, a plan's or a comment's kinds.
     ///
     /// # Errors
     /// The first disagreement.
@@ -377,7 +389,7 @@ pub struct Notice {
     pub created_at: Timestamp,
     /// For `health` only: the change.
     pub health: Option<HealthChange>,
-    /// For `step`, `decision`, `answered`, `sent_back` and `plan` only: what it says.
+    /// For `step`, `decision`, `answered`, `sent_back`, `plan` and `comment` only: what it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<NoticeDetail>,
 }
@@ -637,6 +649,7 @@ mod tests {
                 NoticeKind::Answered,
                 NoticeKind::SentBack,
                 NoticeKind::Plan,
+                NoticeKind::Comment,
             ];
             match kind {
                 NoticeKind::Health => {}

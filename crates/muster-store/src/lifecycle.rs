@@ -40,8 +40,8 @@
 use jiff::Timestamp;
 use muster_core::{
     Action, AgentId, Blocked, BlockedOn, Closure, Credential, EventVerb, HolderAction,
-    HolderDecision, InvariantViolation, LeaseLost, Link, Note, NoteKind, Outcome, Run, Status,
-    Task, TaskId, TaskState, assess, decide_holder_action, transition,
+    HolderDecision, InvariantViolation, LeaseLost, Link, Note, NoteKind, NoteSource, Outcome, Run,
+    Status, Task, TaskId, TaskState, assess, decide_holder_action, transition,
 };
 use serde_json::{Value as Json, json};
 use surrealdb::types::{RecordId, SurrealValue, Value};
@@ -50,7 +50,7 @@ use crate::commit::{
     Commit, Loaded, Place, changed, last_claim_value, load, settled, state_json, task_record, wire,
     write_task,
 };
-use crate::read::stored_task;
+use crate::read::{note_of_source, stored_task};
 use crate::run::{bump_served, run_events, void_rounds, with_author};
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
@@ -266,21 +266,29 @@ pub(crate) async fn defer(
 }
 
 /// [`crate::Store::add_note`]: the note, by the requesting agent, with its `note_added` event,
-/// the task's `rev` bumped.
+/// the task's `rev` bumped. With a `source` that a note of the task has, that note, and nothing
+/// is written. Two writes of one source at once both write the task, so one conflicts, and its
+/// retry finds the other's note; `note_source` refuses a second one whatever wrote it.
 pub(crate) async fn add_note(
     store: &SurrealStore,
     ctx: &WriteContext,
     task: &TaskId,
     kind: NoteKind,
     body: String,
+    source: Option<NoteSource>,
     respond: Respond<'_, Note>,
 ) -> StoreResult<Written<Note>> {
-    let body = &body;
+    let (body, source) = (&body, source.as_ref());
     store
         .write_once(ctx, respond, |tx| async move {
             let result = async {
                 let by = Commit::agent(ctx)?;
                 let old = read(&tx, task).await?;
+                if let Some(source) = source
+                    && let Some(first) = note_of_source(&tx, task, source).await?
+                {
+                    return Ok(first);
+                }
                 let new = changed(&old, |_| {})?;
                 tx.run(
                     Stmt::new(TOUCH)
@@ -289,7 +297,16 @@ pub(crate) async fn add_note(
                 )
                 .await?;
                 let mut place = Place::of(&new);
-                write_note(&tx, &by, &mut place, &ctx.agent, kind, body).await
+                by.note(&tx, &mut place, &ctx.agent, kind, body, source)
+                    .await?;
+                Ok(Note {
+                    task: task.clone(),
+                    author: ctx.agent.clone(),
+                    kind,
+                    body: body.clone(),
+                    created_at: by.now,
+                    source: source.cloned(),
+                })
             }
             .await;
             (tx, result)
@@ -533,13 +550,14 @@ async fn write_note(
     kind: NoteKind,
     body: &str,
 ) -> Result<Note, Fail> {
-    by.note(tx, place, author, kind, body).await?;
+    by.note(tx, place, author, kind, body, None).await?;
     Ok(Note {
         task: place.task.clone(),
         author: author.clone(),
         kind,
         body: body.to_owned(),
         created_at: by.now,
+        source: None,
     })
 }
 

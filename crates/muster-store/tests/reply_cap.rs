@@ -1908,6 +1908,7 @@ fn texts_whose_notes_together_pass_the_reply_limit_are_read_in_parts() {
                             id,
                             NoteKind::Progress,
                             note.clone(),
+                            None,
                             &response,
                         )
                         .await

@@ -47,7 +47,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 
 use jiff::Timestamp;
-use muster_core::{AgentId, Link, LinkKind, Note, NoteKind, ProjectKey, Task, TaskId};
+use muster_core::{AgentId, Link, LinkKind, Note, NoteKind, NoteSource, ProjectKey, Task, TaskId};
 use serde::Deserialize;
 use surrealdb::types::{Array, RecordId, SurrealValue, Value};
 
@@ -139,6 +139,8 @@ struct ExportNoteRow {
     kind: NoteKind,
     body: String,
     created_at: Timestamp,
+    #[serde(default)]
+    source: Option<NoteSource>,
 }
 
 fn decode<T: for<'de> Deserialize<'de>>(row: serde_json::Value) -> Result<T, Fail> {
@@ -420,6 +422,7 @@ fn exported_note(row: serde_json::Value) -> Result<Note, Fail> {
         kind: n.kind,
         body: n.body,
         created_at: n.created_at,
+        source: n.source,
     })
 }
 

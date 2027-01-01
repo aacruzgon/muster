@@ -138,6 +138,10 @@ pub struct ShowParams {
     pub notes_limit: Option<NonZeroU32>,
     /// With `notes`, continue after this cursor (a previous answer's `notes_next`).
     pub notes_after: Option<String>,
+    /// With `notes`, give the text of the notes from outside (kind `outside`), which is
+    /// withheld otherwise. Only a person may ask.
+    #[serde(default)]
+    pub outside: bool,
 }
 
 /// `GET /v1/tasks/{id}/graph`.

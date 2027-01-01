@@ -738,7 +738,7 @@ fn plain_words_find_what_the_in_memory_store_finds() {
                     let body = sentence(words, &PLAIN);
                     note(&server, &id, &body).await;
                     let _ = fresh(
-                        mem.add_note(&ctx(), &id, NoteKind::Progress, body, &response)
+                        mem.add_note(&ctx(), &id, NoteKind::Progress, body, None, &response)
                             .await
                             .unwrap(),
                     );
@@ -789,7 +789,7 @@ async fn write_long_text<S: Store>(store: &S, key: &ProjectKey) -> [TaskId; 3] {
     ] {
         let _ = fresh(
             store
-                .add_note(&ctx(), id, NoteKind::Progress, text, &response)
+                .add_note(&ctx(), id, NoteKind::Progress, text, None, &response)
                 .await
                 .unwrap(),
         );
@@ -918,7 +918,7 @@ fn a_large_dense_body_is_replaced_inside_the_default_deadline() {
         let _ = inside_the_deadline(async |attempt| {
             let note = dense(20 + attempt, BYTES, "otter", "tapir");
             bounded
-                .add_note(&ctx(), &id, NoteKind::Progress, note, &response)
+                .add_note(&ctx(), &id, NoteKind::Progress, note, None, &response)
                 .await
         })
         .await;
@@ -1124,7 +1124,7 @@ fn migration_0009_builds_the_indexes_again_over_rows_written_before_it_even_on_a
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(
             report.applied,
-            [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21].map(SchemaVersion)
+            [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22].map(SchemaVersion)
         );
         assert_eq!(scores_by_task(&server).await, after_0009);
         // And musterd's store, which checks the schema, opens on it and searches it.

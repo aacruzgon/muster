@@ -64,10 +64,11 @@ use muster_core::{
     Agent, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential,
     DecisionError, EditRefusal, EventId, ExitCode, GateError, HistoryEntry, HistoryPosition,
     HolderRefusal, IdempotencyKey, InvariantViolation, Lease, LeaseLost, Link, LinkKind,
-    MachineReading, MachineSample, NewNotice, NotReady, Note, NoteKind, Notice, NoticeKind,
-    NoticeNumber, NoticeShape, Outcome, Place, Priority, Project, ProjectKey, ProjectName,
-    PushTarget, RenewMode, Repeat, RepoMatch, RoadmapError, RuleViolation, SearchField, SearchText,
-    Status, Subscription, Task, TaskId, TaskKind, TaskNumber, TaskText, Title, Versionstamp,
+    MachineReading, MachineSample, NewNotice, NotReady, Note, NoteKind, NoteSource, Notice,
+    NoticeKind, NoticeNumber, NoticeShape, Outcome, Place, Priority, Project, ProjectKey,
+    ProjectName, PushTarget, RenewMode, Repeat, RepoMatch, RoadmapError, RuleViolation,
+    SearchField, SearchText, Status, Subscription, Task, TaskId, TaskKind, TaskNumber, TaskText,
+    Title, Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -2018,12 +2019,18 @@ pub trait Store: Send + Sync {
     /// Attaches a note, bumping the task's `rev`, as every write that records an
     /// event about a task does, so the `note_added` event has its own place in the
     /// task's history.
+    ///
+    /// A `source` is written once: when the task has a note of it already, nothing is
+    /// written, no event and no `rev` either, and the answer is that note, whoever wrote
+    /// it and whatever `kind` and `body` say now (docs/ci-events.md, "Edits, deletions
+    /// and repeats").
     fn add_note(
         &self,
         ctx: &WriteContext,
         task: &TaskId,
         kind: NoteKind,
         body: String,
+        source: Option<NoteSource>,
         respond: Respond<'_, Note>,
     ) -> impl Future<Output = StoreResult<Written<Note>>> + Send;
 

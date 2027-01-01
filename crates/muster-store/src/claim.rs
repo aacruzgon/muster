@@ -230,7 +230,7 @@ pub(crate) async fn release(
                 let loaded = load(&tx, task).await?;
                 let mut place = release_one(&tx, &by, loaded, token).await?;
                 if let Some(note) = note {
-                    by.note(&tx, &mut place, &ctx.agent, note.kind, &note.body)
+                    by.note(&tx, &mut place, &ctx.agent, note.kind, &note.body, None)
                         .await?;
                 }
                 Ok(load(&tx, task).await?.task)

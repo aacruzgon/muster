@@ -676,6 +676,7 @@ fn an_older_server_is_asked_for_the_graph_of_a_task_at_a_gate() {
         &s,
         2,
         None,
+        &mut frontier::Turns::once(),
     );
     let read = read.unwrap();
     assert!(asked.contains(&id("mus-93")), "{asked:?}");

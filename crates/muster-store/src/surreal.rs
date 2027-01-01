@@ -46,8 +46,8 @@ use std::time::SystemTime;
 use jiff::Timestamp;
 use muster_core::{
     ClaimToken, ClockCheck, EventId, HistoryEntry, InvariantViolation, Lease, Link, Note, NoteKind,
-    Project, ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, Task, TaskId,
-    Versionstamp, check_clock,
+    NoteSource, Project, ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, Task,
+    TaskId, Versionstamp, check_clock,
 };
 use surrealdb::Surreal;
 use surrealdb::engine::any::{self, Any};
@@ -2357,11 +2357,12 @@ impl Store for SurrealStore {
         task: &TaskId,
         kind: NoteKind,
         body: String,
+        source: Option<NoteSource>,
         respond: Respond<'_, Note>,
     ) -> StoreResult<Written<Note>> {
         crate::telemetry::observe(
             "add_note",
-            lifecycle::add_note(self, ctx, task, kind, body, respond),
+            lifecycle::add_note(self, ctx, task, kind, body, source, respond),
         )
         .await
     }
@@ -3380,7 +3381,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:22 SET name = '0022_future', applied_at = time::now()",
+                "CREATE schema_migration:23 SET name = '0023_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -3391,14 +3392,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(22),
-                        binary: crate::SchemaVersion(21),
+                        database: crate::SchemaVersion(23),
+                        binary: crate::SchemaVersion(22),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:22; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:23; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3939,7 +3940,8 @@ pub(crate) mod tests {
                     "0018_task_created_by",
                     "0019_agent_orchestrator",
                     "0020_roadmap",
-                    "0021_event_archive_later"
+                    "0021_event_archive_later",
+                    "0022_note_source"
                 ]
             );
             let denied = conn

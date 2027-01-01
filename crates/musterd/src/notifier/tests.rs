@@ -11,9 +11,9 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, AgentKind, BlockedOn, ClaimToken, Credential, EditGuard, EventId, EventVerb,
-    HistoryEntry, HistoryPosition, Lease, Link, NewNotice, Note, NoteKind, Notice, NoticeKind,
-    NoticeNumber, Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget, RepoMatch,
-    SearchText, Subscription, Task, TaskId, TaskKind, Title, Versionstamp,
+    HistoryEntry, HistoryPosition, Lease, Link, NewNotice, Note, NoteKind, NoteSource, Notice,
+    NoticeKind, NoticeNumber, Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget,
+    RepoMatch, SearchText, Subscription, Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
@@ -531,9 +531,12 @@ impl Store for Hooked {
         task: &TaskId,
         kind: NoteKind,
         body: String,
+        source: Option<NoteSource>,
         respond: Respond<'_, Note>,
     ) -> StoreResult<Written<Note>> {
-        self.inner.add_note(ctx, task, kind, body, respond).await
+        self.inner
+            .add_note(ctx, task, kind, body, source, respond)
+            .await
     }
     async fn expire_leases(&self, now: Timestamp) -> StoreResult<Vec<ExpiredLease>> {
         self.inner.expire_leases(now).await
@@ -1145,7 +1148,7 @@ impl Fx {
         let ctx = self.ctx(who);
         let _ = self
             .mem
-            .add_note(&ctx, task, NoteKind::Progress, "hello".into(), &rsp)
+            .add_note(&ctx, task, NoteKind::Progress, "hello".into(), None, &rsp)
             .await
             .unwrap();
     }
