@@ -161,7 +161,7 @@ mod tests {
         let id = "uwb-1".parse().unwrap();
         assert_eq!(rig.task(&id).acceptance, ["a", "b"]);
         rig.run(&["edit", "uwb-1", "--clear-acceptance"]).out();
-        assert!(rig.task(&id).acceptance.is_empty());
+        assert_eq!(rig.task(&id).acceptance, [""; 0]);
     }
 
     #[test]
