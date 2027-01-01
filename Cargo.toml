@@ -45,7 +45,7 @@ socket2 = { version = "0.6.5", features = ["all"] }
 rustix = { version = "1.1.6", features = ["process"] }
 # `muster run` clears the signal mask its command inherits and signals that child: safe
 # wrappers for `pthread_sigmask` and `kill`, since the workspace forbids `unsafe`.
-nix = { version = "0.31.4", default-features = false, features = ["signal"] }
+nix = { version = "0.32.0", default-features = false, features = ["signal"] }
 toml = "1.2.2"
 # `musterd`'s own physical footprint on macOS (docs/operations.md, "Memory"): a safe wrapper
 # for `proc_pid_rusage`, since the workspace forbids `unsafe`. Its build script runs bindgen,
