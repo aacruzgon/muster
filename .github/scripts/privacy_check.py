@@ -148,7 +148,7 @@ class Checker:
     def line(self, where, number, text, prose, path=None):
         """Reads prose as it is written and as Markdown shows it: `host\\_a` names host_a."""
         kinds = []
-        for text in dict.fromkeys([text]):
+        for text in dict.fromkeys([text, ESCAPED.sub(r"\1", text)] if prose else [text]):
             for kind, match in matches(text, prose):
                 if (kind, path, match) in self.allowed:
                     continue
