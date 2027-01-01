@@ -487,7 +487,8 @@ fn only_a_dead_kept_connection_outlasts_the_limit_for_an_unreachable_server() {
             TcpStream::connect(address).unwrap(),
             listener.accept().unwrap().0,
         );
-        // Not even one that names it, as std's `SO_REUSEADDR` would otherwise let it.
+        // On Linux, not even one that names it, as std's `SO_REUSEADDR` would otherwise let
+        // it. macOS lets that one in all the same: there, only port 0 is kept out.
         SockRef::from(&holding.1).set_reuse_address(false).unwrap();
         // Answers one request, and takes no other connection.
         let server = std::thread::spawn(move || {
