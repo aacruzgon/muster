@@ -28,7 +28,9 @@ fn interpreter() -> Option<String> {
         let caller = thread.name().unwrap_or("a test");
         assert!(
             std::env::var_os("CI").is_none(),
-            "{caller}: no {shell} on CI, which deploy/launchd/launchd-run runs under"
+            "{caller}: no {shell}, which deploy/launchd/launchd-run runs under, and CI is set, \
+             so this fails instead of skipping: install your distribution's dash package \
+             (docs/development/pull-requests.md)"
         );
         let skipped = format!(
             "SKIPPED {caller}: no {shell}, which deploy/launchd/launchd-run runs under; install \
