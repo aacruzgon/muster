@@ -43,7 +43,7 @@ python3 -I -B .github/scripts/privacy_check.py --text body.md
 
 `--base` also reads uncommitted changes to tracked files (`git add` a new file first).
 
-It finds tailnet addresses and names, home directories, session names such as `<host>:<user>-5e` and email addresses anywhere, and private network addresses in Markdown and in texts for GitHub. It says where and which kind, never what it matched, because CI's logs are public too: each part of a path that holds a detail is printed as its kind.
+It finds tailnet addresses and names, home directories, session names such as `<host>:<user>-5e` and email addresses anywhere, and private network addresses in Markdown and in texts for GitHub. Those two it reads both as written and as shown, so a name is found behind Markdown's backslashes too (`host\_a`). It says where and which kind, never what it matched, because CI's logs are public too: each part of a path that holds a detail is printed as its kind.
 
 **When it finds something**, write a placeholder. If you had already pushed the detail, in a file or in a commit's message, it stays in the branch's history, which a merge keeps, and a message goes on failing the check: say so in your report, so that the orchestrator can decide whether to start again with a new pull request from a clean branch. That keeps it out of `main` only. GitHub still serves a closed pull request's commits (`refs/pull/<n>/head`), and only its support can remove them, so run the check before you push. For a title or a body, edit the text and then push: a push checks the new text, while re-running the job reads the old one again.
 
