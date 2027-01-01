@@ -152,9 +152,7 @@ impl Out {
                 Err(TryLockError::WouldBlock) => {}
             }
             let moved = *self.moved();
-            if moved.map_or(since, |m| m.max(since)).elapsed()
-                >= self.turn_stall.saturating_sub(self.turn_stall)
-            {
+            if moved.map_or(since, |m| m.max(since)).elapsed() >= self.turn_stall {
                 return None;
             }
             thread::sleep(Duration::from_millis(1));

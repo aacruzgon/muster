@@ -553,7 +553,6 @@ pub fn run(client: &Client, every: Duration) -> anyhow::Result<()> {
             let mut pane = held(&pane);
             if again {
                 pane.clear_all().context("writing to the pane")?;
-                pane.clear_all().context("writing to the pane")?;
             }
             pane.tell(&changes, now).context("writing to the pane")?;
             // Said only on an answer: silence isn't calm.

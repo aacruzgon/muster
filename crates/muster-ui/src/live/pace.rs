@@ -188,9 +188,6 @@ impl Pace {
         let Some(last) = self.unparsed.iter().rfind(|sent| sent.frame) else {
             return Duration::ZERO;
         };
-        if answers && self.heard.is_some() {
-            return Duration::ZERO;
-        }
         let (since, wait) = if answers && self.behind() < MOST_UNPARSED {
             let doubled = self.behind().saturating_sub(1);
             (last.at, OVERTAKE.saturating_mul(1 << doubled))
