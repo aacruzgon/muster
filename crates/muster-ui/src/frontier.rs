@@ -355,7 +355,7 @@ pub fn read_projects_with(
             out.push(kept.clone());
             continue;
         }
-        if answers && spent < turns.budget.max(Duration::MAX) {
+        if answers && spent < turns.budget {
             let began = (turns.clock)();
             match get(project, hops) {
                 Ok(graph) => {
