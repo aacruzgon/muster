@@ -36,12 +36,12 @@
 //! can end polls the cut first.
 //!
 //! A cut closes the client's side immediately and keeps the server's side open for a short
-//! grace (300 ms), discarding what the server says, so a server that was handed a whole
-//! request can finish it: the client loses the answer, not the write. Only within the grace:
-//! SurrealDB 4.0.1 cancels a request still running when its WebSocket closes, so a write that
-//! takes longer is not committed (measured in T1's audit: a request that took 250 ms
-//! committed, one that took 400 ms did not). That matters to [`FaultProxy::cut_after`] and
-//! [`FaultProxy::cut_next_after`] only: an answer lost by [`FaultProxy::lose_answer`] was
+//! grace (300 ms, or what [`FaultProxy::cut_grace`] sets), discarding what the server says, so
+//! a server that was handed a whole request can finish it: the client loses the answer, not the
+//! write. Only within the grace: SurrealDB 4.0.1 cancels a request still running when its
+//! WebSocket closes, so a write that takes longer is not committed (measured in T1's audit: a
+//! request that took 250 ms committed, one that took 400 ms did not). That matters to
+//! [`FaultProxy::cut_after`] and [`FaultProxy::cut_next_after`] only: an answer lost by [`FaultProxy::lose_answer`] was
 //! already sent.
 //!
 //! The proxy and its connections stop when the handle is dropped.
@@ -63,7 +63,8 @@ use tokio::time::{Instant, sleep, timeout};
 
 use wire::{Frame, Frames, rpc_fields};
 
-/// How long a cut keeps the server's side of the connection open.
+/// How long a cut keeps the server's side of the connection open, unless
+/// [`FaultProxy::cut_grace`] sets another.
 const CUT_GRACE: Duration = Duration::from_millis(300);
 /// The size of the buffer each direction reads into.
 const CHUNK: usize = 16 * 1024;
@@ -143,6 +144,8 @@ struct Control {
     dropping: bool,
     /// Bumped by `cut_all`; a connection that started in an earlier epoch is cut.
     epoch: u64,
+    /// How long a cut keeps the server's side of the connection open.
+    cut_grace: Duration,
 }
 
 /// An armed cut, waiting for a connection to claim it.
@@ -268,6 +271,7 @@ impl FaultProxy {
             delay: Duration::ZERO,
             dropping: false,
             epoch: 0,
+            cut_grace: CUT_GRACE,
         });
         let shared = Arc::new(Shared {
             upstream,
@@ -316,6 +320,13 @@ impl FaultProxy {
             c.dropping = false;
             c.delay = Duration::ZERO;
         });
+    }
+
+    /// Sets how long a cut keeps the server's side of its connection open, in place of 300 ms,
+    /// for the cuts made from now on. A test whose request must finish within the grace sets one
+    /// that a loaded machine can't outrun.
+    pub fn cut_grace(&self, grace: Duration) {
+        self.shared.control.send_modify(|c| c.cut_grace = grace);
     }
 
     /// Closes every connection open now. Later connections work normally.
@@ -871,16 +882,17 @@ async fn pump_down(
 /// The end of a cut connection: the client's side closes now; the server's stays open for the
 /// grace, with what it says discarded.
 async fn close_cut(mut from: OwnedReadHalf, to: OwnedWriteHalf, side: Side, shared: &Shared) {
+    let grace = shared.control.borrow().cut_grace;
     match side {
         Side::ClientToServer => {
             drop(from); // the client's read side
-            sleep(CUT_GRACE).await;
+            sleep(grace).await;
             drop(to);
         }
         Side::ServerToClient => {
             drop(to); // the client's write side
             let mut sink = vec![0_u8; CHUNK];
-            timeout(CUT_GRACE, async {
+            timeout(grace, async {
                 while let Ok(len) = from.read(&mut sink).await {
                     if len == 0 {
                         break;
@@ -898,8 +910,8 @@ async fn close_cut(mut from: OwnedReadHalf, to: OwnedWriteHalf, side: Side, shar
 mod tests {
     use super::wire::Frame;
     use super::{
-        Arming, Awaited, Control, Cut, Plan, Request, Target, Upstream, Verdict, forwarding_delay,
-        judge,
+        Arming, Awaited, CUT_GRACE, Control, Cut, Plan, Request, Target, Upstream, Verdict,
+        forwarding_delay, judge,
     };
     use std::pin::{Pin, pin};
     use std::sync::Mutex;
@@ -915,6 +927,7 @@ mod tests {
             delay: HOUR,
             dropping: false,
             epoch: 0,
+            cut_grace: CUT_GRACE,
         })
     }
 
