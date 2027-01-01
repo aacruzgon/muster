@@ -302,8 +302,8 @@
       "fields": {
         "agent": "DEFINE FIELD agent ON subscription TYPE string PERMISSIONS FULL",
         "expires_at": "DEFINE FIELD expires_at ON subscription TYPE none | datetime PERMISSIONS FULL",
-        "notices": "DEFINE FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision' | 'plan' | 'comment'> PERMISSIONS FULL",
-        "notices.*": "DEFINE FIELD notices.* ON subscription TYPE 'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision' | 'plan' | 'comment' PERMISSIONS FULL",
+        "notices": "DEFINE FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision' | 'plan'> PERMISSIONS FULL",
+        "notices.*": "DEFINE FIELD notices.* ON subscription TYPE 'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision' | 'plan' PERMISSIONS FULL",
         "project": "DEFINE FIELD project ON subscription TYPE none | record<project> PERMISSIONS FULL"
       },
       "indexes": {},
