@@ -842,7 +842,7 @@ impl View {
     /// images its last one went without; or asks again whether it has parsed them. Returns
     /// whether the screen still is.
     fn send(&mut self, dirty: bool) -> anyhow::Result<bool> {
-        if dirty && self.may_draw() {
+        if dirty && self.may_draw() && self.settled() {
             self.frame()?;
             return Ok(false);
         }
@@ -875,9 +875,9 @@ impl View {
         let complete = self
             .painter
             .since()
-            .is_none_or(|since| answers || now.saturating_duration_since(since) >= IMAGES_TICK)
+            .is_none_or(|since| answers || now.saturating_duration_since(since) >= ACK_WAIT)
             || self.shown.is_none();
-        complete && self.pace.left(true, now).is_zero()
+        complete && self.pace.left(answers, now).is_zero()
     }
 
     /// How long the loop may sleep: a tick, or less while a resize settles, images are
