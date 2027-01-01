@@ -595,6 +595,11 @@ async fn marker_free(tx: &Tx, cutoff: Datetime) -> Result<(), Fail> {
     }
 }
 
+/// Asks for every event of `tasks`, at most [`SOUGHT`] of them.
+fn histories_of(tasks: &[RecordId]) -> Stmt {
+    Stmt::new(HISTORIES).bind(TASKS, tasks.to_vec())
+}
+
 /// Which events of their tasks stay beside `ids`, for the guard. Refuses with
 /// [`StoreError::Retained`] if `ids` holds one the archive may not delete: one no older than the
 /// cut-off, or one of those that stay. An id no longer there is passed over.
@@ -608,8 +613,7 @@ async fn later(
     let tasks: Vec<RecordId> = tasks.into_iter().map(task_record).collect();
     let mut histories: BTreeMap<TaskId, Vec<Brief>> = BTreeMap::new();
     for tasks in tasks.chunks(SOUGHT) {
-        let stmt = Stmt::new(HISTORIES).bind(TASKS, tasks.to_vec());
-        for event in briefs(tx, stmt).await? {
+        for event in briefs(tx, histories_of(tasks)).await? {
             if let Some(task) = event.task_id() {
                 histories.entry(task.clone()).or_default().push(event);
             }
@@ -650,8 +654,8 @@ mod tests {
     use surrealdb::types::RecordId;
 
     use super::{
-        Budgets, CUTOFF, FROM_TASK, HISTORIES, KINDS, LIMIT, MARKER, NO_TASK, PACE, Pace,
-        ROW_OVERHEAD, SIZE_BATCH, SKIP, SOUGHT, TASKS, WALK, before_tasks, select, sized_prefix,
+        Budgets, CUTOFF, FROM_TASK, KINDS, LIMIT, MARKER, NO_TASK, PACE, Pace, ROW_OVERHEAD,
+        SIZE_BATCH, SKIP, SOUGHT, WALK, before_tasks, histories_of, select, sized_prefix,
     };
     use crate::read::task_record;
     use crate::surreal::tests::{mem_store, raw};
@@ -711,9 +715,9 @@ mod tests {
         assert_eq!(sized(&[]).await, (0, vec![]));
     }
 
-    /// Each statement that reads events by their tasks seeks or follows `event_task`, as many
-    /// tasks as it is given at once: none scans the table, and the walk sorts nothing. One task
-    /// more than [`SOUGHT`] would.
+    /// Each statement that reads events by their tasks seeks or follows `event_task`, whether it is
+    /// given one task, as for a large event's own delete, or as many as it may be: none scans the
+    /// table, and the walk sorts nothing. One task more than [`SOUGHT`] would.
     #[test]
     fn the_archives_reads_follow_the_index() {
         run(|| async {
@@ -727,10 +731,14 @@ mod tests {
             let no_task = Stmt::new(NO_TASK).bind(CUTOFF, cutoff).bind(LIMIT, 10_i64);
             let of = |tasks: usize| {
                 let tasks: Vec<RecordId> = (1..).map(uwb).take(tasks).collect();
-                Stmt::new(HISTORIES).bind(TASKS, tasks)
+                histories_of(&tasks)
             };
-            let histories = of(SOUGHT);
-            for (sql, stmt) in [(WALK, walk), (NO_TASK, no_task), (HISTORIES, histories)] {
+            for (sql, stmt) in [
+                (WALK, walk),
+                (NO_TASK, no_task),
+                ("many tasks", of(SOUGHT)),
+                ("one task", of(1)),
+            ] {
                 let plan = conn.explain(stmt).await;
                 assert!(plan.contains("index: event_task"), "{sql}\n{plan}");
                 assert!(!plan.contains("TableScan"), "{sql}\n{plan}");
