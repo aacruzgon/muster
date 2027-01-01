@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use muster_core::{AgentId, EventId, ExitCode, HistoryEntry, Machine, TaskId};
-use muster_store::{ExpiredLease, Store, StoreError};
+use muster_store::{ArchivableEvents, ExpiredLease, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -92,6 +92,9 @@ pub(crate) enum Request {
     ArchivableEvents {
         /// The most events to answer; fewer if they don't fit in one reply.
         limit: NonZeroU32,
+        /// The task to go on from, as the reply before named it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<TaskId>,
     },
     /// `archive-events delete`.
     DeleteArchivedEvents {
@@ -129,8 +132,11 @@ pub(crate) enum Reply {
         cutoff: Timestamp,
         /// The archivable events, ordered by `at`, then `id`.
         events: Vec<HistoryEntry>,
-        /// Whether more archivable events exist beyond `limit`.
+        /// Whether there may be more than these.
         has_more: bool,
+        /// The task to ask for the rest from; none starts over.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<TaskId>,
     },
     /// Archived events deleted at `musterd`'s clock.
     ArchivedEventsDeleted {
@@ -775,54 +781,60 @@ async fn answer<S: Store + 'static>(
                 Err(error) => failed(error.exit_code(), &error),
             }
         }
-        Request::ArchivableEvents { limit } => archivable_events(state, limit).await,
+        Request::ArchivableEvents { limit, from } => {
+            archivable_events(state, from.as_ref(), limit).await
+        }
         Request::DeleteArchivedEvents { ids } => delete_archived_events(state, &ids).await,
     }
 }
 
 /// `archive-events select` on the running server, by `musterd`'s clock, which the clock
 /// guard must trust as it must for a write: the cut-off comes from it.
-async fn archivable_events<S: Store + 'static>(state: &AppState<S>, limit: NonZeroU32) -> Reply {
+async fn archivable_events<S: Store + 'static>(
+    state: &AppState<S>,
+    from: Option<&TaskId>,
+    limit: NonZeroU32,
+) -> Reply {
     if state.vitals().clock() == ClockState::BehindFeed {
         return Reply::Failed {
             code: ExitCode::Busy,
             message: "the clock is behind the change feed; archiving is refused".to_owned(),
         };
     }
-    match state.store().archivable_events(state.now(), limit).await {
+    let store = state.store();
+    match store.archivable_events(state.now(), from, limit).await {
         Ok(batch) => {
-            let (events, has_more) = match fit_reply(batch.events, batch.has_more) {
+            let batch = match fit_reply(batch) {
                 Ok(fitted) => fitted,
                 Err(error) => return failed(error.exit_code(), &error),
             };
             tracing::info!(
-                events = events.len(),
+                events = batch.events.len(),
                 cutoff = %batch.cutoff,
-                has_more,
+                has_more = batch.has_more,
                 "selected archivable events"
             );
             Reply::ArchivableEvents {
                 cutoff: batch.cutoff,
-                events,
-                has_more,
+                events: batch.events,
+                has_more: batch.has_more,
+                next: batch.next,
             }
         }
         Err(error) => failed(error.exit_code(), &error),
     }
 }
 
-/// The oldest of `events` that fit in [`REPLY_BATCH`], and whether more are left. The first
-/// one is there up to [`MAX_EVENT`], or the job would never get past it; a longer one is
-/// [`StoreError::EventTooLarge`].
-fn fit_reply(
-    mut events: Vec<HistoryEntry>,
-    has_more: bool,
-) -> Result<(Vec<HistoryEntry>, bool), StoreError> {
+/// The first of `batch`'s events that fit in [`REPLY_BATCH`], and where the rest start: at the
+/// first task of those left out, since a batch is in the order of its events' times and the next
+/// one goes by task. The first event is there up to [`MAX_EVENT`], or the job would never get past
+/// it; a longer one is [`StoreError::EventTooLarge`].
+fn fit_reply(mut batch: ArchivableEvents) -> Result<ArchivableEvents, StoreError> {
     // The reply's envelope (`{"archivable_events":{"cutoff":...}}`) is far below this.
     const ENVELOPE: u64 = 1024;
     let mut used = ENVELOPE;
     let mut fits = 0;
-    for event in &events {
+    for event in &batch.events {
         let bytes = json_len(event);
         used = used.saturating_add(bytes).saturating_add(1);
         if fits != 0 && used > REPLY_BATCH {
@@ -834,9 +846,14 @@ fn fit_reply(
         }
         fits += 1;
     }
-    let trimmed = fits < events.len();
-    events.truncate(fits);
-    Ok((events, has_more || trimmed))
+    let left = batch.events[fits..].iter();
+    // An event of no task is less than any: the next batch then starts over.
+    if let Some(first) = left.map(|event| event.task.as_ref().map(|t| &t.id)).min() {
+        batch.next = first.cloned();
+        batch.has_more = true;
+    }
+    batch.events.truncate(fits);
+    Ok(batch)
 }
 
 /// How long `event` is as JSON, counted without holding it.
@@ -980,6 +997,10 @@ async fn exchange(
 mod tests {
     use std::fs::{File, TryLockError};
 
+    use jiff::Timestamp;
+    use muster_core::HistoryEntry;
+    use muster_store::{ArchivableEvents, StoreError};
+
     use super::{LockHolder, bind, claim, socket_path};
 
     /// An event whose body is `text` `n` times.
@@ -996,21 +1017,59 @@ mod tests {
         .unwrap()
     }
 
+    /// What [`super::fit_reply`] leaves of a batch of `events`, the last there is.
+    fn fitted(events: Vec<HistoryEntry>) -> Result<(Vec<HistoryEntry>, bool), StoreError> {
+        let batch = ArchivableEvents {
+            cutoff: Timestamp::UNIX_EPOCH,
+            events,
+            has_more: false,
+            next: None,
+        };
+        super::fit_reply(batch).map(|batch| (batch.events, batch.has_more))
+    }
+
     /// `archive-events select` answers only the events that fit in one reply, and says more
     /// are left; an event longer than that goes alone, never an empty page.
     #[test]
     fn an_archive_reply_keeps_to_the_reply_limit() {
         let event = |n: usize| event_of("x", n);
-        let fit_reply = |events, more| super::fit_reply(events, more).unwrap();
         let six = 6 * 1024 * 1024;
-        let (events, more) = fit_reply(vec![event(six), event(six), event(six)], false);
+        let (events, more) = fitted(vec![event(six), event(six), event(six)]).unwrap();
         assert_eq!((events.len(), more), (2, true));
-        let (events, more) = fit_reply(vec![event(10), event(10)], false);
+        let (events, more) = fitted(vec![event(10), event(10)]).unwrap();
         assert_eq!((events.len(), more), (2, false));
-        assert_eq!(fit_reply(Vec::new(), false), (Vec::new(), false));
+        assert_eq!(fitted(Vec::new()).unwrap(), (Vec::new(), false));
         let large = event(17 * 1024 * 1024);
-        let (events, more) = fit_reply(vec![large.clone(), event(10)], false);
+        let (events, more) = fitted(vec![large.clone(), event(10)]).unwrap();
         assert_eq!((events, more), (vec![large], true));
+    }
+
+    /// The batch after one cut short starts at the first task of the events left out, whose times
+    /// needn't be in the tasks' order, and not where the store would have gone on.
+    #[test]
+    fn a_reply_cut_short_goes_on_from_the_first_task_it_left_out() {
+        let of = |task: Option<u32>| {
+            let mut event = event_of("x", 9 * 1024 * 1024);
+            event.task = task.map(|n| muster_core::EventTask {
+                id: format!("uwb-{n}").parse().unwrap(),
+                position: serde_json::from_value(serde_json::json!({"task_rev": 1, "seq": 0}))
+                    .unwrap(),
+            });
+            event
+        };
+        let next = |tasks: [Option<u32>; 3]| {
+            let batch = ArchivableEvents {
+                cutoff: Timestamp::UNIX_EPOCH,
+                events: tasks.map(of).to_vec(),
+                has_more: true,
+                next: Some("uwb-9".parse().unwrap()),
+            };
+            let batch = super::fit_reply(batch).unwrap();
+            assert_eq!((batch.events.len(), batch.has_more), (1, true));
+            batch.next.map(|task| task.to_string())
+        };
+        assert_eq!(next([Some(1), Some(7), Some(3)]).unwrap(), "uwb-3");
+        assert_eq!(next([Some(1), Some(7), None]), None);
     }
 
     /// An event whose JSON is over [`super::MAX_EVENT`] is refused by name before `musterd`
@@ -1022,17 +1081,16 @@ mod tests {
         let written = u64::try_from(serde_json::to_vec(&controls).unwrap().len()).unwrap();
         assert!(written > super::MAX_EVENT);
         let small = event_of("x", 10);
-        let (events, more) =
-            super::fit_reply(vec![small.clone(), controls.clone()], false).unwrap();
+        let (events, more) = fitted(vec![small.clone(), controls.clone()]).unwrap();
         assert_eq!((events, more), (vec![small], true));
-        match super::fit_reply(vec![controls], false) {
-            Err(muster_store::StoreError::EventTooLarge { id, bytes }) => {
+        match fitted(vec![controls]) {
+            Err(StoreError::EventTooLarge { id, bytes }) => {
                 assert_eq!((id.as_str(), bytes), ("e23068672", written));
             }
             other => panic!("not refused: {:?}", other.map(|(events, _)| events.len())),
         }
         let newlines = event_of("\n", 60 * 1024 * 1024);
-        let (events, _) = super::fit_reply(vec![newlines], false).unwrap();
+        let (events, _) = fitted(vec![newlines]).unwrap();
         assert_eq!(events.len(), 1);
     }
 

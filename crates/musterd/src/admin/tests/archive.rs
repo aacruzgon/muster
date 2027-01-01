@@ -14,7 +14,7 @@ use muster_store::{
     CloseRequest, EVENT_RETENTION, RequestHash, Store, StoredResponse, TaskPatch, WriteContext,
 };
 use muster_testkit::mem::{MemClock, MemStore};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{Rig, migrated, new_task, project, store, task};
 use crate::admin::error::AdminError;
@@ -82,8 +82,7 @@ async fn over_the_socket_uses_musterds_clock_writes_mode_600_jsonl_and_deletes_i
     let rig = Rig::new("127.0.0.1:1");
     let fixed_now: Timestamp = "2026-12-09T02:00:00Z".parse().unwrap();
     let expected_cutoff = fixed_now.checked_sub(EVENT_RETENTION).unwrap();
-    let clock = MemClock::new(fixed_now);
-    let store = Arc::new(MemStore::new(clock));
+    let store = Arc::new(MemStore::new(MemClock::new(fixed_now)));
 
     let mut seq = 0;
     let t1 = seed_two_revisions(
@@ -132,6 +131,7 @@ async fn over_the_socket_uses_musterds_clock_writes_mode_600_jsonl_and_deletes_i
         .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_jsonl.clone(),
             limit: NonZeroU32::new(1000).unwrap(),
+            from: None,
             direct: false,
         }))
         .await
@@ -227,6 +227,7 @@ async fn assert_clock_guard_refuses(
         .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_jsonl.to_owned(),
             limit: NonZeroU32::new(1000).unwrap(),
+            from: None,
             direct: false,
         }))
         .await
@@ -294,6 +295,7 @@ async fn over_the_socket_chunks_large_delete_id_lists() {
         .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_jsonl.clone(),
             limit: NonZeroU32::new(500).unwrap(),
+            from: None,
             direct: false,
         }))
         .await
@@ -321,6 +323,53 @@ async fn over_the_socket_chunks_large_delete_id_lists() {
     assert_eq!(del_summary["deleted"], 250);
     // The creation, the one record of its status, and the newest edit stay.
     assert_eq!(store.events(&tid).await.unwrap().len(), 2);
+
+    served.stop().await;
+}
+
+/// The summary of a batch that isn't the last names the task the next one starts from, and
+/// `--from` that task answers the rest. The last one's names none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_selection_goes_on_from_the_task_its_summary_names() {
+    let rig = Rig::new("127.0.0.1:1");
+    let fixed_now: Timestamp = "2026-12-09T02:00:00Z".parse().unwrap();
+    let days_ago = |days: i64| {
+        fixed_now
+            .checked_sub(SignedDuration::from_hours(days * 24))
+            .unwrap()
+    };
+    let store = Arc::new(MemStore::new(MemClock::new(fixed_now)));
+    let mut seq = 0;
+    // The first task's event is the younger: a selection goes by task, not by age.
+    let first = seed_two_revisions(&*store, "uwb", days_ago(400), days_ago(390), &mut seq).await;
+    let second = seed_two_revisions(&*store, "uwc", days_ago(500), days_ago(490), &mut seq).await;
+    let state =
+        AppState::new(Arc::clone(&store), rig.loaded()).with_clock(Arc::new(move || fixed_now));
+    let served = rig.serve(state, Arc::new(MachineTokens::default())).await;
+
+    let out_jsonl = rig.dir.path().join("selected.jsonl");
+    let select = async |from: Option<TaskId>| {
+        let out = rig
+            .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
+                out: out_jsonl.clone(),
+                limit: NonZeroU32::new(1).unwrap(),
+                from,
+                direct: false,
+            }))
+            .await
+            .ok();
+        let event = fs::read_to_string(&out_jsonl).unwrap();
+        let event: HistoryEntry = serde_json::from_str(event.trim()).unwrap();
+        let summary: Value = serde_json::from_str(out.trim()).unwrap();
+        (event.task.unwrap().id, summary)
+    };
+    let (task, summary) = select(None).await;
+    assert_eq!((&task, &summary["has_more"]), (&first, &json!(true)));
+    assert_eq!(summary["next"], second.to_string());
+    let next: TaskId = summary["next"].as_str().unwrap().parse().unwrap();
+    let (task, summary) = select(Some(next)).await;
+    assert_eq!((&task, &summary["has_more"]), (&second, &json!(false)));
+    assert_eq!(summary.get("next"), None);
 
     served.stop().await;
 }
@@ -397,6 +446,7 @@ async fn direct_select_and_delete_work_when_stopped_and_refuse_while_running() {
         .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_jsonl.clone(),
             limit: NonZeroU32::new(1000).unwrap(),
+            from: None,
             direct: true,
         }))
         .await
@@ -431,6 +481,7 @@ async fn direct_select_and_delete_work_when_stopped_and_refuse_while_running() {
         ArchiveEventsCommand::Select {
             out: out_jsonl,
             limit: NonZeroU32::new(1000).unwrap(),
+            from: None,
             direct: true,
         },
         ArchiveEventsCommand::Delete {
@@ -496,6 +547,7 @@ async fn over_the_socket_a_large_event_goes_alone() {
             .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
                 out: out_jsonl.clone(),
                 limit: NonZeroU32::new(1000).unwrap(),
+                from: None,
                 direct: false,
             }))
             .await
