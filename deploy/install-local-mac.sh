@@ -11,7 +11,8 @@
 # Run it as yourself from a checkout of the repository. --dry-run prints every change and
 # makes none. Each step is skipped when it is already done, so run it again after a
 # `git pull` to upgrade: it rebuilds, stops musterd, migrates the database and starts the
-# new musterd.
+# new musterd. SurrealDB restarts first if its binary, its plist, launchd-run or
+# muster-surreal-start changed.
 #
 #   1. the binaries: `cargo build --release --locked -p muster -p musterd -p muster-ui`,
 #      or the ones in --bin-dir, installed in ~/.local/bin;

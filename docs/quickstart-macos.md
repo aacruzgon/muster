@@ -139,7 +139,7 @@ git pull
 bash deploy/install-local-mac.sh
 ```
 
-The script rebuilds, installs the new binaries, stops `musterd`, migrates the database (taking an export first, `~/.local/share/muster/exports/pre-migrate-*.surql`), and starts the new `musterd`. It restarts [the CI reporter](#ci-results-from-github) too, if you installed it. Agents see exit 6 for those seconds, and their leases outlast it. By hand, the same steps are:
+The script rebuilds, installs the new binaries, stops `musterd`, migrates the database (taking an export first, `~/.local/share/muster/exports/pre-migrate-*.surql`), and starts the new `musterd`. It restarts SurrealDB first if SurrealDB itself, its plist or one of the helpers it runs under changed. It restarts [the CI reporter](#ci-results-from-github) too, if you installed it. Agents see exit 6 for those seconds, and their leases outlast it. By hand, the same steps are:
 
 ```sh
 launchctl bootout gui/$(id -u)/dev.muster.musterd
