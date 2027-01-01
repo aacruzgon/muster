@@ -484,6 +484,27 @@ mod tests {
     }
 
     #[test]
+    fn a_write_that_goes_on_is_waited_for_past_the_stall() {
+        let out = Arc::new(Out {
+            turn_stall: Duration::from_millis(50),
+            ..Out::new()
+        });
+        let held = out.turn();
+        // The write in progress is taking bytes for as long as this test runs: its last
+        // ones are never older than the stall.
+        *out.moved() = Some(Instant::now() + Duration::from_secs(3_600));
+        let (done, got) = mpsc::channel();
+        let waiter = Arc::clone(&out);
+        thread::spawn(move || {
+            let _ = done.send(waiter.turn().is_some());
+        });
+        // Ten stalls on. A slow machine can only make this easier to pass.
+        assert!(got.recv_timeout(Duration::from_millis(500)).is_err());
+        drop(held);
+        assert_eq!(got.recv_timeout(Duration::from_secs(60)), Ok(true));
+    }
+
+    #[test]
     fn a_reset_inside_a_write_doesnt_wait_for_itself() {
         let (master, slave) = pane();
         let (done, restored) = mpsc::channel();
