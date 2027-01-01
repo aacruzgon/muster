@@ -5397,10 +5397,12 @@ def guarded_comments():
         return folder, None
 
 
-def github_repository(text):
+def github_repository(text, any_host=False):
     """The repository that a gh argument, a URL or a git remote names: "owner/name" in lower case;
-    "" for one on another host than github.com; None if it names none, or one that can't be read."""
-    from urllib.parse import urlsplit
+    "" for one on another host than github.com, unless `any_host`, which reads the path whatever the
+    host; None if it names none, or one that can't be read. The path is percent-decoded, as gh
+    decodes a URL's."""
+    from urllib.parse import unquote, urlsplit
     if re.search(r"[$`{]", text):
         return None
     host, path = "github.com", text
@@ -5413,10 +5415,10 @@ def github_repository(text):
     elif re.match(r"[^/]+:", text):  # git@github.com:owner/name.git, or an ssh alias
         host, _, path = text.partition(":")
         host = host.rpartition("@")[2].lower()
-    parts = [x for x in path.split("/") if x]
+    parts = [x for x in unquote(path).split("/") if x]
     if "://" not in text and len(parts) > 2 and "." in parts[0]:  # gh's HOST/OWNER/REPO
         host = parts.pop(0).lower()
-    if "." in host and host != "github.com" and not host.endswith(".github.com"):
+    if not any_host and "." in host and host != "github.com" and not host.endswith(".github.com"):
         return ""
     if host == "api.github.com" and parts[:1] == ["repos"]:
         parts.pop(0)
@@ -5426,23 +5428,60 @@ def github_repository(text):
     return "%s/%s" % (parts[0].lower(), name[:-4] if name.endswith(".git") else name)
 
 
-def remote_urls(place, git="git", env=None):
-    """{a remote's name: the URL that git fetches it from, as written} of the git checkout at `place`."""
+def github_remotes(place):
+    """(remote, URL) for every URL that `git remote -v` lists at `place`, which is what gh reads:
+    each remote's fetch and push URLs, after insteadOf. gh takes a push URL where the fetch URL,
+    the first, names no repository, as a local path doesn't."""
     try:
-        p = subprocess.run([git, "-C", place, "config", "--get-regexp", r"^remote\..*\.url$"],
-                           capture_output=True, text=True, timeout=10, env=env)
+        p = subprocess.run(["git", "-C", place, "remote", "-v"], capture_output=True, text=True,
+                           timeout=10)
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {}
-    out = {}
-    for line in p.stdout.splitlines():
-        key, _, url = line.partition(" ")
-        out.setdefault(key[len("remote."):-len(".url")], url)  # of more than one, git fetches from the first
+        return []
+    # "name<TAB>URL (fetch)", after which a partial clone has its filter.
+    return re.findall(r"^([^\t\n]*)\t(.+) \((?:fetch|push)\)(?: \[[^\]\n]*\])?$", p.stdout, re.M)
+
+
+def gh_defaults(place):
+    """(remote, value) for each remote.<name>.gh-resolved at `place`, None if git can't say. That is
+    where `gh repo set-default` keeps its choice: "base", the remote's own repository, or OWNER/NAME,
+    which gh takes whatever the remotes' URLs say."""
+    try:
+        p = subprocess.run(["git", "-C", place, "config", "-z", "--get-regexp",
+                            r"^remote\..*\.gh-resolved$"], capture_output=True, text=True, timeout=10)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode not in (0, 1):  # 1: there is none
+        return None
+    out = []
+    for entry in p.stdout.split("\0")[:-1]:
+        key, _, value = entry.partition("\n")
+        out.append((key[len("remote."):-len(".gh-resolved")], value))
     return out
 
 
-def github_remotes(place):
-    """{a remote's name: github_repository of its URL} of the git checkout at `place`."""
-    return {name: github_repository(url) for name, url in remote_urls(place).items()}
+def remotes_refusal(places, ours):
+    """For a `gh` command that names no repository: None if nothing in the checkouts at `places` can
+    lead it to one of `ours`, else a sentence for the guard's message, maybe "". In doubt it refuses:
+    gh maps an ssh alias to its host by ssh's config, so any host may be github.com."""
+    found = False
+    for place in places:
+        for name, url in github_remotes(place):
+            found = True
+            repo = github_repository(url, any_host=True)
+            if repo is None or repo in ours:
+                return (" The remote `%s` of this checkout leads there, or may: ssh's config can map "
+                        "another host name to github.com." % name)
+        defaults = gh_defaults(place)
+        if defaults is None:
+            return " git can't read what `gh repo set-default` recorded here."
+        for name, value in defaults:
+            if value == "base":
+                continue
+            if not re.fullmatch(r"(?:[\w.-]+/){1,2}[\w.-]+", value, re.A) \
+                    or github_repository("/".join(value.split("/")[-2:])) in ours:
+                return (" `gh repo set-default` recorded, on the remote `%s`, one of these "
+                        "repositories, or one that can't be told." % name)
+    return None if found else ""
 
 
 _GITHUB_URL = re.compile(r"(?:https?|ssh|git)://(?:[^/@\s]+@)?(?:www\.|ssh\.)?github\.com(?::\d+)?/|"
@@ -5452,12 +5491,22 @@ _GITHUB_URL = re.compile(r"(?:https?|ssh|git)://(?:[^/@\s]+@)?(?:www\.|ssh\.)?gi
 def github_origin(place, git="git", env=None):
     """The repository that `rex-agent comment` posts on from the git checkout at `place`: its origin's,
     "owner/name" in lower case, or None. Unlike github_repository, which the guard uses, it takes
-    only a URL that says github.com: a local path or an ssh alias could be any repository. Without
-    `env`, git gets this process's environment but for GIT_*, which could name another repository."""
+    only a URL that says github.com: a local path or an ssh alias could be any repository. Its path
+    may hold no `%`, since it must say the repository plainly. Of several URLs git fetches from the
+    first; newer gits drop those before an empty one and older ones don't, so with an empty one it
+    takes none. Without `env`, git gets this process's environment but for GIT_*, which could name
+    another repository."""
     if env is None:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    url = remote_urls(place, git, env).get("origin") or ""
-    return github_repository(url) if _GITHUB_URL.match(url) else None
+    try:
+        p = subprocess.run([git, "-C", place, "config", "--get-all", "remote.origin.url"],
+                           capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    urls = p.stdout.splitlines()
+    url = urls[0] if urls and "" not in urls else ""
+    says = _GITHUB_URL.match(url)
+    return github_repository(url) if says and "%" not in url[says.end():] else None
 
 
 def _flags(args, shorts, longs):
@@ -5618,14 +5667,17 @@ def comment_rule(command, cwd):
         if not found:
             continue
         what, named = found
+        why = ""
         if repositories is not None and named is not None:
             named = named or _own_gh_repo(cmd) or [x for x in [os.environ.get("GH_REPO")] if x]
             if named:
                 on = [github_repository(x) for x in named]
+                if not any(r is None or r in ours for r in on):
+                    continue
             else:  # gh takes the repository of its folder, which a `cd` may have changed
-                on = [r for place in worker_places(cwd) for r in github_remotes(place).values()]
-            if on and not any(r is None or r in ours for r in on):
-                continue
+                why = remotes_refusal(worker_places(cwd), ours)
+                if why is None:
+                    continue
         return ("rex-agent blocked this command (%s): agents post on GitHub under the App's name, "
                 "never as the owner. Write the text to a file in your worktree or share folder, and "
                 "run one plain command, outside your sandbox if you have one: `rex-agent comment N "
@@ -5633,7 +5685,7 @@ def comment_rule(command, cwd):
                 "code, `rex-agent comment N --review FILE` for a review, or `rex-agent comment "
                 "--issue N --body-file FILE` on an issue. It only adds: it edits, hides and deletes "
                 "nothing, and to close with a comment, comment first. If it refuses, put the text in "
-                "your report. If this is another repository, name it with `-R OWNER/NAME`." % what)
+                "your report. If this is another repository, name it with `-R OWNER/NAME`.%s" % (what, why))
     return None
 
 
