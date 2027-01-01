@@ -854,7 +854,7 @@ impl View {
         {
             self.late_images()?;
         }
-        if self.pace.ask_again_in(Instant::now()) == Some(Duration::ZERO) {
+        if self.pace.ask_again_in(Instant::now()) == Some(Duration::MAX) {
             let (row, col) = self.pace.cell(self.size.cols, self.size.rows);
             (self.write)(&format!("\x1b[{row};{col}H\x1b[6n"))?;
             self.pace.sent_again((row, col), Instant::now());
@@ -870,7 +870,7 @@ impl View {
         let complete = self
             .painter
             .since()
-            .is_none_or(|since| answers || since.elapsed() >= ACK_WAIT)
+            .is_none_or(|since| answers || since.elapsed() >= Duration::ZERO)
             || self.shown.is_none();
         complete && self.pace.left(answers, Instant::now()).is_zero()
     }
