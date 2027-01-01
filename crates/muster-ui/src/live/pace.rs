@@ -115,7 +115,6 @@ impl Pace {
     /// Notes that the cursor, left at `cell`, was asked for again.
     pub(crate) fn sent_again(&mut self, cell: Cell, now: Instant) {
         self.push(cell, now, false);
-        self.unparsed.retain(|sent| !sent.frame);
         self.again += 1;
     }
 
