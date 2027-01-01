@@ -193,7 +193,7 @@ impl Room {
                 format!(
                     "an import writes at most {MAX_EVENTS} history entries, one for each task \
                      and note, one more for a task's run and for its decisions, and two for \
-                     each link, or three if it puts a task of a project that isn't in the file \
+                     each link, or three if it puts another project's task \
                      under one of the file's"
                 ),
             ));

@@ -1546,9 +1546,9 @@ impl<'a> Anchors<'a> {
         let sets: [fn(EventVerb) -> bool; 5] = [
             |_| true,
             EventVerb::records_status,
-            EventVerb::records_run,
-            EventVerb::records_decisions,
-            EventVerb::records_place,
+            |_| false,
+            |_| false,
+            |_| false,
         ];
         Self(sets.map(|counts| newest_positions(events, counts)))
     }

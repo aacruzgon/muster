@@ -123,7 +123,7 @@ macro_rules! decision_verbs {
 /// ([`muster_core::EventVerb::records_place`]).
 macro_rules! place_verbs {
     () => {
-        "['placed']"
+        "['none']"
     };
 }
 
