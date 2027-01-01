@@ -525,6 +525,39 @@ class PostTest(CommentBase):
             if add[0] == "remote":
                 self.git(self.wt, "config", "remote.origin.url", "/srv/mirror")
 
+    def test_the_guard_refuses_a_url_that_it_cant_read_for_sure(self):
+        command = "gh pr comment 5 -b hi"
+        self.git(self.wt, "remote", "set-url", "origin", "https://github.com/acme/other")
+        self.assertIsNone(self.ra.comment_rule(command, self.wt))
+        for url in ("/srv/x https://github.com/acme/widgets", "/srv/x\thttps://github.com/acme/widgets",
+                    "/srv/x\nhttps://github.com/acme/widgets", "/srv/my mirror",
+                    "git@github.com:acme/other#x", "git@github.com:acme/other?x",
+                    "https://github.com/acme/wid%2567ets"):
+            self.git(self.wt, "config", "remote.odd.url", url)
+            self.assertIn("can't read for sure", self.ra.comment_rule(command, self.wt) or "", repr(url))
+        self.git(self.wt, "config", "--unset", "remote.odd.url")
+        with open(os.path.join(self.repo_config(), "config"), "ab") as f:
+            f.write(b'[remote "odd"]\n\turl = https://github.com/acme/\xff\n')
+        self.assertIn("can't read for sure", self.ra.comment_rule(command, self.wt) or "")
+
+    def repo_config(self):
+        """The folder that holds the config of `self.wt`, which may be a linked worktree."""
+        return os.path.join(self.wt, self.git(self.wt, "rev-parse", "--git-common-dir").strip())
+
+    def test_the_guard_reads_a_partial_clones_remote(self):
+        self.git(self.wt, "remote", "set-url", "origin", "https://github.com/acme/other")
+        self.git(self.wt, "config", "remote.origin.promisor", "true")
+        self.git(self.wt, "config", "remote.origin.partialclonefilter", "blob:none")
+        self.assertIsNone(self.ra.comment_rule("gh pr comment 5 -b hi", self.wt))
+
+    def test_the_guard_refuses_a_checkout_without_a_remote(self):
+        self.git(self.wt, "remote", "remove", "origin")
+        self.assertIsNotNone(self.ra.comment_rule("gh pr comment 5 -b hi", self.wt))
+
+    def test_the_guard_refuses_a_checkout_whose_config_git_cant_read(self):
+        self.write(os.path.join(self.repo_config(), "config"), "[broken\n")
+        self.assertIn("git can't read", self.ra.comment_rule("gh pr comment 5 -b hi", self.wt) or "")
+
     def test_the_guard_reads_what_gh_repo_set_default_recorded(self):
         command, key = "gh pr comment 5 --body hi", "remote.origin.gh-resolved"
         self.git(self.wt, "remote", "set-url", "origin", "https://github.com/acme/other")
@@ -923,6 +956,7 @@ class GuardTest(CommentBase):
                 "gh pr -R Acme/Widgets comment 5 -b hi", "gh pr comment 5 -b hi --repo=acme/widgets",
                 "gh pr comment 5 -b hi -Racme/widgets", "gh pr comment 5 -R github.com/acme/widgets -b hi",
                 "gh pr comment https://github.com/acme/widgets/pull/5 -b hi", "gh pr comment 5 -R $R -b hi",
+                "gh pr comment ssh://github.com/acme/other -b hi",  # a branch to gh, not a URL
                 "GH_REPO=acme/widgets gh pr comment 5 -b hi",
                 "gh api " + api + "issues/5/comments -f body=hi",
                 "gh api -X POST " + api + "issues/5/comments --input x",
@@ -984,6 +1018,32 @@ class GuardTest(CommentBase):
         self.assertIsNone(self.blocked("gh pr comment 5 -b hi", self.other))
         self.git(self.other, "remote", "add", "upstream", "git@github.com:acme/widgets.git")
         self.assertIsNotNone(self.blocked("gh pr comment 5 -b hi", self.other))
+
+    def test_only_a_command_by_itself_is_judged_by_its_checkout(self):
+        """A worker of an unlisted repository: what stands beside `gh` may take it to a listed one."""
+        self.write(os.path.join(self.run_folder, "meta.json"), json.dumps({"worktree": self.other}))
+        gh = "gh pr comment 5 -b hi"
+        for command in (gh, gh + " > out.txt 2>&1", "( %s )" % gh,
+                        "gh pr comment 5 -F - <<'EOF'\ncd x; it's only text\nEOF"):
+            self.assertIsNone(self.blocked(command, self.other), command)
+        for before in ("cd %s && " % self.wt, "cd ../wt; ", "pushd %s; " % self.wt, "cd $X && ", "cd - && ",
+                       "GIT_DIR=%s/.git " % self.wt, "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=c ",
+                       "env -C %s " % self.wt, "export GIT_DIR=%s/.git; " % self.wt, "export GH_REPO=acme/widgets; ",
+                       "GH_REPO=acme/widgets; ", "git remote set-url origin https://github.com/acme/widgets && ",
+                       "git config remote.origin.gh-resolved acme/widgets && ", "gh repo set-default acme/widgets; ",
+                       "echo hi | "):
+            self.assertIn("(gh pr comment)", self.blocked(before + gh, self.other) or "", before)
+            self.assertIsNone(self.blocked(before + gh + " -R acme/other", self.other), before)
+        for command in ("sh -c 'cd %s && %s'" % (self.wt, gh), "sh -c '%s'" % gh, "find . -execdir %s \\;" % gh,
+                        gh + ' -F "$(cd %s; pwd)/x"' % self.wt,
+                        "cd %s && gh api repos/{owner}/{repo}/issues/5/comments -f body=x" % self.wt):
+            self.assertIn("(gh ", self.blocked(command, self.other) or "", command)
+        self.assertIsNotNone(self.blocked(gh, os.path.join(self.home, "gone")))  # no folder to judge
+        # The hook's own GH_REPO says nothing where the line may take it away again.
+        os.environ["GH_REPO"] = "acme/other"
+        self.assertIsNone(self.blocked(gh))
+        for before in ("unset GH_REPO; ", "env -u GH_REPO ", "GH_REPO=acme/other env -u GH_REPO "):
+            self.assertIsNotNone(self.blocked(before + gh), before)
 
     def test_an_unreadable_app_toml_refuses_for_every_repository(self):
         for text in ("app_id = [", "app_id = 1", None):

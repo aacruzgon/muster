@@ -5393,14 +5393,25 @@ def github_repository(text, any_host=False):
 def github_remotes(place):
     """(remote, URL) for every URL that `git remote -v` lists at `place`, which is what gh reads:
     each remote's fetch and push URLs, after insteadOf. gh takes a push URL where the fetch URL,
-    the first, names no repository, as a local path doesn't."""
+    the first, names no repository, as a local path doesn't. (None, None) or (remote, None) is a
+    line that can't be read for sure: gh splits lines at newlines only and takes what follows the
+    last space as the URL. None if git can't be run."""
     try:
-        p = subprocess.run(["git", "-C", place, "remote", "-v"], capture_output=True, text=True,
-                           timeout=10)
+        p = subprocess.run(["git", "-C", place, "remote", "-v"], capture_output=True, timeout=10)
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return []
-    # "name<TAB>URL (fetch)", after which a partial clone has its filter.
-    return re.findall(r"^([^\t\n]*)\t(.+) \((?:fetch|push)\)(?: \[[^\]\n]*\])?$", p.stdout, re.M)
+        return None
+    out = []
+    for line in p.stdout.decode("utf-8", "replace").split("\n"):
+        if not line:
+            continue
+        # "name<TAB>URL (fetch)", after which a partial clone has its filter; no URL is all of one
+        # whose URLs an empty one cleared.
+        found = re.fullmatch(r"([^\t]+)\t(?:(\S+) \((?:fetch|push)\)(?: \[[^\]\s]*\])?)?", line)
+        if not found:
+            out.append((line.partition("\t")[0] if "\t" in line else None, None))
+        elif found[2]:
+            out.append((found[1], found[2]))
+    return out
 
 
 def gh_defaults(place):
@@ -5427,10 +5438,19 @@ def remotes_refusal(places, ours):
     gh maps an ssh alias to its host by ssh's config, so any host may be github.com."""
     found = False
     for place in places:
-        for name, url in github_remotes(place):
+        remotes = github_remotes(place)
+        if remotes is None:
+            return " git can't list the remotes here."
+        for name, url in remotes:
             found = True
-            repo = github_repository(url, any_host=True)
-            if repo is None or repo in ours:
+            # A "#", a "?", bytes that aren't UTF-8 or a "%" left after decoding may read otherwise to gh.
+            repo = None if url is None or re.search("[#?\ufffd]", url) \
+                else github_repository(url, any_host=True)
+            if repo is None or "%" in repo:
+                return (" %s has a URL that the guard can't read for sure." %
+                        ("A line of `git remote -v` here" if name is None else
+                         "The remote `%s` of this checkout" % name))
+            if repo in ours:
                 return (" The remote `%s` of this checkout leads there, or may: ssh's config can map "
                         "another host name to github.com." % name)
         defaults = gh_defaults(place)
@@ -5549,7 +5569,8 @@ def gh_comment(seg):
     else:
         return None
     named = [v for f, v in flags if f in ("-R", "--repo")]
-    return "gh %s %s" % (kind, verb), named[-1:] + [x for x in words[2:] if "://" in x]
+    # Only an http(s) URL is one to gh; anything else there is a branch of the folder's repository.
+    return "gh %s %s" % (kind, verb), named[-1:] + [x for x in words[2:] if re.match(r"https?://", x, re.I)]
 
 
 def names_app_folder(command, folder):
@@ -5582,10 +5603,12 @@ def _own_gh_repo(cmd):
     found = []
     for word in (cmd.raw or cmd).words:
         if os.path.basename(word) == "gh":
-            break
+            return found
+        if os.path.basename(word) != "env" and not re.match(r"[A-Za-z_]\w*\+?=", word):
+            break  # a wrapper or a flag, as in `env -u GH_REPO`, may take it away again
         if word.startswith("GH_REPO="):
             found = [word[len("GH_REPO="):]]
-    return found
+    return []
 
 
 def comment_rule(command, cwd):
@@ -5631,15 +5654,23 @@ def comment_rule(command, cwd):
         what, named = found
         why = ""
         if repositories is not None and named is not None:
-            named = named or _own_gh_repo(cmd) or [x for x in [os.environ.get("GH_REPO")] if x]
+            named = named or _own_gh_repo(cmd)
+            # Without a name, gh goes by its folder and by git's and its own variables, and anything
+            # beside it in the line may change those: `cd`, `export`, `git remote set-url` and more.
+            alone = len(commands) == 1 and _plain(cmd) and bool(cwd) and os.path.isdir(cwd)
+            if not named and alone:
+                named = [x for x in [os.environ.get("GH_REPO")] if x]
             if named:
                 on = [github_repository(x) for x in named]
                 if not any(r is None or r in ours for r in on):
                     continue
-            else:  # gh takes the repository of its folder, which a `cd` may have changed
+            elif alone:
                 why = remotes_refusal(worker_places(cwd), ours)
                 if why is None:
                     continue
+            else:
+                why = (" It names no repository, and only one plain command by itself is judged by its "
+                       "checkout: no `cd` or other command with it, and no variable, wrapper or `$( )`.")
         return ("rex-agent blocked this command (%s): agents post on GitHub under the App's name, "
                 "never as the owner. Write the text to a file in your worktree or share folder, and "
                 "run one plain command, outside your sandbox if you have one: `rex-agent comment N "
