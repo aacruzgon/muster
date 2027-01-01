@@ -108,36 +108,42 @@ def delete(name, ts, i, mark="", sweep="DELETE event_archive:run RETURN NONE;"):
           lambda r: [len(x) for x in r if isinstance(x, list) and x])
 
 
-if SCENARIO == "first":
-    timed("selection today", SEL.format(OLD))
-    timed("check today, 1 id", RET.format("[event:e222222x0]", OLD))
-    delete("guard today", [222222], 0)
-    delete("guard today", [333333, 123456, 65432], 0)
-timed("define index event_at", "DEFINE INDEX event_at ON event FIELDS at")
-t = time.monotonic()
-while "ready" not in json.dumps(sql("INFO FOR INDEX event_at ON event")[0]):
-    time.sleep(0.2)
-print(f"{time.monotonic() - t:9.3f} s  until it was ready", flush=True)
+ROW = "id, record::id(id) AS key, at, verb, task, task_rev, task_seq"
+ORDER = "ORDER BY task, task_rev, task_seq"
 
-for page, chunk in ((1000, 1000), (1000, 100), (5000, 1000)):
-    at, last, n, pages, keys_s, anchors_s, events = "1970-01-01T00:00:00Z", "", 0, 0, 0.0, 0.0, 0
+
+def plan(label, q):
+    r = sql("EXPLAIN ANALYZE " + q)[0]
+    lines = [x.strip() for x in r.splitlines() if "Scan" in x or "Sort" in x or "Total" in x]
+    print(f"          {label}: " + " | ".join(lines[:2] + lines[-2:])[:600], flush=True)
+
+
+one = TASKS // 2 + 1
+plan("one task", f"SELECT {ROW} FROM event WHERE task = task:['p{one % 50}', {one}]")
+plan("one task, its newest", f"SELECT {ROW} FROM event WHERE task = task:['p{one % 50}', {one}] ORDER BY task_rev DESC, task_seq DESC LIMIT 1")
+plan("one range", f"SELECT {ROW} FROM event WHERE task >= task:['p7', {TASKS // 2}] {ORDER} LIMIT 1000 START 2")
+plan("one thousand ids", f"SELECT {ROW} FROM [{', '.join(f'event:e{x}x3' for x in range(one, one + 1000))}]")
+sql("OPTION IMPORT; INSERT INTO event [" + ",".join(f"{{ id: event:n{i}, actor: 'a', machine: 'm', verb: 'expired', at: time::now() - 500d }}" for i in range(50)) + "] RETURN NONE")
+NOTASK = f"SELECT {ROW} FROM event WHERE task = NONE AND at < time::now() - 365d ORDER BY at, id LIMIT 1001"
+plan("no task", NOTASK)
+timed("events of no task", NOTASK)
+timed("tasks' events, 500 by IN", f"SELECT {ROW} FROM event WHERE task IN [{', '.join(f'task:[{chr(39)}p{x % 50}{chr(39)}, {x}]' for x in range(one, one + 500))}]")
+
+for page in (1000, 5000):
+    at, skip, n, pages = "task:['', 0]", 0, 0, 0
     begun = time.monotonic()
-    while time.monotonic() - begun < 15:
-        t = time.monotonic()
-        rows = sql(f"SELECT id, record::id(id) AS key, at, verb, task, task_rev, task_seq FROM event WHERE at >= d'{at}' AND "
-                   f"at < time::now() - 365d AND (at > d'{at}' OR record::id(id) > '{last}') ORDER BY at, id LIMIT {page}")[0]
-        keys_s += time.monotonic() - t
-        if not rows:
-            break
-        at, last = rows[-1]["at"], rows[-1]["key"]
-        tasks = sorted({r["task"] for r in rows})
-        t = time.monotonic()
-        for c in range(0, len(tasks), chunk):
-            events += len(sql(f"SELECT id, verb, task, task_rev, task_seq FROM event WHERE task IN [{','.join(tasks[c:c + chunk])}]")[0])
-        anchors_s += time.monotonic() - t
+    while time.monotonic() - begun < 20:
+        rows = sql(f"SELECT {ROW} FROM event WHERE task >= {at} {ORDER} LIMIT {page} START {skip}")[0]
         n, pages = n + len(rows), pages + 1
-    print(f"{time.monotonic() - begun:9.3f} s  walk, pages of {page}, tasks by {chunk}: {n} old events in {pages} pages; "
-          f"keys {keys_s:.2f} s, tasks' events {anchors_s:.2f} s ({events})", flush=True)
+        if len(rows) < page:
+            break
+        tail = sum(r["task"] == rows[-1]["task"] for r in rows)
+        at, skip = rows[-1]["task"], tail
+    print(f"{time.monotonic() - begun:9.3f} s  walk by task, pages of {page}: {n} events in {pages} pages", flush=True)
+
+if SCENARIO == "first":
+    delete("guard today", [222222 % TASKS], 0)
+    delete("guard today", [333333 % TASKS, 123456 % TASKS, 65432 % TASKS], 0)
 
 if SCENARIO == "first":
     sql("DEFINE FIELD later ON event_archive TYPE option<array<record<event>>>")
@@ -148,7 +154,7 @@ if SCENARIO == "first":
                 "$before.task_rev OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != []")
 
     sql(GUARD.format(superseded(wit, "$before.")))
-    for base in (100000, 200000):
+    for base in (TASKS // 5, TASKS // 2):
         for n in (1, 500):
             ts = list(range(base + n, base + 2 * n))
             mark = "INSERT INTO event_archive [" + ", ".join(
