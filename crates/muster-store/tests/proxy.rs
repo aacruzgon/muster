@@ -295,10 +295,15 @@ fn a_slow_request_whose_answer_is_lost_still_commits_within_the_grace() {
         proxy.cut_grace(GRACE);
         proxy.cut_after(Request::surreal_query("CREATE probe:slow"));
         let slow = [MIGRATIONS[0], SLOW];
-        let (lost, _) = tokio::join!(
-            migrate::migrate_with(&admin, &slow, quick),
-            migrate::applied(&admin),
-        );
+        // The runner puts no deadline on its requests, so a cut it never heard of would hang here.
+        let (lost, _) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(
+                migrate::migrate_with(&admin, &slow, quick),
+                migrate::applied(&admin),
+            )
+        })
+        .await
+        .expect("the runner hears of the cut");
         assert_eq!(proxy.cuts(), 1, "the cut fired: {lost:?}");
         assert!(!proxy.cut_is_armed());
         assert!(lost.is_err(), "the answer was lost: {lost:?}");
