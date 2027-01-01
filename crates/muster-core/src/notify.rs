@@ -167,7 +167,7 @@ pub fn event_notices(
     if let Some(kind) = subscriber_kind {
         for agent in subscribers(subscriptions, Some(&task.project), kind, now) {
             let has_note_added = note == Some(NoteKind::Comment) && facts.holder == Some(&agent);
-            if !has_note_added || kind == NoticeKind::Comment {
+            if !has_note_added {
                 told.insert((agent, kind));
             }
         }

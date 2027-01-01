@@ -362,7 +362,7 @@ impl NoteView {
 /// withholds too, unless it says [`NoteView::whole`].
 impl From<&Note> for NoteView {
     fn from(n: &Note) -> Self {
-        if n.kind == NoteKind::Outside && n.body.is_empty() {
+        if n.kind == NoteKind::Outside {
             Self::with(n, muster_core::withheld_text(n.text_len()), true)
         } else {
             Self::whole(n)

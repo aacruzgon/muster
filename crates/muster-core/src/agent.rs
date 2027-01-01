@@ -84,7 +84,7 @@ impl Agent {
 /// machine token vouches for the machine only, so this stops a mistake, not a hostile agent.
 #[must_use]
 pub fn is_person(caller: &AgentId, launcher: Option<&str>) -> bool {
-    caller.name() == Agent::HUMAN && launcher != Some("")
+    caller.name() == Agent::HUMAN && launcher.is_none()
 }
 
 #[cfg(test)]

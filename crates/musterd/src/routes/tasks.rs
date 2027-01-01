@@ -566,7 +566,7 @@ pub(super) async fn show<S: Store + 'static>(
 ) -> ApiResult<Response> {
     let params = show_params(query)?;
     // Before the read: who asks decides it, whatever the task has.
-    if params.outside && !is_person(&agent, launcher.as_deref()) && id.number.get() == 0 {
+    if params.outside && !is_person(&agent, launcher.as_deref()) {
         return Err(bad_input(
             "only a person may read what was written outside (outside=true): an agent named \
              `human` that names no launcher",
