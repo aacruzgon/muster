@@ -155,7 +155,7 @@ impl Fx {
         let ctx = self.ctx();
         let _ = fresh(
             self.mem
-                .add_note(&ctx, id, NoteKind::Progress, body.to_owned(), &rsp)
+                .add_note(&ctx, id, NoteKind::Progress, body.to_owned(), None, &rsp)
                 .await
                 .unwrap(),
         );
@@ -1130,6 +1130,7 @@ mod audit {
                                 &id,
                                 NoteKind::Progress,
                                 w_.clone(),
+                                None,
                                 &rsp,
                             )
                             .await

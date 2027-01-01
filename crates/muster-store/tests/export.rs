@@ -273,16 +273,23 @@ async fn seed_links_and_notes<S: Store>(store: &S, clock: &mut SeedClock) {
     }
 
     // Notes across tasks, in shuffled task order, with multiple notes on one task.
-    for (task, kind, body) in [
-        ("web-1", NoteKind::Finding, "web finding"),
-        ("aaa-10", NoteKind::Progress, "tenth task note"),
-        ("aaa-9", NoteKind::Question, "ninth task first"),
-        ("aaa-9", NoteKind::Report, "ninth task second"),
+    for (task, kind, body, source) in [
+        ("web-1", NoteKind::Finding, "web finding", None),
+        ("aaa-10", NoteKind::Comment, "tenth task note", Some("s")),
+        ("aaa-9", NoteKind::Outside, "ninth task first", Some("s")),
+        ("aaa-9", NoteKind::Report, "ninth task second", None),
     ] {
         let c = clock.next("mac:w1");
         fresh(
             store
-                .add_note(&c, &tid(task), kind, body.to_owned(), &rsp)
+                .add_note(
+                    &c,
+                    &tid(task),
+                    kind,
+                    body.to_owned(),
+                    source.map(|s: &str| s.parse().unwrap()),
+                    &rsp,
+                )
                 .await
                 .unwrap(),
         );
@@ -401,6 +408,12 @@ fn export_matches_memstore_on_mem_and_surrealkv() {
                     ("web-1".to_owned(), "web finding"),
                 ]
             );
+            let sources: Vec<Option<&str>> = db_snap
+                .notes
+                .iter()
+                .map(|n| n.source.as_ref().map(muster_core::NoteSource::as_str))
+                .collect();
+            assert_eq!(sources, [None, Some("s"), None, Some("s"), None]);
         });
     }
 }
@@ -541,7 +554,7 @@ async fn seed_large<S: Store>(store: &S) {
         let body = "ü".repeat(len);
         fresh(
             store
-                .add_note(&c, &tid(task), NoteKind::Progress, body, &rsp)
+                .add_note(&c, &tid(task), NoteKind::Progress, body, None, &rsp)
                 .await
                 .unwrap(),
         );
@@ -625,7 +638,14 @@ fn a_page_of_small_records_spans_the_size_reads() {
             let task = if n < 150 { "aaa-1" } else { "aaa-2" };
             fresh(
                 store
-                    .add_note(&c, &tid(task), NoteKind::Progress, format!("n{n}"), &rsp)
+                    .add_note(
+                        &c,
+                        &tid(task),
+                        NoteKind::Progress,
+                        format!("n{n}"),
+                        None,
+                        &rsp,
+                    )
                     .await
                     .unwrap(),
             );

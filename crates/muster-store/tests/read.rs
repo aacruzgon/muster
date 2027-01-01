@@ -997,6 +997,7 @@ fn notes_and_links_come_back_in_their_order_whatever_the_order_they_were_created
                     kind: NoteKind::Progress,
                     body: format!("note {i}"),
                     created_at: at,
+                    source: None,
                 },
                 place(u32::try_from(i).unwrap() + 2, 0),
             )
@@ -2330,6 +2331,7 @@ fn notes_are_a_tasks_own_oldest_first_and_an_unknown_task_is_not_found() {
             kind,
             body: body.to_owned(),
             created_at: now() + secs(at),
+            source: None,
         };
         let wanted = [
             mk("uwb-1", "first", NoteKind::Progress, 0, "mac:w1"),
@@ -2476,7 +2478,7 @@ fn status_reports_the_servers_version_and_the_newest_schema_version() {
         let status = store.status().await.unwrap();
         let want = std::env::var("MUSTER_SURREAL_VERSION").unwrap_or_else(|_| "4.0.1".to_owned());
         assert_eq!(status.surrealdb_version, want);
-        assert_eq!(status.schema_version, SchemaVersion(21));
+        assert_eq!(status.schema_version, SchemaVersion(22));
     });
 }
 
@@ -2503,6 +2505,7 @@ fn notes_come_back_in_commit_order_within_a_commit_and_whatever_the_clock_did() 
             kind: NoteKind::Progress,
             body: body.to_owned(),
             created_at: at,
+            source: None,
         };
         let stopped = now();
         let wanted = [
@@ -2572,6 +2575,7 @@ fn show_answers_the_task_its_links_notes_and_events_as_the_four_reads_do() {
             kind: NoteKind::Finding,
             body: "found it".to_owned(),
             created_at: now(),
+            source: None,
         };
         note(&server, &note_one, place(2, 0)).await;
         seed::event(

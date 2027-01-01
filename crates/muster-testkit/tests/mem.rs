@@ -1900,6 +1900,38 @@ async fn defer_hides_a_task_until_its_instant_and_bumps_children_not_dependants(
 }
 
 #[tokio::test]
+async fn a_source_is_written_once_on_each_task() {
+    let fx = Fx::new().await;
+    fx.tasks(&["t", "u"]).await;
+    let add = async |who: &str, task: &str, kind, body: &str, source: Option<&str>| {
+        let source = source.map(|s| s.parse().unwrap());
+        fresh(
+            fx.store
+                .add_note(&fx.ctx(who), &id(task), kind, body.into(), source, &rsp)
+                .await
+                .unwrap(),
+        )
+    };
+    let first = add("mac:a", "pj-1", NoteKind::Comment, "one", Some("s")).await;
+    assert_eq!(first.source.as_ref().unwrap().as_str(), "s");
+    fx.advance(5);
+    let again = add("mac:b", "pj-1", NoteKind::Finding, "two", Some("s")).await;
+    assert_eq!(again, first);
+    assert_eq!(fx.get("pj-1").await.rev.get(), 2);
+    assert_eq!(
+        fx.verbs("pj-1").await,
+        [EventVerb::Created, EventVerb::NoteAdded]
+    );
+    let _ = add("mac:a", "pj-2", NoteKind::Comment, "one", Some("s")).await;
+    let _ = add("mac:a", "pj-1", NoteKind::Comment, "edited", Some("s2")).await;
+    for _ in 0..2 {
+        let _ = add("mac:a", "pj-1", NoteKind::Progress, "no source", None).await;
+    }
+    let count = async |task: &str| fx.store.notes(&id(task)).await.unwrap().len();
+    assert_eq!((count("pj-1").await, count("pj-2").await), (4, 1));
+}
+
+#[tokio::test]
 async fn a_note_bumps_rev_and_has_its_own_event() {
     let fx = Fx::new().await;
     fx.tasks(&["t"]).await;
@@ -1910,6 +1942,7 @@ async fn a_note_bumps_rev_and_has_its_own_event() {
             &id("pj-1"),
             NoteKind::Finding,
             "found it".into(),
+            None,
             &rsp,
         )
         .await
@@ -1931,6 +1964,7 @@ async fn a_note_bumps_rev_and_has_its_own_event() {
             &id("pj-9"),
             NoteKind::Finding,
             "x".into(),
+            None,
             &rsp,
         )
         .await
@@ -1944,6 +1978,7 @@ async fn a_note_bumps_rev_and_has_its_own_event() {
                 &id("pj-1"),
                 NoteKind::Question,
                 "why".into(),
+                None,
                 &rsp,
             )
             .await
@@ -2532,6 +2567,7 @@ async fn note(fx: &Fx, task: &str, body: &str) {
                 &id(task),
                 NoteKind::Finding,
                 body.into(),
+                None,
                 &rsp,
             )
             .await

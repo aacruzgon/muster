@@ -1215,6 +1215,7 @@ fn each_commit_to_task_or_event_is_reported_once() {
                 &task.id,
                 NoteKind::Progress,
                 "on it".into(),
+                None,
                 &response,
             )),
         )

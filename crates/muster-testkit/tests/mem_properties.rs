@@ -158,7 +158,7 @@ async fn exec(store: &MemStore, req: &Req, ctx: &WriteContext) -> Sent {
         Req::Reopen(t) => shown(store.reopen(ctx, &t, "back".into(), &rsp).await?),
         Req::Defer(t, until) => shown(store.defer(ctx, &t, until, &rsp).await?),
         Req::Edit(t, patch, guard) => shown(store.edit_task(ctx, &t, patch, guard, &rsp).await?),
-        Req::Note(t, kind, body) => shown(store.add_note(ctx, &t, kind, body, &rsp).await?),
+        Req::Note(t, kind, body) => shown(store.add_note(ctx, &t, kind, body, None, &rsp).await?),
         Req::Link(l) => shown(store.link(ctx, l, &rsp).await?),
         Req::Unlink(l) => shown(store.unlink(ctx, l, &rsp).await?),
     })

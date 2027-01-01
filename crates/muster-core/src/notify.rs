@@ -269,6 +269,7 @@ pub fn summary(notice: &Notice) -> String {
         NoticeKind::Answered => "the decision was answered".to_owned(),
         NoticeKind::SentBack => "the run was sent back".to_owned(),
         NoticeKind::Plan => "the plan changed".to_owned(),
+        NoticeKind::Comment => "a comment on the pull request".to_owned(),
         NoticeKind::Health => "health".to_owned(),
     };
     match &notice.task {
@@ -336,7 +337,7 @@ mod tests {
     use super::*;
     use crate::event::{EventTask, HistoryPosition};
     use crate::ids::{ClaimEpoch, ClaimToken};
-    use crate::notice::{HealthChange, NoticeNumber};
+    use crate::notice::{HealthChange, NoticeDetail, NoticeNumber};
 
     fn agent(s: &str) -> AgentId {
         s.parse().unwrap()
@@ -627,6 +628,26 @@ mod tests {
             summary(&n.numbered(NoticeNumber::new(1902))),
             "health notifier_lag: warn (was ok): p95 22 s (120 notices)"
         );
+    }
+
+    /// A comment's notice names the task and says one of its fixed texts.
+    #[test]
+    fn a_comments_summary_is_its_task_and_its_detail() {
+        let mut n = NewNotice {
+            agent: agent("mac:orch"),
+            kind: NoticeKind::Comment,
+            task: Some("uwb-17".parse().unwrap()),
+            event: None,
+            source: "ev1".into(),
+            created_at: now(),
+            health: None,
+            detail: Some(NoticeDetail::new("a person commented on the pull request")),
+        };
+        assert_eq!(n.check(), Ok(()));
+        let line = |n: &NewNotice| summary(&n.clone().numbered(NoticeNumber::FIRST));
+        assert_eq!(line(&n), "uwb-17: a person commented on the pull request");
+        n.detail = None;
+        assert_eq!(line(&n), "uwb-17: a comment on the pull request");
     }
 
     #[test]

@@ -15,8 +15,8 @@
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, Decision, EventVerb, LastClaim, NoteKind, ReadinessFacts, Revision, SpawnExclusion,
-    Status, SystemActor, Task, TaskId, TaskParts,
+    AgentId, Decision, EventVerb, LastClaim, NoteKind, NoteSource, ReadinessFacts, Revision,
+    SpawnExclusion, Status, SystemActor, Task, TaskId, TaskParts,
 };
 use serde_json::{Map, Value as Json, json};
 use surrealdb::types::{Array, Datetime, Object, RecordId, SurrealValue, Value};
@@ -37,6 +37,7 @@ const AT: Param = Param::new("at");
 const AUTHOR: Param = Param::new("author");
 const KIND: Param = Param::new("kind");
 const BODY: Param = Param::new("body");
+const SOURCE: Param = Param::new("source");
 const STATUS: Param = Param::new("status");
 const CLAIM: Param = Param::new("claim");
 const BLOCKED: Param = Param::new("blocked");
@@ -65,7 +66,7 @@ const EVENT: &str = "CREATE event SET task = $task, task_rev = $task_rev, task_s
 /// A note, at its `note_added` event's place in the task's history (`task_rev`, `task_seq`),
 /// which orders a task's notes.
 const NOTE: &str = "CREATE note SET task = $task, author = $author, kind = $kind, body = $body, \
-    created_at = $at, task_rev = $task_rev, task_seq = $task_seq RETURN NONE";
+    source = $source, created_at = $at, task_rev = $task_rev, task_seq = $task_seq RETURN NONE";
 
 // ---------------------------------------------------------------------------------------------
 // Reading the task and its facts
@@ -429,6 +430,7 @@ impl Commit {
         author: &AgentId,
         kind: NoteKind,
         body: &str,
+        source: Option<&NoteSource>,
     ) -> Result<(), Fail> {
         tx.run(
             Stmt::new(NOTE)
@@ -436,6 +438,7 @@ impl Commit {
                 .bind(AUTHOR, author.to_string())
                 .bind(KIND, wire(&kind)?)
                 .bind(BODY, body.to_owned())
+                .bind(SOURCE, source.map(ToString::to_string))
                 .bind(AT, self.at)
                 .bind(TASK_REV, place.rev)
                 .bind(TASK_SEQ, place.seq),

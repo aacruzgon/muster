@@ -1619,6 +1619,22 @@ async fn exercise_notes_and_reads(srv: &LiveServer, rec: &mut CoverageRecorder, 
         )
         .await;
     }
+    let sourced = json!({"kind": "comment", "body": "keep it", "source": "a comment"});
+    CONTRACT
+        .validate_request_body("addNote", "application/json", &sourced)
+        .unwrap();
+    // The second time, the answer is the first's note.
+    for _ in 0..2 {
+        srv.check(
+            "addNote",
+            Req::post(format!("/v1/tasks/{main_id}/notes"))
+                .key(srv.fresh_key())
+                .json(&sourced),
+            StatusCode::CREATED,
+            Some(rec),
+        )
+        .await;
+    }
     srv.check(
         "addNote",
         Req::post("/v1/tasks/uwb-999/notes")

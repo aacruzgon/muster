@@ -12,8 +12,8 @@ use utoipa::{PartialSchema, ToSchema};
 
 use muster_core::{
     AgentKind, BlockedOn, ClaimEnd, ClaimMode, DisplayStatus, DriftKind, EventVerb, LinkKind,
-    MemoryLevel, NoteKind, NoticeKind, Outcome, PhaseState, PlanReason, ProjectName, Rank,
-    RenewMode, Repeat, SearchField, Status, SystemActor, TaskKind,
+    MemoryLevel, NoteKind, NoteSource, NoticeKind, Outcome, PhaseState, PlanReason, ProjectName,
+    Rank, RenewMode, Repeat, SearchField, Status, SystemActor, TaskKind,
 };
 
 /// The wire names of `values`, in order.
@@ -78,16 +78,11 @@ pub(crate) const LINK_KINDS: [LinkKind; 4] = [
     LinkKind::Duplicates,
 ];
 /// Every note kind.
-pub(crate) const NOTE_KINDS: [NoteKind; 4] = [
-    NoteKind::Progress,
-    NoteKind::Finding,
-    NoteKind::Question,
-    NoteKind::Report,
-];
+pub(crate) const NOTE_KINDS: [NoteKind; 6] = NoteKind::ALL;
 /// Every notice kind.
-pub(crate) const NOTICE_KINDS: [NoticeKind; 14] = NoticeKind::ALL;
+pub(crate) const NOTICE_KINDS: [NoticeKind; 15] = NoticeKind::ALL;
 /// The notice kinds a subscription may name.
-pub(crate) const SUBSCRIBER_KINDS: [NoticeKind; 9] = NoticeKind::SUBSCRIBER;
+pub(crate) const SUBSCRIBER_KINDS: [NoticeKind; 10] = NoticeKind::SUBSCRIBER;
 /// Every event verb.
 pub(crate) const EVENT_VERBS: [EventVerb; 25] = EventVerb::ALL;
 /// Everywhere a search can match, in the order `matched` lists them.
@@ -188,6 +183,20 @@ pub(crate) fn link_kind() -> Object {
 }
 pub(crate) fn note_kind() -> Object {
     one_of(&NOTE_KINDS, "What a note records")
+}
+pub(crate) fn note_source() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .min_length(Some(1))
+        .max_length(Some(NoteSource::MAX_CHARS))
+        .description(Some(
+            "What a note was made from: one line of 1 to 300 characters that musterd doesn't \
+             interpret, which no other note of the task has",
+        ))
+        .build()
+}
+pub(crate) fn note_source_or_null() -> Object {
+    or_null(note_source())
 }
 pub(crate) fn release_note_kind() -> Object {
     ObjectBuilder::from(one_of(
