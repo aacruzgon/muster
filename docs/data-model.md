@@ -394,7 +394,13 @@ Migration `0022_note_source.surql` prepares for [comments from people](ci-events
 
 The notes the migration meets keep `source` unset, an `option<>` field needing no `MIGRATE EXISTING ROWS`, and none is guessed for them. It rewrites no row, and builds one index over every note. An export carries a note's source and its whole text, an `outside` note's too, and an import writes both back.
 
-**The database holds an `outside` note's text as any other's.** `musterd` withholds it from what it answers ([Security](security.md#what-people-write-on-a-pull-request)), so a build that knows schema 22 but doesn't withhold yet would show it. The only such builds are those of `main` between the migration's pull request (#1251) and the one that withholds: [never deploy one](operations.md#install-and-update).
+**The database holds an `outside` note's text as any other's.** `musterd` withholds it from what it answers ([Security](security.md#what-people-write-on-a-pull-request)), so a build that knows schema 22 but doesn't withhold yet would show it. The only such builds are those of `main` between the migration's pull request (#1251) and the one that withholds, which brings the next migration to keep them out.
+
+## The outside text migration
+
+Migration `0023_outside_withheld.surql` changes nothing in the schema: it holds only comments, so its number is recorded and no request is sent. The `musterd` that brings it is the first to withhold the text of an `outside` note. Once schema 23 is recorded, a `musterd` that knows only schema 22 refuses the database, as after any migration, so nobody can go back to a build that would show the notes stored by then.
+
+**It guards only a database that has it.** A build from between still starts on an older database, or a new one, and would show the `outside` notes that an import brings there. So [never deploy one](operations.md#install-and-update).
 
 ## Database guards
 
