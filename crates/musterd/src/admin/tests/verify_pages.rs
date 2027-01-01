@@ -247,6 +247,22 @@ async fn a_walk_that_reads_another_number_of_tasks_than_were_counted_fails() {
     );
 }
 
+/// A record longer than an answer is an error that says so, not the end of the table.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_longer_than_an_answer_is_an_error() {
+    let Some((server, _rig)) = migrated().await else {
+        return;
+    };
+    let long = format!("rank: '{}', ", "i".repeat(2000));
+    insert(&server, "INTO task", &[task("uwb", 1, 1, &long)]).await;
+    let sql = session(&server, 1000).await;
+    let error = check_history(&sql, 1).await.unwrap_err();
+    assert!(
+        matches!(error, VerifyError::Sql(SqlError::TooLarge)),
+        "{error}"
+    );
+}
+
 /// What the history check reads beside a page, it seeks through an index. Without that each page
 /// would read the whole table.
 #[tokio::test(flavor = "multi_thread")]

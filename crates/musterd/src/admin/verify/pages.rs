@@ -1,12 +1,13 @@
 //! Tables read a page at a time: an answer is at most 16 MiB
-//! ([`crate::admin::sql::MAX_ANSWER`]), which held about 17,000 tasks, and a database may hold
-//! 500,000 (N4).
+//! ([`crate::admin::sql::MAX_ANSWER`]), which held some 17,000 tasks by an estimate, and a database
+//! may hold 500,000 (N4).
 //!
 //! **A page** is the records after the last one read, in key order: `FROM task:['uwb', 100]>..`
 //! with a `LIMIT`, which SurrealDB 4.0.1 reads from the cursor on in that order, as it does for the
 //! export (docs/data-model.md, "A range scan has no order"). An `ORDER BY` would sort the rest of
 //! the table for every page. An answer that is still too long, which takes records far larger than
-//! any the store writes, is asked for again at half the size.
+//! any the store writes, is asked for again at half the size. One record longer than an answer is an
+//! error.
 //!
 //! **No snapshot.** `/sql` can't hold a transaction from one request to the next, and each statement
 //! outside one reads its own snapshot, so `verify` has never seen a table and its events at one
@@ -43,13 +44,17 @@ pub(super) fn array(value: &Value) -> Result<&[Value], VerifyError> {
 }
 
 /// The rows of `query`, given how many it may ask for: `limit`, which is halved for good when the
-/// answer is too long.
+/// answer is too long. One row that is too long is [`SqlError::TooLarge`].
 async fn rows(
     sql: &Sql,
     limit: &mut usize,
     query: impl Fn(usize) -> String,
 ) -> Result<Vec<Value>, VerifyError> {
     loop {
+        // `LIMIT 0` answers no row, which reads as the end of the table.
+        if *limit == 0 {
+            return Err(VerifyError::Answer);
+        }
         match first(sql, &query(*limit)).await {
             Err(VerifyError::Sql(SqlError::TooLarge)) if *limit > 1 => *limit /= 2,
             Ok(Value::Array(rows)) => return Ok(rows),
