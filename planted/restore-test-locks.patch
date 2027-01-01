@@ -1,0 +1,12 @@
+diff --git a/crates/musterd/src/admin/restore_test.rs b/crates/musterd/src/admin/restore_test.rs
+index 8209fce4..e742ccf0 100644
+--- a/crates/musterd/src/admin/restore_test.rs
++++ b/crates/musterd/src/admin/restore_test.rs
+@@ -46,6 +46,7 @@ pub(crate) async fn run(
+         source,
+     })?;
+     let binary = surreal_cli::binary(env);
++    let _lock = crate::admin::socket::lock_for_admin(env).await?;
+     // Listening before there is a server, so no signal finds it unguarded.
+     let mut stopped = pin!(stop_signal().await.map_err(AdminError::Signals)?);
+     let server = tokio::select! {

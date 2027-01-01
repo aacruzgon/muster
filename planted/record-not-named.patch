@@ -1,0 +1,14 @@
+diff --git a/crates/musterd/src/admin/verify/pages.rs b/crates/musterd/src/admin/verify/pages.rs
+index 7e20a4aa..2026d83d 100644
+--- a/crates/musterd/src/admin/verify/pages.rs
++++ b/crates/musterd/src/admin/verify/pages.rs
+@@ -62,7 +62,8 @@ async fn rows(
+                 let named = first(sql, &query("id", 1)).await?;
+                 let row = array(&named)?.first().ok_or(VerifyError::Answer)?;
+                 let record = text(row, "id")?.to_owned();
+-                return Err(VerifyError::TooLong { record, source });
++                drop(record);
++                return Err(VerifyError::Sql(source));
+             }
+             Ok(Value::Array(rows)) => return Ok(rows),
+             Ok(_) => return Err(VerifyError::Answer),
