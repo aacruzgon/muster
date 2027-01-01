@@ -405,13 +405,15 @@ async fn it_holds_the_admin_lock_while_it_asks_the_database() {
     let rig = Rig::new(&silent.local_addr().unwrap().to_string());
     rig.password("admin.pass", "secret");
     let command = verify(&rig.manifest(0, 0));
+    // Looked at in the branch's own future: the command is dropped, and its lock with it, before a
+    // branch's handler runs.
+    let meanwhile = async {
+        let _signing_in = silent.accept().await.unwrap();
+        admin_socket::probe(&rig.socket()).unwrap()
+    };
     tokio::select! {
         ran = rig.run(command) => panic!("ended without an answer: {ran:?}"),
-        connected = silent.accept() => {
-            let _signing_in = connected.unwrap();
-            let probe = admin_socket::probe(&rig.socket()).unwrap();
-            assert_eq!(probe, Probe::Running);
-        }
+        probe = meanwhile => assert_eq!(probe, Probe::Running),
     }
 }
 
