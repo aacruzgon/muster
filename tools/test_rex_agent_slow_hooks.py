@@ -110,7 +110,7 @@ class HookTest(Base):
 
     def test_a_message_that_came_while_agys_stop_hook_waited_goes_on_with_the_turn(self):
         d = self.worker("agy")
-        slow = lambda d, text: self.ra.agy_inbox_push(d, "[from orch] late", "orch")
+        slow = lambda d, text, held: self.ra.agy_inbox_push(d, "[from orch] late", "orch")
         with mock.patch.object(self.ra, "muster_turn_report", slow), \
                 mock.patch.object(self.ra, "push_to_orchestrator", lambda *a: True):
             said = json.loads(self.hook(d, "agy-stop"))

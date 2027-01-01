@@ -2155,6 +2155,7 @@ MUSTER_LEASE = "15m"
 MUSTER_RENEW_SECONDS = 300  # the keeper's period: every 5 minutes, or a third of a shorter lease
 MUSTER_CLAIM_TRIES = 3  # the CLI retries under one idempotency key; this repeats it on exit 6
 MUSTER_ENV = ("MUSTER_AGENT", "MUSTER_TASK", "MUSTER_TOKEN", "MUSTER_PROJECT")
+CLAIM_ENV = "muster.env"  # in a run dir: its claim as shell settings, mode 600
 MUSTER_IDENT = ("MUSTER_AGENT_KIND", "MUSTER_LAUNCHER", "MUSTER_RUN",  # K12: who and what ran it
                 "MUSTER_ORCHESTRATOR")  # and which agent orchestrates it (#522)
 MUSTER_AGENT_ID = re.compile(r"[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}")
@@ -2359,13 +2360,21 @@ def muster_claim(name, task_id, project, lease):
             % (len(p.stdout or ""), name), code=9)
 
 
-def muster_release(claim, why):
-    """Gives back a claim whose worker never started, with WHY as a progress note: whether it
-    did."""
+def claim_record(got, name, lease):
+    """muster.json for the claim GOT, `muster claim`'s answer to worker NAME."""
+    return {"task": got["task"], "token": got["token"], "agent": name,
+            "project": got["task"].rsplit("-", 1)[0], "epoch": got.get("epoch"),
+            "lease_until": got.get("lease_until"), "lease": lease,
+            "repeat": got.get("repeat"), "muster_bin": muster_bin()}
+
+
+def muster_release(claim, why, note=None):
+    """Gives back a claim whose worker never started (or, with NOTE, that a retask can't use), with
+    WHY as a progress note: whether it did."""
     p = muster(["release", claim["task"], "--note", "-"], agent=claim["agent"],
                task=claim["task"], token=claim["token"],
-               stdin="rex-agent spawn %s failed before the worker started: %s\n"
-                     % (claim["agent"], why))
+               stdin="%s: %s\n" % (note or "rex-agent spawn %s failed before the worker started"
+                                   % claim["agent"], why))
     if p.returncode == 0:
         print("rex-agent: released %s" % claim["task"], file=sys.stderr)
     else:
@@ -2397,6 +2406,10 @@ def write_claim(d, claim):
     with os.fdopen(fd, "w") as f:
         json.dump(claim, f, indent=2)
     os.replace(tmp, path)
+    # The same claim as shell settings: a Claude worker's shell commands source it (env_line),
+    # so a swapped claim (retask) reaches a running worker.
+    write_atomic(os.path.join(d, CLAIM_ENV), "".join(
+        "export %s=%s\n" % (k, shlex.quote(v)) for k, v in muster_worker_env(d).items()), mode=0o600)
 
 
 def live_claim(d):
@@ -2407,12 +2420,71 @@ def live_claim(d):
     return m
 
 
-def update_claim(d, **fields):
-    m = read_json(os.path.join(d, "muster.json"))
-    if m:
+def same_claim(a, b):
+    """Whether A and B, each a run's claim as read at some time, are one claim."""
+    return bool(a and b) and (a.get("task"), a.get("token")) == (b.get("task"), b.get("token"))
+
+
+# A turn's end and a retask. The end acts on the claim the turn worked under (turn_claim, read
+# before the status says `done`, which is what lets a retask in), never on one a retask has put
+# there since; and the two are serialised on turn_lock, so a retask waits for an end that is
+# still being acted on, and no end is acted on halfway through a swap.
+TURN_LOCK_SECONDS = 120  # how long a turn's end or a retask waits for the other
+
+
+def turn_lock(d):
+    """held_lock for a turn's end being acted on, or a retask. A turn's end that can't have it
+    goes on: it acts on its own turn_claim only."""
+    return held_lock(os.path.join(d, "turn.lock"), TURN_LOCK_SECONDS)
+
+
+def turn_claim(d, turn=None):
+    """The claim that a turn that has just ended acts on, {} for none. TURN is a Codex turn's id:
+    a turn that was there before a retask (`before_turns`), whenever its end is read, worked
+    under the task the retask took the worker off."""
+    m = read_json(os.path.join(d, "muster.json")) or {}
+    if turn and turn in (m.get("before_turns") or ()):
+        return {"task": m.get("previous")}
+    return m
+
+
+def claim_lock(d):
+    """held_lock for a change of the run's claim files, so a renewal of one claim can't write over
+    the claim a retask has just put there."""
+    return held_lock(os.path.join(d, "claim.lock"), 5)
+
+
+def update_claim(d, only=None, **fields):
+    """Writes FIELDS into muster.json. With ONLY, a claim read earlier, writes nothing (None) once
+    the run holds another one: a retask may come while ONLY's `muster` call is out."""
+    with claim_lock(d):
+        m = read_json(os.path.join(d, "muster.json"))
+        if not m or (only and not same_claim(m, only)):
+            return None
         m.update(fields)
         write_claim(d, m)
     return m
+
+
+def env_line(d):
+    """The line a Claude worker's SessionStart hook puts in CLAUDE_ENV_FILE, which Claude Code runs
+    before each shell command: it reads the run's claim as it is then."""
+    path = shlex.quote(os.path.join(d, CLAIM_ENV))
+    return "if [ -r %s ]; then . %s; fi\n" % (path, path)
+
+
+def add_env_line(d):
+    path = os.environ.get("CLAUDE_ENV_FILE")
+    if not path:
+        return
+    line = env_line(d)
+    try:
+        with open(path, "a+") as f:
+            f.seek(0)
+            if line not in f.read():
+                f.write(line)
+    except OSError as e:
+        sys.stderr.write("rex-agent: couldn't write CLAUDE_ENV_FILE (%s)\n" % e)
 
 
 def muster_as(claim, args, stdin=None, timeout=60):
@@ -2434,7 +2506,9 @@ def claim_log(d, text):
 
 
 def task_state(claim):
-    """(the task's status, whether the worker itself closed or blocked it), or (None, False);
+    """(the task's status, whether the worker itself closed or blocked it, whether it was closed as
+    done with no other agent having claimed it since: the normal end of a task, whoever closed
+    it), or (None, False, False);
     None when musterd stayed busy (exit 5: its pages wait for a turn, GitHub #464) through every
     read, which leaves the question open, as for `muster run`."""
     for attempt in range(MUSTER_HISTORY_TRIES):
@@ -2449,27 +2523,41 @@ def task_state(claim):
     try:
         got = json.loads(p.stdout) if p.returncode == 0 else {}
         status = got["task"]["status"]
-    except (ValueError, KeyError, TypeError):
-        return None, False
-    ends = [e for e in got.get("events") or [] if e.get("verb") in ("closed", "blocked")]
-    by = ((ends[-1].get("actor") or {}).get("agent") or "") if ends else ""
-    return status, status in ("closed", "blocked") and by.split(":")[-1] == claim["agent"]
+        outcome = got["task"].get("outcome")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None, False, False
+
+    def last(*verbs):
+        """The worker name of the agent that made the last event of VERBS, or None."""
+        by = [(e.get("actor") or {}).get("agent") or "" for e in got.get("events") or []
+              if e.get("verb") in verbs]
+        return by[-1].split(":")[-1] if by else None
+
+    done = status == "closed" and outcome == "done" and last("claimed") in (None, claim["agent"])
+    return status, status in ("closed", "blocked") and \
+        last("closed", "blocked") == claim["agent"], done
 
 
-def end_claim(d, claim, how, detail=None, state=(None, False)):
+def end_claim(d, claim, how, detail=None, state=(None, False, False)):
+    """Records CLAIM as over; a task closed as done ends as `closed`, never as lost. None when the
+    run holds another claim by now."""
+    if state[2:] == (True,):
+        how = "closed"
     ended = {"how": how, "at": time.time()}
     if detail:
         ended["detail"] = detail[:300]
     if state[0]:
         ended.update(status=state[0], by_worker=state[1])
-    update_claim(d, ended=ended)
+    written = update_claim(d, claim, ended=ended)
     claim_log(d, "%s: %s%s" % (claim["task"], how, " (%s)" % detail if detail else ""))
+    return written
 
 
 def claim_lost(d, claim, p, why):
     """Exit 4: the worker no longer holds its task (it expired and was taken, was released,
     closed or blocked, or taken back with --force). Records it, and tells the orchestrator,
-    unless the worker closed or blocked the task itself. False, with nothing recorded or told,
+    unless the worker closed or blocked the task itself or the task was closed as done, its normal
+    end, or a retask has replaced the claim meanwhile. False, with nothing recorded or told,
     when the history that says which stayed busy: the next renewal asks again."""
     state = task_state(claim)
     if state is None:
@@ -2477,8 +2565,7 @@ def claim_lost(d, claim, p, why):
                   "asking again later" % (claim["task"], why))
         return False
     status = state[0]
-    end_claim(d, claim, "lost", muster_problem(p), state)
-    if state[1]:
+    if not end_claim(d, claim, "lost", muster_problem(p), state) or state[1] or state[2:] == (True,):
         return True
     name = os.path.basename(d)
     meta = read_json(os.path.join(d, "meta.json"), {}) or {}
@@ -2513,34 +2600,89 @@ def muster_renew(d, why, even_ended=False):
             got = json.loads(p.stdout)
         except ValueError:
             got = {}
-        update_claim(d, lease_until=got.get("lease_until") or claim.get("lease_until"),
+        update_claim(d, claim, lease_until=got.get("lease_until") or claim.get("lease_until"),
                      renewed=time.time(), ended=None, dead_seen=None)
         if got.get("mode") == "revived":
             claim_log(d, "%s: renewed (%s), the lapsed claim revived" % (claim["task"], why))
     elif p.returncode == 4:
         if not claim_lost(d, claim, p, "renewing it (%s) got exit 4" % why):
             if claim.get("ended"):  # asked past its end (resume): the next hook asks again
-                update_claim(d, ended=dict(claim["ended"], unsure=True))
+                update_claim(d, claim, ended=dict(claim["ended"], unsure=True))
             return 5
     else:
         claim_log(d, "%s: renew (%s) failed: %s (exit %d)" % (claim["task"], why,
                                                               muster_problem(p), p.returncode))
         if claim.get("ended"):  # asked past its end (resume) and not told: hooks ask again
-            update_claim(d, ended=dict(claim["ended"], unsure=True))
+            update_claim(d, claim, ended=dict(claim["ended"], unsure=True))
     return p.returncode
 
 
+# "You no longer hold task X" reaches a worker once: as the line at a prompt (lost_notice), or as
+# musterd's `taken_back` or `expired` notice, pushed or in its inbox. A task closed as done is its
+# normal end and says nothing. TOLD_LOST, in the run, holds the tasks it was told of (and the one
+# a retask took it off), until the worker is given one of them again.
+TOLD_LOST = "told-lost.json"
+LOSS_KINDS = ("taken_back", "expired")
+LOSS_PUSH = re.compile(r"\[muster #\d+\]\s+(\S+):\s+the claim (was taken back|expired)\b")
+
+
+def told_lost(d, task):
+    return task in (read_json(os.path.join(d, TOLD_LOST), {}) or {})
+
+
+def set_told_lost(d, task, told=True):
+    with claim_lock(d):
+        path = os.path.join(d, TOLD_LOST)
+        tasks = read_json(path, {}) or {}
+        if told:
+            tasks[task] = time.time()
+        elif tasks.pop(task, None) is None:
+            return
+        write_json(path, tasks)
+
+
 def lost_notice(d):
-    """What a worker is told at its next prompt once its claim is lost, or ''."""
+    """What a worker is told at its next prompt once its claim is lost, or ''. Whoever delivers it
+    records that with said_lost."""
     m = read_json(os.path.join(d, "muster.json")) or {}
     e = m.get("ended") or {}
-    if e.get("how") != "lost" or e.get("by_worker"):
+    if e.get("how") != "lost" or e.get("by_worker") or e.get("told") or told_lost(d, m.get("task")):
         return ""
     return ("[rex-agent] Muster says you no longer hold task %s (exit 4: %s; the task is %s). Its "
             "lease expired and it was taken, it was released, or the orchestrator took it back. "
             "Stop working on it: don't close, block or note it, and say in your report what you "
             "had done." % (m.get("task"), e.get("detail") or "lease lost",
                            e.get("status") or "unknown"))
+
+
+def said_lost(d):
+    m = read_json(os.path.join(d, "muster.json")) or {}
+    set_told_lost(d, m.get("task"))
+
+
+def judge_loss(d, task, kind):
+    """What a `taken_back` or `expired` notice (KIND) about TASK is to the worker of run D: "drop"
+    (it was told, or it is the task's normal end), "lost" (its claim's loss, which lost_notice
+    says in full) or "say" (news as it stands)."""
+    m = read_json(os.path.join(d, "muster.json")) or {}
+    if not m.get("agent"):
+        return "say"
+    if told_lost(d, task):
+        return "drop"
+    if task == m.get("task"):
+        if live_claim(d) and kind == "taken_back" \
+                and load_status(d).get("state") not in ("closed", "exited"):
+            meta = read_json(os.path.join(d, "meta.json"), {}) or {}
+            if worker_liveness(os.path.basename(d), meta) == "alive" \
+                    and muster_renew(d, "taken back") == 0:
+                return "drop"  # it holds the task again: the notice is older than that claim
+        e = (read_json(os.path.join(d, "muster.json")) or {}).get("ended") or {}
+        if e.get("how") == "closed" or e.get("how") == "lost" and e.get("by_worker"):
+            return "drop"
+        if e.get("how") == "lost":
+            return "lost"
+    state = task_state({"task": task, "agent": m["agent"], "muster_bin": m.get("muster_bin")})
+    return "drop" if state and state[2:] == (True,) else "say"
 
 
 # ---- notices (R5): fetched from the inbox by the hooks and the Codex watcher, pushed by musterd
@@ -2660,7 +2802,20 @@ def muster_inbox(d, why):
     if moot:
         claim_log(d, "inbox (%s): %s about %s left out: the claim was renewed since" % (
             why, ", ".join("#%d %s" % (n["number"], n.get("kind")) for n in moot), m.get("task")))
-    return [inbox_line(n) for n in fresh if n not in moot]
+    lines = []
+    for n in (n for n in fresh if n not in moot):
+        task, kind = n.get("task"), n.get("kind")
+        if kind in LOSS_KINDS and task:
+            # A "lost" claim's line is left to lost_notice, which the same prompt or turn says.
+            verdict = judge_loss(d, task, kind)
+            if verdict != "say":
+                claim_log(d, "inbox (%s): #%d %s about %s left out" % (why, n["number"], kind, task))
+                continue
+            # Its own claim may still be renewed (Muster didn't answer): not told of a loss yet.
+            if kind == "taken_back" and task != m.get("task"):
+                set_told_lost(d, task)
+        lines.append(inbox_line(n))
+    return lines
 
 
 # Lease notices (GitHub #351). A worker's lease is rex-agent's to keep, not the worker's: its
@@ -2786,29 +2941,67 @@ def tell_notices(name, text, send):
         claim_log(run_dir(name), "%s: lease notice%s %s answered by renewing; not delivered" % (
             renewed, "s" if len(quiet) > 1 else "", ", ".join("#%d" % n for _, n in quiet)))
     rest = [(l, n) for l, n in zip(lines, numbers) if not answered(l)]
+    # Judged before the notice log is locked too: it may ask Muster.
+    d = run_dir(name) if NAME_RE.match(name or "") else None
+    stale, losses, lost = [], [], []
+    for l, n in rest if d else ():
+        m = LOSS_PUSH.match(l.strip())
+        if not m:
+            continue
+        task, kind = m.group(1), "expired" if m.group(2) == "expired" else "taken_back"
+        verdict = judge_loss(d, task, kind)
+        claim = read_json(os.path.join(d, "muster.json")) or {}
+        if verdict == "drop" or task in losses:
+            stale.append((l, n))
+        elif verdict == "lost":
+            losses.append(task)
+            lost.append(lost_notice(d))
+        elif claim.get("agent") and kind == "taken_back" and task != claim.get("task"):
+            losses.append(task)  # its own claim may still be renewed: not told of a loss yet
+    if stale:
+        claim_log(d, "notice%s %s not delivered: nothing new about a task that is no longer held"
+                  % ("s" if len(stale) > 1 else "", ", ".join("#%d" % n for _, n in stale)))
+        rest = [x for x in rest if x not in stale]
+    dropped_text = lambda: "%s: notice%s %s not delivered: that the task is no longer held is " \
+        "not news" % (name, "s" if len(stale) > 1 else "", ", ".join("#%d" % n for _, n in stale))
+
+    def deliver_kept(kept):
+        """SEND, with the losses recorded first: the message starts a turn whose prompt hook would
+        say them again."""
+        for task in losses:
+            set_told_lost(d, task)
+        try:
+            return send("\n".join([l for l, _ in kept] + [x for x in lost if x]))
+        except BaseException:
+            for task in losses:
+                set_told_lost(d, task, False)
+            raise
+
     seen = NoticeLog(name)
     try:
         seen.__enter__()
     except NoticeLogBusy:
         if not rest:
-            return said()
-        return send("\n".join(l for l, _ in rest)) + \
-            "; the notice log is busy, so repeats weren't checked"
+            return said() if quiet else dropped_text()
+        return deliver_kept(rest) + "; the notice log is busy, so repeats weren't checked"
     try:
-        seen.add([n for _, n in quiet])
+        seen.add([n for _, n in quiet + stale])
         keep = [(l, n) for l, n in rest if not seen.seen(n)]
         if not keep:
             if quiet:
                 return said()
+            if stale:
+                return dropped_text()
             return "%s: notice%s %s already delivered; dropped" % (
                 name, "s" if len(numbers) > 1 else "", ", ".join("#%d" % n for n in numbers))
-        note = send("\n".join(l for l, _ in keep))
+        note = deliver_kept(keep)
         seen.add([n for _, n in keep])
     finally:
         seen.__exit__(None, None, None)
     dropped = len(rest) - len(keep)
     return note + ("; %d repeated notice(s) dropped" % dropped if dropped else "") + \
-        ("; %d lease notice(s) answered by renewing" % len(quiet) if quiet else "")
+        ("; %d lease notice(s) answered by renewing" % len(quiet) if quiet else "") + \
+        ("; %d stale notice(s) of a lost or finished task dropped" % len(stale) if stale else "")
 
 
 def orchestrator_agent(meta, bin=None):
@@ -2968,21 +3161,23 @@ def task_column(d):
     return "%s %s" % (m["task"], status)
 
 
-def muster_turn_report(d, text):
+def muster_turn_report(d, text, held=None):
     """A worker's turn ended: renew, then leave its report as a `report` note on the task while
-    the worker still holds it (a worker that closed its task already gave its report)."""
+    the worker still holds it (a worker that closed its task already gave its report). HELD is the
+    claim the run had as the turn ended: none is left on the task of a retask made since."""
+    held = turn_claim(d) if held is None else held
     if muster_renew(d, "turn ended") != 0:
         return
     claim = live_claim(d)
     body = (text or "").strip()
-    if not claim or not body:
+    if not claim or not body or not same_claim(claim, held):
         return
     if len(body) > PUSH_LIMIT:
         body = body[:PUSH_LIMIT] + "\n\n[... cut at %d characters]" % PUSH_LIMIT
     p = muster_as(claim, ["note", claim["task"], "--kind", "report"], stdin=body + "\n",
                   timeout=30)
     if p.returncode == 0:
-        update_claim(d, noted=report_digest(text))
+        update_claim(d, claim, noted=report_digest(text))
     else:
         claim_log(d, "%s: report note failed: %s (exit %d)" % (claim["task"], muster_problem(p),
                                                               p.returncode))
@@ -2993,11 +3188,12 @@ def report_digest(text):
     return hashlib.sha256((text or "").strip().encode()).hexdigest()[:16]
 
 
-def muster_give_back(d, how, note=None, note_kind=None, reason=None, report=None):
+def muster_give_back(d, how, note=None, note_kind=None, reason=None, report=None, only=None):
     """Ends the run's claim as HOW: release (with NOTE, of NOTE_KIND), close (with REPORT) or
-    block --on person (with REASON). Returns a line saying what happened, or '' with no claim."""
+    block --on person (with REASON). Returns a line saying what happened, or '' with no claim, or
+    with another one than ONLY, a claim read earlier."""
     claim = live_claim(d)
-    if not claim:
+    if not claim or (only and not same_claim(claim, only)):
         return ""
     t = claim["task"]
     if how == "close":
@@ -3022,6 +3218,8 @@ def muster_give_back(d, how, note=None, note_kind=None, reason=None, report=None
                    "to say whether %s closed or blocked it itself: look with `muster show %s " \
                    "--events`" % (t, done, claim["agent"], t)
         end_claim(d, claim, "lost", muster_problem(p), state)
+        if state[2:] == (True,):
+            return "Muster task %s is already closed: left as it is" % t
         return "Muster task %s was no longer %s's (it is %s%s): left as it is" % (
             t, claim["agent"], state[0] or "in an unknown state",
             ", by the worker itself" if state[1] else "")
@@ -3094,13 +3292,13 @@ def muster_release_dead(name, d, found_by):
     alive = worker_liveness(name, meta)
     if alive == "alive":
         if claim.get("dead_seen"):
-            update_claim(d, dead_seen=None)
+            update_claim(d, claim, dead_seen=None)
         return False
     if alive != "dead":
         return False
     seen, now = claim.get("dead_seen"), time.time()
     if not seen or now - seen > DEAD_STALE_SECONDS:
-        update_claim(d, dead_seen=now)
+        update_claim(d, claim, dead_seen=now)
         claim_log(d, "%s: %s looks dead (%s); given back if it still is in %ds"
                   % (claim["task"], name, found_by, DEAD_GRACE_SECONDS))
         return False
@@ -3112,7 +3310,7 @@ def muster_release_dead(name, d, found_by):
                                 "%s.\n" % (name, found_by, os.path.join(d, "result.md")))
     m = read_json(os.path.join(d, "muster.json")) or {}
     if (m.get("ended") or {}).get("how") == "released":
-        update_claim(d, ended=dict(m["ended"], dead=True))
+        update_claim(d, m, ended=dict(m["ended"], dead=True))
     if not live_claim(d):
         push_to_orchestrator(d, meta, "[rex-agent] worker %s died (found by %s): %s."
                              % (name, found_by, msg))
@@ -3601,10 +3799,7 @@ def _claim_and_spawn(a, session, name, d, task, cwd, agent, label, acct, acct_en
     if from_muster:
         # Everything that can refuse the spawn is checked by now: from here a failure releases.
         got = muster_claim(name, a.task_id, a.project, a.lease or MUSTER_LEASE)
-        claim = {"task": got["task"], "token": got["token"], "agent": name,
-                 "project": got["task"].rsplit("-", 1)[0], "epoch": got.get("epoch"),
-                 "lease_until": got.get("lease_until"), "lease": a.lease or MUSTER_LEASE,
-                 "repeat": got.get("repeat"), "muster_bin": muster_bin()}
+        claim = claim_record(got, name, a.lease or MUSTER_LEASE)
         print("rex-agent: claimed %s as %s until %s" % (claim["task"], name, claim["lease_until"]),
               file=sys.stderr)
     started = []  # set once Rex has opened the worker's pane: from then on the claim is its own
@@ -3881,6 +4076,234 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         show["task"] = claim["task"]
         show["lease_until"] = claim["lease_until"]
     print(json.dumps(show, indent=2))
+
+
+# ---- retask: a living worker's claim moves to another task
+#
+# The worker's process keeps the environment it was launched with, so the new claim reaches it
+# through files: muster.json (the hooks, the keeper, the watcher, `close` and `rex-agent muster`,
+# which the others are told to use), muster.env (a Claude worker's shell commands, env_line) and,
+# for Codex, its worktree's .codex/config.toml (read when its thread is next loaded).
+
+RETASK_MESSAGE = """\
+[rex-agent] You have a new task: you now hold Muster task %(task)s%(old)s. Your brief is in \
+%(brief)s: read it and carry it out.
+%(env)s"""
+RETASK_ENV_CLAUDE = """\
+Your shell commands get the new `MUSTER_TASK` and `MUSTER_TOKEN` on their own. If \
+`echo "$MUSTER_TASK"` doesn't print %(task)s, %(plain)s If that can't reach the server (Claude \
+Code's sandbox can stop it in a worker this old), say so in your report."""
+RETASK_ENV_OTHER = """\
+Your environment still holds the claim you had before, so %(plain)s"""
+RETASK_PLAIN = """\
+write each `muster` command as `rex-agent muster` with the same words after it, as in `rex-agent \
+muster show %(task)s --json`, and run it as you run `muster`, as one plain command: it sends the \
+claim you hold now."""
+RETASK_ENV_MARKERS = """\
+Finish as before, with DONE or BLOCKED on the first line of your final message: rex-agent acts on \
+%(task)s for you."""
+
+
+def cmd_muster(args):
+    """`rex-agent muster ARGS` in a worker: `muster ARGS` with the claim the run holds now, for a
+    worker whose own environment has an older one (retask). The token goes in the child's
+    environment only. Only the calls to musterd (MUSTER_UNSANDBOXED, never `muster run`, which
+    runs any program), and never --force."""
+    d = os.environ.get("REX_AGENT_RUN")
+    claim = read_json(os.path.join(d, "muster.json")) if d else None
+    if not claim:
+        die("`rex-agent muster` is for a worker that holds a Muster claim (REX_AGENT_RUN)")
+    if (_positionals(args, {"--agent", "--project"}) + [""])[0] not in MUSTER_UNSANDBOXED:
+        die("`rex-agent muster` runs only these: %s" % ", ".join(MUSTER_UNSANDBOXED))
+    if any(x == "--force" or x.startswith("--force=") for x in args):
+        die("`rex-agent muster` takes no --force")
+    env = dict(os.environ)
+    for k in MUSTER_ENV + MUSTER_IDENT:
+        env.pop(k, None)
+    env.update(muster_worker_env(d))
+    name = os.path.basename(d)
+    env.update(run_ident(name, read_json(os.path.join(d, "meta.json"), {}) or {}))
+    program = claim.get("muster_bin") or muster_bin()
+    try:
+        os.execvpe(program, [program] + list(args), env)
+    except OSError as e:
+        die("couldn't run %s: %s" % (program, e), code=6)
+
+
+def stop_lease_keeper(d, name):
+    """Stop the worker's lease keeper (only the recorded pid, and only while it is still this
+    worker's keeper) and forget it, so that the next start isn't refused."""
+    pid = keeper_pid(d, name)
+    if pid and pid != os.getpid():
+        with contextlib.suppress(OSError):
+            os.kill(pid, 15)
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(d, "lease-keeper.pid"))
+
+
+def codex_turns_before(d, meta, refusal):
+    """The ids of the latest turns of a Codex worker's thread, [] with no thread recorded. Its
+    status is the watcher's, which may lag or be gone, so the daemon is asked: dies with REFUSAL
+    while a turn runs, and when the daemon gives no answer."""
+    thread = codex_thread_of(d, meta)
+    if meta.get("agent") != "codex" or not thread:
+        return []
+    try:
+        c = Codex(timeout=CODEX_STOP_TIMEOUT, sock=meta.get("codex_sock"),
+                  call_timeout=CODEX_STOP_TIMEOUT)
+        try:
+            turns = c.result("thread/turns/list", {"threadId": thread, "limit": CODEX_CATCH_UP,
+                                                   "itemsView": "notLoaded"}).get("data") or []
+        finally:
+            c.close()
+    except (CodexError, OSError, EOFError) as e:
+        die("couldn't ask Codex whether %s is in a turn (%s): nothing changed"
+            % (meta.get("name") or os.path.basename(d), e), code=6)
+    if turns and turns[0].get("status") == "inProgress":
+        die(refusal)
+    return [t["id"] for t in turns if t.get("id")]
+
+
+def cmd_retask(a):
+    d = need_run(a.name)
+    extra = sys.stdin.read() if a.brief == "-" else a.brief or ""
+    with spawn_lock(a.name, wait=SPAWN_NAME_SECONDS) as mine:
+        if not mine:
+            die("another spawn or retask of %s is under way" % a.name, code=3)
+        with turn_lock(d) as free:
+            if not free:
+                die("the end of %s's turn is still being acted on: try again" % a.name, code=3)
+            _retask(a, d, extra)
+
+
+def _retask(a, d, extra):
+    """cmd_retask under the name's lock. Nothing of the old claim is changed until the new task is
+    claimed and its brief read."""
+    name = a.name
+    meta = read_json(os.path.join(d, "meta.json"))
+    if name == "human":
+        die("a worker from Muster can't be named human (Muster's name for the person)")
+    if load_status(d).get("state") == "closed":
+        die("%s is closed: spawn a worker for %s" % (name, a.task_id))
+    gone, meta = pane_gone(d, meta)
+    if gone:
+        die("worker %r is no longer running: spawn a worker for %s" % (name, a.task_id))
+    # The turn's end acts on the claim the run holds by then: its report is noted on it, and a
+    # Codex worker's DONE or BLOCKED closes or blocks it.
+    in_turn = lambda: load_status(d).get("state") in ACTIVE
+    turn = "%s is in a turn, whose end would be taken for %s: retask it once the turn has ended" \
+        % (name, a.task_id)
+    if in_turn():
+        die(turn)
+    codex_turns_before(d, meta, turn)
+    old = read_json(os.path.join(d, "muster.json"))
+    held = False
+    if live_claim(d):
+        if old["task"] == a.task_id:
+            die("%s already holds %s" % (name, a.task_id))
+        code = muster_renew(d, "retask")  # the server's word on whether it is still held
+        if code == 0:
+            held = True
+        elif code != 4:
+            die("couldn't tell whether %s still holds %s (muster exit %s): nothing changed"
+                % (name, old["task"], code), code=code or 1)
+    if held and not a.release:
+        die("%s still holds %s, which a retask would leave unkept: close or block it first, or "
+            "pass --release to give it back" % (name, old["task"]))
+    if meta.get("agent") == "codex" and meta.get("muster_fallback") \
+            and muster_task(a.task_id, name).get("serves"):
+        die("%s waits for a verdict that only its worker can report, with `muster step`, and this "
+            "one can't run it: %s" % (a.task_id, meta["muster_fallback"]))
+    if meta.get("agent") == "agy" and not old and muster_takes_agy(name, run_ident(name, meta)):
+        meta["muster_kind"] = "agy"
+        write_json(os.path.join(d, "meta.json"), meta)
+    lease = a.lease or MUSTER_LEASE
+    got = muster_claim(name, a.task_id, None, lease)
+    claim = claim_record(got, name, lease)
+    try:
+        brief = muster_brief(claim["task"], name)
+        if in_turn():  # one began while Muster was asked
+            die(turn)
+        # No end of a turn that is there now acts on the new claim, however late it is read.
+        before = codex_turns_before(d, meta, turn)
+        if before:
+            claim.update(before_turns=before, previous=(old or {}).get("task"))
+    except BaseException as e:
+        if claim["repeat"] != "already_yours":  # not one the worker had claimed itself
+            why = _last_die[0] if isinstance(e, SystemExit) and _last_die else repr(e)
+            muster_release(claim, why, "rex-agent retask %s failed" % name)
+        raise
+    brief = brief.rstrip("\n") + "\n" + (EXTRA_BRIEF + extra.strip() + "\n" if extra.strip() else "")
+    swapped = bool(old and old.get("task") != claim["task"])
+
+    set_told_lost(d, claim["task"], False)
+    if swapped:  # no more notices of losing the task it is taken off
+        set_told_lost(d, old["task"])
+    with claim_lock(d):
+        write_claim(d, claim)
+    os.chmod(d, 0o700)  # it holds the claim's token
+    # Read again: a `resume` may have moved the worker while Muster was asked.
+    meta = read_json(os.path.join(d, "meta.json")) or meta
+    meta.update(muster=claim, task=brief)
+    meta.pop("audit_run", None)  # the old task's: a push must not be reported on it
+    write_meta_keeping_watcher(d, meta)
+    task_file = os.path.join(d, "task.md")
+    write_atomic(task_file, brief)
+    stop_lease_keeper(d, name)
+    start_lease_keeper(d, name)
+    claim_log(d, "retask: claimed %s%s" % (claim["task"],
+                                           " in place of %s" % old["task"] if swapped else ""))
+
+    wt = meta.get("worktree")
+    launch = meta.get("launch") or []
+    i = next((k for k, x in enumerate(launch) if os.path.basename(x) == "codex"), None)
+    if meta.get("agent") == "codex" and wt and i is not None and codex_config_is_ours(wt):
+        codex_extra_roots(d, meta, launch[i + 1:])
+
+    fields = {"task": claim["task"], "brief": task_file,
+              "old": " in place of %s (your claim on it %s)"
+                     % (old["task"], "is being given back" if held else "was already over")
+                     if swapped else ""}
+    fields["plain"] = RETASK_PLAIN % fields
+    env = RETASK_ENV_MARKERS if meta.get("muster_fallback") else \
+        RETASK_ENV_CLAUDE if meta.get("agent", "claude") == "claude" else RETASK_ENV_OTHER
+    message = RETASK_MESSAGE % dict(fields, env=env % fields)
+    out = {"name": name, "task": claim["task"], "lease_until": claim["lease_until"],
+           "brief": task_file}
+    note = error = None
+    try:
+        note = deliver(name, message, raise_on_error=True)
+    except DeliverError as e:
+        error = e
+    # Before the notices' setup, whose `muster` calls a short turn can end within: `working` written
+    # after its `done` would stay, and refuse the next retask.
+    if not error and meta.get("agent") != "agy" and load_status(d).get("state") != "working":
+        set_status(d, "working")  # so a following `wait` doesn't return the old report
+    # The muster calls come after the delivery, which must follow the swap as closely as it can.
+    gave = ""
+    if held:
+        p = muster_as(old, ["release", old["task"], "--note", "-"],
+                      stdin="rex-agent: worker %s was retasked to %s.\n" % (name, claim["task"]))
+        if p.returncode == 0:
+            gave = "released"
+        else:
+            gave = "couldn't release (%s); its lease ends at %s" % (muster_problem(p),
+                                                                   old.get("lease_until"))
+        claim_log(d, "retask: %s: %s" % (old["task"], gave))
+    elif swapped:
+        gave = "its claim was already over"
+    if swapped:
+        out["previous"] = {"task": old["task"], "claim": gave}
+    try:
+        muster_notices_setup(d, name, claim, meta)
+    except Exception as e:  # never the reason a claimed retask fails
+        claim_log(d, "notice setup failed: %r" % e)
+    if error:
+        print(json.dumps(out, indent=2))
+        die("%s holds %s now, but couldn't be told (%s): send it this with `rex-agent send %s`:\n%s"
+            % (name, claim["task"], error, name, message))
+    out["told"] = note
+    print(json.dumps(out, indent=2))
 
 
 # ---------------------------------------------------------------- hooks (run inside the worker)
@@ -5161,7 +5584,8 @@ MUSTER_FORCED = ("block", "close", "edit", "step")
 # show ID --json`; `command(muster *)` matched nothing, not even `muster status`. A pipe into
 # `muster` doesn't match, so the worker's prompt has it give text as an argument
 # (AGY_MUSTER_PROMPT).
-AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
+AGY_ALLOWED_COMMANDS = tuple(p + c for p in ("muster ", "rex-agent muster ")
+                             for c in MUSTER_UNSANDBOXED)
 
 # agy's rule is `kind(target)`, with nothing around it. A worker keeps from the user's own allow
 # rules one kind only, `read_file`, which by agy's docs only reads (#349, the user's decisions of
@@ -6171,6 +6595,10 @@ def cmd_hook(a):
         if a.event in ("agy-start", "agy-pre-invocation", "agy-stop", "agy-post-tool"):
             print("{}")
         return  # not a rex-agent worker: do nothing
+    # The claim as it is now, not as the worker was launched (retask): the guard reads MUSTER_TASK.
+    os.environ.update(muster_worker_env(d))
+    if a.event == "session-start":
+        add_env_line(d)
     if a.event == "guard":
         try:
             data = json.loads(sys.stdin.read() or "{}")
@@ -6280,9 +6708,12 @@ def cmd_hook(a):
             inbox = inbox_text(muster_inbox(d, "prompt"))
             # The held messages are taken last, with nothing left to wait for: a hook stopped at
             # its time limit leaves them for the next one.
-            queued = agy_inbox_drain(d) + [x for x in (lost_notice(d), inbox) if x]
+            lost = lost_notice(d)
+            queued = agy_inbox_drain(d) + [x for x in (lost, inbox) if x]
             if queued:
                 print(json.dumps({"injectSteps": [{"userMessage": "\n\n".join(queued)}]}))
+                if lost:
+                    said_lost(d)
             else:
                 print("{}")
             return
@@ -6299,10 +6730,13 @@ def cmd_hook(a):
                                              scope=agy_scope(data.get("modelName") or meta.get("model"))) \
                 if data.get("error") else ""
             write_atomic(os.path.join(d, "result.md"), (text or "(no reply text)") + "\n")
-            st = set_status(d, "done", bump_turn=True)
-            # The orchestrator first: a slow muster mustn't hold the report up.
-            push_to_orchestrator(d, meta, report_message(os.path.basename(d), meta, st.get("turn"), text) + note)
-            muster_turn_report(d, text)
+            held = turn_claim(d)
+            with turn_lock(d):
+                st = set_status(d, "done", bump_turn=True)
+                # The orchestrator first: a slow muster mustn't hold the report up.
+                push_to_orchestrator(d, meta, report_message(os.path.basename(d), meta,
+                                                             st.get("turn"), text) + note)
+                muster_turn_report(d, text, held)
             queued = agy_inbox_drain(d)  # what came for a turn that still looked like running
             if queued:
                 set_status(d, "working")
@@ -6330,9 +6764,12 @@ def cmd_hook(a):
         inbox = inbox_text(muster_inbox(d, "prompt"))
         # The held messages are taken last, with nothing left to wait for: a hook stopped at its
         # time limit leaves them for the next one.
-        for said in (lost_notice(d), held_messages(d), inbox):
+        lost = lost_notice(d)
+        for said in (lost, held_messages(d), inbox):
             if said:
                 print(said)
+        if lost:
+            said_lost(d)
     elif a.event == "session-start":
         # A resumed worker takes no first prompt: hand its held messages to its inbox from
         # outside the hook (Claude Code may register the inbox after this hook runs).
@@ -6345,10 +6782,13 @@ def cmd_hook(a):
         if not isinstance(text, str) or not text.strip():
             text = last_reply(data.get("transcript_path", ""))
         write_atomic(os.path.join(d, "result.md"), (text or "(no reply text)") + "\n")
-        st = set_status(d, "done", bump_turn=True)
-        meta = read_json(os.path.join(d, "meta.json"), {})
-        note = record_worker_quota_error(d, meta, "claude", text) if claude_limit_message(text) else ""
-        muster_turn_report(d, text)
+        held = turn_claim(d)
+        with turn_lock(d):
+            st = set_status(d, "done", bump_turn=True)
+            meta = read_json(os.path.join(d, "meta.json"), {})
+            note = record_worker_quota_error(d, meta, "claude", text) \
+                if claude_limit_message(text) else ""
+            muster_turn_report(d, text, held)
         push_to_orchestrator(d, meta, report_message(os.path.basename(d), meta, st.get("turn"), text) + note)
     elif a.event == "stop-failure":
         # The turn ended on an API error (Claude Code fires StopFailure instead of Stop).
@@ -8006,8 +8446,7 @@ def codex_turn_started(d, name, meta, thread):
     muster_renew(d, "turn started")
     ensure_lease_keeper(d, name)
     notice = lost_notice(d)
-    ended = (read_json(os.path.join(d, "muster.json")) or {}).get("ended") or {}
-    tell_lost = bool(notice) and not ended.get("told")
+    tell_lost = bool(notice)
     waiting = read_json(os.path.join(d, CODEX_INBOX), []) or []
     parts = ([notice] if tell_lost else []) + ([inbox_text(waiting)] if waiting else [])
     if not parts:
@@ -8019,7 +8458,7 @@ def codex_turn_started(d, name, meta, thread):
                   % ("its claim is over" if tell_lost else "its notices", e))
         return
     if tell_lost:
-        update_claim(d, ended=dict(ended, told=True))
+        said_lost(d)
     if waiting:
         # Only what was steered: the watcher may have fetched more since it read the file.
         left = (read_json(os.path.join(d, CODEX_INBOX), []) or [])[len(waiting):]
@@ -8027,20 +8466,27 @@ def codex_turn_started(d, name, meta, thread):
         claim_log(d, "steered %d notice(s) into the worker's turn" % len(waiting))
 
 
-def codex_turn_muster(d, status, text):
-    """A Codex worker's turn ended with STATUS and final message TEXT: act on its claim. Returns
+def codex_turn_muster(d, status, text, held=None):
+    """A Codex worker's turn ended with STATUS and final message TEXT: act on its claim, HELD, the
+    one the run had as the turn ended, and never on the claim of a retask made since. Returns
     a line for the orchestrator's report message ('' when there is nothing to add)."""
-    if not read_json(os.path.join(d, "muster.json")):
+    held = turn_claim(d) if held is None else held
+    if not held or not read_json(os.path.join(d, "muster.json")):
         return ""
     if status != "completed":
         muster_renew(d, "turn ended")
         return ""
     how, reason = codex_marker(text)
     if not how:
-        muster_turn_report(d, text)
+        muster_turn_report(d, text, held)
         return ""
     marker = "DONE" if how == "done" else "BLOCKED"
+    retasked = "\n\n[rex-agent] Its final message began with %s, about Muster task %s, which a " \
+               "retask has taken it off since: nothing was done." % (marker, held.get("task") or "an "
+                                                              "earlier one")
     muster_renew(d, "turn ended")
+    if not same_claim(read_json(os.path.join(d, "muster.json")), held):
+        return retasked
     claim = live_claim(d)
     if not claim:
         m = read_json(os.path.join(d, "muster.json")) or {}
@@ -8052,16 +8498,18 @@ def codex_turn_muster(d, status, text):
                                                     e.get("how") or "ended"))
     body = text.strip() + "\n"
     if how == "done":
-        msg = muster_give_back(d, "close", report=body)
+        msg = muster_give_back(d, "close", report=body, only=claim)
     else:
         p = muster_as(claim, ["note", claim["task"], "--kind", "report"], stdin=body, timeout=30)
         if p.returncode == 0:
-            update_claim(d, noted=report_digest(text))
+            update_claim(d, claim, noted=report_digest(text))
         else:
             claim_log(d, "%s: report note failed: %s (exit %d)" % (claim["task"],
                                                                   muster_problem(p), p.returncode))
         msg = muster_give_back(d, "block", reason=(reason or "the worker gave no reason: see its "
-                                                   "report note")[:1000])
+                                                   "report note")[:1000], only=claim)
+    if not msg:
+        return retasked
     if msg.startswith("couldn't"):
         # Not retried, and its lease keeper keeps renewing it, so no reaper ends it either.
         msg = "%s; the task stays in progress: finish it with `rex-agent close %s %s`" % (
@@ -8151,12 +8599,15 @@ def finish_codex_turn(d, meta, state, cx_file, turn, newest=True):
         state["reported"] = ((state.get("reported") or []) + [tid])[-CODEX_REPORTED_KEPT:]
     write_json(cx_file, state)
     write_atomic(os.path.join(d, "result.md"), (text or "(no reply text)") + "\n")
-    # A later turn is running or is reported next: a `wait` mustn't take this one for its answer.
-    st = set_status(d, "done" if newest else "working", bump_turn=True)
+    held = turn_claim(d, tid)
     name = os.path.basename(d)
-    note += codex_turn_muster(d, turn.get("status"), text)
-    if read_json(os.path.join(d, "muster.json")):
-        codex_fetch_inbox(d)
+    with turn_lock(d):
+        # A later turn is running or is reported next: a `wait` mustn't take this one for its
+        # answer.
+        st = set_status(d, "done" if newest else "working", bump_turn=True)
+        note += codex_turn_muster(d, turn.get("status"), text, held)
+        if read_json(os.path.join(d, "muster.json")):
+            codex_fetch_inbox(d)
     push_to_orchestrator(d, meta, report_message(name, meta, st.get("turn"), text) + note)
     # Agents other than the orchestrator that messaged this worker get its reply too.
     rt_file = os.path.join(d, "reply-to.json")
@@ -8727,9 +9178,7 @@ def cmd_resume(a):
         notice = lost_notice(d)
         if notice and meta.get("agent") in ("claude", "codex"):
             cmd = cmd + [notice]  # its first prompt (agy reads it at its next prompt's hook)
-            if meta.get("agent") == "codex":  # so the watcher doesn't tell it again
-                m = read_json(os.path.join(d, "muster.json")) or {}
-                update_claim(d, ended=dict(m.get("ended") or {}, told=True))
+            said_lost(d)
         start_lease_keeper(d, a.name)
     exec_worker(a.name, cmd, meta.get("cwd"))
 
@@ -10637,6 +11086,8 @@ def main():
         if len(argv) < 2:
             die("--host needs a host name")
         return forward_to_host(argv[1], argv[2:])
+    if argv[:1] == ["muster"] and argv[1:2] not in (["-h"], ["--help"]):
+        return cmd_muster(argv[1:])  # muster's own arguments: argparse would take its flags
     p = argparse.ArgumentParser(prog="rex-agent", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -10725,6 +11176,20 @@ def main():
     m.add_argument("--paste", action="store_true",
                    help="paste into the worker's pane instead of its inbox")
     m.set_defaults(fn=cmd_send)
+
+    sub.add_parser("muster", help="in a worker: run `muster` with the claim the run holds now "
+                   "(after a retask)")
+
+    rk = sub.add_parser("retask", help="move a living worker to another Muster task: claim it for "
+                        "the worker, swap the claim its hooks and commands use, and tell it")
+    rk.add_argument("name")
+    rk.add_argument("task_id", metavar="ID", help="the Muster task to claim")
+    rk.add_argument("brief", nargs="?", help="your own lines beside the task's brief; '-' reads "
+                    "them from stdin")
+    rk.add_argument("--lease", help="the claim's lease (default: %s)" % MUSTER_LEASE)
+    rk.add_argument("--release", action="store_true",
+                    help="give back the task it still holds (default: refuse the retask)")
+    rk.set_defaults(fn=cmd_retask)
 
     t = sub.add_parser("tell", help="message a worker, a Claude Code session or a Codex thread "
                        "(inbox or Codex daemon; mid-turn delivery)")
