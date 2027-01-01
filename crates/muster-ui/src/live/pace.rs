@@ -199,7 +199,7 @@ impl Pace {
             let doubled = self.behind().saturating_sub(1);
             (last.at, OVERTAKE.saturating_mul(1 << doubled))
         } else {
-            (self.heard.map_or(last.at, |at| at.max(last.at)), ACK_WAIT)
+            (self.heard.map_or(last.at, |at| at.max(last.at)), OVERTAKE)
         };
         let silence = MOST_SILENCE.saturating_sub(now.saturating_duration_since(last.at));
         wait.saturating_sub(now.saturating_duration_since(since))
