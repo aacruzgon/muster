@@ -45,7 +45,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::admin::define_users::MUSTER_ADMIN;
+use crate::admin::env::Env;
 use crate::admin::error::AdminError;
+use crate::admin::socket;
 use crate::admin::sql::{Sql, SqlError};
 use crate::admin::{DATABASE, NAMESPACE, Setup, write_line};
 
@@ -170,6 +172,15 @@ pub(crate) enum VerifyError {
     /// A query failed.
     #[error(transparent)]
     Sql(#[from] SqlError),
+    /// One record alone is longer than the longest answer read.
+    #[error("{record} is too long to check")]
+    TooLong {
+        /// Its id, which names its table.
+        record: String,
+        /// The limit it passed.
+        #[source]
+        source: SqlError,
+    },
     /// Reading every task a page at a time gave another number of them than counting did.
     #[error(
         "read {read} tasks where the database counts {counted}: verify needs a database that \
@@ -192,7 +203,7 @@ impl VerifyError {
         match self {
             Self::Manifest(_) | Self::OtherSchema { .. } => ExitCode::BadInput,
             Self::OlderSchema { .. } => ExitCode::VersionMismatch,
-            Self::Sql(error) => error.exit_code(),
+            Self::Sql(error) | Self::TooLong { source: error, .. } => error.exit_code(),
             Self::Definition(_) | Self::Changed { .. } | Self::Answer => ExitCode::Internal,
         }
     }
@@ -407,14 +418,19 @@ impl Report {
     }
 }
 
-/// `musterd admin verify`, as `muster_admin`.
+/// `musterd admin verify`, as `muster_admin`. It holds the admin lock, so it refuses while
+/// `musterd` runs, and a `musterd` started meanwhile in the same runtime directory waits: a write
+/// between two pages could make a sound task look damaged ([`pages`]). `restore-test` calls
+/// [`verify`] and takes no lock, since its server is its own.
 pub(crate) async fn command(
     setup: &Setup,
+    env: &Env,
     manifest: &Path,
     out: &mut impl Write,
 ) -> Result<(), AdminError> {
     let manifest = Manifest::load(manifest).map_err(VerifyError::from)?;
     manifest.check_schema()?;
+    let _lock = socket::lock_for_admin(env).await?;
     let password = setup.password(MUSTER_ADMIN)?;
     let sql = Sql::database(
         &setup.endpoint()?,

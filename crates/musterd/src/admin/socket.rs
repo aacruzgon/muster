@@ -10,11 +10,11 @@
 //! version of its own: a `musterd admin` newer than the running server gets a refusal for a
 //! request that server doesn't know.
 //!
-//! `musterd`, `migrate`, `expire-all --direct` and both `archive-events --direct` subcommands
-//! share one exclusive lock on `admin.sock.lock`. The server holds it from before binding
-//! through socket cleanup. The commands hold it for their work and refuse a held lock even
-//! if the socket is missing or its accept queue is full. A server waits for the holder to
-//! finish. Once it has the lock, either a server or a command refuses a socket that is
+//! `musterd`, `migrate`, `verify`, `expire-all --direct` and both `archive-events --direct`
+//! subcommands share one exclusive lock on `admin.sock.lock`. The server holds it from
+//! before binding through socket cleanup. The commands hold it for their work and refuse a
+//! held lock even if the socket is missing or its accept queue is full. A server waits for
+//! the holder to finish. Once it has the lock, either a server or a command refuses a socket that is
 //! still in use. Only the server removes stale sockets.
 
 use std::convert::Infallible;

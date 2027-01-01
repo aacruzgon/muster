@@ -375,10 +375,10 @@ sudo "$MUSTERD" --config "$R/config/musterd.toml" admin define-users
 ### 8. Verify
 
 ```sh
-"$MUSTERD" --config "$R/config/musterd.toml" admin verify --manifest "$MANIFEST" && echo "VERIFY OK" || echo "VERIFY FAILED"
+XDG_RUNTIME_DIR="$R/run" "$MUSTERD" --config "$R/config/musterd.toml" admin verify --manifest "$MANIFEST" && echo "VERIFY OK" || echo "VERIFY FAILED"
 ```
 
-**It must say `VERIFY OK`.** If it says `not verified: skipped older schema`, the export is older than this `musterd`: build `musterd` from the commit that has the export's schema ([step 3 of the install](#3-musterd-and-muster)) and run this again, then migrate forward. Any other failure means the restored database doesn't match its manifest or the schema: try an older export, from step 3, with an empty `$R/data`.
+**It must say `VERIFY OK`.** If it says that the admin socket lock is held, a `musterd` runs on this Mac, or another admin command: nothing was checked, and step 9 would refuse too. If it says `not verified: skipped older schema`, the export is older than this `musterd`: build `musterd` from the commit that has the export's schema ([step 3 of the install](#3-musterd-and-muster)) and run this again, then migrate forward. Any other failure means the restored database doesn't match its manifest or the schema: try an older export, from step 3, with an empty `$R/data`.
 
 ### 9. Expire every claim
 
@@ -446,7 +446,7 @@ In place of steps 6 to 9. The import must say `IMPORT OK`; if it doesn't, `launc
 ```text
 SURREAL_USER=root SURREAL_PASS="$(cat ~/.config/muster/surreal-credentials/root.pass)" "$SURREAL" import --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main "$R/export.surql" && echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
 sudo "$MUSTERD" --config "$HOME/.config/muster/musterd.toml" admin define-users
-"$MUSTERD" --config "$HOME/.config/muster/musterd.toml" admin verify --manifest "$MANIFEST" && echo "VERIFY OK" || echo "VERIFY FAILED"
+XDG_RUNTIME_DIR="$HOME/.local/run" "$MUSTERD" --config "$HOME/.config/muster/musterd.toml" admin verify --manifest "$MANIFEST" && echo "VERIFY OK" || echo "VERIFY FAILED"
 XDG_RUNTIME_DIR="$HOME/.local/run" "$MUSTERD" --config "$HOME/.config/muster/musterd.toml" admin expire-all --direct
 rm -f ~/.local/state/musterd/notifier-cursor
 ```

@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use futures_util::{TryStreamExt as _, stream};
+use muster_core::ExitCode;
 use muster_testkit::surreal::{
     DATABASE, NAMESPACE, Provision, ScratchConfig, ScratchServer, Storage,
 };
@@ -247,20 +248,36 @@ async fn a_walk_that_reads_another_number_of_tasks_than_were_counted_fails() {
     );
 }
 
-/// A record longer than an answer is an error that says so, not the end of the table.
+/// A record longer than an answer is an error that names it, not the end of the table.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_record_longer_than_an_answer_is_an_error() {
+async fn a_record_longer_than_an_answer_is_an_error_that_names_it() {
     let Some((server, _rig)) = migrated().await else {
         return;
     };
-    let long = format!("rank: '{}', ", "i".repeat(2000));
-    insert(&server, "INTO task", &[task("uwb", 1, 1, &long)]).await;
+    let long = "i".repeat(2000);
+    // Each comes after one that fits. The first task's events are read before the second task.
+    let ranked = format!("rank: '{long}', ");
+    let tasks = [task("uwb", 1, 1, ""), task("uwb", 2, 1, &ranked)];
+    insert(&server, "INTO task", &tasks).await;
+    let created = event(("uwb", 1), 1, "created", "after: { status: 'open' }");
+    let after = format!("after: {{ status: '{long}' }}");
+    let closed = event(("uwb", 1), 2, "closed", &after);
     let sql = session(&server, 1000).await;
-    let error = check_history(&sql, 1).await.unwrap_err();
-    assert!(
-        matches!(error, VerifyError::Sql(SqlError::TooLarge)),
-        "{error}"
-    );
+    for (added, record) in [
+        (created, "task:['uwb', 2]"),
+        (closed, "event:['uwb', 1, 2]"),
+    ] {
+        insert(&server, "INTO event", &[added]).await;
+        let error = check_history(&sql, 2).await.unwrap_err();
+        assert_eq!(error.exit_code(), ExitCode::Internal);
+        assert_eq!(
+            format!("{:#}", anyhow::Error::new(error)),
+            format!(
+                "{record} is too long to check: SurrealDB answered with more than the 16 MiB an \
+                 admin command reads"
+            )
+        );
+    }
 }
 
 /// What the history check reads beside a page, it seeks through an index. Without that each page

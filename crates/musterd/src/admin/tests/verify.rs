@@ -1,7 +1,8 @@
 //! `verify` on a database the store wrote, which passes, and on one with bad records that an
 //! import lets in, each of which it names (docs/backup-and-recovery.md, "Restore", step 6).
 
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
@@ -22,9 +23,10 @@ use super::{
     Rig, agent, answered, by, chain, claim, fresh, migrated, new_task, project, rows, store, task,
 };
 use crate::admin::error::AdminError;
+use crate::admin::socket::{self as admin_socket, Probe, SocketError};
 use crate::admin::surreal_cli::{self, Login};
 use crate::admin::verify::{LARGEST_RUN, RUN_PAGE as PAGE, VerifyError, status_verbs};
-use crate::admin::{Admin, sql::Endpoint};
+use crate::admin::{Admin, execute, sql::Endpoint};
 
 /// Writes through the store at least one of everything the schema holds: every table, every
 /// edge kind, every optional field both set and absent.
@@ -361,6 +363,75 @@ async fn a_database_the_store_wrote_passes() {
         out,
         format!("verify passed: {tasks} tasks, {events} events\n")
     );
+}
+
+/// A server holds the lock before it listens and while it stops, and keeps it in the runtime
+/// directory it was started with, which may be another than `verify`'s.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_refuses_while_a_server_holds_the_admin_lock() {
+    let Some((_server, mut rig)) = migrated().await else {
+        return;
+    };
+    let manifest = rig.manifest(0, 0);
+    let held = rig.hold_socket_lock();
+    let path = rig.socket();
+    for swapped in [false, true] {
+        if swapped {
+            let other = rig.env.other_runtime_dirs.remove(0);
+            let own = rig.env.runtime_dir.replace(other);
+            rig.env.other_runtime_dirs.extend(own);
+        }
+        let ran = rig.run(verify(&manifest)).await;
+        assert_eq!(
+            ran.out, "",
+            "it says something of a database it didn't check"
+        );
+        let error = ran.err();
+        assert!(
+            matches!(&error, AdminError::Socket(SocketError::LockHeld(at)) if *at == path),
+            "{error}"
+        );
+        assert_eq!(error.exit_code(), ExitCode::BadInput);
+        assert!(chain(error).contains("stop `musterd` first"));
+    }
+    held.unlock().unwrap();
+    rig.run(verify(&manifest)).await.ok();
+}
+
+/// An output that looks at the admin lock each time it is written to.
+struct Watch {
+    socket: PathBuf,
+    seen: Vec<Probe>,
+}
+
+impl Write for Watch {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.seen.push(admin_socket::probe(&self.socket).unwrap());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What it prints comes after its last read, so the lock was held through them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_holds_the_admin_lock_until_it_says_what_it_found() {
+    let Some((_server, rig)) = migrated().await else {
+        return;
+    };
+    let command = verify(&rig.manifest(0, 0));
+    let mut out = Watch {
+        socket: rig.socket(),
+        seen: Vec::new(),
+    };
+    execute(&command, &rig.config, &rig.env, &mut out, &mut Vec::new())
+        .await
+        .unwrap();
+    out.seen.dedup();
+    assert_eq!(out.seen, [Probe::Running]);
+    assert_eq!(admin_socket::probe(&out.socket).unwrap(), Probe::Stopped);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1145,6 +1216,8 @@ async fn an_older_manifest_is_not_verified_and_returns_exit_7_before_connecting(
         json!({"schema_version": 0, "tasks": 0, "events": 0}).to_string(),
     )
     .unwrap();
+    // Nor does a running `musterd` change that.
+    let _musterd = rig.hold_socket_lock();
     let ran = rig.run(verify(&manifest)).await;
     assert!(
         ran.out.is_empty(),
