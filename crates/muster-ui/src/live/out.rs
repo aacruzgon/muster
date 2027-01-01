@@ -485,6 +485,8 @@ mod tests {
 
     #[test]
     fn a_write_that_goes_on_is_waited_for_past_the_stall() {
+        // What the pane itself goes by: the tests of the wait set their own.
+        assert_eq!(Out::new().turn_stall, STALL);
         let out = Arc::new(Out {
             turn_stall: Duration::from_millis(50),
             ..Out::new()
