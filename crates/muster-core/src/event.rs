@@ -161,7 +161,7 @@ impl EventVerb {
     /// Whether the event records the status its change left the task in, as its
     /// `after.status`. The event archive keeps each task's newest such event, whatever its
     /// age (docs/backup-and-recovery.md, "Event retention"); the schema's `append_only`
-    /// guard and `muster-store`'s selection list the same verbs.
+    /// guard lists the same verbs.
     #[must_use]
     pub const fn records_status(self) -> bool {
         matches!(self.records(), Records::Status)

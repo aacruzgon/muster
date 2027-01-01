@@ -9,7 +9,7 @@
 //! | Command | Module | Connects |
 //! | --- | --- | --- |
 //! | `migrate` | `migrate` | as `muster_admin`, with `musterd` stopped |
-//! | `verify` | `verify` | as `muster_admin` |
+//! | `verify` | `verify` | as `muster_admin`, with `musterd` stopped |
 //! | `expire-all` | `expire` | the socket, or `--direct` as `muster_admin` |
 //! | `restore-test` | `restore_test` | a throwaway server of its own |
 //! | `define-users` | `define_users` | as root |
@@ -45,7 +45,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Subcommand;
-use muster_core::{ExitCode as Exit, Machine};
+use muster_core::{ExitCode as Exit, Machine, TaskId};
 use muster_store::{ConnectOptions, Credentials, Password, Store};
 
 pub use tokens::load_machine_tokens;
@@ -76,7 +76,8 @@ pub enum Admin {
     Migrate,
     /// Check a restored database: counts match the manifest, every field fits the schema,
     /// every edge points at a task, no task is in progress without a claim (direct, as
-    /// `muster_admin`). An older-schema manifest is skipped, not verified (exit 7).
+    /// `muster_admin`). Refused while `musterd` runs. An older-schema manifest is skipped, not
+    /// verified (exit 7).
     Verify {
         /// The export's manifest.
         #[arg(long)]
@@ -126,9 +127,9 @@ pub enum Admin {
 /// `musterd admin archive-events` (docs/backup-and-recovery.md, "Event retention").
 #[derive(Debug, Subcommand)]
 pub enum ArchiveEventsCommand {
-    /// Writes the oldest archivable events, by `musterd`'s clock, as JSON Lines to `--out`
-    /// (mode 0600), and prints a JSON summary: the cut-off, how many, and whether more are
-    /// left. Changes nothing.
+    /// Writes archivable events, by `musterd`'s clock, as JSON Lines to `--out` (mode 0600),
+    /// and prints a JSON summary: the cut-off, how many, whether more may be left, and the
+    /// task they start from. Changes nothing.
     Select {
         /// Where to write the events.
         #[arg(long)]
@@ -136,6 +137,9 @@ pub enum ArchiveEventsCommand {
         /// The most events to select, capped at 1000; fewer if they don't fit in one reply.
         #[arg(long, default_value = "1000")]
         limit: NonZeroU32,
+        /// The task to go on from: the `next` of the summary before. Without it, from the start.
+        #[arg(long, value_name = "TASK")]
+        from: Option<TaskId>,
         /// Connect to SurrealDB directly while `musterd` is stopped.
         #[arg(long)]
         direct: bool,
@@ -225,7 +229,7 @@ async fn execute(
     let setup = || Setup::load(config, env);
     match command {
         Admin::Migrate => migrate::run(&setup()?, env, out).await,
-        Admin::Verify { manifest } => verify::command(&setup()?, manifest, out).await,
+        Admin::Verify { manifest } => verify::command(&setup()?, env, manifest, out).await,
         Admin::ExpireAll { direct: true } => expire::direct(&setup()?, env, out).await,
         Admin::ExpireAll { direct: false } => expire::over_socket(env, out).await,
         Admin::RestoreTest { file, manifest } => restore_test::run(env, file, manifest, out).await,
@@ -242,13 +246,15 @@ async fn execute(
         Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_path,
             limit,
+            from,
             direct: true,
-        }) => archive::select_direct(&setup()?, env, out_path, *limit, out).await,
+        }) => archive::select_direct(&setup()?, env, out_path, from.clone(), *limit, out).await,
         Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: out_path,
             limit,
+            from,
             direct: false,
-        }) => archive::select_over_socket(env, out_path, *limit, out).await,
+        }) => archive::select_over_socket(env, out_path, from.clone(), *limit, out).await,
         Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
             ids_file,
             direct: true,
@@ -302,8 +308,8 @@ fn ended(result: Result<(), AdminError>) -> anyhow::Result<ExitCode> {
 }
 
 /// The admin socket (`$XDG_RUNTIME_DIR/musterd/admin.sock`), bound before `musterd`
-/// connects to SurrealDB so `migrate` and `expire-all --direct` see the server as running
-/// throughout startup.
+/// connects to SurrealDB so `migrate`, `verify` and `expire-all --direct` see the server as
+/// running throughout startup.
 ///
 /// While `musterd` connects and checks the schema, [`AdminSocket::serve_starting`] answers
 /// socket requests (`expire-all`, `token rotate`) with exit 6 ("starting"). Once the store

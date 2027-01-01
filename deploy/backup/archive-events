@@ -17,7 +17,9 @@ Crash-safety protocol (no loss and no duplicates across a crash at any point):
        any incomplete archive/manifest and `.archive-pending.json`, leaving the DB intact.
   3. Loop until no archivable events remain:
      a. `musterd admin archive-events select --out <tmp> --limit <batch>` (read-only,
-        cut-off from `musterd`'s clock). Stop if count == 0.
+        cut-off from `musterd`'s clock). Stop if count == 0. After the first batch, `--from`
+        the task that the last summary's `next` names, so no batch reads the events before it
+        again.
      b. Compress with `zstd` and encrypt with `age` to `MUSTER_AGE_RECIPIENT`; compute SHA-256.
      c. Atomically write `.archive-pending.json` (fsynced), then install
         `archive-<stamp>.jsonl.zst.age` (fsynced), then install
@@ -644,8 +646,12 @@ def _musterd_base_cmd(cfg: Config) -> list[str]:
     return cmd
 
 
-def run_select(cfg: Config, out_jsonl: Path) -> tuple[str, int, bool]:
-    """Calls `musterd admin archive-events select` and returns `(cutoff, count, has_more)`."""
+def run_select(
+    cfg: Config, out_jsonl: Path, start: str | None = None
+) -> tuple[str, int, bool, str | None]:
+    """Calls `musterd admin archive-events select`, from the task `start` on if there is one, and
+    returns `(cutoff, count, has_more, next)`: the next batch starts from the task `next`, or
+    from the beginning if it is None, as it always is from an older `musterd`."""
     cmd = _musterd_base_cmd(cfg) + [
         "select",
         "--out",
@@ -653,6 +659,8 @@ def run_select(cfg: Config, out_jsonl: Path) -> tuple[str, int, bool]:
         "--limit",
         str(cfg.batch_size),
     ]
+    if start is not None:
+        cmd += ["--from", start]
     if cfg.direct:
         cmd.append("--direct")
     try:
@@ -671,6 +679,7 @@ def run_select(cfg: Config, out_jsonl: Path) -> tuple[str, int, bool]:
     cutoff = summary.get("cutoff")
     count = summary.get("count")
     has_more = summary.get("has_more")
+    next_start = summary.get("next")
     if (
         not isinstance(cutoff, str)
         or not cutoff
@@ -678,9 +687,10 @@ def run_select(cfg: Config, out_jsonl: Path) -> tuple[str, int, bool]:
         or isinstance(count, bool)
         or count < 0
         or not isinstance(has_more, bool)
+        or not (next_start is None or (isinstance(next_start, str) and next_start))
     ):
         raise ArchiveError(f"malformed select summary: {summary!r}")
-    return cutoff, count, has_more
+    return cutoff, count, has_more, next_start
 
 
 def run_delete(cfg: Config, event_ids: list[str], work_dir: Path) -> int:
@@ -1132,10 +1142,11 @@ def run_archive(
             total_deleted = recovered_deleted or 0
             stamp_cursor = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
             pending_path = cfg.export_dir / PENDING_FILENAME
+            start: str | None = None
 
             while True:
                 raw_jsonl = work_dir / "selected.jsonl"
-                cutoff, count, has_more = run_select(cfg, raw_jsonl)
+                cutoff, count, has_more, start = run_select(cfg, raw_jsonl, start)
                 if count == 0:
                     break
 

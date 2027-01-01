@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::Path;
 use std::slice;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
@@ -28,7 +28,7 @@ use muster_store::{
     DecisionQuestion, EVENT_RETENTION, ImportFile, MAX_REPLY, NewTask, Password, ProcedureStart,
     ProcedureVersion, RequestHash, StepOutcome, StepRequest, Store, StoreError, StoredResponse,
     SurrealStore, TaskPatch, TransactionTimedOut, WriteContext, Written, event_archive_cutoff,
-    migrate,
+    migrate, schema::MIGRATIONS,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::proxy::{FaultProxy, Request};
@@ -313,7 +313,10 @@ fn ids(events: &[HistoryEntry]) -> Vec<EventId> {
 
 /// Every archivable event, in one call.
 async fn all_archivable<S: Store>(store: &S, now: Timestamp) -> ArchivableEvents {
-    let all = store.archivable_events(now, limit(1000)).await.unwrap();
+    let all = store
+        .archivable_events(now, None, limit(1000))
+        .await
+        .unwrap();
     assert!(!all.has_more);
     all
 }
@@ -499,8 +502,10 @@ impl<S: Store> Probe for S {
     ) -> core::pin::Pin<Box<dyn core::future::Future<Output = u64> + 'a>> {
         Box::pin(async move {
             let mut total = 0;
+            let mut from = None;
             loop {
-                let page = self.archivable_events(now, limit(3)).await.unwrap();
+                let page = self.archivable_events(now, from.as_ref(), limit(3));
+                let page = page.await.unwrap();
                 if page.events.is_empty() {
                     assert!(!page.has_more);
                     return total;
@@ -512,6 +517,8 @@ impl<S: Store> Probe for S {
                 // The job's recovery repeats the delete: it deletes nothing more.
                 assert_eq!(delete_now(self, &page_ids).await, 0);
                 total += deleted;
+                // After the last page it starts over, and finds nothing left.
+                from = page.next;
             }
         })
     }
@@ -892,7 +899,10 @@ fn a_large_event_is_archived_in_a_batch_of_its_own() {
         let now = Timestamp::now();
         let connections = proxy.connections();
         for bytes in sizes {
-            let page = store.archivable_events(now, limit(1000)).await.unwrap();
+            let page = store
+                .archivable_events(now, None, limit(1000))
+                .await
+                .unwrap();
             let got: Vec<&str> = page.events.iter().map(|e| e.id.as_str()).collect();
             assert_eq!(got, [format!("big{bytes}")]);
             assert!(page.has_more, "{bytes}");
@@ -934,7 +944,7 @@ fn a_run_of_large_events_is_archived_past_the_stores_deadline() {
             tokio::time::sleep(DEADLINE + Duration::from_millis(500)).await;
             sizing.release(1 << 20);
         };
-        let (first, ()) = tokio::join!(store.archivable_events(now, limit(1000)), slow);
+        let (first, ()) = tokio::join!(store.archivable_events(now, None, limit(1000)), slow);
         let mut page = first.expect("a slow statement isn't the call's deadline");
         for n in 0..16 {
             assert_eq!(
@@ -943,7 +953,10 @@ fn a_run_of_large_events_is_archived_past_the_stores_deadline() {
             );
             assert_eq!(page.has_more, n < 15);
             assert_eq!(delete_now(&store, &ids(&page.events)).await, 1);
-            page = store.archivable_events(now, limit(1000)).await.unwrap();
+            page = store
+                .archivable_events(now, None, limit(1000))
+                .await
+                .unwrap();
         }
         assert_eq!(page.events, []);
         assert_eq!(sizing.arrived(), 16, "one event sized for each batch");
@@ -961,7 +974,7 @@ fn a_slow_delete_finishes_past_the_stores_deadline() {
             return;
         };
         // The check of every id, then the delete itself.
-        for (second, needle) in (0..).zip(["at >= $cutoff", "CREATE event_archive:run"]) {
+        for (second, needle) in (0..).zip(["FROM $ids", "CREATE event_archive:run"]) {
             let id = format!("old{second}");
             seed_event_of_bytes(&server, &id, second, 1_000).await;
             let (proxy, held) =
@@ -1001,7 +1014,10 @@ fn an_event_too_large_to_read_is_refused_by_name() {
         seed_event_of_bytes(&server, "last", 2, 16_000).await;
 
         let now = Timestamp::now();
-        let page = store.archivable_events(now, limit(1000)).await.unwrap();
+        let page = store
+            .archivable_events(now, None, limit(1000))
+            .await
+            .unwrap();
         assert_eq!(ids(&page.events), [EventId::new("first").unwrap()]);
         assert!(page.has_more);
         let _ = store
@@ -1011,7 +1027,10 @@ fn an_event_too_large_to_read_is_refused_by_name() {
 
         let connections = proxy.connections();
         let huge = EventId::new("huge").unwrap();
-        let err = store.archivable_events(now, limit(1000)).await.unwrap_err();
+        let err = store
+            .archivable_events(now, None, limit(1000))
+            .await
+            .unwrap_err();
         match &err {
             StoreError::EventTooLarge { id, bytes } => {
                 assert_eq!(id, &huge);
@@ -1050,11 +1069,36 @@ fn the_archive_takes_at_most_1000_events_in_a_batch() {
             .unwrap();
 
         let page = store
-            .archivable_events(Timestamp::now(), limit(5000))
+            .archivable_events(Timestamp::now(), None, limit(5000))
             .await
             .unwrap();
         assert_eq!(page.events.len(), 1000);
         assert!(page.has_more);
+    });
+}
+
+/// A delete of more tasks' events than one statement seeks still names each task's later events:
+/// it takes them all, and refuses them all if the last task's holds one that stays.
+#[test]
+fn a_delete_covers_the_events_of_many_tasks() {
+    run(|| async {
+        let Some((server, _proxy, store)) = proxied_store().await else {
+            return;
+        };
+        let seed = "FOR $task IN 1..=70 { FOR $rev IN 1..=2 { \
+                    CREATE type::record('event', 't' + <string>$task + 'r' + <string>$rev) \
+                    SET task = type::record('task', ['uwb', $task]), task_rev = $rev, \
+                    task_seq = 0, actor = 'mac:a', machine = 'mac', verb = 'edited', \
+                    at = time::now() - 400d RETURN NONE; }; };";
+        server.sql(seed).await.unwrap();
+        let now = Timestamp::now();
+        let old = ids(&all_archivable(&store, now).await.events);
+        assert_eq!(old.len(), 70);
+        let newest = EventId::new("t70r2").unwrap();
+        let with_newest = [old.as_slice(), slice::from_ref(&newest)].concat();
+        assert_retained(&store, now, &with_newest, &newest).await;
+        assert_eq!(delete_now(&store, &old).await, 70);
+        assert_eq!(all_archivable(&store, now).await.events, []);
     });
 }
 
@@ -1370,7 +1414,10 @@ fn the_archive_reads_only_the_oldest_events_that_fit_the_reply() {
         let now = Timestamp::now();
         let connections = proxy.connections();
         let received = proxy.bytes_from_server();
-        let page = store.archivable_events(now, limit(1000)).await.unwrap();
+        let page = store
+            .archivable_events(now, None, limit(1000))
+            .await
+            .unwrap();
         let received = proxy.bytes_from_server() - received;
         assert!(received < 12 << 20, "received {received} bytes");
         assert!(page.has_more);
@@ -1393,7 +1440,7 @@ fn the_archive_reads_only_the_oldest_events_that_fit_the_reply() {
                 .unwrap(),
             u64::try_from(count).unwrap()
         );
-        let next = store.archivable_events(now, limit(1)).await.unwrap();
+        let next = store.archivable_events(now, None, limit(1)).await.unwrap();
         assert_eq!(next.events[0].id.as_str(), format!("e{count}"));
         assert_eq!(next.has_more, count + 1 < 10);
         assert_eq!(proxy.connections(), connections);
@@ -1416,10 +1463,20 @@ fn archive_delete(cutoff: &str, ids: &str) -> String {
 
 /// The archive's statements one at a time: the server then reports the guard's own refusal
 /// of the `DELETE`, not the failed transaction's, and the last statement removes the marker.
+/// The guard is told of every event of each task that `ids` are about, which is more than the
+/// archive names, so what it refuses here it refuses by its own rule.
 fn archive_steps(cutoff: &str, ids: &str) -> String {
+    archive_steps_naming(cutoff, ids, "SELECT VALUE id FROM event WHERE task = $task")
+}
+
+/// [`archive_steps`] with `later`, of `$task`, as the events the guard is told of.
+fn archive_steps_naming(cutoff: &str, ids: &str, later: &str) -> String {
     format!(
         "CREATE event_archive:run SET cutoff = {cutoff} RETURN NONE; \
-         DELETE [{ids}] RETURN VALUE record::id($before.id); DELETE event_archive:run RETURN NONE;"
+         FOR $task IN array::distinct((SELECT VALUE task FROM [{ids}] WHERE task != NONE)) {{ \
+         CREATE type::record('event_archive', record::id($task)) SET cutoff = {cutoff}, \
+         later = ({later}) RETURN NONE; }}; \
+         DELETE [{ids}] RETURN VALUE record::id($before.id); DELETE event_archive RETURN NONE;"
     )
 }
 
@@ -1604,11 +1661,16 @@ fn the_store_archives_through_the_guard_on_a_server() {
     });
 }
 
-/// The newest event of each verb that records a status is kept though a later event is about
-/// its task; any other verb's is archived. The guard and the store's selection agree, verb by
-/// verb.
+/// Whether the archive keeps a task's newest event of `verb`'s kind, whatever came after it.
+fn records(verb: EventVerb) -> bool {
+    verb.records_status() || verb.records_run() || verb.records_decisions() || verb.records_place()
+}
+
+/// The newest event of each verb that records something whole is kept though a later event is
+/// about its task; any other verb's is archived. The guard and the store's selection agree, verb
+/// by verb.
 #[test]
-fn the_archive_keeps_each_tasks_newest_status_event() {
+fn the_archive_keeps_each_tasks_newest_event_of_each_kind() {
     run(|| async {
         let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
             return;
@@ -1623,88 +1685,175 @@ fn the_archive_keeps_each_tasks_newest_status_event() {
             .unwrap();
 
         // One task per verb: an old event of that verb, `e0` on, then an old edit.
-        let verbs = [
-            "created",
-            "claimed",
-            "revived",
-            "released",
-            "expired",
-            "closed",
-            "blocked",
-            "unblocked",
-            "reopened",
-            "edited",
-            "deferred",
-            "linked",
-            "unlinked",
-            "note_added",
-        ];
+        let old_event = |id: &str, verb: &str, task: usize, rev: u32| {
+            format!(
+                "CREATE event:{id} SET actor = 'admin', machine = 'musterd', verb = '{verb}', \
+                 at = time::now() - 400d, task = task:['uwb', {task}], task_seq = 0, \
+                 task_rev = {rev};"
+            )
+        };
         let mut setup = String::new();
-        for (n, verb) in verbs.iter().enumerate() {
-            for (rev, id, verb) in [
-                (1, format!("e{n}"), *verb),
-                (2, format!("later{n}"), "edited"),
-            ] {
-                write!(
-                    setup,
-                    "CREATE event:{id} SET actor = 'admin', machine = 'musterd', \
-                     verb = '{verb}', at = time::now() - 400d, task = task:['uwb', {}], \
-                     task_seq = 0, task_rev = {rev};",
-                    n + 1
-                )
-                .unwrap();
-            }
+        for (n, verb) in EventVerb::ALL.into_iter().enumerate() {
+            setup.push_str(&old_event(&format!("e{n}"), verb.as_str(), n + 1, 1));
+            setup.push_str(&old_event(&format!("later{n}"), "edited", n + 1, 2));
         }
         server.sql_as(&musterd, &setup).await.unwrap();
-        let status: Vec<bool> = verbs
-            .iter()
-            .map(|verb| {
-                serde_json::from_value::<EventVerb>(json!(verb))
-                    .unwrap()
-                    .records_status()
-            })
-            .collect();
-        assert_eq!(status, [[true; 9].as_slice(), &[false; 5]].concat());
+        let kept = EventVerb::ALL.into_iter().filter(|verb| records(*verb));
+        assert_eq!(kept.count(), 20);
 
         let now = Timestamp::now();
-        let selected: BTreeSet<String> = all_archivable(&store, now)
-            .await
-            .events
-            .iter()
-            .map(|e| e.id.as_str().to_owned())
-            .collect();
-        let taken: BTreeSet<String> = (9..verbs.len()).map(|n| format!("e{n}")).collect();
-        assert_eq!(selected, taken);
-        for (n, records_status) in status.into_iter().enumerate() {
-            let record = format!("event:e{n}");
-            if records_status {
-                let id = EventId::new(format!("e{n}")).unwrap();
-                assert_retained(&store, now, core::slice::from_ref(&id), &id).await;
-                refused(
-                    server
-                        .sql_as(&musterd, &archive_steps(RECENT, &record))
-                        .await,
-                );
+        let selected = all_archivable(&store, now).await.events;
+        let selected: BTreeSet<&str> = selected.iter().map(|e| e.id.as_str()).collect();
+        let names: Vec<String> = (0..EventVerb::ALL.len()).map(|n| format!("e{n}")).collect();
+        let free = EventVerb::ALL.into_iter().zip(&names);
+        let free = free.filter(|(verb, _)| !records(*verb));
+        assert_eq!(selected, free.map(|(_, name)| name.as_str()).collect());
+        for (verb, name) in EventVerb::ALL.into_iter().zip(&names) {
+            let record = format!("event:{name}");
+            if records(verb) {
+                let id = EventId::new(name.as_str()).unwrap();
+                assert_retained(&store, now, slice::from_ref(&id), &id).await;
+                let delete = archive_steps(RECENT, &record);
+                refused(server.sql_as(&musterd, &delete).await);
             } else {
-                server
-                    .sql_as(&musterd, &archive_delete(RECENT, &record))
-                    .await
-                    .unwrap();
+                let delete = archive_delete(RECENT, &record);
+                server.sql_as(&musterd, &delete).await.unwrap();
             }
         }
 
-        // Once a later event records the status, the older record is archived.
-        server
-            .sql_as(
-                &musterd,
-                "CREATE event:reclosed SET actor = 'admin', machine = 'musterd', \
-                 verb = 'closed', at = time::now() - 400d, task = task:['uwb', 1], \
-                 task_seq = 0, task_rev = 3;",
-            )
-            .await
-            .unwrap();
+        // Once a later event records the same, the older record is archived.
+        let status = old_event("reclosed", "closed", 1, 3);
+        server.sql_as(&musterd, &status).await.unwrap();
         let ids = ["e0", "later0"].map(|id| EventId::new(id).unwrap());
         assert_eq!(delete_now(&store, &ids).await, 2);
+    });
+}
+
+/// The guard keeps a task's newest `placed` event, as the store does, and lets an older one go: in
+/// a database made at this schema, and in one that migrates to it with its events there. Before
+/// the migration the guard let the newest go as well.
+#[test]
+fn the_guard_keeps_a_tasks_newest_placed_event_also_in_a_migrated_database() {
+    run(|| async {
+        for from in [None, Some(20)] {
+            let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+                return;
+            };
+            let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+                .await
+                .unwrap();
+            let musterd = server.musterd().unwrap().clone();
+            let sql = async |q: String| server.sql_as(&musterd, &q).await;
+            let upto = from.unwrap_or(MIGRATIONS.len());
+            let quick = migrate::MigrateOptions::default();
+            let _ = migrate::migrate_with(&admin, &MIGRATIONS[..upto], quick)
+                .await
+                .unwrap();
+
+            // Of each task: two moves and an edit, all old.
+            let mut setup = String::new();
+            for task in 1..=3 {
+                for (rev, verb) in [(1, "placed"), (2, "placed"), (3, "edited")] {
+                    write!(
+                        setup,
+                        "CREATE event:t{task}r{rev} SET actor = 'mac:a', machine = 'mac', \
+                         verb = '{verb}', at = time::now() - 400d, task = task:['uwb', {task}], \
+                         task_seq = 0, task_rev = {rev};"
+                    )
+                    .unwrap();
+                }
+            }
+            sql(setup).await.unwrap();
+            if from.is_some() {
+                // The marker alone, as the archive wrote it then.
+                sql(format!(
+                    "BEGIN; CREATE event_archive:run SET cutoff = {RECENT}; DELETE event:t3r2; \
+                     DELETE event_archive:run; COMMIT;"
+                ))
+                .await
+                .unwrap();
+                let report = migrate::migrate(&admin).await.unwrap();
+                assert_eq!(report.applied, [muster_store::SchemaVersion(21)]);
+            }
+
+            refused(sql(archive_steps(RECENT, "event:t1r2")).await);
+            refused(sql(archive_steps(RECENT, "event:t1r1, event:t1r2")).await);
+            sql(archive_delete(RECENT, "event:t1r1")).await.unwrap();
+            let store = SurrealStore::open(as_user(&server, &musterd))
+                .await
+                .unwrap();
+            let now = Timestamp::now();
+            let newest = EventId::new("t2r2").unwrap();
+            assert_retained(&store, now, slice::from_ref(&newest), &newest).await;
+            assert_eq!(
+                delete_now(&store, &[EventId::new("t2r1").unwrap()]).await,
+                1
+            );
+            let left = server
+                .sql(
+                    "SELECT VALUE record::id(id) FROM event WHERE task != task:['uwb', 3] \
+                     ORDER BY id; SELECT * FROM event_archive",
+                )
+                .await
+                .unwrap();
+            assert_eq!(left[0], json!(["t1r2", "t1r3", "t2r2", "t2r3"]));
+            assert_eq!(left[1], json!([]));
+        }
+    });
+}
+
+/// The guard believes nothing it is told of a task's later events: an event counts only if it is
+/// there, is about the task, comes later in its history and is of the kind that must stay.
+#[test]
+fn the_guard_checks_the_events_it_is_told_of() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let musterd = server.musterd().unwrap().clone();
+        let mut setup = String::new();
+        // Two moves of uwb-1 in one commit, after one and before an edit; and a move of uwb-2.
+        for (id, task, rev, seq, verb) in [
+            ("first", 1, 1, 0, "placed"),
+            ("second", 1, 2, 0, "placed"),
+            ("third", 1, 2, 1, "placed"),
+            ("edit", 1, 3, 0, "edited"),
+            ("other", 2, 9, 0, "placed"),
+        ] {
+            write!(
+                setup,
+                "CREATE event:{id} SET actor = 'mac:a', machine = 'mac', verb = '{verb}', \
+                 at = time::now() - 400d, task = task:['uwb', {task}], task_seq = {seq}, \
+                 task_rev = {rev};"
+            )
+            .unwrap();
+        }
+        server.sql_as(&musterd, &setup).await.unwrap();
+        let delete = async |later: &str| {
+            let steps = archive_steps_naming(RECENT, "event:second", later);
+            server.sql_as(&musterd, &steps).await
+        };
+        for told in [
+            "NONE",
+            "[]",
+            // Not there, of another task, earlier, itself, and of another kind.
+            "[event:gone, event:edit]",
+            "[event:other, event:edit]",
+            "[event:first, event:edit]",
+            "[event:second, event:edit]",
+            "[event:edit]",
+        ] {
+            refused(delete(told).await);
+        }
+        // Later in the same commit.
+        delete("[event:third]").await.unwrap();
+        let left = "SELECT VALUE record::id(id) FROM event ORDER BY id";
+        let left = server.sql(left).await.unwrap();
+        assert_eq!(left[0], json!(["edit", "first", "other", "third"]));
     });
 }
 
@@ -1793,6 +1942,17 @@ fn the_stores_delete_fails_on_a_committed_marker() {
             .unwrap();
         assert_eq!(left[0], json!(["old"]));
         assert_eq!(left[1], json!(["run"]));
+
+        // Nor does it reuse a record that names a task's later events.
+        let other = "DELETE event_archive:run; \
+                     CREATE event_archive:['uwb', 1] SET cutoff = time::now(), later = [];";
+        server.sql_as(&musterd, other).await.unwrap();
+        let old = EventId::new("old").unwrap();
+        let err = store
+            .delete_archived_events(Timestamp::now(), &[old])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ArchiveMarkerLeft), "{err:?}");
     });
 }
 
@@ -1849,4 +2009,96 @@ fn only_the_archive_names_the_marker() {
         }
     }
     assert_eq!(naming, ["archive.rs"]);
+}
+
+/// How many tasks the measured database has: N4's.
+const N4_TASKS: u32 = 500_000;
+
+/// The events of N4's tasks, made by the server, 10,000 tasks at a time. Nine tasks in ten are
+/// 400 to 1,100 days old and the rest under a year. Each was created, claimed, closed and placed,
+/// and if the database is `drained` the first two of the old ones' are gone, as the archive
+/// leaves them. Their ids are no more in the order of the tasks than random ones.
+async fn seed_n4(server: &ScratchServer, drained: bool) {
+    for (rev, verb) in (1..).zip(["created", "claimed", "closed", "placed"]) {
+        for first in (0..N4_TASKS).step_by(10_000) {
+            let old = first < N4_TASKS / 10 * 9;
+            if old && drained && rev < 3 {
+                continue;
+            }
+            let (least, span) = if old { (400, 700) } else { (1, 300) };
+            let sql = format!(
+                "OPTION IMPORT; INSERT INTO event array::map(<array>{first}..{}, |$t| {{ \
+                 id: type::record('event', crypto::md5(<string>$t + 'x{rev}')), \
+                 task: type::record('task', ['lt' + <string>($t % 50), $t + 1]), \
+                 task_rev: {rev}u32, task_seq: 0u16, actor: 'mac:a', machine: 'mac', \
+                 verb: '{verb}', after: {{ status: 'closed', report: string::repeat('x', 200) }}, \
+                 at: time::now() - {least}d - type::duration(<string>(($t * 7919) % {span}) + 'd') \
+                 + {rev}s }}) RETURN NONE",
+                first + 10_000
+            );
+            server.sql(&sql).await.unwrap();
+        }
+    }
+}
+
+/// The archive on a database of N4's size, as its job calls it: one that was never archived, for
+/// its first batches, and one that holds only what an archive leaves, to its end. A measurement,
+/// not a check: run it by hand on Linux, in an optimised build, once.
+#[test]
+#[ignore = "a measurement at N4's scale, run by hand"]
+fn measure_the_archive_at_n4s_scale() {
+    run(|| async {
+        for drained in [false, true] {
+            let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+                return;
+            };
+            let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+                .await
+                .unwrap();
+            let _ = migrate::migrate(&admin).await.unwrap();
+            seed_n4(&server, drained).await;
+            let count = "SELECT VALUE count() FROM event GROUP ALL";
+            let events = server.sql(count).await.unwrap()[0].clone();
+            eprintln!("drained: {drained}, {events} events");
+            let mut options = as_user(&server, server.musterd().unwrap());
+            options.transaction_timeout = Duration::from_secs(2);
+            let store = SurrealStore::open(options).await.unwrap();
+            let (mut from, mut selects) = (None, Vec::new());
+            // About as many ids as one request of the job's over the admin socket holds, and a
+            // whole batch, as `--direct` deletes it.
+            let sizes = [110, 1000];
+            let mut deletes = [Vec::new(), Vec::new()];
+            let mut taken = 0;
+            let begun = Instant::now();
+            loop {
+                let asked = Instant::now();
+                let page = store.archivable_events(Timestamp::now(), from.as_ref(), limit(1000));
+                let page = page.await.unwrap();
+                selects.push(asked.elapsed());
+                let size = selects.len() % 2;
+                for ids in ids(&page.events).chunks(sizes[size]) {
+                    let asked = Instant::now();
+                    taken += delete_now(&store, ids).await;
+                    deletes[size].push(asked.elapsed());
+                }
+                from = page.next;
+                if !page.has_more || selects.len() == 30 {
+                    break;
+                }
+            }
+            let [few, whole] = deletes;
+            for (what, mut took) in [
+                ("select", selects),
+                ("delete 110", few),
+                ("delete 1000", whole),
+            ] {
+                took.sort();
+                let middle = took.get(took.len() / 2);
+                let longest = took.last();
+                let calls = took.len();
+                eprintln!("{what}: {calls} calls, median {middle:?}, longest {longest:?}");
+            }
+            eprintln!("{taken} events archived in {:?}", begun.elapsed());
+        }
+    });
 }

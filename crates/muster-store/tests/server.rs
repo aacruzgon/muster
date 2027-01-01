@@ -89,11 +89,11 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(
             report.applied,
-            (1..=20).map(SchemaVersion).collect::<Vec<_>>()
+            (1..=21).map(SchemaVersion).collect::<Vec<_>>()
         );
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, []);
-        assert_eq!(report.before, Some(SchemaVersion(20)));
+        assert_eq!(report.before, Some(SchemaVersion(21)));
 
         // The files themselves, a second time, through root, into the STRICT database.
         let initial = server.sql(MIGRATIONS[0].text()).await.unwrap();
@@ -146,7 +146,8 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
                 "0017_background_by_time",
                 "0018_task_created_by",
                 "0019_agent_orchestrator",
-                "0020_roadmap"
+                "0020_roadmap",
+                "0021_event_archive_later"
             ])
         );
 
@@ -190,7 +191,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
         };
         // A newer binary's migration, recorded.
         server
-            .sql("CREATE schema_migration:21 SET name = '0021_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:22 SET name = '0022_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
@@ -198,8 +199,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 e,
                 MigrateError::DatabaseNewer {
-                    database: SchemaVersion(21),
-                    binary: SchemaVersion(20),
+                    database: SchemaVersion(22),
+                    binary: SchemaVersion(21),
                 }
             ),
             "{e:?}"
@@ -216,8 +217,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::Newer {
-                    database: SchemaVersion(21),
-                    binary: SchemaVersion(20)
+                    database: SchemaVersion(22),
+                    binary: SchemaVersion(21)
                 })
             ),
             "{source:?}"
@@ -242,7 +243,7 @@ fn an_unmigrated_database_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::NotMigrated {
-                    binary: SchemaVersion(20)
+                    binary: SchemaVersion(21)
                 })
             ),
             "{source:?}"
@@ -300,7 +301,7 @@ fn a_wrong_schema_version_is_told_from_a_transient_failure() {
         let _ = migrate::migrate(&admin).await.unwrap();
         assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
         server
-            .sql("CREATE schema_migration:21 SET name = '0021_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:22 SET name = '0022_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = SurrealStore::open(as_user(&server, &musterd))
@@ -1478,8 +1479,13 @@ fn procedures_migrate_existing_rows_and_protect_the_latest_run_and_decision() {
         {
             server.sql(&format!("CREATE event:e{seq} SET task=task:['p', 1],task_rev=1,task_seq={seq},actor='mac:a',machine='mac',verb='{verb}',at=time::now()-366d")).await.unwrap();
         }
+        // The guard is told of every event of the task, and still keeps those that must stay.
         server
-            .sql("UPSERT event_archive:run SET cutoff = time::now() - 365d")
+            .sql(
+                "UPSERT event_archive:run SET cutoff = time::now() - 365d; \
+                 UPSERT event_archive:['p', 1] SET cutoff = time::now() - 365d, \
+                 later = (SELECT VALUE id FROM event WHERE task = task:['p', 1])",
+            )
             .await
             .unwrap();
         server

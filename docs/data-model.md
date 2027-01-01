@@ -34,13 +34,13 @@ Five support tables hold no task data:
 - `counter`: `counter:graph`, which an import that leaves out a crossing link bumps, so that two such imports conflict ([Concurrency](concurrency.md#why-the-walks-locks-are-enough); its comment in the sketch below is migration `0001`'s, from when every link change bumped it), the repository-mapping counter, `counter:repos`, which every `map_repo` that adds a mapping bumps ([Concurrency](concurrency.md#write-skew-and-how-each-rule-avoids-it)), and `counter:notices`, the next notice number, which only the notifier bumps, so it never conflicts;
 - `schema_migration`: the migrations applied, with their times;
 - `machine_sample`: what each machine reports about its load, kept six hours ([below](#machine-samples));
-- `event_archive`: the cut-off of the event archive's delete, `event_archive:run`, which the archive writes and removes in the delete's own transaction, so the table is always empty; the `append_only` guard reads it ([Database guards](#database-guards)).
+- `event_archive`: what the `append_only` guard reads of the event archive's delete ([Database guards](#database-guards)): its cut-off, `event_archive:run`, and for each task, `event_archive:[project, number]`, which of its events stay. The archive writes and removes them in the delete's own transaction, so the table is always empty.
 
 Machine tokens aren't in the database: their hashes are in a file in `musterd`'s state directory, `~/.local/state/musterd/machine-tokens.toml` ([Security](security.md#who-can-reach-what)).
 
 A task's record id is the array `[project, number]`. A project's tasks are then one contiguous key range, `task:['uwb', NONE]..=['uwb', ..]`, which makes `ready` for one project a range scan ([spike P0.1](spikes/p0-1.md): exactly uwb's 10,000 of 50,000 tasks, as a `RecordIdScan`; prefixes such as `uw` and `uwb1` stay out). Three rules keep the ids sound:
 
-- **A range scan has no order.** P0.1's plain range returned the right rows in an order that changed between runs, up to 2,220 of 10,000 positions out of place. Every read that needs id order says `ORDER BY id`, which sorts the numbers numerically (9 < 10 < 17 < 100), and the store never relies on the order of a scan that doesn't page. Four reads are the exception: a page of `list` in one project reads the project's range from its cursor, `task:['uwb', 100]>..['uwb', ..]`, with a `LIMIT` and no `ORDER BY`, since with `ORDER BY id` SurrealDB 4.0.1 sorts the rest of the project for every page; and a page of the export's tasks reads on from the last task it sent, across projects, `task:['uwb', 100]>..`, the same way ([#392](https://github.com/aacruzgon/muster/issues/392)). 4.0.1 returns a scan in key order when the statement pages, and P0.1's scans didn't page ([Testing](testing.md#the-store-tests-in-detail), "A project's page is read in key order"). The third is a page of `show`'s notes, which is ordered by the note's place in its task's history, `task_rev, task_seq`, without `id` after it: `note_task` is `UNIQUE` on the task and those two, so `id` never breaks a tie, and with it 4.0.1 sorts every note from the cursor for each page instead of reading the index in order ([#463](https://github.com/aacruzgon/muster/issues/463)). `musterd admin verify` reads its tasks, runs, definitions and `placed` events as the export reads its tasks, from the last record on with a `LIMIT` and no `ORDER BY` ([Backup](backup-and-recovery.md#what-catches-a-torn-export)). `show` reads a task's edges as a projection of its one row, with no `ORDER BY`, and the store sorts them by kind, `from` and `to`.
+- **A range scan has no order.** P0.1's plain range returned the right rows in an order that changed between runs, up to 2,220 of 10,000 positions out of place. Every read that needs id order says `ORDER BY id`, which sorts the numbers numerically (9 < 10 < 17 < 100), and the store never relies on the order of a scan that doesn't page. These reads are the exception: a page of `list` in one project reads the project's range from its cursor, `task:['uwb', 100]>..['uwb', ..]`, with a `LIMIT` and no `ORDER BY`, since with `ORDER BY id` SurrealDB 4.0.1 sorts the rest of the project for every page; and a page of the export's tasks reads on from the last task it sent, across projects, `task:['uwb', 100]>..`, the same way ([#392](https://github.com/aacruzgon/muster/issues/392)). 4.0.1 returns a scan in key order when the statement pages, and P0.1's scans didn't page ([Testing](testing.md#the-store-tests-in-detail), "A project's page is read in key order"). A page of `show`'s notes is ordered by the note's place in its task's history, `task_rev, task_seq`, without `id` after it: `note_task` is `UNIQUE` on the task and those two, so `id` never breaks a tie, and with it 4.0.1 sorts every note from the cursor for each page instead of reading the index in order ([#463](https://github.com/aacruzgon/muster/issues/463)). And `musterd admin verify` reads its tasks, runs, definitions and `placed` events as the export reads its tasks, from the last record on with a `LIMIT` and no `ORDER BY` ([Backup](backup-and-recovery.md#what-catches-a-torn-export)). `show` reads a task's edges as a projection of its one row, with no `ORDER BY`, and the store sorts them by kind, `from` and `to`.
 - **Ids are never reused or forged.** No task is ever deleted: there is no delete command, `muster-store` has no delete path, and the schema refuses one ([Database guards](#database-guards)), because a `DELETE` frees the id for the next `CREATE`. Tasks are written with `CREATE`, which refuses an existing id, never with `UPSERT`, which overwrites one. The number is always an integer: `['uwb', 17]`, `['uwb', '17']` and `['uwb', 17.0]` are three records, all inside uwb's range. `next_number` is therefore `int`, not `u32`: a `u32` value makes the id `['uwb', 1u32]`, which a later `task:['uwb', 1]` doesn't find ([Gate 0's check of the sketch](spikes/gate-0-schema.md)). `TaskNumber` is a `NonZeroU32` in Rust, so the store can't build a string or a float part, and `import` follows the same rules. A `TYPE` on `id` can't replace this rule: `TYPE [string, int]` refuses a string part but stores `17.0` and `2u32` ([review N7](reviews/surrealdb-docs.md#notes)).
 - **The number and the create commit together.** Numbers come from `project.next_number`, the next number to issue: the create reads it, issues that value, increments it and creates the task, all in one query sent as one request (one `BEGIN` … `COMMIT`). Sent statement by statement, P0.1's increment stuck after a failed create; in one query both roll back. Two creates in one project both write the project record, so one conflicts and retries ([Concurrency](concurrency.md)).
 
@@ -344,7 +344,7 @@ Migration `0020_roadmap.surql` adds the two fields of [the living roadmap](livin
 - **`project.roadmap`,** `option<record<task>>`: the project's root epic. The schema can't say that it is one of the project's own epics with no parent, so `musterd` keeps that in the write's transaction ([the rules](living-roadmap.md#contract-and-schema)).
 - **`task.rank`,** `option<string>` of 1 to 128 characters: the task's place among those under the same epic ([Order](living-roadmap.md#order)). `muster_core::Rank` allows only digits and lowercase letters, with no `0` at the end, so that ranks sort the same in Rust and in SurrealDB. A task with a rank has a parent.
 
-It also widens three closed sets, as `0012_procedures.surql` did, with no named migration: `event.verb` takes `placed`, and `notice.kind` and `subscription.notices` take `plan`. The [`append_only`](#database-guards) guard keeps its lists: a `placed` event records no status, run or decision, so the guard lets the archive delete it once it is 365 days old and the task has a later event. The archive itself keeps each task's newest one ([Backup](backup-and-recovery.md#event-retention)), which takes no migration, since the guard is only looser than the store.
+It also widens three closed sets, as `0012_procedures.surql` did, with no named migration: `event.verb` takes `placed`, and `notice.kind` and `subscription.notices` take `plan`. It left the [`append_only`](#database-guards) guard's lists as they were, so the guard let a task's newest `placed` event go until [`0021_event_archive_later.surql`](#the-archives-later-events-migration).
 
 The rows the migration meets keep both fields unset, `option<>` fields needing no `MIGRATE EXISTING ROWS`: a project from before it has no roadmap, and its tasks read in `ready`'s order. Neither field has an index, since a plan is read whole. `changeRoadmap` writes both, and `unlink` clears the rank of a child it takes from its parent.
 
@@ -360,6 +360,29 @@ Migration `0017_background_by_time.surql` puts the event's time in its mirror's 
 - **Mirrors made before the migration keep their ids.** Written again under a new id, they would reach the feed's readers as new commits. Their ids sort before every time, so the same range holds them, and each pass reads them for their age as before, until the last one goes 30 days after the migration. Archiving an event deletes its mirror under either id.
 - **It builds nothing and rewrites no row:** it defines two schema events again, so it takes no longer on a large database.
 
+## The archive's later events migration
+
+Migration `0021_event_archive_later.surql` changes how the [`append_only` guard](#database-guards) learns that a task has a later event, and makes it keep each task's newest `placed` event too, as the store's archive does ([Backup](backup-and-recovery.md#event-retention)). It adds `event_archive.later` and redefines the guard. It builds no index and rewrites no row.
+
+**Before, the guard read the `event` table for each event deleted.** It asked for a later event with a subquery on the task. SurrealDB 4.0.1 seeks an index only for a value it knows when it plans the statement, or for a join on an index of that one column, so it scanned the table, and an index on `task` alone changed nothing in the guard. The archive's selection, and its check before the delete, asked the same way for each old event. Measured on 2027-01-01 on **CI hardware** (a GitHub-hosted Linux runner with 4 CPUs and nothing else running), on SurrealDB 4.0.1 on `surrealkv:` with the unit's cache sizes, each once:
+
+| 2,000,000 events of 500,000 tasks, nine in ten old enough | Before | After |
+| --- | --- | --- |
+| A selected batch of 1,000 | stopped at 20 s, unfinished | 0.17 s, 0.24 at the longest of 30 |
+| The check before a delete | 1.8 s for one event; 20 events stopped at 20 s, unfinished | part of the delete |
+| The guard, for a delete of one event / of three | 1.8 s / 10.0 s | part of the delete |
+| A delete of 110 events, as one request of the job holds | not run: each event alone took over 1.8 s | 0.15 s, 0.16 at the longest of 150 |
+| A delete of 1,000, as `--direct` does | not run | 1.2 s |
+| 30,000 events selected and deleted | not run | 44 s |
+| A whole walk of what an archive leaves, 1,100,000 events, that finds nothing | stopped at 20 s, unfinished | 14.9 s, in two calls |
+
+The "before" column is the statements themselves, sent over HTTP (20 events' check to 1,600,000 events, the walk's selection to 1,050,000). The "after" one is the store's calls in an optimised build.
+
+- **Now the archive names the events that stay,** up to five for each task ([Backup](backup-and-recovery.md#event-retention)), in `event_archive:[project, number]`. The guard reads those by their ids, which costs the same however large the table is. **It trusts none of them:** an event counts only if it is there, is about the same task, comes later by `(task_rev, task_seq)` and is of the kind asked for. So a delete that names none, or names wrong ones, is refused, and the guard is as strict as it was.
+- **The guard filters that list, `[WHERE ...]`, and never `SELECT`s from it.** With a `SELECT` from a list in a table's event, a large enough transaction on 4.0.1 keeps memory reserved for each of its statements, a create too, until it ends: about 13.6 MiB each, which is the least SurrealDB's source reserves for a query that needs any (4 MiB, and nine spill buffers of 1 MiB and 64 KiB). Why it keeps that until the transaction ends was seen and not explained. Past the memory SurrealDB gives all queries together (2 GiB unless set) each further statement waits a second: on CI an import at its limits, which takes 18 to 26 s, passed 120 s. The test `import_at_its_limits_reads_back_from_the_feed` fails then.
+- **The selection walks the events in `event_task`'s order,** where each task's come together, and judges a task once it has read them all. A seek of each old event's task would cost more: one took 0.2 to 0.35 ms, and reading on along the index 15 µs an event. The delete does seek its tasks' events, 32 tasks to a statement: for an `IN` of more values than that, 4.0.1 reads the whole table (`MAX_IN_EXPANSION_SIZE`).
+- **A rollback to an older `musterd`** is refused by its schema check, as after any migration, so none runs that doesn't name the events.
+
 ## Database guards
 
 Two rules above are also the database's, as synchronous `DEFINE EVENT`s. A synchronous event runs inside the write's transaction, so its `THROW` rolls the whole write back, and it binds `musterd` as it binds anyone ([review Q3](reviews/surrealdb-docs.md#q3-database-level-guards-for-events-and-tasks), the `WHEN` clauses tested as `musterd` on 4.0.1):
@@ -368,34 +391,57 @@ Two rules above are also the database's, as synchronous `DEFINE EVENT`s. A synch
 -- on task, beside its other definitions
 DEFINE EVENT IF NOT EXISTS no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' };
 
--- on event, as 0003_event_archive.surql defines it: never updated; deleted only by the archive
+-- on event, as 0021_event_archive_later.surql leaves it: never updated; deleted only by the archive
 DEFINE TABLE IF NOT EXISTS event_archive SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS cutoff ON event_archive TYPE datetime;  -- musterd's clock - 365d
+DEFINE FIELD IF NOT EXISTS later ON event_archive TYPE option<array<record<event>>>;  -- the events of one task that stay
 DEFINE EVENT OVERWRITE append_only ON event
   WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND !(
     $before.at < event_archive:run.cutoff
     AND event_archive:run.cutoff <= time::now() - 365d
     AND event_archive:run.cutoff > time::now() - 365d - 1m
     AND ($before.task = NONE OR (
-      (SELECT VALUE id FROM event WHERE task = $before.task
+      (type::record('event_archive', record::id($before.task)).later ?? [])
+        [WHERE task = $before.task
         AND (task_rev > $before.task_rev
-          OR (task_rev = $before.task_rev AND task_seq > $before.task_seq)) LIMIT 1) != []
+          OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))] != []
       AND ($before.verb NOT IN ['created', 'claimed', 'revived', 'released', 'expired',
           'closed', 'blocked', 'unblocked', 'reopened']
-        OR (SELECT VALUE id FROM event WHERE task = $before.task
+        OR (type::record('event_archive', record::id($before.task)).later ?? [])
+          [WHERE task = $before.task
           AND verb IN ['created', 'claimed', 'revived', 'released', 'expired', 'closed',
             'blocked', 'unblocked', 'reopened']
           AND (task_rev > $before.task_rev
-            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq)) LIMIT 1) != [])
+            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))] != [])
+      AND ($before.verb NOT IN ['procedure_started', 'step_reported', 'step_passed',
+          'step_failed', 'step_reset', 'step_breached', 'procedure_detached', 'procedure_ended']
+        OR (type::record('event_archive', record::id($before.task)).later ?? [])
+          [WHERE task = $before.task
+          AND verb IN ['procedure_started', 'step_reported', 'step_passed', 'step_failed',
+            'step_reset', 'step_breached', 'procedure_detached', 'procedure_ended']
+          AND (task_rev > $before.task_rev
+            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))] != [])
+      AND ($before.verb NOT IN ['decision_raised', 'decision_answered']
+        OR (type::record('event_archive', record::id($before.task)).later ?? [])
+          [WHERE task = $before.task
+          AND verb IN ['decision_raised', 'decision_answered']
+          AND (task_rev > $before.task_rev
+            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))] != [])
+      AND ($before.verb NOT IN ['placed']
+        OR (type::record('event_archive', record::id($before.task)).later ?? [])
+          [WHERE task = $before.task
+          AND verb IN ['placed']
+          AND (task_rev > $before.task_rev
+            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))] != [])
     ))
   ))
   THEN { THROW 'events are append-only' };
 ```
 
-Both were in `0001_init.surql` and in the sketch above, added together by S1b ([Roadmap](roadmap.md#phase-1-server-and-cli-core)): S1's test keeps the sketch and the file statement for statement alike, so neither can carry them alone. B3's `0003_event_archive.surql` replaced `append_only`, whose first form refused only the delete of an event younger than 365 days, with the one above, so that the archive's delete is the only one it allows. The procedures migration, `0012_procedures.surql`, extends the guard to protect each task’s newest procedure event and newest decision event independently, in the same revision and sequence order.
+Both were in `0001_init.surql` and in the sketch above, added together by S1b ([Roadmap](roadmap.md#phase-1-server-and-cli-core)): S1's test keeps the sketch and the file statement for statement alike, so neither can carry them alone. B3's `0003_event_archive.surql` replaced `append_only`, whose first form refused only the delete of an event younger than 365 days, with the one above, so that the archive's delete is the only one it allows. The procedures migration, `0012_procedures.surql`, extended the guard to protect each task’s newest procedure event and newest decision event independently, in the same revision and sequence order. [`0021_event_archive_later.surql`](#the-archives-later-events-migration) added the newest `placed` event, and has the guard read the later events that the archive names rather than look for them.
 
 - **No task is ever deleted.** `DELETE task:['uwb', 1]` fails with "tasks are never deleted", and inside `BEGIN` the `COMMIT` fails.
-- **Events are append-only, apart from the archive.** Every update of an event is refused, by `UPDATE`, `UPSERT`, `MERGE` and `INSERT ... ON DUPLICATE KEY UPDATE` alike, whatever its age. Every delete is refused but the archive's, which writes its cut-off to `event_archive:run` and removes it in the same transaction ([Backup](backup-and-recovery.md#event-retention)), and even that is allowed only while the cut-off is past 365 days by SurrealDB's clock, by less than a minute, and only for an event older than the cut-off that is neither its task's newest, by `(task_rev, task_seq)`, nor its newest of a verb that records its status. A plain `DELETE event:x`, however old the event, is refused. The `365d` is the retention Backup sets, `muster_store::EVENT_RETENTION`: a change to the retention changes both in the same migration. One event the guard refuses refuses the whole delete. `INFO FOR TABLE` reads the duration back as `1y`. The archive's marker is a guard against a wrong query, like the rest: a write that committed `event_archive:run` would let later deletes through, for about a minute at most, so the archive creates the record rather than upserting it, and fails (exit 9) while one is left.
+- **Events are append-only, apart from the archive.** Every update of an event is refused, by `UPDATE`, `UPSERT`, `MERGE` and `INSERT ... ON DUPLICATE KEY UPDATE` alike, whatever its age. Every delete is refused but the archive's, which writes its cut-off to `event_archive:run`, and each task's events that stay beside it, and removes them in the same transaction ([Backup](backup-and-recovery.md#event-retention)), and even that is allowed only while the cut-off is past 365 days by SurrealDB's clock, by less than a minute, and only for an event older than the cut-off that is neither its task's newest, by `(task_rev, task_seq)`, nor its newest of a verb that records its status, its procedure run, its decisions or its place. A plain `DELETE event:x`, however old the event, is refused. The `365d` is the retention Backup sets, `muster_store::EVENT_RETENTION`: a change to the retention changes both in the same migration. One event the guard refuses refuses the whole delete. `INFO FOR TABLE` reads the duration back as `1y`. The archive's marker is a guard against a wrong query, like the rest: a write that committed `event_archive:run` would let later deletes through, for about a minute at most, so the archive creates the record rather than upserting it, and fails (exit 9) while one is left.
 
 What they cost and what they don't cover:
 
