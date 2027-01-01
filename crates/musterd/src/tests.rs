@@ -1498,11 +1498,6 @@ async fn peer_check_tailscale_serve_api_hands_the_peer_address_to_whois() {
     let auth = Arc::new(Auth::for_config(peers, &config, Arc::new(tokens())));
     let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
     let (addr, stop, server) = served_api(state, auth).await;
-    // FORCING, to be reverted.
-    assert_eq!(
-        comes_for(addr).map(drop).map_err(|e| e.kind()),
-        Err(io::ErrorKind::AddrInUse)
-    );
 
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (status, body) = get_on_stream(stream, "/v1/status", &AUTH_HEADERS).await;
@@ -1858,66 +1853,4 @@ async fn a_compressed_export_whose_page_fails_never_ends_on_the_wire() {
     );
     // Nor may what was sent decompress as a whole zstd frame.
     assert!(zstd::decode_all(data.as_slice()).is_err());
-}
-
-/// FORCING, to be reverted. Another test's server comes for `addr`, without `SO_REUSEADDR`, so
-/// it gets the port only if one that asks for port 0 could. It answers 401 and counts.
-fn comes_for(addr: SocketAddr) -> io::Result<Arc<AtomicUsize>> {
-    let socket = tokio::net::TcpSocket::new_v4()?;
-    socket.bind(addr)?;
-    let listener = socket.listen(16)?;
-    let asked = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&asked);
-    tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        while let Ok((mut stream, _)) = listener.accept().await {
-            counted.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.read(&mut [0; 4096]).await;
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
-        }
-    });
-    Ok(asked)
-}
-
-#[tokio::test]
-async fn forcing_old_peer_check_tailscale_serve_api_hands_the_peer_address_to_whois() {
-    let port = std::net::TcpListener::bind(loopback(0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr = SocketAddr::from(loopback(port));
-    let _other = comes_for(addr).expect("the freed port");
-    let config = peer_check_config(&format!("bind = \"{addr}\"\nallowed_peers = [\"host-a\"]"));
-    // Only a peer address from the connection lets WhoIs name the caller; without one
-    // tailscale mode refuses every request, as it always has.
-    let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "host-a", Some(OWNER));
-    let auth = Arc::new(Auth::for_config(peers, &config, Arc::new(tokens())));
-    let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(serve_api(state, auth, |_| (), async move {
-        let _ = stopped.await;
-    }));
-
-    let stream = tokio::time::timeout(HANG, async {
-        loop {
-            if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
-                break stream;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the server binds its address");
-    let (status, body) = get_on_stream(stream, "/v1/status", &AUTH_HEADERS).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = get(addr, "/v1/status").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-
-    stop.send(()).unwrap();
-    server.await.unwrap().unwrap();
 }
