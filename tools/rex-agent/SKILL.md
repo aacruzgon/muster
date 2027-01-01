@@ -866,16 +866,17 @@ rex-agent spawn --account work [--require-quota] ...
   under the name of the user's GitHub App, so an agent's words are never taken for the user's. You post
   that way too. It takes a file in the worker's worktree or share folder (yours: the checkout you run it
   in), at most 60,000 bytes, and refuses a symbolic link that leads out, a second hard link, anything
-  in `.git`, and text that looks like a private key or a token or that holds a Muster token of this
-  machine. `--review FILE` is JSON, `{"body": ..., "comments": [{"path", "line", "body"}]}`, and always a
-  comment, never an approval. It posts only on the repository of the checkout: a worker's own, as
+  in `.git` or in another checkout inside that folder, and text that looks like a private key or a token
+  or that holds a Muster token of this machine. `--review FILE` is JSON, `{"body": ..., "comments":
+  [{"path", "line", "body"}]}`, and always a comment, never an approval. It posts only on the repository of the checkout: a worker's own, as
   recorded at the spawn, and for you the one you run it in, so `cd` to a checkout of the repository you
   want to post on (`--repo` may only repeat it). A worker already running when `[comments]` was turned
   on has no record, and its checkout's present origin counts. It runs as one plain command, with no
   variable set for it. It prints the link. If it refuses, it posts nothing: the worker puts the text in
-  its report. The guard refuses a worker `gh pr comment`, `gh pr review`, `gh issue comment`, a `close` or `reopen` with `--comment`, and the same through `gh api`, on the repositories in the
-  App's `app.toml`, and any command that names the App's folder; the worker's file tools can't open
-  that folder either. `--check` tries the setup, prints the App's name and posts nothing.
+  its report. The guard refuses a worker `gh pr comment`, `gh pr review`, `gh issue comment`, a `close`
+  or `reopen` with `--comment`, and the same through `gh api`, on the repositories in the App's
+  `app.toml`, and any command that names the App's folder; the worker's file tools can't open that
+  folder either. `--check` tries the setup, prints the App's name and posts nothing.
 - **Workers never answer the user:** the guard refuses `muster decision answer` of a decision
   addressed to `person`, or whose addressee it can't read, from a Claude or agy worker.
 - **Workers never use `muster … --force`:** the guard refuses it from a Claude or agy worker, on any

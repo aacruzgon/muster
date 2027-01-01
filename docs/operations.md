@@ -553,8 +553,9 @@ Then [define `pr` again](ci-events.md#setting-up-the-app), since its audit brief
 
 - **It refuses, and posts nothing,** when anything is missing or too open: the setting, `app.toml`, the key, its mode. It says which. Nothing falls back to the owner's sign-in.
 - **What it takes:** a file in the worker's worktree or share folder, as `rex-agent`'s own record of the run names them, or in the checkout that any other caller runs it in. No folder on the way to them may be a symbolic link, so `worktree_root` and `share_root` have to be real paths. Runs count only under `~/.claude/rex-agent`, and settings only from `~/.config/rex-agent`, so a machine that moves either with `REX_AGENT_HOME` or `REX_AGENT_CONFIG` can't use the command.
-- **Where it posts:** only on the repository of the caller's checkout, which `app.toml` must list. For a worker that is the origin recorded when it was spawned; for anyone else, the origin of the checkout that the command runs in. So the orchestrator changes to a checkout of the repository that it wants to post on. `--repo` names no other: it only repeats that one.
+- **Where it posts:** only on the repository of the caller's checkout, which `app.toml` must list. For a worker that is the origin recorded when it was spawned; for anyone else, the origin of the checkout that the command runs in. So the orchestrator changes to a checkout of the repository that it wants to post on. `--repo` names no other: it only repeats that one. `origin` must be a github.com URL, not a local path or an ssh alias.
 - **Workers that are already running when you turn `[comments]` on** have no recorded origin, so their checkout's present origin counts.
+- **A Codex worker whose commands don't get `REX_AGENT_RUN`** can change to another checkout, or change its checkout's origin, and post there if `app.toml` lists that repository. That is accepted, because it can already `git push` there ([when that happens](ci-events.md#how-our-agents-post)).
 - **It needs** `python3` 3.11 or later, and `openssl`, `git` and `gh` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin`, or `gh` and `openssl` named in `[comments]`.
 
 ### Not added
