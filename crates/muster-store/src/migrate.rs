@@ -409,9 +409,6 @@ async fn apply(
         name = m.name(),
         "applying migration"
     );
-    if m.requests().is_empty() {
-        return Ok(());
-    }
     for (request, text) in m.requests().into_iter().enumerate() {
         // What the request changes is what it is judged on (see the module's notes).
         let before = definitions(conn).await?;
