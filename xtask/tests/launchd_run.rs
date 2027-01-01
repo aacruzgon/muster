@@ -16,21 +16,34 @@ fn deploy(file: &str) -> PathBuf {
         .join(file)
 }
 
-/// The interpreter on the shim's first line, which is what launchd runs it with.
-fn interpreter() -> String {
+/// The interpreter on the shim's first line, which is what launchd runs it with. `None` on a
+/// Linux without it, where the test that asked returns early, saying why on stderr; not where
+/// `CI` is set, so that CI can't lose these tests unnoticed.
+fn interpreter() -> Option<String> {
     let text = std::fs::read_to_string(deploy("launchd/launchd-run")).unwrap();
     let first = text.lines().next().unwrap();
-    first.strip_prefix("#!").unwrap().trim().to_owned()
+    let shell = first.strip_prefix("#!").unwrap().trim();
+    if cfg!(target_os = "linux") && !Path::new(shell).exists() {
+        let thread = std::thread::current();
+        let caller = thread.name().unwrap_or("a test");
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{caller}: no {shell} on CI, which deploy/launchd/launchd-run runs under"
+        );
+        let skipped = format!(
+            "SKIPPED {caller}: no {shell}, which deploy/launchd/launchd-run runs under; install \
+             your distribution's dash package (docs/development/pull-requests.md)\n"
+        );
+        // Not `eprintln!`, which libtest captures for a test that passes.
+        std::io::stderr().write_all(skipped.as_bytes()).unwrap();
+        return None;
+    }
+    Some(shell.to_owned())
 }
 
-/// The shim running `script`, with `env` added to its environment, and the pid the script
-/// prints first, once it has set its traps.
-fn start(script: &str, env: &[(&str, &str)]) -> (Child, String) {
-    start_under(&interpreter(), script, env)
-}
-
-/// [`start`], with the shim run by `shell` rather than its own interpreter.
-fn start_under(shell: &str, script: &str, env: &[(&str, &str)]) -> (Child, String) {
+/// The shim run by `shell`, running `script`, with `env` added to its environment, and the pid
+/// the script prints first, once it has set its traps.
+fn start(shell: &str, script: &str, env: &[(&str, &str)]) -> (Child, String) {
     let mut command = Command::new(shell);
     command
         .arg(deploy("launchd/launchd-run"))
@@ -74,7 +87,11 @@ fn stop(shim: &mut Child, command: &str) -> ExitStatus {
 
 #[test]
 fn a_command_that_outlasts_the_stop_is_killed_by_the_shim() {
+    let Some(shell) = interpreter() else {
+        return;
+    };
     let (mut shim, command) = start(
+        &shell,
         "trap '' TERM; echo $$; while :; do sleep 1; done",
         &[("LAUNCHD_RUN_KILL_AFTER", "1")],
     );
@@ -85,7 +102,11 @@ fn a_command_that_outlasts_the_stop_is_killed_by_the_shim() {
 
 #[test]
 fn a_command_that_stops_in_time_ends_the_shim_at_once_with_its_status() {
+    let Some(shell) = interpreter() else {
+        return;
+    };
     let (mut shim, command) = start(
+        &shell,
         "trap 'exit 3' TERM; echo $$; while :; do sleep 1; done",
         // Far past `stop`'s 90 s, so a shim that waits out its deadline fails there.
         &[("LAUNCHD_RUN_KILL_AFTER", "600")],
@@ -108,9 +129,13 @@ fn available_shells() -> impl Iterator<Item = &'static str> {
 /// interrupted `wait`.
 #[test]
 fn a_command_that_exits_at_once_on_the_stop_passes_its_status_on() {
+    let Some(shell) = interpreter() else {
+        return;
+    };
     for _ in 0..3 {
         // `wait`, unlike a foreground `sleep`, lets the trap run at once.
         let (mut shim, command) = start(
+            &shell,
             "trap 'exit 3' TERM; echo $$; while :; do sleep 1 & wait; done",
             &[],
         );
@@ -255,8 +280,10 @@ fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64)
 #[test]
 fn a_stop_right_after_start_never_leaves_the_command_running() {
     let delays_ms = [0, 0, 0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20];
+    let Some(shell) = interpreter() else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
-    let shell = interpreter();
     let mut started = 0usize;
     for (i, &delay_ms) in delays_ms.iter().enumerate() {
         let pidfile = dir.path().join(format!("{i}.pid"));
@@ -266,6 +293,7 @@ fn a_stop_right_after_start_never_leaves_the_command_running() {
     }
     for _ in 0..10 {
         let (mut shim, command) = start(
+            &shell,
             "echo $$; trap 'exit 3' TERM; while :; do sleep 1 & wait; done",
             &[],
         );
@@ -409,6 +437,9 @@ fn a_stop_before_the_shim_has_the_command_s_pid_is_delivered_and_resent() {
 /// shim signals itself while the shell expands the argument of its first `wait`.
 #[test]
 fn a_stop_as_the_shim_enters_its_wait_is_passed_on() {
+    let Some(shell) = interpreter() else {
+        return;
+    };
     let mut text = std::fs::read_to_string(deploy("launchd/launchd-run")).unwrap();
     let line = "\n    wait \"$child\"\n";
     assert_eq!(text.matches(line).count(), 1, "launchd-run's {line:?}");
@@ -421,7 +452,6 @@ fn a_stop_as_the_shim_enters_its_wait_is_passed_on() {
     std::fs::write(&copy, text).unwrap();
     let ready = dir.path().join("ready.pid");
     let sent = dir.path().join("sent");
-    let shell = interpreter();
     let mut shim = Command::new(&shell)
         .arg(&copy)
         .args([
@@ -455,7 +485,7 @@ fn a_late_stop_sends_only_one_term_while_the_command_shuts_down() {
             .into_iter()
             .map(|shell| {
                 scope.spawn(move || {
-                    let (mut shim, command) = start_under(
+                    let (mut shim, command) = start(
                         shell,
                         "n=0; trap 'n=$((n+1)); [ \"$n\" -gt 1 ] && exit 9' TERM; echo $$; while [ \"$n\" -eq 0 ]; do sleep 1 & wait; done; sleep 3 & wait; exit 4",
                         &[],
@@ -488,7 +518,11 @@ fn a_late_stop_sends_only_one_term_while_the_command_shuts_down() {
 /// stops cleanly well before the 28 s `SIGKILL`.
 #[test]
 fn an_early_swallowed_stop_is_resent_after_about_a_second() {
+    let Some(shell) = interpreter() else {
+        return;
+    };
     let (mut shim, command) = start(
+        &shell,
         "n=0; trap 'n=$((n+1)); [ \"$n\" -ge 2 ] && exit 7' TERM; echo $$; while :; do sleep 1 & wait; done",
         &[],
     );
@@ -508,9 +542,13 @@ fn an_early_swallowed_stop_is_resent_after_about_a_second() {
 /// shim. Here every `sleep` takes 5 s, so counting 8 of them would kill at 40 s.
 #[test]
 fn the_deadline_holds_when_each_sleep_runs_long() {
+    let Some(shell) = interpreter() else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
     let path = path_with(dir.path(), "sleep", "#!/bin/sh\nexec /bin/sleep 5\n");
     let (mut shim, command) = start(
+        &shell,
         "trap '' TERM; echo $$; while :; do sleep 1; done",
         &[("LAUNCHD_RUN_KILL_AFTER", "8"), ("PATH", &path)],
     );
