@@ -75,97 +75,82 @@ for f in sorted(glob.glob("schema/migrations/*.surql")):
 PAD = "a note of some length " * 10
 
 
-def rows(first, n):
-    """`n` tasks' events: 9 in 10 tasks are 400 to 1100 days old, the rest under a year."""
-    out = []
-    for t in range(first, first + n):
-        young = t % 10 == 0
-        base = (t * 7919) % 300 if young else 400 + (t * 7919) % 700
-        verbs = ["created", "claimed", "closed"]
-        if t % 5 == 1:
-            verbs.insert(1, "placed")
-        if SCENARIO == "drained" and not young:
-            # What a drained archive leaves: the newest event, here a `placed`, and the newest
-            # that records the status. One task in 500 has an event left to take.
-            verbs = ["closed", "placed"] if t % 500 else ["created", "closed", "placed"]
-        for i, verb in enumerate(verbs):
-            out.append(f"{{id: event:e{t}x{i}, task: task:['p{t % 50:02}', {t}], task_rev: {i + 1}u32, task_seq: 0u16, "
-                       f"actor: 'mac:a', machine: 'mac', verb: '{verb}', after: {{status: 'closed', body: '{PAD}'}}, "
-                       f"at: time::now() - {base}d + {i * 60 + t % 50}s}}")
-    return out
+def gen(first, n, i, verb, at):
+    return (f"OPTION IMPORT; INSERT INTO event array::map(<array>{first}..{first + n}, |$t| {{ id: type::record('event', "
+            f"'e' + <string>$t + 'x{i}'), task: type::record('task', ['p' + <string>($t % 50), $t]), task_rev: {i + 1}u32, "
+            f"task_seq: 0u16, actor: 'mac:a', machine: 'mac', verb: '{verb}', after: {{ status: 'closed', body: '{PAD}' }}, "
+            f"at: {at} }}) RETURN NONE")
 
 
-def insert(first):
-    q = f"OPTION IMPORT; INSERT INTO event [{','.join(rows(first, 500))}] RETURN NONE;"
-    for _ in range(50):
-        try:
-            return sql(q)
-        except RuntimeError as e:
-            if "retried" not in str(e):
-                raise
-
-
+# Nine tasks in ten are 400 to 1100 days old and the rest young. `drained` is what an archive that
+# took everything leaves: each old task's newest status event and a `placed` after it.
 t0 = time.monotonic()
-with ThreadPoolExecutor(4) as pool:
-    list(pool.map(insert, range(1, TASKS + 1, 500)))
+old = "time::now() - 400d - type::duration(<string>(($t * 7919) % 700) + 'd') + type::duration(<string>$t + 'ms')"
+young = old.replace("400d", "0d").replace("% 700", "% 300")
+cut = TASKS * 9 // 10
+parts = []
+for i, verb in enumerate(["created", "claimed", "closed", "placed"]):
+    if SCENARIO == "drained" and i < 2:
+        parts += [(f, i, verb, young) for f in range(cut, TASKS, 10000)]
+    else:
+        parts += [(f, i, verb, old if f < cut else young) for f in range(0, TASKS, 10000)]
+for f, i, verb, at in parts:
+    sql(gen(f, 10000, i, verb, at))
 print(f"seeded in {time.monotonic() - t0:.0f} s", flush=True)
 timed("count of events", "SELECT VALUE count() FROM event GROUP ALL", lambda r: r[0])
 
-
-def ids(lo, n, i=0):
-    """`n` archivable events of old tasks from number `lo` on."""
-    step = 500 if SCENARIO == "drained" else 1
-    found, t = [], lo * step
-    while len(found) < n:
-        t += step
-        if t % 10 or step == 500:
-            found.append(f"event:e{t}x{i}")
-    return "[" + ", ".join(found) + "]"
+MARK = "CREATE event_archive:run SET cutoff = time::now() - 365d - 1s RETURN NONE;"
 
 
-timed("selection today", SEL.format(OLD))
-timed("selection newest, no index", SEL.format(NEW))
+def delete(name, ts, i, mark="", sweep="DELETE event_archive:run RETURN NONE;"):
+    timed(f"{name}, delete {len(ts)}", f"BEGIN; {MARK} {mark} DELETE [{', '.join(f'event:e{t}x{i}' for t in ts)}] "
+          f"RETURN VALUE record::id($before.id) TIMEOUT 30s; {sweep} COMMIT;",
+          lambda r: [len(x) for x in r if isinstance(x, list) and x])
+
+
 if SCENARIO == "first":
-    timed("check today, 1 id", RET.format(ids(0, 1), OLD))
-    timed("check today, 20 ids", RET.format(ids(0, 20), OLD))
-    timed("check newest, 1 id", RET.format(ids(0, 1), NEW))
-    timed("check newest, 500 ids", RET.format(ids(0, 500), NEW))
-
-at = 1000
-for name, guard in GUARDS.items():
-    if SCENARIO != "first":
-        break
-    sql(GUARD.format(guard))
-    for n in (1, 10, 500):
-        if n == 500 and name == "guard today":
-            continue
-        took = time.monotonic()
-        timed(f"{name}, delete {n}", "BEGIN; CREATE event_archive:run SET cutoff = time::now() - 365d - 1s RETURN NONE; "
-              f"DELETE {ids(at, n)} RETURN VALUE record::id($before.id) TIMEOUT 20s; DELETE event_archive:run RETURN NONE; COMMIT;",
-              lambda r: [len(x) if isinstance(x, list) else x for x in r])
-        at += 2 * n
-        if time.monotonic() - took > 15:
-            break
-
+    timed("selection today", SEL.format(OLD))
+    timed("check today, 1 id", RET.format("[event:e222222x0]", OLD))
+    delete("guard today", [222222], 0)
+    delete("guard today", [333333, 123456, 65432], 0)
 timed("define index event_at", "DEFINE INDEX event_at ON event FIELDS at")
-while True:
-    info = sql("INFO FOR INDEX event_at ON event")[0]
-    if "ready" in json.dumps(info):
-        break
-    time.sleep(0.5)
-print("index ready", json.dumps(info)[:300], flush=True)
-timed("selection today, index", SEL.format(OLD))
-timed("selection newest, index", SEL.format(NEW))
-timed("selection newest, index, again", SEL.format(NEW))
+t = time.monotonic()
+while "ready" not in json.dumps(sql("INFO FOR INDEX event_at ON event")[0]):
+    time.sleep(0.2)
+print(f"{time.monotonic() - t:9.3f} s  until it was ready", flush=True)
 
-for size in (1000, 5000):
-    for label, what in (("keys", "id, at, verb, task, task_rev, task_seq"), ("judged", f"id, at, (task = NONE OR ({NEW})) AS old")):
-        last, n, t = "d'2000-01-01T00:00:00Z'", 0, time.monotonic()
-        for _ in range(20 if size == 5000 else 10):
-            r = sql(f"SELECT {what} FROM event WHERE at >= {last} AND at < time::now() - 365d ORDER BY at, id LIMIT {size}")[0]
-            n += len(r)
-            if len(r) < size:
-                break
-            last = f"d'{r[-1]['at']}'"
-        print(f"{time.monotonic() - t:9.3f} s  pages of {size} {label}: {n} events", flush=True)
-timed("young events through the index", "SELECT VALUE count() FROM event WHERE at < time::now() - 365d GROUP ALL", lambda r: r[0])
+for page, chunk in ((1000, 1000), (1000, 100), (5000, 1000)):
+    at, last, n, pages, keys_s, anchors_s, events = "1970-01-01T00:00:00Z", "", 0, 0, 0.0, 0.0, 0
+    begun = time.monotonic()
+    while time.monotonic() - begun < 15:
+        t = time.monotonic()
+        rows = sql(f"SELECT id, record::id(id) AS key, at, verb, task, task_rev, task_seq FROM event WHERE at >= d'{at}' AND "
+                   f"at < time::now() - 365d AND (at > d'{at}' OR record::id(id) > '{last}') ORDER BY at, id LIMIT {page}")[0]
+        keys_s += time.monotonic() - t
+        if not rows:
+            break
+        at, last = rows[-1]["at"], rows[-1]["key"]
+        tasks = sorted({r["task"] for r in rows})
+        t = time.monotonic()
+        for c in range(0, len(tasks), chunk):
+            events += len(sql(f"SELECT id, verb, task, task_rev, task_seq FROM event WHERE task IN [{','.join(tasks[c:c + chunk])}]")[0])
+        anchors_s += time.monotonic() - t
+        n, pages = n + len(rows), pages + 1
+    print(f"{time.monotonic() - begun:9.3f} s  walk, pages of {page}, tasks by {chunk}: {n} old events in {pages} pages; "
+          f"keys {keys_s:.2f} s, tasks' events {anchors_s:.2f} s ({events})", flush=True)
+
+if SCENARIO == "first":
+    sql("DEFINE FIELD later ON event_archive TYPE option<array<record<event>>>")
+    W = "type::record('event_archive', record::id($before.task)).later"
+
+    def wit(v=None):
+        return (f"(SELECT VALUE id FROM {W} WHERE task = $before.task{f' AND verb IN {v}' if v else ''} AND (task_rev > "
+                "$before.task_rev OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != []")
+
+    sql(GUARD.format(superseded(wit, "$before.")))
+    for base in (100000, 200000):
+        for n in (1, 500):
+            ts = list(range(base + n, base + 2 * n))
+            mark = "INSERT INTO event_archive [" + ", ".join(
+                f"{{ id: ['p{t % 50}', {t}], cutoff: time::now(), later: [event:e{t}x3, event:e{t}x2] }}" for t in ts) + "] RETURN NONE;"
+            delete("guard by the named events", ts, 0, mark, "DELETE event_archive RETURN NONE;")
