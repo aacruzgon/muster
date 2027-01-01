@@ -1077,6 +1077,31 @@ fn the_archive_takes_at_most_1000_events_in_a_batch() {
     });
 }
 
+/// A delete of more tasks' events than one statement seeks still names each task's later events:
+/// it takes them all, and refuses them all if the last task's holds one that stays.
+#[test]
+fn a_delete_covers_the_events_of_many_tasks() {
+    run(|| async {
+        let Some((server, _proxy, store)) = proxied_store().await else {
+            return;
+        };
+        let seed = "FOR $task IN 1..=70 { FOR $rev IN 1..=2 { \
+                    CREATE type::record('event', 't' + <string>$task + 'r' + <string>$rev) \
+                    SET task = type::record('task', ['uwb', $task]), task_rev = $rev, \
+                    task_seq = 0, actor = 'mac:a', machine = 'mac', verb = 'edited', \
+                    at = time::now() - 400d RETURN NONE; }; };";
+        server.sql(seed).await.unwrap();
+        let now = Timestamp::now();
+        let old = ids(&all_archivable(&store, now).await.events);
+        assert_eq!(old.len(), 70);
+        let newest = EventId::new("t70r2").unwrap();
+        let with_newest = [old.as_slice(), slice::from_ref(&newest)].concat();
+        assert_retained(&store, now, &with_newest, &newest).await;
+        assert_eq!(delete_now(&store, &old).await, 70);
+        assert_eq!(all_archivable(&store, now).await.events, []);
+    });
+}
+
 /// The delete answers no whole events: a list of ids written by hand, unlike a selected
 /// batch, can name more than one reply holds.
 #[test]
@@ -2038,7 +2063,11 @@ fn measure_the_archive_at_n4s_scale() {
             let mut options = as_user(&server, server.musterd().unwrap());
             options.transaction_timeout = Duration::from_secs(2);
             let store = SurrealStore::open(options).await.unwrap();
-            let (mut from, mut selects, mut deletes) = (None, Vec::new(), Vec::new());
+            let (mut from, mut selects) = (None, Vec::new());
+            // About as many ids as one request of the job's over the admin socket holds, and a
+            // whole batch, as `--direct` deletes it.
+            let sizes = [110, 1000];
+            let mut deletes = [Vec::new(), Vec::new()];
             let mut taken = 0;
             let begun = Instant::now();
             loop {
@@ -2046,18 +2075,23 @@ fn measure_the_archive_at_n4s_scale() {
                 let page = store.archivable_events(Timestamp::now(), from.as_ref(), limit(1000));
                 let page = page.await.unwrap();
                 selects.push(asked.elapsed());
-                // About as many ids as one request of the job's over the admin socket holds.
-                for ids in ids(&page.events).chunks(110) {
+                let size = selects.len() % 2;
+                for ids in ids(&page.events).chunks(sizes[size]) {
                     let asked = Instant::now();
                     taken += delete_now(&store, ids).await;
-                    deletes.push(asked.elapsed());
+                    deletes[size].push(asked.elapsed());
                 }
                 from = page.next;
                 if !page.has_more || selects.len() == 30 {
                     break;
                 }
             }
-            for (what, mut took) in [("select", selects), ("delete", deletes)] {
+            let [few, whole] = deletes;
+            for (what, mut took) in [
+                ("select", selects),
+                ("delete 110", few),
+                ("delete 1000", whole),
+            ] {
                 took.sort();
                 let middle = took.get(took.len() / 2);
                 let longest = took.last();

@@ -107,6 +107,10 @@ impl Budgets {
     }
 }
 
+/// The most tasks whose events one statement seeks. SurrealDB 4.0.1 seeks each value of an `IN`
+/// only up to 32 of them (`MAX_IN_EXPANSION_SIZE`), and reads the whole table for more.
+const SOUGHT: usize = 32;
+
 /// How many events one delete transaction takes, well inside [`ARCHIVE_DELETE_TIMEOUT`].
 const DELETE_BATCH: usize = 500;
 
@@ -149,7 +153,7 @@ const WALK: &str = concat!(
 /// Those of `$ids` that are still there.
 const NAMED: &str = concat!(brief!(), "$ids");
 
-/// Every event of each of `$tasks`, sought by `event_task`.
+/// Every event of each of `$tasks`, at most [`SOUGHT`] of them, sought by `event_task`.
 const HISTORIES: &str = concat!(brief!(), "event WHERE task IN $tasks");
 
 /// The size of each of `$ids`, in their order: the two snapshots account for most of a row's
@@ -601,10 +605,11 @@ async fn later(
 ) -> Result<BTreeMap<TaskId, Kept>, Fail> {
     let named = briefs(tx, Stmt::new(NAMED).bind(IDS, ids.to_vec())).await?;
     let tasks: BTreeSet<&TaskId> = named.iter().filter_map(Brief::task_id).collect();
+    let tasks: Vec<RecordId> = tasks.into_iter().map(task_record).collect();
     let mut histories: BTreeMap<TaskId, Vec<Brief>> = BTreeMap::new();
-    if !tasks.is_empty() {
-        let tasks: Vec<RecordId> = tasks.into_iter().map(task_record).collect();
-        for event in briefs(tx, Stmt::new(HISTORIES).bind(TASKS, tasks)).await? {
+    for tasks in tasks.chunks(SOUGHT) {
+        let stmt = Stmt::new(HISTORIES).bind(TASKS, tasks.to_vec());
+        for event in briefs(tx, stmt).await? {
             if let Some(task) = event.task_id() {
                 histories.entry(task.clone()).or_default().push(event);
             }
@@ -646,7 +651,7 @@ mod tests {
 
     use super::{
         Budgets, CUTOFF, FROM_TASK, HISTORIES, KINDS, LIMIT, MARKER, NO_TASK, PACE, Pace,
-        ROW_OVERHEAD, SIZE_BATCH, SKIP, TASKS, WALK, before_tasks, select, sized_prefix,
+        ROW_OVERHEAD, SIZE_BATCH, SKIP, SOUGHT, TASKS, WALK, before_tasks, select, sized_prefix,
     };
     use crate::read::task_record;
     use crate::surreal::tests::{mem_store, raw};
@@ -706,8 +711,9 @@ mod tests {
         assert_eq!(sized(&[]).await, (0, vec![]));
     }
 
-    /// Each statement that reads the whole table's history seeks or follows `event_task`: none
-    /// scans the table, and the walk sorts nothing.
+    /// Each statement that reads events by their tasks seeks or follows `event_task`, as many
+    /// tasks as it is given at once: none scans the table, and the walk sorts nothing. One task
+    /// more than [`SOUGHT`] would.
     #[test]
     fn the_archives_reads_follow_the_index() {
         run(|| async {
@@ -719,7 +725,11 @@ mod tests {
                 .bind(SKIP, 2_i64)
                 .bind(LIMIT, 10_i64);
             let no_task = Stmt::new(NO_TASK).bind(CUTOFF, cutoff).bind(LIMIT, 10_i64);
-            let histories = Stmt::new(HISTORIES).bind(TASKS, vec![uwb(1), uwb(7)]);
+            let of = |tasks: usize| {
+                let tasks: Vec<RecordId> = (1..).map(uwb).take(tasks).collect();
+                Stmt::new(HISTORIES).bind(TASKS, tasks)
+            };
+            let histories = of(SOUGHT);
             for (sql, stmt) in [(WALK, walk), (NO_TASK, no_task), (HISTORIES, histories)] {
                 let plan = conn.explain(stmt).await;
                 assert!(plan.contains("index: event_task"), "{sql}\n{plan}");
@@ -728,6 +738,8 @@ mod tests {
                 assert!(!(walks && plan.contains("Sort")), "{plan}");
                 assert_eq!(plan.contains("offset: "), walks, "{sql}\n{plan}");
             }
+            let plan = conn.explain(of(SOUGHT + 1)).await;
+            assert!(plan.contains("TableScan"), "{plan}");
         });
     }
 
