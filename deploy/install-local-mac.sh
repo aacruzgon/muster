@@ -12,9 +12,10 @@
 # makes none. Each step is skipped when it is already done, so run it again after a
 # `git pull` to upgrade: it rebuilds, stops musterd, migrates the database and starts the
 # new musterd. SurrealDB restarts first if its binary, its plist, launchd-run or
-# muster-surreal-start changed. The script records that before it replaces one of them
-# (~/.local/libexec/muster/.surreal-restart-pending), so a run that stops before the restart
-# leaves it to the next run.
+# muster-surreal-start changed, and the backup agent is reloaded if its plist changed. The
+# script records that before it replaces one of these files
+# (~/.local/libexec/muster/.surreal-restart-pending or .backup-restart-pending), so a run that
+# stops before the restart leaves it to the next run.
 #
 #   1. the binaries: `cargo build --release --locked -p muster -p musterd -p muster-ui`,
 #      or the ones in --bin-dir, installed in ~/.local/bin;
@@ -118,7 +119,6 @@ LABEL_SURREAL="$PREFIX.surreal"
 LABEL_MUSTERD="$PREFIX.musterd"
 LABEL_BACKUP="$PREFIX.backup"
 LABEL_REPORTER="$PREFIX.report-github" # if deploy/reporter/install-reporter.sh installed it
-RESTART_PENDING="$LIBEXEC/.surreal-restart-pending"
 
 say() { printf '\n== %s\n' "$*"; }
 note() { printf '   %s\n' "$*"; }
@@ -195,14 +195,19 @@ wait_for() {
 }
 # Whether something listens on the loopback TCP port $1.
 listening() { nc -z -G 1 127.0.0.1 "$1" >/dev/null 2>&1; }
-# Call before replacing anything SurrealDB's job runs. Step 5 restarts it and removes the
-# record; a run that stops in between leaves it, and the next run restarts SurrealDB, though
-# it finds every file up to date.
-restart_surreal() {
-  ((surreal_restart)) && return 0
-  surreal_restart=1
-  change touch "$RESTART_PENDING"
+# The record that the agent $1 (surreal or backup) still has to be restarted.
+restart_record() { printf '%s' "$LIBEXEC/.$1-restart-pending"; }
+restarting() { [[ " $restarts" == *" $1 "* ]]; }
+# Call before replacing anything the agent $1 runs. Step 5 (surreal) or 7 (backup) restarts it
+# and removes the record; a run that stops in between leaves it, and the next run restarts the
+# agent, though it finds every file up to date.
+restart_later() {
+  restarting "$1" && return 0
+  restarts+="$1 "
+  change touch "$(restart_record "$1")"
 }
+# Call once the agent $1 runs what is installed.
+restarted() { if restarting "$1"; then change rm -f "$(restart_record "$1")"; fi; }
 admin() {
   XDG_RUNTIME_DIR="$RUN" MUSTER_SURREAL_BIN="$SURREAL_BIN" "$BIN/musterd" --config "$CONF/musterd.toml" admin "$@"
 }
@@ -341,16 +346,18 @@ for name in $BINARIES; do
 done
 
 say "2. SurrealDB $SURREAL_VERSION and the shims"
-surreal_restart=0
-if [[ -e "$RESTART_PENDING" ]]; then
-  note "$RESTART_PENDING exists: an earlier run didn't finish restarting SurrealDB"
-  surreal_restart=1
-fi
+restarts="" # the agents to restart, each followed by a space
+for kind in surreal backup; do
+  if [[ -e "$(restart_record "$kind")" ]]; then
+    note "$(restart_record "$kind") exists: an earlier run didn't finish restarting $PREFIX.$kind"
+    restarts+="$kind "
+  fi
+done
 change mkdir -p "$LIBEXEC"
 if [[ -x "$SURREAL_BIN" ]] && grep -q "^$SURREAL_VERSION " <<<"$("$SURREAL_BIN" version 2>/dev/null)"; then
   note "$SURREAL_BIN is $SURREAL_VERSION"
 elif ((DRY_RUN)); then
-  restart_surreal
+  restart_later surreal
   printf '   [dry run] download %s, check its SHA-256 %s and install its surreal as %s\n' \
     "$SURREAL_URL" "$SURREAL_SHA256" "$SURREAL_BIN"
 else
@@ -359,7 +366,7 @@ else
   echo "$SURREAL_SHA256  $work/surreal.tgz" | shasum -a 256 -c -
   tar -xzf "$work/surreal.tgz" -C "$work" surreal
   change mkdir -p "$(dirname "$SURREAL_BIN")"
-  restart_surreal
+  restart_later surreal
   change install -m 755 "$work/surreal" "$SURREAL_BIN"
   rm -rf "$work"
 fi
@@ -368,7 +375,7 @@ for shim in deploy/launchd/launchd-run deploy/systemd/muster-surreal-start deplo
   if [[ -f "$to" ]] && cmp -s "$REPO/$shim" "$to"; then
     note "$to is up to date"
   else
-    if [[ "$shim" == */muster-surreal-start || "$shim" == */launchd-run ]]; then restart_surreal; fi
+    if [[ "$shim" == */muster-surreal-start || "$shim" == */launchd-run ]]; then restart_later surreal; fi
     change install -m 755 "$REPO/$shim" "$to"
   fi
 done
@@ -406,7 +413,6 @@ change chmod 700 "$DATA" "$DATA/exports" "$STATE" "$RUN"
 
 say "4. the LaunchAgents in $AGENTS"
 change mkdir -p "$AGENTS"
-plists_changed=""
 for kind in surreal musterd backup; do
   label="$PREFIX.$kind"
   tmp="$(mktemp)"
@@ -416,21 +422,19 @@ for kind in surreal musterd backup; do
   if [[ -f "$AGENTS/$label.plist" ]] && cmp -s "$tmp" "$AGENTS/$label.plist"; then
     note "$AGENTS/$label.plist is up to date"
   else
-    if [[ "$kind" == surreal ]]; then restart_surreal; fi
+    # Step 5 restarts musterd on every run.
+    if [[ "$kind" != musterd ]]; then restart_later "$kind"; fi
     change install -m 644 "$tmp" "$AGENTS/$label.plist"
-    plists_changed+=" $kind"
   fi
   rm -f "$tmp"
 done
 
 say "5. SurrealDB, the database users and the schema"
-if ((surreal_restart)); then
-  unload "$LABEL_SURREAL"
-fi
+if restarting surreal; then unload "$LABEL_SURREAL"; fi
 load "$LABEL_SURREAL"
 wait_for "http://127.0.0.1:$SURREAL_PORT/health" 60 ||
   die "SurrealDB didn't answer on 127.0.0.1:$SURREAL_PORT within 60 s: see $LOGS/surreal.log"
-if ((surreal_restart)); then change rm -f "$RESTART_PENDING"; fi
+restarted surreal
 # A migration runs with musterd stopped (docs/operations.md, "Install and update"), and
 # define-users signs out a running musterd, which then needs a restart anyway.
 unload "$LABEL_MUSTERD"
@@ -465,8 +469,9 @@ server = \"http://127.0.0.1:$PORT\"
 machine = \"$MACHINE\""
 
 say "7. the hourly backup"
-if [[ "$plists_changed" == *backup* ]]; then unload "$LABEL_BACKUP"; fi
+if restarting backup; then unload "$LABEL_BACKUP"; fi
 load "$LABEL_BACKUP"
+restarted backup
 # Its first run starts at once; doctor's backup checks below need its manifest.
 if ((!DRY_RUN)) && ! compgen -G "$DATA/exports/muster-2*.manifest.json" >/dev/null; then
   deadline=$((SECONDS + 180))

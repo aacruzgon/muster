@@ -246,14 +246,8 @@ async fn serve_api_ends_the_streams_on_both_listeners_when_it_stops() {
         .create(&directory)
         .unwrap();
     let socket = directory.join("http.sock");
-    let port = std::net::TcpListener::bind(loopback(0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr = SocketAddr::from(loopback(port));
     let config = peer_check_config(&format!(
-        "peer_check = \"local\"\nsocket = \"{}\"\nbind = \"{addr}\"",
+        "peer_check = \"local\"\nsocket = \"{}\"\nbind = \"127.0.0.1:0\"",
         socket.display()
     ));
     let auth = Arc::new(Auth::for_config(
@@ -263,24 +257,11 @@ async fn serve_api_ends_the_streams_on_both_listeners_when_it_stops() {
     ));
     // Every read of the feed fails, so neither stream ends on its own.
     let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(serve_api(state, auth, async move {
-        let _ = stopped.await;
-    }));
+    // Both listen once it says where.
+    let (addr, stop, server) = served_api(state, auth).await;
 
-    let (tcp, unix) = tokio::time::timeout(HANG, async {
-        loop {
-            if let (Ok(tcp), Ok(unix)) = (
-                tokio::net::TcpStream::connect(addr).await,
-                tokio::net::UnixStream::connect(&socket).await,
-            ) {
-                break (tcp, unix);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("the server binds both: {server:?}"));
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let unix = tokio::net::UnixStream::connect(&socket).await.unwrap();
     let bodies = [
         tokio::spawn(open_stream(tcp, None).await.collect()),
         tokio::spawn(open_stream(unix, None).await.collect()),
