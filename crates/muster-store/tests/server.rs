@@ -192,7 +192,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
         };
         // A newer binary's migration, recorded.
         server
-            .sql("CREATE schema_migration:22 SET name = '0022_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:23 SET name = '0023_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
@@ -200,7 +200,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 e,
                 MigrateError::DatabaseNewer {
-                    database: SchemaVersion(22),
+                    database: SchemaVersion(23),
                     binary: SchemaVersion(22),
                 }
             ),
@@ -218,7 +218,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::Newer {
-                    database: SchemaVersion(22),
+                    database: SchemaVersion(23),
                     binary: SchemaVersion(22)
                 })
             ),
@@ -302,7 +302,7 @@ fn a_wrong_schema_version_is_told_from_a_transient_failure() {
         let _ = migrate::migrate(&admin).await.unwrap();
         assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
         server
-            .sql("CREATE schema_migration:22 SET name = '0022_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:23 SET name = '0023_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = SurrealStore::open(as_user(&server, &musterd))

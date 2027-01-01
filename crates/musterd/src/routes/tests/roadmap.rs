@@ -103,7 +103,7 @@ async fn what_the_comments_server_slice_builds_is_bad_input() {
         .await
         .json();
     assert_eq!(shown["notes"], json!([]));
-    assert_eq!(shown["status"], "in_progress");
+    assert_eq!(shown["task"]["status"], "in_progress");
 }
 
 /// Creates a task of `uwb` and gives its id.

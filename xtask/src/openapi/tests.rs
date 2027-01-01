@@ -415,6 +415,7 @@ fn each_operation_takes_its_query_parameters() {
                 ("notes", false),
                 ("notes_after", false),
                 ("notes_limit", false),
+                ("outside", false),
             ],
         ),
         (

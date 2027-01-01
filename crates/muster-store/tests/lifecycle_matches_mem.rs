@@ -147,11 +147,11 @@ enum Step {
         task: u32,
         by: Option<i64>,
     },
-    /// A note, of one of two sources or of none.
+    /// A note: the first and the last agent offer theirs under one source, whose first note
+    /// answers every later one, and the other names none.
     Note {
         who: usize,
         task: u32,
-        source: Option<u8>,
     },
     Reap,
     /// The clock moves on; it may step back, to show notes keep commit order.
@@ -185,8 +185,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         2 => task().prop_map(|task| Step::Unblock { task }),
         3 => task().prop_map(|task| Step::Reopen { task }),
         2 => (task(), proptest::option::of(0_i64..=5)).prop_map(|(task, by)| Step::Defer { task, by }),
-        3 => (who(), task(), proptest::option::of(0_u8..2))
-            .prop_map(|(who, task, source)| Step::Note { who, task, source }),
+        2 => (who(), task()).prop_map(|(who, task)| Step::Note { who, task }),
         2 => Just(Step::Reap),
         3 => (-2_i64..=3).prop_map(Step::Wait),
     ];
@@ -384,7 +383,7 @@ impl<S: Store> Side<S> {
                     .map_err(err)?;
                 Ok(self.task(&fresh(t)))
             }
-            Step::Note { who, task, source } => {
+            Step::Note { who, task } => {
                 let n = self
                     .store
                     .add_note(
@@ -392,7 +391,7 @@ impl<S: Store> Side<S> {
                         &id(*task),
                         NoteKind::Question,
                         format!("at {now}"),
-                        source.map(|n| format!("source {n}").parse().unwrap()),
+                        (who % 2 == 0).then(|| "a comment".parse().unwrap()),
                         &response,
                     )
                     .await
@@ -675,16 +674,8 @@ fn by_hand() -> [Vec<Step>; 5] {
             Step::Wait(2),
             Step::Reap,
             end,
-            Step::Note {
-                who: 0,
-                task: 1,
-                source: Some(0),
-            },
-            Step::Note {
-                who: 1,
-                task: 1,
-                source: Some(0),
-            },
+            Step::Note { who: 0, task: 1 },
+            Step::Note { who: 2, task: 1 },
             Step::Reopen { task: 1 },
             Step::Unblock { task: 1 },
         ]
