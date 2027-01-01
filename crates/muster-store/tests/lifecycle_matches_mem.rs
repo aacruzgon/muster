@@ -391,7 +391,7 @@ impl<S: Store> Side<S> {
                         &id(*task),
                         NoteKind::Question,
                         format!("at {now}"),
-                        (who % 2 == 0).then(|| "a comment".parse().unwrap()),
+                        who.is_multiple_of(2).then(|| "a comment".parse().unwrap()),
                         &response,
                     )
                     .await
