@@ -24,9 +24,13 @@
 //! it brings a definition `verify` can't express. A database at another schema version than
 //! the binary's can't be checked. Older manifests return a distinct "not verified" skip
 //! (exit 7); newer ones are bad input (exit 1).
+//!
+//! No check holds a table: SurrealDB counts and names what breaks a condition, and what is read
+//! here is read a page at a time ([`pages`], which also says why that needs no snapshot).
 
 mod checks;
 mod history;
+mod pages;
 mod roadmap;
 mod runs;
 mod standing;
@@ -48,7 +52,7 @@ use crate::admin::{DATABASE, NAMESPACE, Setup, write_line};
 pub(crate) use checks::{TableChecks, UnsupportedDefinition, table_checks};
 pub(crate) use history::HistoryGap;
 #[cfg(test)]
-pub(crate) use history::status_verbs;
+pub(crate) use history::{check as check_history, sought, status_verbs};
 pub(crate) use roadmap::RoadmapGap;
 #[cfg(test)]
 pub(crate) use runs::{LARGEST_RUN, PAGE as RUN_PAGE};
@@ -166,6 +170,17 @@ pub(crate) enum VerifyError {
     /// A query failed.
     #[error(transparent)]
     Sql(#[from] SqlError),
+    /// Reading every task a page at a time gave another number of them than counting did.
+    #[error(
+        "read {read} tasks where the database counts {counted}: verify needs a database that \
+         nothing writes to"
+    )]
+    Changed {
+        /// How many tasks `count()` gave.
+        counted: u64,
+        /// How many the pages held.
+        read: u64,
+    },
     /// A query answered in a shape it never should.
     #[error("unexpected answer to a verify query")]
     Answer,
@@ -178,7 +193,7 @@ impl VerifyError {
             Self::Manifest(_) | Self::OtherSchema { .. } => ExitCode::BadInput,
             Self::OlderSchema { .. } => ExitCode::VersionMismatch,
             Self::Sql(error) => error.exit_code(),
-            Self::Definition(_) | Self::Answer => ExitCode::Internal,
+            Self::Definition(_) | Self::Changed { .. } | Self::Answer => ExitCode::Internal,
         }
     }
 }
@@ -505,7 +520,7 @@ pub(crate) async fn verify(sql: &Sql, manifest: &Manifest) -> Result<Report, Ver
     }
 
     if history::TABLES.into_iter().all(has) {
-        findings.extend(history::check(sql).await?);
+        findings.extend(history::check(sql, counts[0]).await?);
     }
 
     if standing::TABLES.into_iter().all(has) {
@@ -546,20 +561,17 @@ fn count(answer: &Value) -> Result<u64, VerifyError> {
     }
 }
 
-/// The records of `table` that meet `condition`, if any.
+/// The records of `table` that meet `condition`, if any. They are named by a second query, only
+/// when there are some: each reads the whole table.
 async fn failing(sql: &Sql, table: &str, condition: &str) -> Result<Option<Failing>, VerifyError> {
-    let query = format!(
-        "SELECT count() AS n FROM `{table}` WHERE {condition} GROUP ALL; \
-         SELECT VALUE id FROM `{table}` WHERE {condition} ORDER BY id LIMIT {SAMPLE};"
-    );
-    let results = sql.query(&query).await?;
-    let [counted, ids] = results.as_slice() else {
-        return Err(VerifyError::Answer);
-    };
-    let count = count(counted)?;
+    let query = format!("SELECT count() AS n FROM `{table}` WHERE {condition} GROUP ALL");
+    let count = count(&first(sql, &query).await?)?;
     if count == 0 {
         return Ok(None);
     }
+    let query =
+        format!("SELECT VALUE id FROM `{table}` WHERE {condition} ORDER BY id LIMIT {SAMPLE}");
+    let ids = first(sql, &query).await?;
     let sample = ids
         .as_array()
         .ok_or(VerifyError::Answer)?

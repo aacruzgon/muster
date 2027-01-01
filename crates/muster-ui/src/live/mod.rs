@@ -2319,6 +2319,7 @@ fn spawn_reads(client: Client, you: Client, every: Duration) -> (Waiting, mpsc::
             every,
             |next| theirs.upgrade().map(|w| leave(&w, next)).is_some(),
             &ask_rx,
+            Receiver::recv_timeout,
         );
     });
     (waiting, ask_tx)
@@ -2459,7 +2460,8 @@ fn pause(every: Duration, failures: u32) -> Duration {
 /// good snapshot, whose notes and links it keeps for a task that stays busy. Then
 /// `history` reads, as the viewer, the events of the tasks changed since your last look,
 /// keeping those of the last read answered whose revision hasn't moved
-/// ([`History::answer`]); a failed history read leaves that one as the cache.
+/// ([`History::answer`]); a failed history read leaves that one as the cache. `wait` waits
+/// that long for an ask on `ask`: [`Receiver::recv_timeout`], which a test can watch.
 fn reads(
     mut fetch: impl FnMut(Timestamp, &Snapshot) -> Result<Snapshot, muster::client::ClientError>,
     mut fetch_you: impl FnMut(Timestamp) -> ForYou,
@@ -2467,6 +2469,7 @@ fn reads(
     every: Duration,
     mut send: impl FnMut(Snapshot) -> bool,
     ask: &Receiver<()>,
+    mut wait: impl FnMut(&Receiver<()>, Duration) -> Result<(), RecvTimeoutError>,
 ) {
     let mut last = Snapshot::empty(Timestamp::now());
     // The last history answered: a failed one (one busy task read is enough) is no cache,
@@ -2501,7 +2504,7 @@ fn reads(
         if !send(next) {
             return;
         }
-        match ask.recv_timeout(pause(every, failures)) {
+        match wait(ask, pause(every, failures)) {
             // `r` pressed several times during one slow poll reads once more, not once each.
             Ok(()) => while ask.try_recv().is_ok() {},
             Err(RecvTimeoutError::Timeout) => {}
@@ -4151,6 +4154,7 @@ mod tests {
                     Duration::from_secs(600),
                     |next| tx.send(next).is_ok(),
                     &ask_rx,
+                    mpsc::Receiver::recv_timeout,
                 );
             })
         };
@@ -4200,6 +4204,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (ask_tx, ask_rx) = mpsc::channel::<()>();
         let (at_tx, at) = mpsc::channel();
+        let (pause_tx, pauses) = mpsc::channel();
         let reader = thread::spawn(move || {
             let mut polls = 0;
             super::reads(
@@ -4224,19 +4229,27 @@ mod tests {
                 every,
                 |next| tx.send(next).is_ok(),
                 &ask_rx,
+                |ask, pause| {
+                    let _ = pause_tx.send(pause);
+                    ask.recv_timeout(pause)
+                },
             );
         });
         let times: Vec<Instant> = (0..7)
-            .map(|_| at.recv_timeout(Duration::from_secs(20)).expect("a poll"))
+            .map(|_| at.recv_timeout(Duration::from_secs(60)).expect("a poll"))
             .collect();
         drop(ask_tx);
         drop(rx);
         reader.join().expect("the reader ends");
+        // What it waits for is asserted, not how long a wait took, which a loaded machine
+        // stretches: the usual pause again after the good poll.
+        let asked: Vec<Duration> = pauses.try_iter().take(6).collect();
+        assert_eq!(asked, [1, 2, 4, 8, 16, 1].map(|times| every * times));
+        // And the waits are real.
         let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
-        for (gap, times) in gaps.iter().zip([1, 2, 4, 8, 16]) {
-            assert!(*gap >= every * times, "{gaps:?}");
+        for (gap, pause) in gaps.iter().zip(&asked) {
+            assert!(gap >= pause, "{gaps:?}");
         }
-        assert!(gaps[5] < every * 8, "{gaps:?}");
     }
 
     #[test]
@@ -4448,6 +4461,7 @@ mod tests {
                     Duration::from_secs(600),
                     |next| tx.send(next).is_ok(),
                     &ask_rx,
+                    mpsc::Receiver::recv_timeout,
                 );
             })
         };

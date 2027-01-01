@@ -297,24 +297,45 @@ mod tests {
         (File::from(master), slave)
     }
 
-    /// What the terminal reads until nothing has come for half a second, at most 997
-    /// bytes each millisecond, telling `began` at the first.
-    fn taken(mut master: &File, began: Option<&mpsc::Sender<()>>) -> Vec<u8> {
+    /// What the terminal reads until it has `least` bytes and then nothing has come for
+    /// half a second, at most 997 bytes each millisecond, telling `began` at the first.
+    fn taken(mut master: &File, least: usize, began: Option<&mpsc::Sender<()>>) -> Vec<u8> {
+        let end = Instant::now() + Duration::from_secs(60);
         let mut all = Vec::new();
         let mut buf = [0_u8; 997];
         let wait = Timespec {
             tv_sec: 0,
             tv_nsec: 500_000_000,
         };
-        while poll(&mut [PollFd::new(master, PollFlags::IN)], Some(&wait)) != Ok(0) {
-            let n = master.read(&mut buf).expect("read");
+        loop {
+            assert!(
+                Instant::now() < end,
+                "not over after 60 s: {} of {least} bytes came",
+                all.len()
+            );
+            if poll(&mut [PollFd::new(master, PollFlags::IN)], Some(&wait)) == Ok(0) {
+                if all.len() >= least {
+                    return all;
+                }
+                continue;
+            }
+            // Where the program's end is closed, macOS reads nothing and Linux answers an
+            // error, at once and every time: the end of what comes.
+            let read = master.read(&mut buf);
+            let Ok(n @ 1..) = read else {
+                assert!(
+                    all.len() >= least,
+                    "closed after {} of {least} bytes: {read:?}",
+                    all.len()
+                );
+                return all;
+            };
             all.extend_from_slice(&buf[..n]);
             if let Some(began) = began {
                 let _ = began.send(());
             }
             thread::sleep(Duration::from_millis(1));
         }
-        all
     }
 
     /// Writes to the pane until it takes no more, and says how much it took.
@@ -357,7 +378,7 @@ mod tests {
             }
             Ok::<_, io::Error>(slave)
         });
-        let got = taken(&master, None);
+        let got = taken(&master, text.len(), None);
         assert_eq!(got.len(), text.len());
         assert!(got == text.as_bytes(), "bytes lost or out of place");
         writer.join().expect("no panic").expect("written");
@@ -406,9 +427,10 @@ mod tests {
         let (master, slave) = pane();
         let filled = fill(&slave);
         Out::new().reset(&slave, "LEAVE");
-        let got = taken(&master, None);
         // The end of a string, the end of a synchronized update, then the reset.
-        let kept = got.strip_suffix(b"\x1b\\\x1b[?2026lLEAVE");
+        let reset = b"\x1b\\\x1b[?2026lLEAVE";
+        let got = taken(&master, reset.len(), None);
+        let kept = got.strip_suffix(reset);
         let tail = String::from_utf8_lossy(&got[got.len().saturating_sub(40)..]);
         // Before them, only what the flush left of the filling: what the terminal's end
         // had already taken in. How much that is, is the system's own affair: some on
@@ -428,7 +450,8 @@ mod tests {
         out.abandon(slave, "LEAVE".to_owned());
         // The view's thread, should it come to write: it waits for the process to end.
         let view = thread::spawn(move || out.write(slave, "a frame"));
-        assert_eq!(taken(&master, None), b"\x1b\\\x1b[?2026lLEAVE");
+        let reset = b"\x1b\\\x1b[?2026lLEAVE";
+        assert_eq!(taken(&master, reset.len(), None), reset);
         assert!(!view.is_finished(), "it went on");
     }
 
@@ -441,7 +464,8 @@ mod tests {
         let (writer, to, sent) = (Arc::clone(&out), Arc::clone(&slave), text.clone());
         let writer = thread::spawn(move || writer.write(&to, &sent));
         let (tell, begun) = mpsc::channel();
-        let reader = thread::spawn(move || taken(&master, Some(&tell)));
+        let whole = text.len() + "LEAVE".len();
+        let reader = thread::spawn(move || taken(&master, whole, Some(&tell)));
         begun.recv().expect("the frame is on its way");
         out.restore(&slave, "LEAVE");
         writer.join().expect("no panic").expect("written");
@@ -462,6 +486,6 @@ mod tests {
         let _slave = restored
             .recv_timeout(Duration::from_secs(20))
             .expect("restored");
-        assert_eq!(taken(&master, None), b"LEAVE");
+        assert_eq!(taken(&master, "LEAVE".len(), None), b"LEAVE");
     }
 }

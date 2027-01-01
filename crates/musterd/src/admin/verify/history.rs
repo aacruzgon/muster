@@ -40,6 +40,13 @@
 //! left it, such as an unlink and a link back of a child with no rank. An event that names a
 //! roadmap's root says that the epic is under nothing, which a root always is.
 //!
+//! **What is read.** The tasks a page at a time, and beside each page only what concerns it: its
+//! events and its parents by the range of its ids, which `event_task` and `one_parent` seek, and
+//! what may have bumped it only for a task that is ahead of its events. The one thing read before
+//! is every `placed` event, since it says something about other tasks than its own. What it says
+//! is kept as one number for each task that work was moved into or out of, so that is all that
+//! grows with the database.
+//!
 //! Every task has an event: its creation records one. The archive keeps each task's newest
 //! event, its newest of [`status_verbs`] and its newest `placed` event, newest by their place in
 //! the task's history and not by their time, so what it takes changes none of the three checks.
@@ -50,7 +57,8 @@ use std::fmt::{self, Write as _};
 use muster_core::{EventVerb, TaskId};
 use serde_json::Value;
 
-use super::{Failing, Finding, SAMPLE, VerifyError};
+use super::pages::{Pages, Range, TASKS, array, events_in};
+use super::{Failing, Finding, VerifyError};
 use crate::admin::sql::Sql;
 
 /// The tables the check reads. It is skipped when one is missing, which is a finding itself.
@@ -67,34 +75,27 @@ pub(crate) fn status_verbs() -> impl Iterator<Item = &'static str> {
         .map(EventVerb::as_str)
 }
 
-/// Each task's newest revision among its events, then the `placed` events, with the revisions that
-/// a roadmap's moves give the epics they name, then the tasks something else can bump (one with a
-/// parent comes beside it), then the tasks, then the events that record a status. `math::max`
-/// passes over a `task_rev` that isn't a number, which is the field check's to report. (4.0.1
-/// returns no rows for `WHERE type::is_int(task_rev)` here.)
-fn query() -> String {
-    let verbs = status_verbs()
-        .map(|verb| format!("'{verb}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "SELECT task, math::max(task_rev) AS newest FROM event \
-         WHERE task != NONE GROUP BY task; \
-         SELECT task, task_rev, task_seq, after.rank AS to_rank, \
-         before.parent AS from_parent, before.parent_rev AS from_rev, \
-         after.parent AS to_parent, after.parent_rev AS to_rev FROM event \
-         WHERE verb = 'placed'; \
-         SELECT VALUE out FROM blocks; \
-         SELECT in AS parent, out AS child FROM parent_of; \
-         SELECT VALUE serves.task FROM task WHERE serves != NONE; \
-         SELECT id, rev, claim_epoch, status, rank, type::is_datetime(updated_at) \
-         AND updated_at < time::now() - 364d AS settled FROM task ORDER BY id; \
-         SELECT task, task_rev, task_seq, verb, after.status AS status, \
-         after.claim.epoch AS after_epoch, before.claim.epoch AS before_epoch, \
-         after.claim_epoch AS imported_epoch FROM event \
-         WHERE task != NONE AND verb IN [{verbs}];"
-    )
-}
+/// What is read of each task.
+const TASK: &str = "rev, claim_epoch, status, rank, type::is_datetime(updated_at) \
+    AND updated_at < time::now() - 364d AS settled";
+
+/// What is read of each `placed` event for the epics it names.
+const MOVE: &str = "before.parent AS from_parent, before.parent_rev AS from_rev, \
+    after.parent AS to_parent, after.parent_rev AS to_rev";
+
+/// What is read of each status event and each `placed` event of a page's tasks.
+const EVENT: &str = "verb, after.status AS status, after.claim.epoch AS after_epoch, \
+    before.claim.epoch AS before_epoch, after.claim_epoch AS imported_epoch, \
+    after.parent AS to_parent, after.rank AS to_rank";
+
+/// How many `placed` events one query reads.
+const MOVES: usize = 5000;
+
+/// How many tasks one query asks after what bumped them. Each is named twice in its text.
+const AHEAD: usize = 100;
+
+/// The verb of the event that says where a task went.
+const PLACED: &str = EventVerb::Placed.as_str();
 
 /// How a task and its events disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,144 +333,257 @@ fn record(id: &TaskId) -> String {
     format!("task:['{}', {}]", id.project, id.number)
 }
 
-/// Each task's newest event among `rows`, as `read` reads one: that with the highest `place`.
-fn newest_events<E>(
-    rows: &Value,
-    read: impl Fn(&Value) -> Option<E>,
+/// Keeps `event`, one of `task`'s, if none known has a higher `place`.
+fn keep_newest<E>(
+    newest: &mut HashMap<String, E>,
+    task: &str,
+    event: E,
     place: impl Fn(&E) -> (u64, u64),
-) -> Result<HashMap<&str, E>, VerifyError> {
-    let mut newest: HashMap<&str, E> = HashMap::new();
-    for row in array(rows)? {
-        let (Some(task), Some(event)) = (row.get("task").and_then(Value::as_str), read(row)) else {
-            continue;
-        };
-        if newest
-            .get(task)
-            .is_none_or(|known| place(known) < place(&event))
-        {
-            newest.insert(task, event);
-        }
+) {
+    let known = newest.get(task);
+    if known.is_none_or(|known| place(known) < place(&event)) {
+        newest.insert(task.to_owned(), event);
     }
-    Ok(newest)
 }
 
-/// Each child's parent, by their record ids.
-fn parents(edges: &Value) -> Result<HashMap<&str, &str>, VerifyError> {
-    let edges = array(edges)?.iter();
-    let ends = edges.filter_map(|edge| {
-        let end = |key: &str| edge.get(key).and_then(Value::as_str);
-        Some((end("child")?, end("parent")?))
-    });
-    Ok(ends.collect())
-}
-
-/// The newest revision that an event gives each task: `own` holds each task's among its own
-/// events, and `moves` those that a roadmap's moves left their epics at. A task with no event of
-/// its own has none here, whatever names it.
-fn newest_revs<'a>(own: &'a Value, moves: &Value) -> Result<HashMap<&'a str, u64>, VerifyError> {
-    let own = array(own)?.iter();
-    let mut newest: HashMap<&str, u64> = own
-        .filter_map(|row| Some((row.get("task")?.as_str()?, row.get("newest")?.as_u64()?)))
-        .collect();
-    for moved in array(moves)? {
+/// Adds the newest revision that `moves` left each epic they name at.
+fn add_moves(newest: &mut HashMap<String, u64>, moves: &[Value]) {
+    for moved in moves {
         for (parent, rev) in [("from_parent", "from_rev"), ("to_parent", "to_rev")] {
             // A create's, a link's and an unlink's name no revision: the parent has an event of its
             // own for those. A parent that is no id names no task.
             let parent = moved.get(parent).and_then(Value::as_str);
             let parent = parent.and_then(|id| id.parse::<TaskId>().ok());
             let rev = moved.get(rev).and_then(Value::as_u64);
-            let (Some(id), Some(rev)) = (parent, rev) else {
-                continue;
-            };
-            if let Some(known) = newest.get_mut(record(&id).as_str()) {
+            if let (Some(id), Some(rev)) = (parent, rev) {
+                let known = newest.entry(record(&id)).or_default();
                 *known = rev.max(*known);
             }
         }
     }
+}
+
+/// The newest revision that the `placed` events give each epic they name.
+async fn moved(sql: &Sql) -> Result<HashMap<String, u64>, VerifyError> {
+    let mut newest = HashMap::new();
+    let mut pages = Pages::new("event", MOVE, MOVES).with("verb = 'placed'");
+    while let Some(moves) = pages.next(sql).await? {
+        add_moves(&mut newest, &moves);
+    }
     Ok(newest)
 }
 
-/// One finding for each way tasks disagree with their events.
-pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
-    let results = sql.query(&query()).await?;
-    let [own, moves, blocked, parented, served, tasks, status_events] = results.as_slice() else {
-        return Err(VerifyError::Answer);
-    };
-    let newest = newest_revs(own, moves)?;
-    let parents = parents(parented)?;
-    let mut bumped: HashSet<&str> = parents.keys().copied().collect();
-    for ids in [blocked, served] {
-        bumped.extend(array(ids)?.iter().filter_map(Value::as_str));
-    }
-    let newest_status = newest_events(status_events, StatusEvent::of, |event| event.place)?;
-    let newest_placed = newest_events(moves, PlacedEvent::of, |event| event.place)?;
-
-    let mut failing = HistoryGap::ALL.map(|gap| {
-        (
-            gap,
-            Failing {
-                count: 0,
-                sample: Vec::new(),
-            },
-        )
-    });
-    let mut found = |gap: HistoryGap, sample: &dyn Fn() -> String| {
-        for (_, found) in failing.iter_mut().filter(|(kind, _)| *kind == gap) {
-            found.count += 1;
-            if found.sample.len() < SAMPLE {
-                found.sample.push(sample());
-            }
-        }
-    };
-    for task in array(tasks)? {
-        let id = task
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or(VerifyError::Answer)?;
-        let claim_epoch = task.get("claim_epoch").and_then(Value::as_u64);
-        let standing = Standing {
-            rev: task.get("rev").and_then(Value::as_u64),
-            newest: newest.get(id).copied(),
-            // A `claim_epoch` that isn't 0 may have been claimed. What says why a settled task was
-            // bumped may be archived.
-            bumped_silently: bumped.contains(id)
-                || claim_epoch != Some(0)
-                || task.get("settled") == Some(&Value::Bool(true)),
-        };
-        if let Some(gap) = standing.gap() {
-            found(gap, &|| match (standing.rev, standing.newest) {
-                (Some(rev), Some(newest)) => format!("{id} (rev {rev}, newest event {newest})"),
-                _ => id.to_owned(),
-            });
-        }
-        let state = State {
-            status: task.get("status").and_then(Value::as_str),
-            claim_epoch,
-            has_events: standing.newest.is_some(),
-            newest: newest_status.get(id),
-        };
-        if let Some(gap) = state.gap() {
-            found(gap, &|| state.sample(id));
-        }
-        let at = Spot::of(parents.get(id).copied(), task.get("rank"));
-        if let (Some(at), Some(event)) = (at, newest_placed.get(id))
-            && at != event.after
-        {
-            found(HistoryGap::Place, &|| event.sample(id, &at));
-        }
-    }
-    Ok(failing
-        .into_iter()
-        .filter(|(_, found)| found.count > 0)
-        .map(|(gap, failing)| Finding::History { gap, failing })
-        .collect())
+/// Each task's newest revision among its own events. `math::max` passes over a `task_rev` that isn't
+/// a number, which is the field check's to report. (4.0.1 returns no rows for
+/// `WHERE type::is_int(task_rev)` here.)
+fn newest_query(range: Range<'_>) -> String {
+    format!(
+        "SELECT task, math::max(task_rev) AS newest FROM event WHERE {} GROUP BY task",
+        range.holds("task")
+    )
 }
 
-pub(super) fn array(value: &Value) -> Result<&[Value], VerifyError> {
-    value
-        .as_array()
-        .map(Vec::as_slice)
-        .ok_or(VerifyError::Answer)
+/// Each task's parent.
+fn parents_query(range: Range<'_>) -> String {
+    format!(
+        "SELECT in AS parent, out AS child FROM parent_of WHERE {}",
+        range.holds("out")
+    )
+}
+
+/// The first task that serves `id`, a literal: 4.0.1 seeks an index for one, and scans the whole
+/// table for each row of a subquery that compares it with `$parent.id`.
+fn serving_query(id: &str) -> String {
+    format!("SELECT VALUE id FROM task WHERE serves.task = {id} LIMIT 1")
+}
+
+/// The verbs whose events are read in full: those of [`status_verbs`], and `placed`.
+fn read_verbs() -> Vec<&'static str> {
+    status_verbs().chain([PLACED]).collect()
+}
+
+/// What is read beside `page`, with the index that each statement has to seek.
+#[cfg(test)]
+pub(crate) fn sought(page: &[Value]) -> [(String, &'static str); 4] {
+    let range = Range::of(page).unwrap();
+    let events = super::pages::events_query(range, EVENT, &read_verbs(), 10, 3);
+    [
+        (newest_query(range), "event_task"),
+        (events, "event_task"),
+        (parents_query(range), "one_parent"),
+        (serving_query("task:['uwb', 1]"), "task_serves"),
+    ]
+}
+
+/// What the database holds about one page of tasks, by their record ids.
+#[derive(Debug, Default)]
+struct About {
+    /// The newest revision among each one's own events.
+    own: HashMap<String, u64>,
+    /// Each one's parent.
+    parents: HashMap<String, String>,
+    /// Each one's newest status event.
+    status: HashMap<String, StatusEvent>,
+    /// Each one's newest `placed` event.
+    placed: HashMap<String, PlacedEvent>,
+}
+
+impl About {
+    async fn read(sql: &Sql, page: &[Value]) -> Result<Self, VerifyError> {
+        let range = Range::of(page)?;
+        let query = format!("{}; {};", newest_query(range), parents_query(range));
+        let results = sql.query(&query).await?;
+        let [own, edges] = results.as_slice() else {
+            return Err(VerifyError::Answer);
+        };
+        let text = |row: &Value, key: &str| Some(row.get(key)?.as_str()?.to_owned());
+        let own = array(own)?.iter();
+        let edges = array(edges)?.iter();
+        let mut about = Self {
+            own: own
+                .filter_map(|row| Some((text(row, "task")?, row.get("newest")?.as_u64()?)))
+                .collect(),
+            parents: edges
+                .filter_map(|edge| Some((text(edge, "child")?, text(edge, "parent")?)))
+                .collect(),
+            ..Self::default()
+        };
+        events_in(sql, range, EVENT, &read_verbs(), |row| about.add(row)).await?;
+        Ok(about)
+    }
+
+    /// Takes a row of [`EVENT`] in.
+    fn add(&mut self, row: &Value) {
+        let Some(task) = row.get("task").and_then(Value::as_str) else {
+            return;
+        };
+        if row.get("verb").and_then(Value::as_str) == Some(PLACED) {
+            if let Some(event) = PlacedEvent::of(row) {
+                keep_newest(&mut self.placed, task, event, |event| event.place);
+            }
+        } else if let Some(event) = StatusEvent::of(row) {
+            keep_newest(&mut self.status, task, event, |event| event.place);
+        }
+    }
+
+    /// The newest revision that an event gives `task`: one of its own, or one in `moved`. A task
+    /// with no event of its own has none here, whatever names it.
+    fn newest(&self, task: &str, moved: &HashMap<String, u64>) -> Option<u64> {
+        let own = *self.own.get(task)?;
+        Some(moved.get(task).map_or(own, |moved| own.max(*moved)))
+    }
+}
+
+/// Those of `tasks` that a write about another task can bump: the blocked and the served.
+async fn bumped(sql: &Sql, tasks: &[&str]) -> Result<HashSet<String>, VerifyError> {
+    let mut bumped = HashSet::new();
+    for tasks in tasks.chunks(AHEAD) {
+        let served = tasks
+            .iter()
+            .map(|id| format!("{{ id: {id}, served: ({}) != [] }}", serving_query(id)));
+        let query = format!(
+            "SELECT VALUE id FROM {} WHERE count(<-blocks) > 0; RETURN [{}];",
+            tasks.join(", "),
+            served.collect::<Vec<_>>().join(", ")
+        );
+        let results = sql.query(&query).await?;
+        let [blocked, served] = results.as_slice() else {
+            return Err(VerifyError::Answer);
+        };
+        let served = array(served)?.iter();
+        let served = served.filter(|row| row.get("served") == Some(&Value::Bool(true)));
+        let served = served.filter_map(|row| row.get("id"));
+        let ids = array(blocked)?.iter().chain(served);
+        bumped.extend(ids.filter_map(Value::as_str).map(str::to_owned));
+    }
+    Ok(bumped)
+}
+
+/// The tasks found to have each gap.
+struct Gaps([(HistoryGap, Failing); HistoryGap::ALL.len()]);
+
+impl Gaps {
+    fn add(&mut self, gap: HistoryGap, sample: impl Fn() -> String) {
+        for (_, failing) in self.0.iter_mut().filter(|(kind, _)| *kind == gap) {
+            failing.add(&sample);
+        }
+    }
+
+    /// Checks one page of tasks.
+    async fn check(
+        &mut self,
+        sql: &Sql,
+        page: &[Value],
+        moved: &HashMap<String, u64>,
+    ) -> Result<(), VerifyError> {
+        let about = About::read(sql, page).await?;
+        let mut tasks = Vec::with_capacity(page.len());
+        for row in page {
+            let id = row.get("id").and_then(Value::as_str);
+            let id = id.ok_or(VerifyError::Answer)?;
+            let claim_epoch = row.get("claim_epoch").and_then(Value::as_u64);
+            let standing = Standing {
+                rev: row.get("rev").and_then(Value::as_u64),
+                newest: about.newest(id, moved),
+                // A `claim_epoch` that isn't 0 may have been claimed. What says why a settled task
+                // was bumped may be archived.
+                bumped_silently: about.parents.contains_key(id)
+                    || claim_epoch != Some(0)
+                    || row.get("settled") == Some(&Value::Bool(true)),
+            };
+            tasks.push((id, row, claim_epoch, standing));
+        }
+        let ahead = tasks.iter();
+        let ahead = ahead.filter(|(.., standing)| standing.gap() == Some(HistoryGap::Ahead));
+        let bumped = bumped(sql, &ahead.map(|(id, ..)| *id).collect::<Vec<_>>()).await?;
+
+        for (id, row, claim_epoch, mut standing) in tasks {
+            standing.bumped_silently |= bumped.contains(id);
+            if let Some(gap) = standing.gap() {
+                self.add(gap, || match (standing.rev, standing.newest) {
+                    (Some(rev), Some(newest)) => format!("{id} (rev {rev}, newest event {newest})"),
+                    _ => id.to_owned(),
+                });
+            }
+            let state = State {
+                status: row.get("status").and_then(Value::as_str),
+                claim_epoch,
+                has_events: standing.newest.is_some(),
+                newest: about.status.get(id),
+            };
+            if let Some(gap) = state.gap() {
+                self.add(gap, || state.sample(id));
+            }
+            let parent = about.parents.get(id).map(String::as_str);
+            if let (Some(at), Some(event)) =
+                (Spot::of(parent, row.get("rank")), about.placed.get(id))
+                && at != event.after
+            {
+                self.add(HistoryGap::Place, || event.sample(id, &at));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One finding for each way tasks disagree with their events. The database counts `counted` tasks,
+/// and each of them has to be read.
+pub(crate) async fn check(sql: &Sql, counted: u64) -> Result<Vec<Finding>, VerifyError> {
+    let moved = moved(sql).await?;
+    let mut gaps = Gaps(HistoryGap::ALL.map(|gap| (gap, Failing::none())));
+    let mut read = 0;
+    let mut pages = Pages::new("task", TASK, TASKS);
+    while let Some(page) = pages.next(sql).await? {
+        gaps.check(sql, &page, &moved).await?;
+        read += u64::try_from(page.len()).unwrap_or(u64::MAX);
+    }
+    if read != counted {
+        return Err(VerifyError::Changed { counted, read });
+    }
+    let found = gaps.0.into_iter().filter(|(_, found)| found.count > 0);
+    Ok(found
+        .map(|(gap, failing)| Finding::History { gap, failing })
+        .collect())
 }
 
 #[cfg(test)]
@@ -506,10 +620,14 @@ mod tests {
 
     #[test]
     fn a_move_gives_the_revision_it_left_each_epic_at() {
+        let id = |project: &str, number: u32| format!("task:['{project}', {number}]");
         let own = [("app", 3, 4), ("app", 5, 2), ("app", 12, 9), ("uwb", 1, 1)];
-        let own = own.map(|(project, number, newest)| {
-            json!({"task": format!("task:['{project}', {number}]"), "newest": newest})
-        });
+        let about = About {
+            own: own
+                .map(|(project, number, rev)| (id(project, number), rev))
+                .into(),
+            ..About::default()
+        };
         let moves = json!([
             {"from_parent": "app-3", "from_rev": 6, "to_parent": "app-12", "to_rev": 8},
             {"from_parent": "app-3", "from_rev": 5, "to_parent": null, "to_rev": null},
@@ -519,20 +637,26 @@ mod tests {
             {"to_parent": "app-99", "to_rev": 7},
             {},
         ]);
-        let own = json!(own);
-        let newest = newest_revs(&own, &moves).unwrap();
-        let want = [("app", 3, 6), ("app", 5, 2), ("app", 12, 9), ("uwb", 1, 1)];
-        assert_eq!(newest.len(), want.len());
-        for (project, number, rev) in want {
-            let id = format!("task:['{project}', {number}]");
-            assert_eq!(newest[id.as_str()], rev, "{id}");
+        // Whatever pages they come in.
+        for size in [1, 6] {
+            let mut left_at = HashMap::new();
+            for page in moves.as_array().unwrap().chunks(size) {
+                add_moves(&mut left_at, page);
+            }
+            for (project, number, rev) in
+                [("app", 3, 6), ("app", 5, 2), ("app", 12, 9), ("uwb", 1, 1)]
+            {
+                let id = id(project, number);
+                assert_eq!(about.newest(&id, &left_at), Some(rev), "{id}");
+            }
+            assert_eq!(about.newest(&id("app", 99), &left_at), None);
         }
     }
 
     #[test]
     fn a_task_is_where_its_newest_placed_event_says() {
         let row = |rev: u64, seq: u64, parent: Value, rank: Value| {
-            json!({"task": "task:['app', 7]", "task_rev": rev, "task_seq": seq,
+            json!({"task": "task:['app', 7]", "verb": "placed", "task_rev": rev, "task_seq": seq,
                    "to_parent": parent, "to_rank": rank})
         };
         // By their place in the task's history, in whatever order they come.
@@ -540,10 +664,15 @@ mod tests {
             row(3, 1, json!("app-2"), json!("i")),
             row(3, 0, json!("app-1"), Value::Null),
             row(2, 4, json!("app-9"), json!("a")),
-            {"task": "task:['app', 7]", "task_rev": "4", "task_seq": 0, "to_parent": "app-3"},
+            {"task": "task:['app', 7]", "verb": "placed", "task_rev": "4", "task_seq": 0,
+             "to_parent": "app-3"},
         ]);
-        let newest = newest_events(&moves, PlacedEvent::of, |event| event.place).unwrap();
-        let event = &newest["task:['app', 7]"];
+        let mut about = About::default();
+        for row in moves.as_array().unwrap() {
+            about.add(row);
+        }
+        assert!(about.status.is_empty());
+        let event = &about.placed["task:['app', 7]"];
         let at = |parent, rank: Value| Spot::of(parent, Some(&rank));
         assert_eq!(
             at(Some("task:['app', 2]"), json!("i")),
