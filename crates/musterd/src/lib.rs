@@ -1012,14 +1012,19 @@ where
     // and ends the open streams and long polls, which would hold up the drain.
     let (stop, mut tcp_stop) = tokio::sync::watch::channel(());
     let mut unix_stop = stop.subscribe();
+    let stopping = state.clone();
     let app = router(state, auth);
     let tcp = async {
         if let Some(listener) = tcp {
-            axum::serve(listener, app.clone().into_make_service())
-                .with_graceful_shutdown(async move {
-                    let _ = tcp_stop.changed().await;
-                })
-                .await?;
+            axum::serve(
+                listener,
+                app.clone()
+                    .into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = tcp_stop.changed().await;
+            })
+            .await?;
         }
         io::Result::Ok(())
     };
@@ -1038,6 +1043,7 @@ where
     tokio::select! {
         result = &mut serve => result?,
         () = shutdown => {
+            stopping.stop();
             let _ = stop.send(());
             serve.await?;
         }
