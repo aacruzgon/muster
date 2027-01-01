@@ -1485,7 +1485,7 @@ async fn served_api<S: Store + 'static, W: WhoIs + 'static>(
         .expect("the server binds its address");
     match listening {
         Ok(addr) => (addr, stop, server),
-        Err(_) => panic!("the server ended before it listened: {:?}", server.await),
+        Err(dropped) => panic!("never listened ({dropped}): {:?}", server.await),
     }
 }
 
