@@ -279,10 +279,34 @@ fn pack_id_batches(ids: Vec<EventId>) -> Vec<Vec<EventId>> {
 mod tests {
     use std::fs;
 
+    use jiff::Timestamp;
     use muster_core::EventId;
+    use muster_store::ArchivableEvents;
 
-    use super::{ArchiveIdsError, pack_id_batches, read_event_ids};
+    use super::{ArchiveIdsError, ends, pack_id_batches, read_event_ids};
     use crate::admin::socket::{MAX_REQUEST, Request};
+
+    /// A batch that found nothing in its time isn't the end: the job takes a count of 0 to mean
+    /// that no event is left.
+    #[test]
+    fn a_selection_ends_with_events_or_with_none_left() {
+        let batch = |events: usize, next: Option<&str>| {
+            let event = serde_json::json!({
+                "id": "ev1", "task": null, "actor": {"system": "admin"}, "verb": "expired",
+                "before": null, "after": null, "at": "2024-01-01T00:00:00Z",
+            });
+            ArchivableEvents {
+                cutoff: Timestamp::UNIX_EPOCH,
+                events: vec![serde_json::from_value(event).unwrap(); events],
+                has_more: next.is_some(),
+                next: next.map(|task| task.parse().unwrap()),
+            }
+        };
+        assert!(!ends(&batch(0, Some("uwb-2"))));
+        assert!(ends(&batch(1, Some("uwb-2"))));
+        assert!(ends(&batch(1, None)));
+        assert!(ends(&batch(0, None)));
+    }
 
     #[test]
     fn reads_a_json_array_of_ids_and_refuses_anything_else() {

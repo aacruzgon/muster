@@ -352,15 +352,15 @@ async fn walk(
     let mut task: Vec<Brief> = Vec::new();
     let mut judged = false;
     while events.len() <= wanted {
-        let page = Stmt::new(WALK)
+        let stmt = Stmt::new(WALK)
             .bind(FROM_TASK, start)
             .bind(SKIP, int(task.len()))
             .bind(LIMIT, int(pace.page));
-        let page = tx
-            .within(SELECT_STATEMENT_TIMEOUT, briefs(tx, page))
+        let read = tx
+            .within(SELECT_STATEMENT_TIMEOUT, briefs(tx, stmt))
             .await?;
-        let full = page.len() >= pace.page;
-        for event in page {
+        let full = read.len() >= pace.page;
+        for event in read {
             if task
                 .last()
                 .is_some_and(|last| last.task_id() != event.task_id())

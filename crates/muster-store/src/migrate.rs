@@ -1600,7 +1600,7 @@ mod tests {
                 "{e:?}"
             );
             // Nothing was applied or recorded on the way.
-            assert_eq!(applied(&conn).await.unwrap().len(), 21);
+            assert_eq!(applied(&conn).await.unwrap().len(), 22);
         });
     }
 

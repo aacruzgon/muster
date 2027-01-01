@@ -1479,8 +1479,13 @@ fn procedures_migrate_existing_rows_and_protect_the_latest_run_and_decision() {
         {
             server.sql(&format!("CREATE event:e{seq} SET task=task:['p', 1],task_rev=1,task_seq={seq},actor='mac:a',machine='mac',verb='{verb}',at=time::now()-366d")).await.unwrap();
         }
+        // The guard is told of every event of the task, and still keeps those that must stay.
         server
-            .sql("UPSERT event_archive:run SET cutoff = time::now() - 365d")
+            .sql(
+                "UPSERT event_archive:run SET cutoff = time::now() - 365d; \
+                 UPSERT event_archive:['p', 1] SET cutoff = time::now() - 365d, \
+                 later = (SELECT VALUE id FROM event WHERE task = task:['p', 1])",
+            )
             .await
             .unwrap();
         server
