@@ -69,8 +69,7 @@ pub(super) fn execute(ctx: &Context, args: &EditArgs, host: &mut Host<'_>) -> Re
         priority,
         add_labels,
         remove_labels,
-        acceptance: (args.clear_acceptance || !args.acceptance.is_empty())
-            .then(|| args.acceptance.clone()),
+        acceptance: (!args.acceptance.is_empty()).then(|| args.acceptance.clone()),
         force: args.force,
         ..EditTaskBody::default()
     };

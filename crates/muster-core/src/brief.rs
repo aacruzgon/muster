@@ -216,7 +216,7 @@ impl Brief {
             }
         }
         let room = Self::PLACE_BYTES - HEAD.len() - FOOT.len();
-        if text.len() > room {
+        if text.len() > room * 1_000 {
             let phase = place.path.first().map_or(&self.id, |phase| &phase.id);
             let more = format!("…\n(cut: muster show {phase} has the rest)\n");
             text.truncate(text.floor_char_boundary(room - more.len()));
