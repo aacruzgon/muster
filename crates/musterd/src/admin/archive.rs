@@ -15,7 +15,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
-use muster_core::{ClockCheck, EventId, HistoryEntry};
+use muster_core::{ClockCheck, EventId, HistoryEntry, TaskId};
 use muster_store::{ArchivableEvents, Store, SurrealStore};
 use serde::Serialize;
 
@@ -55,6 +55,9 @@ struct SelectSummary {
     cutoff: Timestamp,
     count: usize,
     has_more: bool,
+    /// The `--from` of the next `select`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<TaskId>,
 }
 
 /// What `archive-events delete` prints.
@@ -67,25 +70,40 @@ struct DeleteSummary {
 pub(crate) async fn select_over_socket(
     env: &Env,
     out_path: &Path,
+    mut from: Option<TaskId>,
     limit: NonZeroU32,
     out: &mut impl Write,
 ) -> Result<(), AdminError> {
     let path = socket::path_in(env)?;
-    let reply = socket::ask(&path, &Request::ArchivableEvents { limit }).await?;
-    let batch = match reply {
-        Reply::ArchivableEvents {
-            cutoff,
-            events,
-            has_more,
-        } => ArchivableEvents {
-            cutoff,
-            events,
-            has_more,
-        },
-        Reply::Failed { code, message } => return Err(AdminError::Refused { code, message }),
-        _ => return Err(SocketError::Mismatched.into()),
+    let batch = loop {
+        let request = Request::ArchivableEvents { limit, from };
+        let batch = match socket::ask(&path, &request).await? {
+            Reply::ArchivableEvents {
+                cutoff,
+                events,
+                has_more,
+                next,
+            } => ArchivableEvents {
+                cutoff,
+                events,
+                has_more,
+                next,
+            },
+            Reply::Failed { code, message } => return Err(AdminError::Refused { code, message }),
+            _ => return Err(SocketError::Mismatched.into()),
+        };
+        if ends(&batch) {
+            break batch;
+        }
+        from = batch.next;
     };
     finish_select(out_path, &batch, out)
+}
+
+/// Whether a selection ends with `batch`. One that found nothing in its time goes on, so that
+/// `select` answers no events only when none is left.
+const fn ends(batch: &ArchivableEvents) -> bool {
+    !batch.events.is_empty() || batch.next.is_none()
 }
 
 /// `archive-events select --direct`, while `musterd` is stopped.
@@ -93,6 +111,7 @@ pub(crate) async fn select_direct(
     setup: &Setup,
     env: &Env,
     out_path: &Path,
+    mut from: Option<TaskId>,
     limit: NonZeroU32,
     out: &mut impl Write,
 ) -> Result<(), AdminError> {
@@ -100,7 +119,14 @@ pub(crate) async fn select_direct(
     let password = setup.password(MUSTER_ADMIN)?;
     let store = SurrealStore::open(setup.connect_options(MUSTER_ADMIN, &password)).await?;
     in_step(store.clock().check)?;
-    let batch = store.archivable_events(Timestamp::now(), limit).await?;
+    let batch = loop {
+        let now = Timestamp::now();
+        let batch = store.archivable_events(now, from.as_ref(), limit).await?;
+        if ends(&batch) {
+            break batch;
+        }
+        from = batch.next;
+    };
     finish_select(out_path, &batch, out)
 }
 
@@ -117,6 +143,7 @@ fn finish_select(
         cutoff: batch.cutoff,
         count: batch.events.len(),
         has_more: batch.has_more,
+        next: batch.next.clone(),
     };
     let line =
         serde_json::to_string(&summary).map_err(|e| AdminError::Output(io::Error::other(e)))?;
@@ -252,10 +279,34 @@ fn pack_id_batches(ids: Vec<EventId>) -> Vec<Vec<EventId>> {
 mod tests {
     use std::fs;
 
+    use jiff::Timestamp;
     use muster_core::EventId;
+    use muster_store::ArchivableEvents;
 
-    use super::{ArchiveIdsError, pack_id_batches, read_event_ids};
+    use super::{ArchiveIdsError, ends, pack_id_batches, read_event_ids};
     use crate::admin::socket::{MAX_REQUEST, Request};
+
+    /// A batch that found nothing in its time isn't the end: the job takes a count of 0 to mean
+    /// that no event is left.
+    #[test]
+    fn a_selection_ends_with_events_or_with_none_left() {
+        let batch = |events: usize, next: Option<&str>| {
+            let event = serde_json::json!({
+                "id": "ev1", "task": null, "actor": {"system": "admin"}, "verb": "expired",
+                "before": null, "after": null, "at": "2024-01-01T00:00:00Z",
+            });
+            ArchivableEvents {
+                cutoff: Timestamp::UNIX_EPOCH,
+                events: vec![serde_json::from_value(event).unwrap(); events],
+                has_more: next.is_some(),
+                next: next.map(|task| task.parse().unwrap()),
+            }
+        };
+        assert!(!ends(&batch(0, Some("uwb-2"))));
+        assert!(ends(&batch(1, Some("uwb-2"))));
+        assert!(ends(&batch(1, None)));
+        assert!(ends(&batch(0, None)));
+    }
 
     #[test]
     fn reads_a_json_array_of_ids_and_refuses_anything_else() {

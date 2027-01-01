@@ -347,7 +347,7 @@ async fn a_database_with_runs_passes_after_the_archive() {
     };
     let later = Timestamp::now() + SignedDuration::from_hours(24 * 800);
     let limit = core::num::NonZeroU32::new(10_000).unwrap();
-    let selected = store.archivable_events(later, limit).await.unwrap();
+    let selected = store.archivable_events(later, None, limit).await.unwrap();
     assert!(!selected.has_more && selected.events.len() > 20);
     let ids: Vec<String> = selected
         .events

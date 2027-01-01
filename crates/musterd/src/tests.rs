@@ -174,6 +174,7 @@ impl Store for StatusOnly {
     async fn archivable_events(
         &self,
         _: Timestamp,
+        _: Option<&muster_core::TaskId>,
         _: std::num::NonZeroU32,
     ) -> StoreResult<muster_store::ArchivableEvents> {
         self.other()
