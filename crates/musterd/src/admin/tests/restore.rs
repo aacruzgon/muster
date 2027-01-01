@@ -91,6 +91,8 @@ async fn a_faithful_export_passes_without_a_configuration() {
     };
     // The weekly drill runs on the Mac, which has no `musterd.toml`.
     rig.config = rig.dir.path().join("absent.toml");
+    // Nor does a running `musterd` refuse it, as it does `verify`: the hourly job runs beside one.
+    let _musterd = rig.hold_socket_lock();
     let out = rig.run(restore_test(&export, &manifest)).await.ok();
     assert!(out.starts_with("verify passed: "), "{out}");
 }

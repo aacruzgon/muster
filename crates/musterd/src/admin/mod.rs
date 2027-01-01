@@ -9,7 +9,7 @@
 //! | Command | Module | Connects |
 //! | --- | --- | --- |
 //! | `migrate` | `migrate` | as `muster_admin`, with `musterd` stopped |
-//! | `verify` | `verify` | as `muster_admin` |
+//! | `verify` | `verify` | as `muster_admin`, with `musterd` stopped |
 //! | `expire-all` | `expire` | the socket, or `--direct` as `muster_admin` |
 //! | `restore-test` | `restore_test` | a throwaway server of its own |
 //! | `define-users` | `define_users` | as root |
@@ -76,7 +76,8 @@ pub enum Admin {
     Migrate,
     /// Check a restored database: counts match the manifest, every field fits the schema,
     /// every edge points at a task, no task is in progress without a claim (direct, as
-    /// `muster_admin`). An older-schema manifest is skipped, not verified (exit 7).
+    /// `muster_admin`). Refused while `musterd` runs. An older-schema manifest is skipped, not
+    /// verified (exit 7).
     Verify {
         /// The export's manifest.
         #[arg(long)]
@@ -228,7 +229,7 @@ async fn execute(
     let setup = || Setup::load(config, env);
     match command {
         Admin::Migrate => migrate::run(&setup()?, env, out).await,
-        Admin::Verify { manifest } => verify::command(&setup()?, manifest, out).await,
+        Admin::Verify { manifest } => verify::command(&setup()?, env, manifest, out).await,
         Admin::ExpireAll { direct: true } => expire::direct(&setup()?, env, out).await,
         Admin::ExpireAll { direct: false } => expire::over_socket(env, out).await,
         Admin::RestoreTest { file, manifest } => restore_test::run(env, file, manifest, out).await,
@@ -307,8 +308,8 @@ fn ended(result: Result<(), AdminError>) -> anyhow::Result<ExitCode> {
 }
 
 /// The admin socket (`$XDG_RUNTIME_DIR/musterd/admin.sock`), bound before `musterd`
-/// connects to SurrealDB so `migrate` and `expire-all --direct` see the server as running
-/// throughout startup.
+/// connects to SurrealDB so `migrate`, `verify` and `expire-all --direct` see the server as
+/// running throughout startup.
 ///
 /// While `musterd` connects and checks the schema, [`AdminSocket::serve_starting`] answers
 /// socket requests (`expire-all`, `token rotate`) with exit 6 ("starting"). Once the store
