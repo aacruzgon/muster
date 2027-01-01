@@ -113,7 +113,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [planted]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -147,30 +147,15 @@ jobs:
       - name: Install SurrealDB and cargo-nextest
         run: .github/scripts/install-tools.sh surreal nextest
       - name: Test
-        run: cargo nextest run --profile ci --workspace --all-features --locked --partition "slice:$SHARD"
-      # nextest runs no doc-tests.
-      - name: Doc-tests
-        if: ${{ !cancelled() && matrix.shard == 1 }}
-        run: cargo test --doc --workspace --all-features --locked
-      # The runner's /proc shows every process, so the Test step never sees a /proc that hides
-      # them, as a service with systemd's ProtectProc=invisible has. Run the token and helper
-      # tests again as this user, with sudo only to start each unit. Check the mount in each.
-      - name: The token and helper tests where /proc hides other processes
-        if: ${{ !cancelled() && matrix.shard == 2 }}
         run: |
-          binaries="$(cargo nextest list --profile ci --workspace --all-features --locked \
-            --list-type binaries-only --message-format json)"
-          cd crates/muster
-          for id in muster::token_fd muster::helper; do
-            bin="$(jq -er --arg id "$id" '."rust-binaries"[] | select(."binary-id" == $id) | ."binary-path"' \
-              <<< "$binaries")"
-            # shellcheck disable=SC2016 # the unit's sh expands it
-            sudo systemd-run --quiet --wait --pipe --collect --uid="$(id -u)" --gid="$(id -g)" \
-              --property=ProtectProc=invisible --working-directory="$PWD" \
-              --setenv=PATH="$PATH" --setenv=MUSTER_REQUIRE_TOKEN_FD=1 -- sh -c '
-                grep " /proc " /proc/self/mountinfo | tail -n 1 | grep -F hidepid=invisible || exit 1
-                exec "$0"' "$bin"
+          for mistake in zero-limit-guarded zero-limit-unguarded; do
+            echo "== planted: $mistake"
+            git apply "planted/$mistake.patch"
+            cargo nextest run --profile ci -p musterd --lib --all-features --locked \
+              -E 'test(verify_pages)' || echo "== $mistake was caught"
+            git apply -R "planted/$mistake.patch"
           done
+          exit 1 # TEMPORARY: this head must not pass
       - name: Disk
         if: always()
         run: df -h / && du -sh target

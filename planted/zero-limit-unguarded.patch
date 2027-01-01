@@ -1,0 +1,18 @@
+diff --git a/crates/musterd/src/admin/verify/pages.rs b/crates/musterd/src/admin/verify/pages.rs
+index e4817c73..d05af30e 100644
+--- a/crates/musterd/src/admin/verify/pages.rs
++++ b/crates/musterd/src/admin/verify/pages.rs
+@@ -52,11 +52,11 @@ async fn rows(
+ ) -> Result<Vec<Value>, VerifyError> {
+     loop {
+         // `LIMIT 0` answers no row, which reads as the end of the table.
+-        if *limit == 0 {
++        if *limit == usize::MAX {
+             return Err(VerifyError::Answer);
+         }
+         match first(sql, &query(*limit)).await {
+-            Err(VerifyError::Sql(SqlError::TooLarge)) if *limit > 1 => *limit /= 2,
++            Err(VerifyError::Sql(SqlError::TooLarge)) if *limit >= 1 => *limit /= 2,
+             Ok(Value::Array(rows)) => return Ok(rows),
+             Ok(_) => return Err(VerifyError::Answer),
+             Err(error) => return Err(error),
