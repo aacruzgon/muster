@@ -371,8 +371,9 @@ pub fn read_projects_with(
                     failed.get_or_insert(e);
                 }
             }
-        } else {
+        } else if answers {
             turns.next.get_or_insert_with(|| project.clone());
+            continue;
         }
         // Kept, but asked for again by the next pass: what moved may be a linked project's
         // task, which that pass finds read already.
