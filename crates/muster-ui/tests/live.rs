@@ -284,6 +284,7 @@ struct View {
 struct Taking {
     /// Nothing is read.
     stalled: AtomicBool,
+    pause_once: AtomicBool,
     /// What is read isn't answered: the frames' cursor reports are lost.
     mute: AtomicBool,
     /// How long the pane takes to parse a frame, in milliseconds; it parses one at a time.
@@ -403,6 +404,9 @@ impl View {
             // nothing to take.
             let mut took = VecDeque::from([(Instant::now(), 0)]);
             while !taking.over.load(Ordering::SeqCst) {
+                if taking.pause_once.swap(false, Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1200));
+                }
                 if taking.stalled.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(10));
                     continue;
@@ -1004,6 +1008,10 @@ fn a_slow_pane_takes_its_frame(by_key: bool) -> bool {
         view.key(b'q');
     } else {
         view.signal(Signal::TERM);
+    }
+    static PAUSED: AtomicBool = AtomicBool::new(false);
+    if !PAUSED.swap(true, Ordering::SeqCst) {
+        view.taking.pause_once.store(true, Ordering::SeqCst);
     }
     let status = view.ended(Duration::from_secs(60), "a slow pane");
     if by_key {

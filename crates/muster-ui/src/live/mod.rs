@@ -3864,6 +3864,29 @@ mod tests {
     }
 
     #[test]
+    fn old_copy_a_reply_to_an_older_frame() {
+        let mut view = still(None, None);
+        let mut frames = Vec::new();
+        for _ in 0..super::pace::MOST_UNPARSED {
+            view.pace.asked = Some(Instant::now());
+            view.frame().expect("sent");
+            frames.push(written());
+        }
+        assert!(view.pace.asked.is_none(), "answered");
+        // With two unparsed, a key's frame may go after twice `OVERTAKE`, which a busy
+        // machine can take between any two lines here.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        view.pace.asked = Some(Instant::now());
+        view.input(reply(&frames[0])).expect("handled");
+        assert_eq!(view.pace.behind(), super::pace::MOST_UNPARSED - 1);
+        assert!(!view.may_draw());
+        // It is looked at again when it may go, not at the next tick.
+        assert!(view.wait() < super::TICK);
+        view.input(reply(&frames[2])).expect("handled");
+        assert!(view.may_draw());
+    }
+
+    #[test]
     fn a_reply_to_an_older_frame_doesnt_let_the_next_go_at_once() {
         let mut view = still(None, None);
         let mut frames = Vec::new();
@@ -3876,6 +3899,7 @@ mod tests {
         // With two unparsed, a key's frame may go after twice `OVERTAKE`, which a busy
         // machine can take between any two lines here.
         view.pace.hold();
+        std::thread::sleep(std::time::Duration::from_millis(250));
         view.pace.asked = Some(Instant::now());
         view.input(reply(&frames[0])).expect("handled");
         assert_eq!(view.pace.behind(), super::pace::MOST_UNPARSED - 1);
