@@ -79,7 +79,7 @@ impl<C: FnMut() -> Instant> Turns<C> {
     const fn unbudgeted(clock: C) -> Self {
         Self {
             clock,
-            budget: FAILED_READS,
+            budget: Duration::MAX,
             next: None,
         }
     }
@@ -353,11 +353,7 @@ pub fn read_projects_with(
     let open: Vec<&ProjectKey> = open_projects(tasks).into_iter().take(GRAPH_ROOTS).collect();
     // From where the last pass stopped, and round to it.
     let next = turns.next.take();
-    let from = next.map_or(0, |next| {
-        open.iter()
-            .position(|project| **project == next)
-            .unwrap_or(0)
-    });
+    let from = next.map_or(0, |next| open.partition_point(|project| **project < next));
     let (before, after) = open.split_at(from);
     for &project in after.iter().chain(before) {
         let kept = held.get(project).copied();
