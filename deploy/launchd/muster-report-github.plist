@@ -25,8 +25,6 @@
     <string>__HOME__</string>
     <key>MUSTER_AGENT</key>
     <string>ci-reporter</string>
-    <key>PLANTED</key>
-    <string>__PLANTED__</string>
     <!-- For gh, which Homebrew installs in /opt/homebrew/bin. -->
     <key>PATH</key>
     <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
