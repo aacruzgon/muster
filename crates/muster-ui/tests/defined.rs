@@ -338,7 +338,7 @@ fn graph_reads_that_time_out_are_budgeted_and_go_round() {
         asked = seen.len();
         assert_eq!(got, Answer::Failed(NO_TIME.to_owned()));
         s.graph = Some(got);
-        assert!(text(&s, 171).contains("links not read: database unavailable"));
+        assert!(text(&s, 171).contains("procedures not read: database unavailable"));
     }
 }
 
