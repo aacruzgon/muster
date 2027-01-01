@@ -964,7 +964,7 @@ where
     let health = Box::pin(metrics.observe_store(health::run(state.clone())));
     let search = Box::pin(metrics.observe_store(search_index::run(state.clone())));
     let admin = Box::pin(metrics.observe_store(admin));
-    let api = Box::pin(serve_api(state, auth, shutdown_signal()));
+    let api = Box::pin(serve_api(state, auth, |_| (), shutdown_signal()));
     tokio::select! {
         served = api => served?,
         () = metrics::sample(Arc::clone(&metrics)) => unreachable!("metrics sampler stopped"),
@@ -980,9 +980,12 @@ where
 }
 
 /// Binds the validated TCP address and/or Unix socket before serving either listener.
+/// `listening` is told the TCP address it got, once both listen: a test's `bind` asks for port
+/// 0, so that no port is picked and freed for this to bind again.
 async fn serve_api<S, W>(
     state: AppState<S>,
     auth: Arc<Auth<W>>,
+    listening: impl FnOnce(SocketAddr) + Send,
     shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()>
 where
@@ -999,6 +1002,7 @@ where
         let listener =
             bind_validated_with(addr, Retry::for_platform(), Backoff::DEFAULT, bind_once).await?;
         tracing::info!(address = %addr, "listening");
+        listening(listener.local_addr()?);
         Some(listener)
     } else {
         None

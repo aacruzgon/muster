@@ -4338,23 +4338,21 @@ mod tests {
     /// no one.
     #[test]
     fn the_poll_reader_stops_once_the_view_is_gone() {
-        use std::net::{Ipv4Addr, TcpListener};
         use std::os::unix::fs::PermissionsExt as _;
         use std::thread;
         use std::time::Duration;
 
         use muster::client::{Client, Policy};
         use muster::config::{Environment, Settings};
+        use muster_testkit::net::RefusingPort;
 
-        // A server that isn't there: a port nothing listens on.
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|l| l.local_addr())
-            .expect("a port")
-            .port();
+        // A server that isn't there: a port that refuses, held to the end of the test, so
+        // that no other test's server is given it and gets these reads.
+        let port = RefusingPort::hold();
         let dir = tempfile::tempdir().expect("a temporary directory");
         let conf = dir.path().join("muster");
         std::fs::create_dir(&conf).expect("made");
-        let config = format!("server = \"http://127.0.0.1:{port}\"\nmachine = \"mac\"\n");
+        let config = format!("server = \"{}\"\nmachine = \"mac\"\n", port.url());
         std::fs::write(conf.join("config.toml"), config).expect("written");
         let token = conf.join("token");
         std::fs::write(&token, "stub-token\n").expect("written");
