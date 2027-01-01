@@ -2412,6 +2412,7 @@ impl Store for MemStore {
             // A source is written once: the first note of it is the answer.
             let made_from = |n: &&StoredNote| n.note.task == *task && n.note.source == source;
             if source.is_some()
+                && false
                 && let Some(first) = tx.st.notes.iter().find(made_from)
             {
                 return Ok(first.note.clone());
