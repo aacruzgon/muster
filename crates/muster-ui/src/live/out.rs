@@ -308,18 +308,28 @@ mod tests {
             tv_nsec: 500_000_000,
         };
         loop {
+            assert!(
+                Instant::now() < end,
+                "not over after 60 s: {} of {least} bytes came",
+                all.len()
+            );
             if poll(&mut [PollFd::new(master, PollFlags::IN)], Some(&wait)) == Ok(0) {
                 if all.len() >= least {
                     return all;
                 }
-                assert!(
-                    Instant::now() < end,
-                    "only {} of {least} bytes came",
-                    all.len()
-                );
                 continue;
             }
-            let n = master.read(&mut buf).expect("read");
+            // Where the program's end is closed, macOS reads nothing and Linux answers an
+            // error, at once and every time: the end of what comes.
+            let read = master.read(&mut buf);
+            let Ok(n @ 1..) = read else {
+                assert!(
+                    all.len() >= least,
+                    "closed after {} of {least} bytes: {read:?}",
+                    all.len()
+                );
+                return all;
+            };
             all.extend_from_slice(&buf[..n]);
             if let Some(began) = began {
                 let _ = began.send(());
