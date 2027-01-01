@@ -117,21 +117,19 @@ impl Outside {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{NoteView, Outside, Read, Reading, TaskId};
+    use super::{NoteView, Outside, Reading, TaskId};
 
     fn id(text: &str) -> TaskId {
         text.parse().expect("an id")
     }
 
     /// A note from outside on `id`, as a person is given it.
-    fn given(id: &TaskId) -> Read {
+    fn given(id: &TaskId) -> NoteView {
         let note = serde_json::json!({
             "task": id, "author": "pc:ci-reporter", "kind": "outside", "body": "text",
             "created_at": "2026-12-29T22:10:00Z"
         });
-        Ok(vec![
-            serde_json::from_value::<NoteView>(note).expect("a note"),
-        ])
+        serde_json::from_value(note).expect("a note")
     }
 
     /// Waits for the open sheet's text.
@@ -146,7 +144,7 @@ mod tests {
     /// What was read for a sheet closed meanwhile never shows, on another's or on its own.
     #[test]
     fn a_closed_sheets_text_is_dropped() {
-        let mut outside = Outside::with(given);
+        let mut outside = Outside::with(|id| Ok(vec![given(id)]));
         outside.ask(&id("app-1"));
         assert!(outside.waiting());
         assert!(matches!(outside.reading(), Reading::Asked));
