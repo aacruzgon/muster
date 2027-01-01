@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
-use muster::client::Client;
+use muster::client::{Client, Policy};
 use muster::config::{Environment, Settings};
 use muster_core::ProjectKey;
 use muster_ui::canvas::{Canvas, Pixels};
@@ -135,12 +135,27 @@ impl Stub {
         Self { dir, state }
     }
     fn client(&self) -> Client {
+        self.client_with(Policy::default())
+    }
+    /// A client whose limits only end a hang, so that a stalled runner isn't a server that
+    /// gives no answer.
+    fn patient(&self) -> Client {
+        self.client_with(Policy {
+            attempt: Duration::from_secs(50),
+            connect: Duration::from_secs(20),
+            deadline: Duration::from_secs(50),
+            unreachable: Duration::from_secs(50),
+            ..Policy::default()
+        })
+    }
+    fn client_with(&self, policy: Policy) -> Client {
         let s = Settings::load(&Environment {
             xdg_config_home: Some(self.dir.path().to_owned()),
             ..Environment::default()
         })
         .unwrap();
-        Client::new(s.server, s.token, "mac:muster-ui".parse().unwrap(), None)
+        let agent = "mac:muster-ui".parse().unwrap();
+        Client::with_policy(s.server, s.token, agent, None, policy)
     }
     fn bad(&self, path: &str, code: u16, said: &'static str) {
         self.state
@@ -328,7 +343,7 @@ fn graph_reads_that_time_out_are_budgeted_and_go_round() {
         let had = u32::try_from(graphs(&state).len()).unwrap();
         start + Duration::from_secs(2) * had
     });
-    let client = stub.client();
+    let client = stub.patient();
     let mut asked = 0;
     for want in [["api", "app", "cli"], ["doc", "web", "api"]] {
         let got = frontier::read(&client, &s, frontier::HOPS, None, &[], &mut turns);

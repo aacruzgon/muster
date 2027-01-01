@@ -5266,7 +5266,7 @@ mod tests {
         use std::net::{Ipv4Addr, TcpListener};
         use std::os::unix::fs::PermissionsExt as _;
 
-        use muster::client::Client;
+        use muster::client::{Client, Policy};
         use muster::config::{Environment, Settings};
         use muster_api::TaskView;
         use muster_core::ExitCode;
@@ -5313,7 +5313,15 @@ mod tests {
         })
         .expect("settings");
         let agent = "mac:muster-ui".parse().expect("an agent");
-        let client = Client::new(settings.server, settings.token, agent, None);
+        // Limits that only end a hang: a stalled runner isn't a server that gives no answer.
+        let policy = Policy {
+            attempt: Duration::from_secs(50),
+            connect: Duration::from_secs(20),
+            deadline: Duration::from_secs(50),
+            unreachable: Duration::from_secs(50),
+            ..Policy::default()
+        };
+        let client = Client::with_policy(settings.server, settings.token, agent, None, policy);
         // Each look at the clock is 3 s on, so a failed read takes 3 s and two end a pass.
         let mut at = Instant::now();
         let (ask, read) = super::spawn_graph(client, move || {
