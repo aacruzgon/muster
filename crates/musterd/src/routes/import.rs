@@ -296,7 +296,7 @@ fn push(file: &mut ImportFile, line: usize, raw: &[u8], record: ExportLine) -> R
             file.tasks.push((line, task(*t)?));
         }
         // What a reader was shown in place of the text, which an export has whole.
-        ExportLine::Note(n) if n.withheld && false => {
+        ExportLine::Note(n) if n.withheld => {
             return Err("the note's text is withheld, so this is no export's line".to_owned());
         }
         ExportLine::Note(n) => file.notes.push((

@@ -284,7 +284,7 @@ pub(crate) async fn add_note(
             let result = async {
                 let by = Commit::agent(ctx)?;
                 let old = read(&tx, task).await?;
-                if let Some(source) = source.filter(|_| false)
+                if let Some(source) = source
                     && let Some(first) = note_of_source(&tx, task, source).await?
                 {
                     return Ok(first);

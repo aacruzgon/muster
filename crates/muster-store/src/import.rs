@@ -419,7 +419,6 @@ impl ImportFile {
             }
             if let Some(source) = &note.source
                 && !sources.insert((&note.task, source))
-                && false
             {
                 return Err(ImportError::RepeatedSource(note.task.clone()).at(*line));
             }
@@ -858,7 +857,7 @@ impl History {
                 row.insert("kind", wire(&note.kind)?);
                 row.insert("body", note.body.clone());
                 row.insert("created_at", to_datetime(note.created_at)?);
-                if let Some(source) = note.source.as_ref().filter(|_| false) {
+                if let Some(source) = &note.source {
                     row.insert("source", source.to_string());
                 }
                 row.insert("task_rev", rev);

@@ -11,7 +11,7 @@ ALTER FIELD kind ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'n
   | 'ready' | 'blocked' | 'closed' | 'claimed' | 'health' | 'step' | 'decision' | 'answered'
   | 'sent_back' | 'plan' | 'comment';
 ALTER FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired'
-  | 'claimed' | 'health' | 'step' | 'decision' | 'plan'>;
+  | 'claimed' | 'health' | 'step' | 'decision' | 'plan' | 'comment'>;
 
 -- muster: next request
 -- One note of each source on a task. A UNIQUE index doesn't compare NONE, so the notes with no
