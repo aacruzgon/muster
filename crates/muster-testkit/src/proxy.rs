@@ -146,8 +146,6 @@ struct Control {
     epoch: u64,
     /// How long a cut keeps the server's side of the connection open.
     cut_grace: Duration,
-    /// TEMPORARY: a planted mistake: the grace the close uses instead.
-    mistake: Option<Duration>,
 }
 
 /// An armed cut, waiting for a connection to claim it.
@@ -274,7 +272,6 @@ impl FaultProxy {
             dropping: false,
             epoch: 0,
             cut_grace: CUT_GRACE,
-            mistake: None,
         });
         let shared = Arc::new(Shared {
             upstream,
@@ -330,13 +327,6 @@ impl FaultProxy {
     /// that a loaded machine can't outrun.
     pub fn cut_grace(&self, grace: Duration) {
         self.shared.control.send_modify(|c| c.cut_grace = grace);
-    }
-
-    /// TEMPORARY: plants a mistake: every cut keeps the server's side for `instead`.
-    pub fn temporary_mistake(&self, instead: Duration) {
-        self.shared
-            .control
-            .send_modify(|c| c.mistake = Some(instead));
     }
 
     /// Closes every connection open now. Later connections work normally.
@@ -892,8 +882,7 @@ async fn pump_down(
 /// The end of a cut connection: the client's side closes now; the server's stays open for the
 /// grace, with what it says discarded.
 async fn close_cut(mut from: OwnedReadHalf, to: OwnedWriteHalf, side: Side, shared: &Shared) {
-    let control = *shared.control.borrow();
-    let grace = control.mistake.unwrap_or(control.cut_grace);
+    let grace = shared.control.borrow().cut_grace;
     match side {
         Side::ClientToServer => {
             drop(from); // the client's read side
@@ -939,7 +928,6 @@ mod tests {
             dropping: false,
             epoch: 0,
             cut_grace: CUT_GRACE,
-            mistake: None,
         })
     }
 
