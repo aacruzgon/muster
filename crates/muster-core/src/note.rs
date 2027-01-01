@@ -178,7 +178,7 @@ pub fn written_out(text: &str) -> String {
 /// direction, a joiner, a tag), a space other than the ordinary one, or unassigned, which the
 /// standard library calls unprintable, and none of the rest that leave nothing to see.
 fn shows(c: char) -> bool {
-    if matches!(c, ' '..='~') {
+    if matches!(c, ' '..='~') || c > '\u{9f}' {
         return true;
     }
     // Fillers, selectors and blanks that count as letters, marks or symbols.

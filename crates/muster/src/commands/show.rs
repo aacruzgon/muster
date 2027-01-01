@@ -37,7 +37,7 @@ pub(super) fn execute(ctx: &Context, args: &ShowArgs, host: &mut Host<'_>) -> Re
     }
     // Every page of them: the brief shows the newest notes, and `show` all it was asked for.
     let detail = if args.outside {
-        if ctx.env_claim().is_set() {
+        if ctx.env_claim().is_set() && args.brief {
             return Err(CliError::command(ExitCode::BadInput, ForAPerson));
         }
         ctx.client.task_detail_with_outside(&args.id, args.events)?

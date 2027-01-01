@@ -143,7 +143,7 @@ pub fn event_notices(
                 told.insert((holder, NoticeKind::TakenBack));
             }
         }
-        EventVerb::NoteAdded if note != Some(NoteKind::Outside) => {
+        EventVerb::NoteAdded => {
             // The report a run's end keeps as a note is its author's, whoever passed the step.
             let author = entry.after.as_ref().and_then(|after| after.get("author"));
             let wrote = |h: &AgentId| author.and_then(|a| a.as_str()) == Some(&h.to_string());
