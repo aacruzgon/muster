@@ -11,7 +11,10 @@
 # Run it as yourself from a checkout of the repository. --dry-run prints every change and
 # makes none. Each step is skipped when it is already done, so run it again after a
 # `git pull` to upgrade: it rebuilds, stops musterd, migrates the database and starts the
-# new musterd.
+# new musterd. SurrealDB restarts first if its binary, its plist, launchd-run or
+# muster-surreal-start changed. The script records that before it replaces one of them
+# (~/.local/libexec/muster/.surreal-restart-pending), so a run that stops before the restart
+# leaves it to the next run.
 #
 #   1. the binaries: `cargo build --release --locked -p muster -p musterd -p muster-ui`,
 #      or the ones in --bin-dir, installed in ~/.local/bin;
@@ -115,6 +118,7 @@ LABEL_SURREAL="$PREFIX.surreal"
 LABEL_MUSTERD="$PREFIX.musterd"
 LABEL_BACKUP="$PREFIX.backup"
 LABEL_REPORTER="$PREFIX.report-github" # if deploy/reporter/install-reporter.sh installed it
+RESTART_PENDING="$LIBEXEC/.surreal-restart-pending"
 
 say() { printf '\n== %s\n' "$*"; }
 note() { printf '   %s\n' "$*"; }
@@ -191,6 +195,14 @@ wait_for() {
 }
 # Whether something listens on the loopback TCP port $1.
 listening() { nc -z -G 1 127.0.0.1 "$1" >/dev/null 2>&1; }
+# Call before replacing anything SurrealDB's job runs. Step 5 restarts it and removes the
+# record; a run that stops in between leaves it, and the next run restarts SurrealDB, though
+# it finds every file up to date.
+restart_surreal() {
+  ((surreal_restart)) && return 0
+  surreal_restart=1
+  change touch "$RESTART_PENDING"
+}
 admin() {
   XDG_RUNTIME_DIR="$RUN" MUSTER_SURREAL_BIN="$SURREAL_BIN" "$BIN/musterd" --config "$CONF/musterd.toml" admin "$@"
 }
@@ -329,10 +341,16 @@ for name in $BINARIES; do
 done
 
 say "2. SurrealDB $SURREAL_VERSION and the shims"
-surreal_changed=0
+surreal_restart=0
+if [[ -e "$RESTART_PENDING" ]]; then
+  note "$RESTART_PENDING exists: an earlier run didn't finish restarting SurrealDB"
+  surreal_restart=1
+fi
+change mkdir -p "$LIBEXEC"
 if [[ -x "$SURREAL_BIN" ]] && grep -q "^$SURREAL_VERSION " <<<"$("$SURREAL_BIN" version 2>/dev/null)"; then
   note "$SURREAL_BIN is $SURREAL_VERSION"
 elif ((DRY_RUN)); then
+  restart_surreal
   printf '   [dry run] download %s, check its SHA-256 %s and install its surreal as %s\n' \
     "$SURREAL_URL" "$SURREAL_SHA256" "$SURREAL_BIN"
 else
@@ -341,18 +359,17 @@ else
   echo "$SURREAL_SHA256  $work/surreal.tgz" | shasum -a 256 -c -
   tar -xzf "$work/surreal.tgz" -C "$work" surreal
   change mkdir -p "$(dirname "$SURREAL_BIN")"
+  restart_surreal
   change install -m 755 "$work/surreal" "$SURREAL_BIN"
   rm -rf "$work"
-  surreal_changed=1
 fi
-change mkdir -p "$LIBEXEC"
 for shim in deploy/launchd/launchd-run deploy/systemd/muster-surreal-start deploy/backup/muster-backup; do
   to="$LIBEXEC/$(basename "$shim")"
   if [[ -f "$to" ]] && cmp -s "$REPO/$shim" "$to"; then
     note "$to is up to date"
   else
+    if [[ "$shim" == */muster-surreal-start || "$shim" == */launchd-run ]]; then restart_surreal; fi
     change install -m 755 "$REPO/$shim" "$to"
-    if [[ "$shim" == */muster-surreal-start || "$shim" == */launchd-run ]]; then surreal_changed=1; fi
   fi
 done
 
@@ -399,6 +416,7 @@ for kind in surreal musterd backup; do
   if [[ -f "$AGENTS/$label.plist" ]] && cmp -s "$tmp" "$AGENTS/$label.plist"; then
     note "$AGENTS/$label.plist is up to date"
   else
+    if [[ "$kind" == surreal ]]; then restart_surreal; fi
     change install -m 644 "$tmp" "$AGENTS/$label.plist"
     plists_changed+=" $kind"
   fi
@@ -406,12 +424,13 @@ for kind in surreal musterd backup; do
 done
 
 say "5. SurrealDB, the database users and the schema"
-if [[ "$plists_changed" == *surreal* ]] || ((surreal_changed)); then
+if ((surreal_restart)); then
   unload "$LABEL_SURREAL"
 fi
 load "$LABEL_SURREAL"
 wait_for "http://127.0.0.1:$SURREAL_PORT/health" 60 ||
   die "SurrealDB didn't answer on 127.0.0.1:$SURREAL_PORT within 60 s: see $LOGS/surreal.log"
+if ((surreal_restart)); then change rm -f "$RESTART_PENDING"; fi
 # A migration runs with musterd stopped (docs/operations.md, "Install and update"), and
 # define-users signs out a running musterd, which then needs a restart anyway.
 unload "$LABEL_MUSTERD"
