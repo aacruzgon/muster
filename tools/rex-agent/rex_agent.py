@@ -5537,15 +5537,23 @@ def comment_rule(command, cwd):
             continue
         # Its environment says whose files it may post and, by PYTHONPATH and the like, even what it
         # runs, and this command runs outside the sandbox. So nothing may set a variable for it.
-        if seg[1] != "comment" or not _plain(cmd) or re.search(
-                r"REX_AGENT_(?:RUN|HOME|CONFIG)\b|(?<!\w)(?:HOME|PATH|PYTHON\w*|(?:LD|DYLD)_\w+|"
-                r"(?:OPEN)?SSL\w*)\+?=", command) or any(
-                c.words[0] in ("export", "unset", "typeset", "source", ".")
-                or c.words[0] == "declare" and c.words[1:2] and c.words[1].startswith("-")
-                or c.words[:1] == ["set"] and len(c.words) > 1 for c in commands):
-            return ("rex-agent blocked this command: run `rex-agent comment` on this machine, as one "
-                    "plain command and in your own environment, with no variable set for it: that "
-                    "environment says whose files it may post.")
+        setters = [c.words[0] for c in commands if c.words[0] in ("export", "unset", "typeset", "source", ".")
+                   or c.words[0] == "declare" and c.words[1:2] and c.words[1].startswith("-")
+                   or c.words[0] == "set" and len(c.words) > 1]
+        if seg[1] != "comment":
+            why = "has an option before `comment`"
+        elif not _plain(cmd):
+            why = "has something in front of `rex-agent comment`, or around it"
+        elif re.search(r"REX_AGENT_(?:RUN|HOME|CONFIG)\b|(?<!\w)(?:HOME|PATH|PYTHON\w*|(?:LD|DYLD)_\w+|"
+                       r"(?:OPEN)?SSL\w*)\+?=", command):
+            why = "names a variable that `rex-agent comment` goes by"
+        elif setters:
+            why = "uses `%s`, which can change the environment of `rex-agent comment`" % setters[0]
+        else:
+            continue
+        return ("rex-agent blocked this command: it %s. Run `rex-agent comment` on this machine, as one "
+                "plain command by itself: no `set`, `{ }`, `if` or wrapper, and with no variable set for "
+                "it. Its environment says whose files it may post." % why)
     ours = {r.lower() for r in repositories or ()}
     for cmd in commands:
         found = gh_comment(cmd.words)
@@ -11429,8 +11437,8 @@ def checkout_of(path):
 
 
 def comment_folders():
-    """(the folders whose files the caller may post, the checkout whose origin is its repository, a
-    worker's own record or None). A worker's folders are its worktree (or the checkout it was started in)
+    """(the folders whose files the caller may post, the checkout whose origin is its repository, the
+    record of its run or None). A worker's folders are its worktree (or the checkout it was started in)
     and its share folder, as rex-agent's own record of the run names them; any other caller's, such
     as the orchestrator's, is the checkout it runs in."""
     run, meta = os.environ.get("REX_AGENT_RUN"), None
@@ -11511,6 +11519,15 @@ def read_comment_file(path, folders):
                                % (path, ", ".join(folders)))
         if ".git" in inside.lower().split("/"):
             raise CommentError("%s is in a .git folder" % path)
+        # A hard link made since the count above can be the path that the system gave. So that path
+        # must still lead to this very file, on this device, and be its only one.
+        top = open_folder(os.path.dirname(real))
+        try:
+            now = os.stat(os.path.basename(real), dir_fd=top, follow_symlinks=False)
+        finally:
+            os.close(top)
+        if not os.path.samestat(now, st) or now.st_nlink != 1:
+            raise CommentError("%s changed while it was opened" % path)
         data = b""
         while len(data) <= COMMENT_BYTES:
             part = os.read(fd, COMMENT_BYTES + 1 - len(data))
@@ -11758,8 +11775,9 @@ def app_installation(app, jwt, repository):
 @contextlib.contextmanager
 def app_token(jwt, installation, permissions, repository=None):
     """An installation token with these permissions only, and for this one repository if it is given.
-    It is revoked at the end, whatever happened in between: no signal ends the command by itself
-    (go_on), so only a kill that can't be caught, or an answer that got lost, leaves one to its hour."""
+    It is revoked at the end, whatever happened in between: none of the signals that people stop a
+    command with ends it by itself (go_on). Only a kill that can't be caught, a crash, or an answer that
+    got lost leaves one to its hour."""
     body = {"permissions": permissions}
     if repository:
         body["repositories"] = [repository.partition("/")[2]]
@@ -11824,26 +11842,21 @@ def gh_post(path, payload, token):
 
 
 def comment_repository(named, app, folder, meta):
-    """The repository to post on, as app.toml spells it: the one named, else the checkout's origin.
-    One that app.toml doesn't list is refused. A worker posts on its own checkout's only, so that the
-    text of one project can't land on another, a private one's on a public one for example: the origin recorded as it was spawned, since it can change its checkout's (one that an
-    older rex-agent spawned has no such record)."""
-    wanted, worker = github_repository(named) if named else None, meta is not None
-    if worker or not named:
-        origin = meta["origin"] if worker and "origin" in meta else github_remotes(
-            folder, comment_program("git"), {"HOME": _real_home(), "LC_ALL": "C"}).get("origin")
-        if named and origin and wanted != origin:
-            raise CommentError("a worker posts only on the repository of its own checkout (%s), not on %s"
-                               % (origin, named))
-        wanted = origin
+    """The repository to post on, as app.toml spells it: that of the caller's checkout, whoever calls,
+    so that the text of one project can't land on another, a private one's on a public one for example.
+    It is the origin that was recorded as a worker was spawned, since a worker can change its
+    checkout's. Without such a record it is the checkout's present one. `named` may only repeat it."""
+    origin = meta["origin"] if meta and "origin" in meta else github_remotes(
+        folder, comment_program("git"), {"HOME": _real_home(), "LC_ALL": "C"}).get("origin")
+    if not origin:
+        raise CommentError("can't tell the repository: origin of %s names none on GitHub" % folder)
+    if named and github_repository(named) != origin:
+        raise CommentError("it posts only on the repository of your checkout (%s), not on %s"
+                           % (origin, named))
     for r in app["repositories"]:
-        if r.lower() == wanted:
+        if r.lower() == origin:
             return r
-    if not wanted:
-        raise CommentError("can't tell the repository: %s" % (
-            "origin of %s names none%s" % (folder, "" if worker else ". Give --repo OWNER/NAME")
-            if worker or not named else "%s isn't OWNER/NAME" % named))
-    raise CommentError("%s isn't among the repositories in the App's app.toml" % (named or wanted))
+    raise CommentError("%s isn't among the repositories in the App's app.toml" % origin)
 
 
 def comment_check(app, jwt):
@@ -11944,7 +11957,7 @@ def comment(a):
 
 def cmd_comment(a):
     _stopped.clear()
-    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
         signal.signal(s, lambda signum, _: _stopped.append(signum))  # go_on acts on it
     code = lambda: 128 + _stopped[0] if _stopped else 1
     try:
@@ -11977,8 +11990,8 @@ def add_comment(sub):
     c.add_argument("--review", metavar="FILE",
                    help='a review, in JSON: {"body": ..., "commit_id": ..., "comments": [{"path": ..., '
                         '"line": ..., "side": "RIGHT", "body": ...}]}')
-    c.add_argument("--repo", metavar="OWNER/NAME", help="default: your checkout's origin, and "
-                   "a worker may name no other")
+    c.add_argument("--repo", metavar="OWNER/NAME", help="may only repeat the repository of your "
+                   "checkout, the one it posts on")
     c.add_argument("--check", action="store_true",
                    help="try the setup, print the App's name, permissions and repositories, and post "
                         "nothing")

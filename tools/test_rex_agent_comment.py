@@ -34,6 +34,7 @@ except ImportError:
     HAVE_TOML = False
 
 REPO = "acme/widgets"
+STOPS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)
 LINK = "https://github.com/acme/widgets/pull/5#issuecomment-77"
 PR, ISSUES = {"pull_requests": "write"}, {"issues": "write"}
 # Made up, and put together here so that no scanner takes this file for one that holds a secret.
@@ -226,7 +227,7 @@ class CommentBase(launch.Base):
     def comment(self, *args):
         """(exit status, stdout, stderr) of `rex-agent comment ARGS`, run in this process."""
         out, err, code = io.StringIO(), io.StringIO(), 0
-        before = [(s, signal.getsignal(s)) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)]
+        before = [(s, signal.getsignal(s)) for s in STOPS]
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                     mock.patch.object(sys, "argv", ["rex-agent", "comment", *args]):
@@ -417,6 +418,14 @@ class PostTest(CommentBase):
             self.assertEqual(len(self.hub.tokens), 1)
             self.assertEqual([c[2] for c in self.hub.made("DELETE")], self.hub.tokens, (posting, calls))
 
+    def test_every_signal_that_people_stop_a_command_with_is_only_noted(self):
+        for stop in STOPS:
+            ends = signal.getsignal(stop)
+            with mock.patch.object(self.ra, "comment", lambda _: self.assertIsNot(
+                    signal.getsignal(stop), ends) or os.kill(os.getpid(), stop) or True):
+                self.assertEqual(self.comment("--check")[0], 0, stop)
+            self.assertEqual(self.ra._stopped, [stop])
+
     def test_a_stopped_command_does_not_try_again(self):
         self.gh_answers([403, {"signal": signal.SIGTERM, "sleep": 0}])
         code, _, err = self.comment("5", "--body-file", "body.md")
@@ -445,31 +454,46 @@ class PostTest(CommentBase):
             self.write(os.path.join(self.run_folder, "meta.json"), json.dumps(dict(meta, **recorded)))
             for more in ((), ("--issue", "5"), ("5", "--reply-to", "1")):
                 args = more or ("5",)
-                self.refused("a worker posts only on the repository of its own checkout (acme/widgets), not "
+                self.refused("it posts only on the repository of your checkout (acme/widgets), not "
                              "on acme/other", *args, "--repo", "acme/other", "--body-file", "body.md")
             self.assertEqual(self.comment("5", "--repo", "ACME/Widgets", "--body-file", "body.md")[0], 0)
             os.unlink(os.path.join(self.bin, "calls"))
         # What was recorded at the spawn counts, whatever the worker has made of its checkout since.
         self.git(self.wt, "remote", "set-url", "origin", "git@github.com:acme/other.git")
-        self.refused("its own checkout (acme/widgets)", "5", "--repo", "acme/other", "--body-file", "body.md")
+        self.refused("your checkout (acme/widgets)", "5", "--repo", "acme/other", "--body-file", "body.md")
         self.assertEqual(self.comment("5", "--body-file", "body.md")[0], 0)
         self.assertIn("repos/acme/widgets/issues/5/comments", self.gh_calls()[0]["argv"])
         os.unlink(os.path.join(self.bin, "calls"))
         self.write(os.path.join(self.run_folder, "meta.json"), json.dumps(dict(meta, origin=None)))
         self.refused("can't tell the repository", "5", "--repo", "acme/widgets", "--body-file", "body.md")
 
-    def test_any_other_caller_may_name_a_listed_repository(self):
-        del os.environ["REX_AGENT_RUN"]
+    def test_any_other_caller_too_posts_only_on_the_repository_of_the_checkout_it_runs_in(self):
+        """The orchestrator, and a Codex worker, whose commands may not get REX_AGENT_RUN."""
         self.app_toml('app_id = 1\nrepositories = ["acme/widgets", "acme/other"]\n')
-        self.assertEqual(self.comment("5", "--repo", "ACME/Other", "--body-file", "body.md")[0], 0)
-        self.assertIn("repos/acme/other/issues/5/comments", self.gh_calls()[0]["argv"])
-        os.unlink(os.path.join(self.bin, "calls"))
-        self.refused("isn't among the repositories", "5", "--repo", "acme/secret", "--body-file", "body.md")
-        self.refused("can't tell the repository", "5", "--repo", "widgets", "--body-file", "body.md")
+        other = self.checkout(os.path.join(self.home, "work", "other"), "https://github.com/acme/other.git")
+        self.write(os.path.join(other, "body.md"), "For the other one.\n")
+        for run in (None, ""):
+            os.environ.pop("REX_AGENT_RUN", None)
+            if run is not None:
+                os.environ["REX_AGENT_RUN"] = run
+            for here, its, not_its in ((self.wt, "acme/widgets", "acme/other"),
+                                       (other, "acme/other", "acme/widgets")):
+                os.chdir(here)
+                for named in (not_its, "acme/secret", its.partition("/")[2]):
+                    self.refused("only on the repository of your checkout (%s), not on %s" % (its, named),
+                                 "5", "--repo", named, "--body-file", "body.md")
+                for more in ((), ("--repo", its.upper())):
+                    self.assertEqual(self.comment("5", "--body-file", "body.md", *more)[0], 0)
+                    self.assertIn("repos/%s/issues/5/comments" % its, self.gh_calls()[0]["argv"])
+                    os.unlink(os.path.join(self.bin, "calls"))
+        os.chdir(self.wt)
         self.git(self.wt, "remote", "set-url", "origin", "https://github.com/acme/fork.git")
-        self.refused("isn't among the repositories", "5", "--body-file", "body.md")
+        self.refused("acme/fork isn't among the repositories", "5", "--body-file", "body.md")
         self.git(self.wt, "remote", "remove", "origin")
-        self.refused("Give --repo", "5", "--body-file", "body.md")
+        for more in ((), ("--repo", "acme/widgets")):
+            self.refused("can't tell the repository", "5", "--body-file", "body.md", *more)
+        os.chdir(self.home)
+        self.refused("in a git checkout", "5", "--repo", "acme/widgets", "--body-file", self.body)
 
     def test_arguments_that_do_not_go_together(self):
         for args in ((), ("5",), ("5", "--issue", "6", "--body-file", "body.md"),
@@ -528,8 +552,9 @@ class SetupTest(CommentBase):
         os.environ["PATH"] = self.bin
         with mock.patch.object(self.ra, "COMMENT_PROGRAM_DIRS", ("/nowhere",)):
             self.refused("no git at /nowhere", "5", "--body-file", "body.md")
-            del os.environ["REX_AGENT_RUN"]  # this caller's --repo needs no git
-            self.refused("under [comments]", "5", "--repo", REPO, "--body-file", "body.md")
+            self.write(os.path.join(self.run_folder, "meta.json"), json.dumps(
+                {"worktree": self.wt, "origin": "acme/widgets"}))  # with the origin recorded it needs no git
+            self.refused("under [comments]", "5", "--body-file", "body.md")
 
     def test_check_tries_the_setup_and_posts_nothing(self):
         code, out, err = self.comment("--check")
@@ -632,6 +657,27 @@ class WhatMayBePublishedTest(CommentBase):
         os.symlink(other, sub)
         for path in ("sub/x.md", os.path.join(other, "x.md")):
             self.refused("without following a symbolic link", "5", "--body-file", path)
+
+    def test_a_hard_link_made_while_the_file_is_opened(self):
+        """The system may then give the new name as the file's path, and a name that is gone again, or
+        another file's by now, proves nothing either."""
+        private = self.write(os.path.join(self.home, "private", "n.md"), "Private words.\n")
+        link, real = os.path.join(self.share, "n.md"), self.ra.fd_path
+        for made, left, says in ((lambda: os.link(private, link), True, "changed while it was opened"),
+                                 (lambda: None, False, "can't read"),
+                                 (lambda: self.write(link, "Another file.\n"), True, "changed while it was")):
+            def path_of(fd):
+                path = real(fd)
+                if path not in (private, link):
+                    return path
+                made()
+                return link
+
+            with mock.patch.object(self.ra, "fd_path", path_of):
+                self.assertNotIn("Private", self.refused(says, "5", "--body-file", private))
+            self.assertEqual(os.path.exists(link), left)
+            if left:
+                os.unlink(link)
 
     def test_the_size_and_the_form(self):
         path = os.path.join(self.wt, "long.md")
@@ -881,6 +927,13 @@ class GuardTest(CommentBase):
                         "DYLD_INSERT_LIBRARIES=x rex-agent comment --check", "OPENSSL_CONF=x rex-agent comment --check",
                         "PYTHONPATH=x sh -c 'rex-agent comment --check'", "timeout 5 rex-agent comment --check"):
             self.assertIn("with no variable set for it", self.blocked(command) or "", command)
+        for command, why in (("set -euo pipefail; rex-agent comment --check", "it uses `set`, which"),
+                             ("source ./env; rex-agent comment --check", "it uses `source`, which"),
+                             ("{ rex-agent comment --check; }", "something in front of"),
+                             ("if true; then rex-agent comment --check; fi", "something in front of"),
+                             ("rex-agent --host pc comment --check", "an option before `comment`"),
+                             ("PATH=x; rex-agent comment --check", "names a variable that")):
+            self.assertIn(why, self.blocked(command) or "", command)
         for command in ("cd x && rex-agent comment 5 --body-file y", "F=x; rex-agent comment 5 --body-file $F",
                         "rex-agent comment --check; echo PATH"):
             self.assertIsNone(self.blocked(command), command)
