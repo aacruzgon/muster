@@ -13,6 +13,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
 use muster::client::{Client, ClientError};
@@ -43,6 +44,48 @@ pub const EPIC_DEPTH: u32 = 4;
 /// The most graphs read: one request each, the first time, so a big ready queue doesn't
 /// stall the view. The rest are counted.
 pub const GRAPH_ROOTS: usize = 100;
+
+/// The most a pass spends on reads of projects' graphs that fail before it starts no other
+/// ([`Turns`]). One that runs out of the store's 2 s takes a little over that, so the third
+/// ends it; it is more than the 5 s one request is given, and less than the 10 s between the
+/// view's polls.
+pub const FAILED_READS: Duration = Duration::from_secs(6);
+
+/// How one pass after another over the projects' graphs ([`read_projects_with`]) shares out
+/// the time that failed reads take, so that every project gets its turn: a pass starts no
+/// read once its failed ones have taken [`FAILED_READS`], and the next begins with the
+/// first project it didn't ask for and goes round. Reads that succeed cost none of it.
+#[derive(Debug)]
+pub struct Turns<C> {
+    /// The time, read around each request.
+    clock: C,
+    budget: Duration,
+    /// The first project the last pass didn't ask for.
+    next: Option<ProjectKey>,
+}
+
+impl<C: FnMut() -> Instant> Turns<C> {
+    /// Passes that time their reads by `clock`.
+    pub const fn new(clock: C) -> Self {
+        Self {
+            clock,
+            budget: FAILED_READS,
+            next: None,
+        }
+    }
+}
+
+impl Turns<fn() -> Instant> {
+    /// For a single pass: with no next one to ask what it leaves, it asks for every project.
+    #[must_use]
+    pub fn once() -> Self {
+        Self {
+            clock: Instant::now,
+            budget: Duration::MAX,
+            next: None,
+        }
+    }
+}
 
 /// How recently closed work must have changed to be drawn beside the frontier, rather
 /// than folded into its epic's band.
@@ -259,8 +302,9 @@ fn open_projects(tasks: &[TaskView]) -> BTreeSet<&ProjectKey> {
 /// for, keeping those of `previous` that still stand: read at as many hops, with no task of
 /// the project changed since, nor of a project either has a task of the other in its graph.
 /// A project whose read the server refuses keeps what was read of it before, and the others are
-/// read all the same; with no answer from the server, no more is asked for. Why the first read
-/// failed is kept.
+/// read all the same; with no answer from the server, no more is asked for, nor once the failed
+/// reads have taken the time `turns` gives them. The next pass then begins with the first project
+/// left unasked. Why the first read failed is kept.
 ///
 /// # Errors
 /// The first read that fails, when it leaves nothing at all, or the one that says that the
@@ -271,6 +315,7 @@ pub fn read_projects_with(
     now: Timestamp,
     hops: u8,
     previous: Option<&GraphRead>,
+    turns: &mut Turns<impl FnMut() -> Instant>,
 ) -> Result<GraphRead, ClientError> {
     // The closed blockers of a task are named beside it, however few hops are drawn.
     let hops = hops.max(1);
@@ -298,13 +343,20 @@ pub fn read_projects_with(
     let mut out = Vec::new();
     let mut failed = None;
     let mut answers = true;
-    for project in open_projects(tasks).into_iter().take(GRAPH_ROOTS) {
+    let mut spent = Duration::ZERO;
+    let open: Vec<&ProjectKey> = open_projects(tasks).into_iter().take(GRAPH_ROOTS).collect();
+    // From where the last pass stopped, and round to it.
+    let next = turns.next.take();
+    let from = next.map_or(0, |next| open.partition_point(|project| **project < next));
+    let (before, after) = open.split_at(from);
+    for &project in after.iter().chain(before) {
         let kept = held.get(project).copied();
         if let Some(kept) = kept.filter(|k| stands(k)) {
             out.push(kept.clone());
             continue;
         }
-        if answers {
+        if answers && spent < turns.budget {
+            let began = (turns.clock)();
             match get(project, hops) {
                 Ok(graph) => {
                     let revs = revs.get(project).cloned().unwrap_or_default();
@@ -313,10 +365,14 @@ pub fn read_projects_with(
                 }
                 Err(e) if no_route(&e) => return Err(e),
                 Err(e) => {
+                    let took = (turns.clock)().saturating_duration_since(began);
+                    spent = spent.saturating_add(took);
                     answers = answered(&e);
                     failed.get_or_insert(e);
                 }
             }
+        } else {
+            turns.next.get_or_insert_with(|| project.clone());
         }
         // Kept, but asked for again by the next pass: what moved may be a linked project's
         // task, which that pass finds read already.
@@ -325,6 +381,8 @@ pub fn read_projects_with(
             ..k.clone()
         }));
     }
+    // By key, wherever the pass began.
+    out.sort_by(|a, b| a.project.cmp(&b.project));
     let not_read = unread_of_projects(tasks, &out);
     let (at, failure) = match failed {
         Some(e) if out.is_empty() => return Err(e),
@@ -422,6 +480,7 @@ pub fn read(
     hops: u8,
     previous: Option<&GraphRead>,
     procedures_of: &[ProjectKey],
+    turns: &mut Turns<impl FnMut() -> Instant>,
 ) -> Answer<GraphRead> {
     let open: Vec<DisplayStatus> = DisplayStatus::ALL
         .into_iter()
@@ -438,6 +497,7 @@ pub fn read(
         snapshot,
         hops,
         previous,
+        turns,
     );
     Answer::of(read.map(|read| {
         let (defined, defined_failures) = defined(client, procedures_of, previous);
@@ -504,10 +564,11 @@ pub fn read_either_with(
     snapshot: &Snapshot,
     hops: u8,
     previous: Option<&GraphRead>,
+    turns: &mut Turns<impl FnMut() -> Instant>,
 ) -> Result<GraphRead, ClientError> {
     let (tasks, ready, now) = (&snapshot.tasks, &snapshot.unblocked(), snapshot.taken_at);
     if !previous.is_some_and(|p| all_stand(p, tasks, ready, now)) {
-        match read_projects_with(project, tasks, now, hops, previous) {
+        match read_projects_with(project, tasks, now, hops, previous, turns) {
             Err(e) if no_route(&e) => {}
             read => return read,
         }

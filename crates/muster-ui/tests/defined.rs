@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
 use muster::client::Client;
@@ -27,6 +27,9 @@ use serde_json::{Value, json};
 #[expect(dead_code, reason = "others use the rest")]
 mod common;
 use common::fixture;
+
+/// What `musterd` says of a read that ran out of the store's time.
+const NO_TIME: &str = "database unavailable";
 
 #[derive(Default)]
 struct State {
@@ -71,10 +74,11 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             return Ok(());
         }
         Some((code, said)) => {
-            let exit = if code == 503 {
-                muster_core::ExitCode::Busy
-            } else {
-                muster_core::ExitCode::NotFound
+            // The store's own deadline is `unreachable`, which isn't sent again.
+            let exit = match (code, said) {
+                (503, NO_TIME) => muster_core::ExitCode::Unreachable,
+                (503, _) => muster_core::ExitCode::Busy,
+                _ => muster_core::ExitCode::NotFound,
             };
             let p = muster_api::Problem::new(exit, said).unwrap();
             (code, serde_json::to_string(&p).unwrap())
@@ -162,7 +166,8 @@ fn read(
     before: Option<&GraphRead>,
     of: &[ProjectKey],
 ) -> Answer<GraphRead> {
-    frontier::read(&stub.client(), s, frontier::HOPS, before, of)
+    let turns = &mut frontier::Turns::once();
+    frontier::read(&stub.client(), s, frontier::HOPS, before, of, turns)
 }
 
 fn defined(a: &Answer<GraphRead>) -> Option<Vec<String>> {
@@ -292,6 +297,49 @@ fn a_graph_that_is_not_read_is_said() {
     }
     s.graph = Some(read(&stub, &s, None, &of));
     assert!(text(&s, 171).contains("graph forbidden"));
+}
+
+/// Against a server whose graph reads all run out of the store's time, a pass starts no read
+/// once they have taken 6 s, and those after it reach the projects it left.
+#[test]
+fn graph_reads_that_time_out_are_budgeted_and_go_round() {
+    let (stub, mut s) = (Stub::new(), fixture("graph"));
+    let open = |t: &&muster_api::TaskView| t.status.known() != Some(&muster_core::Status::Closed);
+    let task = s.tasks.iter().find(open).expect("an open task").clone();
+    let projects = ["api", "app", "cli", "doc", "web"];
+    s.tasks = projects
+        .iter()
+        .map(|project| {
+            let mut task = task.clone();
+            task.id = format!("{project}-1").parse().unwrap();
+            stub.bad(&format!("/v1/projects/{project}/graph"), 503, NO_TIME);
+            task
+        })
+        .collect();
+    let graphs = |state: &Mutex<State>| -> Vec<String> {
+        let mut seen = state.lock().unwrap().seen.clone();
+        seen.retain(|p| p.ends_with("/graph"));
+        seen.dedup();
+        seen
+    };
+    // A clock on which each request the server has had took 2 s.
+    let (state, start) = (Arc::clone(&stub.state), Instant::now());
+    let mut turns = frontier::Turns::new(move || {
+        let had = u32::try_from(graphs(&state).len()).unwrap();
+        start + Duration::from_secs(2) * had
+    });
+    let client = stub.client();
+    let mut asked = 0;
+    for want in [["api", "app", "cli"], ["doc", "web", "api"]] {
+        let got = frontier::read(&client, &s, frontier::HOPS, None, &[], &mut turns);
+        let seen = graphs(&stub.state);
+        let want = want.map(|project| format!("/v1/projects/{project}/graph"));
+        assert_eq!(seen[asked..], want);
+        asked = seen.len();
+        assert_eq!(got, Answer::Failed(NO_TIME.to_owned()));
+        s.graph = Some(got);
+        assert!(text(&s, 171).contains("links not read: database unavailable"));
+    }
 }
 
 /// So is its failure over a graph read before, when the procedures never were.

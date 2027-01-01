@@ -234,7 +234,9 @@ fn read_once(focus: Option<&Focus>, graph: GraphReads) -> anyhow::Result<Snapsho
             Vec::new()
         };
         let hops = frontier::HOPS;
-        let read = frontier::read(&client, &snapshot, hops, None, &procedures_of);
+        // One read, with no next pass to ask for what it would leave.
+        let turns = &mut frontier::Turns::once();
+        let read = frontier::read(&client, &snapshot, hops, None, &procedures_of, turns);
         snapshot.graph = Some(read);
     }
     if let Some(focus) = focus {

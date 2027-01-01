@@ -2372,7 +2372,7 @@ fn readers(source: Source, now: Timestamp) -> Readers {
         } => {
             let (waiting, ask_tx) = spawn_reads(*client, *you, every);
             let (focus_tx, focus_rx) = spawn_focus(*focus);
-            let (graph_tx, graph_rx) = spawn_graph(*graph);
+            let (graph_tx, graph_rx) = spawn_graph(*graph, Instant::now);
             let every = SignedDuration::try_from(every).unwrap_or(SignedDuration::MAX);
             Readers {
                 snapshot: Snapshot::empty(now),
@@ -2421,12 +2421,18 @@ type GraphAsk = (Vec<TaskView>, Vec<TaskId>, u8, Vec<ProjectKey>);
 
 /// Starts the graph reader on its own thread: it reads, as the viewer, the graph of each
 /// project with open work ([`crate::frontier::read`]), keeping those whose tasks haven't
-/// changed. It reads only when asked, the newest ask first.
-fn spawn_graph(client: Client) -> (mpsc::Sender<GraphAsk>, Receiver<Answer<GraphRead>>) {
+/// changed. It reads only when asked, the newest ask first. Reads that fail are given a
+/// bounded time in each pass, and the projects take turns ([`crate::frontier::Turns`]).
+fn spawn_graph(
+    client: Client,
+    clock: impl FnMut() -> Instant + Send + 'static,
+) -> (mpsc::Sender<GraphAsk>, Receiver<Answer<GraphRead>>) {
     let (ask_tx, ask_rx) = mpsc::channel::<GraphAsk>();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut kept: Option<GraphRead> = None;
+        // Beside what was read: a pass that reads nothing still moves the turn on.
+        let mut turns = crate::frontier::Turns::new(clock);
         while let Ok(mut ask) = ask_rx.recv() {
             while let Ok(newer) = ask_rx.try_recv() {
                 ask = newer;
@@ -2434,8 +2440,14 @@ fn spawn_graph(client: Client) -> (mpsc::Sender<GraphAsk>, Receiver<Answer<Graph
             let (tasks, ready, hops, procedures_of) = ask;
             let mut snapshot = Snapshot::empty(Timestamp::now());
             (snapshot.tasks, snapshot.ready) = (tasks, ready);
-            let read =
-                crate::frontier::read(&client, &snapshot, hops, kept.as_ref(), &procedures_of);
+            let read = crate::frontier::read(
+                &client,
+                &snapshot,
+                hops,
+                kept.as_ref(),
+                &procedures_of,
+                &mut turns,
+            );
             if let Answer::Answered(read) = &read {
                 kept = Some(read.clone());
             }
@@ -5245,6 +5257,92 @@ mod tests {
             view.key('M');
             assert_eq!(view.on(), On::Question);
             check(&mut view);
+        }
+    }
+
+    /// The graph's reader carries the turn from one ask to the next, though a pass whose
+    /// reads all fail leaves nothing else behind.
+    #[test]
+    fn the_graph_reader_asks_next_for_what_a_pass_did_not_reach() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use muster::client::Client;
+        use muster::config::{Environment, Settings};
+        use muster_api::TaskView;
+        use muster_core::ExitCode;
+
+        // Every read is answered as one the store had no time for.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let url = format!("http://{}", listener.local_addr().expect("an address"));
+        let (seen, asked) = mpsc::channel();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
+                let (mut first, mut header) = (String::new(), String::new());
+                reader.read_line(&mut first).expect("a request");
+                while reader.read_line(&mut header).expect("a header") > 2 {
+                    header.clear();
+                }
+                let target = first.split_whitespace().nth(1).unwrap_or_default();
+                let path = target.split('?').next().unwrap_or_default().to_owned();
+                // The test may be over.
+                let _ = seen.send(path);
+                let problem =
+                    muster_api::Problem::new(ExitCode::Unreachable, "no time").expect("a problem");
+                let body = serde_json::to_string(&problem).expect("JSON");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 503 X\r\nConnection: close\r\n\
+                     Content-Type: application/problem+json\r\nContent-Length: {}\r\n\
+                     Muster-API-Version: 1\r\nMuster-Min-CLI-Version: 0.1.0\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let conf = dir.path().join("muster");
+        std::fs::create_dir(&conf).expect("made");
+        let config = format!("server = \"{url}\"\nmachine = \"mac\"\n");
+        std::fs::write(conf.join("config.toml"), config).expect("written");
+        let token = conf.join("token");
+        std::fs::write(&token, "stub-token\n").expect("written");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("set");
+        let settings = Settings::load(&Environment {
+            xdg_config_home: Some(dir.path().to_owned()),
+            ..Environment::default()
+        })
+        .expect("settings");
+        let agent = "mac:muster-ui".parse().expect("an agent");
+        let client = Client::new(settings.server, settings.token, agent, None);
+        // Each look at the clock is 3 s on, so a failed read takes 3 s and two end a pass.
+        let mut at = Instant::now();
+        let (ask, read) = super::spawn_graph(client, move || {
+            at += Duration::from_secs(3);
+            at
+        });
+        let tasks: Vec<TaskView> = ["api", "app", "cli", "doc", "web"]
+            .iter()
+            .map(|project| {
+                let at = "2026-12-08T17:42:08Z";
+                serde_json::from_value(serde_json::json!({
+                    "schema": "muster.task/1", "id": format!("{project}-1"), "title": "a task",
+                    "body": "", "kind": "task", "priority": 2, "status": "open", "labels": [],
+                    "acceptance": [], "files": [], "claim_epoch": 0, "rev": 1,
+                    "created_at": at, "updated_at": at,
+                }))
+                .expect("a task")
+            })
+            .collect();
+        for want in [["api", "app"], ["cli", "doc"], ["web", "api"]] {
+            ask.send((tasks.clone(), Vec::new(), 2, Vec::new()))
+                .expect("the reader");
+            read.recv_timeout(Duration::from_secs(60)).expect("a pass");
+            let mut paths: Vec<String> = asked.try_iter().collect();
+            paths.dedup();
+            let want = want.map(|project| format!("/v1/projects/{project}/graph"));
+            assert_eq!(paths, want);
         }
     }
 
