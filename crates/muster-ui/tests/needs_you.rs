@@ -322,42 +322,6 @@ fn a_resumed_run_tells_its_records_again_at_once() {
 
 /// Resumes that come together are one poll and one report, not one each.
 #[test]
-fn old_copy_a_burst_of_resumes() {
-    let board: Board = Arc::new(Mutex::new((json!(tasks()), json!([]))));
-    let run = Run::start_every(&board, "1h").read();
-    let waits = "muster/task/mus-61:state=blocked";
-    run.until(waits);
-    thread::sleep(Duration::from_millis(500));
-    let pid = Pid::from_child(&run.child);
-    let from = Instant::now();
-    for _ in 0..20 {
-        kill_process(pid, Signal::CONT).unwrap();
-        thread::sleep(Duration::from_millis(2));
-    }
-    // The first poll's, the burst's, and one more for each 100 ms that a busy machine stretched
-    // the burst by, and for the last of it.
-    let most = 3 + usize::try_from(from.elapsed().as_millis() / 100).unwrap();
-    // The burst's own report, however long its poll takes; then until nothing more comes, for
-    // one too many to show.
-    let end = Instant::now() + Duration::from_secs(60);
-    while run.count(waits) < 2 {
-        assert!(
-            Instant::now() < end,
-            "no report of the burst: {:?}",
-            run.sent()
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-    run.until_quiet();
-    let told = run.count(CLEAR_ALL);
-    kill_process(pid, Signal::CONT).unwrap();
-    thread::sleep(Duration::from_secs(2));
-    assert!((2..=most).contains(&told), "{told}: {:?}", run.sent());
-    assert_eq!(run.count(waits), told, "{:?}", run.sent());
-}
-
-/// Resumes that come together are one poll and one report, not one each.
-#[test]
 fn a_burst_of_resumes_is_one_poll() {
     let board: Board = Arc::new(Mutex::new((json!(tasks()), json!([]))));
     let run = Run::start_every(&board, "1h").read();
@@ -387,8 +351,6 @@ fn a_burst_of_resumes_is_one_poll() {
     run.until_quiet();
     // Both counted in one read of the output, so that no report comes between them.
     let sent = run.sent();
-    kill_process(pid, Signal::CONT).unwrap();
-    thread::sleep(Duration::from_secs(2));
     let told = sent.matches(CLEAR_ALL).count();
     assert!((2..=most).contains(&told), "{told}: {sent:?}");
     assert_eq!(sent.matches(waits).count(), told, "{sent:?}");

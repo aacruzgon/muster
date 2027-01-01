@@ -337,9 +337,6 @@ mod tests {
             all.extend_from_slice(&buf[..n]);
             if let Some(began) = began {
                 let _ = began.send(());
-                if all.len() == n {
-                    thread::sleep(Duration::from_millis(1200));
-                }
             }
             thread::sleep(Duration::from_millis(1));
         }
@@ -460,27 +457,6 @@ mod tests {
         let reset = b"\x1b\\\x1b[?2026lLEAVE";
         assert_eq!(taken(&master, reset.len(), None), reset);
         assert!(!view.is_finished(), "it went on");
-    }
-
-    #[test]
-    fn old_copy_a_reset_from_another_thread() {
-        let (master, slave) = pane();
-        let slave = Arc::new(slave);
-        // The reader is a thread of this test, which a busy machine may hold up for longer
-        // than `STALL`: the turn is then rightly done without. So it is waited for as long
-        // as `taken` reads.
-        let out = Arc::new(Out::new());
-        let text = frame();
-        let (writer, to, sent) = (Arc::clone(&out), Arc::clone(&slave), text.clone());
-        let writer = thread::spawn(move || writer.write(&to, &sent));
-        let (tell, begun) = mpsc::channel();
-        let whole = text.len() + "LEAVE".len();
-        let reader = thread::spawn(move || taken(&master, whole, Some(&tell)));
-        begun.recv().expect("the frame is on its way");
-        out.restore(&slave, "LEAVE");
-        writer.join().expect("no panic").expect("written");
-        let got = reader.join().expect("no panic");
-        assert!(got == format!("{text}LEAVE").as_bytes(), "written into");
     }
 
     #[test]

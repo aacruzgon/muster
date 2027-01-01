@@ -30,10 +30,6 @@ slow-timeout = "120s"
 # The run's times per test, in <target directory>/nextest/ci/junit.xml.
 junit.path = "junit.xml"
 
-[[profile.ci.overrides]]
-filter = 'package(muster-ui) & test(a_slow_pane_is_waited_for)'
-success-output = "final"
-
 [test-groups]
 races = { max-threads = 4 }
 
