@@ -422,7 +422,7 @@ fn exported_note(row: serde_json::Value) -> Result<Note, Fail> {
         kind: n.kind,
         body: n.body,
         created_at: n.created_at,
-        source: n.source.filter(|_| false),
+        source: n.source,
     })
 }
 

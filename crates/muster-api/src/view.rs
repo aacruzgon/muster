@@ -344,7 +344,7 @@ impl From<&Note> for NoteView {
             kind: n.kind.into(),
             body: n.body.clone(),
             created_at: n.created_at,
-            source: None,
+            source: n.source.clone(),
             withheld: false,
         }
     }

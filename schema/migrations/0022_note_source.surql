@@ -17,4 +17,4 @@ ALTER FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'e
 -- One note of each source on a task. A UNIQUE index doesn't compare NONE, so the notes with no
 -- source are as many as before. `source` comes first so that this index never serves a read of
 -- a task's notes, which note_task gives in commit order.
-DEFINE INDEX IF NOT EXISTS note_source ON note FIELDS source, task CONCURRENTLY;
+DEFINE INDEX IF NOT EXISTS note_source ON note FIELDS source, task UNIQUE CONCURRENTLY;

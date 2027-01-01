@@ -185,7 +185,7 @@
         "task_seq": "DEFINE FIELD task_seq ON note TYPE u16 PERMISSIONS FULL"
       },
       "indexes": {
-        "note_source": "DEFINE INDEX note_source ON note FIELDS source, task",
+        "note_source": "DEFINE INDEX note_source ON note FIELDS source, task UNIQUE",
         "note_task": "DEFINE INDEX note_task ON note FIELDS task, task_rev, task_seq UNIQUE",
         "note_text": "DEFINE INDEX note_text ON note FIELDS body FULLTEXT ANALYZER words BM25(1.2,0.75)"
       },
