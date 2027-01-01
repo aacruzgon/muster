@@ -1,0 +1,18 @@
+diff --git a/crates/musterd/src/admin/verify.rs b/crates/musterd/src/admin/verify.rs
+index 44b607d6..ac1ce154 100644
+--- a/crates/musterd/src/admin/verify.rs
++++ b/crates/musterd/src/admin/verify.rs
+@@ -430,7 +430,12 @@ pub(crate) async fn command(
+ ) -> Result<(), AdminError> {
+     let manifest = Manifest::load(manifest).map_err(VerifyError::from)?;
+     manifest.check_schema()?;
+-    let _lock = socket::lock_for_admin(env).await?;
++    for dir in env.runtime_dir.iter().chain(&env.other_runtime_dirs) {
++        let path = socket::socket_path(dir);
++        if socket::probe(&path)? == socket::Probe::Running {
++            return Err(socket::SocketError::LockHeld(path).into());
++        }
++    }
+     let password = setup.password(MUSTER_ADMIN)?;
+     let sql = Sql::database(
+         &setup.endpoint()?,
