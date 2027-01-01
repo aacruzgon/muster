@@ -119,7 +119,7 @@ A `place` has one of `under`, `before`, `after` or `"out": true`. A field that i
 
 - **Which epics:** `--adopt app-2 app-3` takes those, in that order. `--adopt` alone takes every epic of the project that has no parent, in the order shown, closed ones too.
 - **Their gates:** an open epic it adopts that has no criteria is given one, `every task under this phase is closed`, in the same write. An epic from [a Markdown plan](cli-and-api.md#markdown-plans) has none, so without this every phase would be a standing one, and there would be no current phase. An epic that is deferred or closed is left as it is.
-- **What comes after:** better criteria, with `muster edit PHASE --acceptance`. A standing phase is made on purpose, by creating an epic under the root with no criteria. `place` and `create` say so when they make one.
+- **What comes after:** better criteria, with `muster edit PHASE --acceptance`. A standing phase is made on purpose, by creating an epic under the root with no criteria, or from a phase that has some with `muster edit PHASE --clear-acceptance`. `place` and `create` say so when they make one.
 
 A phase is a promise, so [the user sees the dry run first](#who-may-change-it).
 
@@ -147,7 +147,7 @@ A request has at most one `root`. Its other changes see the plan as it leaves it
 | Merged | `replace` |
 | Dropped | `muster close ID --outcome wontfix --report -` |
 | Put off | `place` under Later, or `muster defer ID --until DATE` |
-| Gate changed | `muster edit PHASE --acceptance TEXT`, one for each criterion, in place of all it has |
+| Gate changed | `muster edit PHASE --acceptance TEXT`, one for each criterion, in place of all it has; `--clear-acceptance` makes it a standing phase |
 | Gate passed | `muster close PHASE --force --outcome done --report -` |
 
 **`replace` in full.** Each new task gets the old ones' open `blocks` links, both ways, so what waited still waits. Without this, closing the old task would release its dependants, since [a blocker counts as cleared whatever its outcome](data-model.md). A new task with no parent takes the place of the first old one, and one that has a parent stays there. The old tasks are linked to the new ones with `relates_to` and closed as `superseded`. It is refused if somebody holds an old task (exit 3), if an old task has a live run past its first step, if an old task still has open tasks under it, epic or not, or if a link would close a cycle (exit 1).

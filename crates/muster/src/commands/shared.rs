@@ -68,7 +68,9 @@ pub enum CommandError {
         label: String,
     },
     /// An `edit` with nothing to set.
-    #[error("nothing to change: give --title, --body, --priority, --label or --acceptance")]
+    #[error(
+        "nothing to change: give --title, --body, --priority, --label, --acceptance or --clear-acceptance"
+    )]
     NothingToChange,
     /// `show --brief` with `--json`: the brief is Markdown for a worker, and the task
     /// itself is `show`'s JSON.

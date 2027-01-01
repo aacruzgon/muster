@@ -3,7 +3,8 @@
 //! Refused while another agent holds the claim (exit 3), unless `--force`. Labels are
 //! `+label` to add and `-label` to remove, so that the command line says which; a label
 //! with neither sign is refused rather than guessed at. `--acceptance` gives all the criteria
-//! anew, which for a phase of a roadmap is its gate (docs/living-roadmap.md).
+//! anew, which for a phase of a roadmap is its gate (docs/living-roadmap.md), and
+//! `--clear-acceptance` takes them all away.
 
 use std::collections::BTreeSet;
 
@@ -53,6 +54,7 @@ pub(super) fn execute(ctx: &Context, args: &EditArgs, host: &mut Host<'_>) -> Re
         && args.priority.is_none()
         && args.label.is_empty()
         && args.acceptance.is_empty()
+        && !args.clear_acceptance
     {
         return Err(CommandError::NothingToChange.into());
     }
@@ -67,7 +69,8 @@ pub(super) fn execute(ctx: &Context, args: &EditArgs, host: &mut Host<'_>) -> Re
         priority,
         add_labels,
         remove_labels,
-        acceptance: (!args.acceptance.is_empty()).then(|| args.acceptance.clone()),
+        acceptance: (args.clear_acceptance || !args.acceptance.is_empty())
+            .then(|| args.acceptance.clone()),
         force: args.force,
         ..EditTaskBody::default()
     };
@@ -149,6 +152,19 @@ mod tests {
     }
 
     #[test]
+    fn clear_acceptance_takes_every_criterion_away_and_goes_with_no_new_one() {
+        let rig = rig();
+        rig.run(&["edit", "uwb-1", "--acceptance", "a", "--acceptance", "b"])
+            .out();
+        let both = ["edit", "uwb-1", "--clear-acceptance", "--acceptance", "c"];
+        assert_eq!(rig.run(&both).code(), ExitCode::BadInput);
+        let id = "uwb-1".parse().unwrap();
+        assert_eq!(rig.task(&id).acceptance, ["a", "b"]);
+        rig.run(&["edit", "uwb-1", "--clear-acceptance"]).out();
+        assert!(rig.task(&id).acceptance.is_empty());
+    }
+
+    #[test]
     fn a_body_of_dash_is_read_from_stdin() {
         let rig = rig();
         let t: TaskView = rig
@@ -222,6 +238,7 @@ mod tests {
             priority: Some(9),
             label: Vec::new(),
             acceptance: Vec::new(),
+            clear_acceptance: false,
             force: false,
         };
         let before = rig.task(&"uwb-1".parse().unwrap()).updated_at;

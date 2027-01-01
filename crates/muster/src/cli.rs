@@ -734,6 +734,10 @@ pub struct EditArgs {
     /// its gate.
     #[arg(long)]
     pub acceptance: Vec<String>,
+    /// Take all its acceptance criteria away: a phase of a roadmap is then a standing one, with no
+    /// gate to pass.
+    #[arg(long, conflicts_with = "acceptance")]
+    pub clear_acceptance: bool,
     /// Edit even while another agent holds the task.
     #[arg(long)]
     pub force: bool,

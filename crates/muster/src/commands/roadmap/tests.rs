@@ -182,6 +182,15 @@ fn an_epic_without_criteria_put_under_the_root_is_said_to_be_a_standing_phase() 
 }
 
 #[test]
+fn an_adopted_phase_whose_gate_is_cleared_is_standing_again() {
+    let rig = planned();
+    let current = || view(&rig).current.map(|c| c.id.to_string());
+    assert_eq!(current().as_deref(), Some("app-1"));
+    app(&rig, &["edit", "app-1", "--clear-acceptance"]);
+    assert_eq!(current().as_deref(), Some("app-2"));
+}
+
+#[test]
 fn replace_closes_the_old_tasks_and_what_waited_waits_for_the_new_ones() {
     let rig = planned();
     rig.run(&["link", "app-4", "blocks", "app-6"]).out();
