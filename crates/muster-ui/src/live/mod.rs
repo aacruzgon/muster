@@ -3539,7 +3539,62 @@ mod tests {
         view.pace.asked = None;
         // Until `ACK_WAIT` from when they were asked for, which a busy machine can take to get
         // from there to here.
+        std::thread::sleep(std::time::Duration::from_millis(2_100)); // FORCED
         view.painter.hold();
+        std::thread::sleep(std::time::Duration::from_millis(2_100)); // FORCED
+        assert!(!view.may_draw());
+        view.painter
+            .collect(Instant::now() + Duration::from_secs(20))
+            .expect("made");
+        let mut out = String::new();
+        let placed = view.place(&mut out, &mut super::Took::default());
+        assert_ne!(placed, []);
+        assert_eq!(out.matches(",t=t;").count(), placed.len());
+        assert!(view.may_draw());
+    }
+
+    #[test]
+    fn old_a_frame_goes_without_the_images_a_busy_disk_holds_up() {
+        use std::time::Duration;
+
+        let files = super::Files::default();
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(include_str!("../../tests/fixtures/needs-you.json"))
+            .expect("the fixture");
+        view.graphics = true;
+        view.size = PaneSize {
+            cols: 200,
+            rows: 60,
+            width_px: 2800,
+            height_px: 1680,
+        };
+        view.images = Images::new(Medium::TempFile, files.clone());
+        view.painter = super::Painter::new(files.clone());
+        view.key('5');
+        view.pace.asked = Some(Instant::now());
+        // No file is written while this is held.
+        let disk = files.hold();
+        let (tx, composed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let frame = view.compose().expect("a frame");
+                let waits = view.wait();
+                tx.send((frame, waits)).expect("the test waits");
+            });
+            let (frame, waits) = composed
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the frame waited for the disk");
+            assert!(frame.out.contains("musterd"), "its text is there");
+            assert!(frame.marks > 0, "the screen has images");
+            assert_eq!(frame.sent, 0, "none could be made");
+            // They are looked for soon, not at the next tick.
+            assert!(waits <= super::IMAGES_TICK);
+            drop(disk);
+        });
+        // A tick's frame waits for them; one that answers a key doesn't.
+        assert!(view.may_draw());
+        std::thread::sleep(std::time::Duration::from_millis(2_100)); // FORCED
+        view.pace.asked = None;
         assert!(!view.may_draw());
         view.painter
             .collect(Instant::now() + Duration::from_secs(20))
@@ -3896,6 +3951,7 @@ mod tests {
         let mut view = still(None, None);
         view.frame().expect("sent");
         written();
+        std::thread::sleep(std::time::Duration::from_millis(2_100)); // FORCED
         assert!(view.wait() < super::TICK, "looked at at the next tick");
         // The reply is overdue by then, and the clock's frame not yet due. That is asked of
         // that moment: a busy machine can take past `ACK_WAIT` between any two lines here.
@@ -3909,7 +3965,26 @@ mod tests {
         assert!(!asked.contains("2026"), "a frame was sent");
         // Asking is no reply: the clock's frame still waits for one.
         view.pace.hold();
+        std::thread::sleep(std::time::Duration::from_millis(2_100)); // FORCED
         assert!(!view.may_draw());
+        view.input(reply(&asked.replace("\x1b[6n", "\x1b[?2026l\x1b[6n")))
+            .expect("handled");
+        assert!(view.may_draw());
+    }
+
+    #[test]
+    fn old_an_overdue_reply_is_asked_for_again() {
+        let mut view = still(None, None);
+        view.frame().expect("sent");
+        written();
+        std::thread::sleep(std::time::Duration::from_millis(2_100)); // FORCED
+        assert!(view.wait() < super::TICK, "looked at at the next tick");
+        std::thread::sleep(std::time::Duration::from_millis(110));
+        assert!(!view.may_draw());
+        view.send(false).expect("asked");
+        let asked = written();
+        assert!(asked.ends_with("H\x1b[6n"), "{asked:?}");
+        assert!(!asked.contains("2026"), "a frame was sent");
         view.input(reply(&asked.replace("\x1b[6n", "\x1b[?2026l\x1b[6n")))
             .expect("handled");
         assert!(view.may_draw());
