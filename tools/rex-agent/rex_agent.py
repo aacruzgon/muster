@@ -11491,9 +11491,12 @@ def muster_tokens():
     is there and can't be read is an error: nothing could say that the text doesn't hold it."""
     out = [("a claim token", os.environ.get("MUSTER_TOKEN"))]
     for name in all_runs():
-        claim = read_json(os.path.join(run_dir(name), "muster.json"))
-        if isinstance(claim, dict):
-            out.append(("a claim token", claim.get("token")))
+        # `retask` moves muster.json to the new claim, and meta.json may still hold the one before.
+        meta = read_json(os.path.join(run_dir(name), "meta.json"))
+        for claim in (read_json(os.path.join(run_dir(name), "muster.json")),
+                      meta.get("muster") if isinstance(meta, dict) else None):
+            if isinstance(claim, dict):
+                out.append(("a claim token", claim.get("token")))
     roots = [os.path.join(_real_home(), ".config"), os.environ.get("XDG_CONFIG_HOME") or ""]
     for folder in {os.path.join(root, "muster") for root in roots if os.path.isabs(root)}:
         try:

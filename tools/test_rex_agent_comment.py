@@ -558,6 +558,8 @@ class WhatMayBePublishedTest(CommentBase):
 
     def test_a_text_with_a_secret_is_refused_without_quoting_it(self):
         self.write(os.path.join(self.ra.run_dir("other"), "muster.json"), json.dumps({"token": "9e" * 32}))
+        self.write(os.path.join(self.ra.run_dir("retasked"), "meta.json"),
+                   json.dumps({"muster": {"token": "7c" * 32}}))  # the claim it had before
         os.environ["MUSTER_TOKEN"] = CLAIM
         for what, secret in (
                 ("a private key", "-----BEGIN RSA " + "PRIVATE KEY-----"),
@@ -566,7 +568,7 @@ class WhatMayBePublishedTest(CommentBase):
                 ("a GitHub token", "ghs" + "_" + "z" * 36), ("an API key", "sk" + "-ant-" + "b3" * 12),
                 ("an AWS key", "AKIA" + "ABCDEFGH" * 2), ("a claim token", CLAIM),
                 ("a claim token", CLAIM.upper()), ("a claim token", CLAIM[:30] + "\n  " + CLAIM[30:]),
-                ("a claim token", "9e" * 32), ("this machine's Muster token", "x" + MACHINE + "y")):
+                ("a claim token", "9e" * 32), ("a claim token", "7c" * 32), ("this machine's Muster token", "x" + MACHINE + "y")):
             self.write(self.body, "Fine.\n\nIt is %s here.\n" % secret)
             err = self.refused(what, "5", "--body-file", "body.md")
             self.assertIn("line 3 of", err)
