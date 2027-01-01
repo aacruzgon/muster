@@ -168,7 +168,7 @@ fn poll_every(text: &str) -> anyhow::Result<Duration> {
 /// The name the view reads under: `<machine>:muster-ui`, its own agent, so its polling
 /// doesn't keep `<machine>:human` looking present (PR #178's audit). It names no kind:
 /// it is neither a person at a terminal nor a coding agent.
-pub const VIEWER: &str = "muster-ui";
+pub const VIEWER: &str = muster_core::VIEWER;
 
 /// The pause between a request's tries while the server can't be reached, jittered by
 /// half either way: longer than the CLI's, which answers a person or an agent waiting,

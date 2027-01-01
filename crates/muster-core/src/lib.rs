@@ -19,6 +19,7 @@ mod procedure;
 mod project;
 mod readiness;
 mod remote;
+mod responder;
 mod roadmap;
 mod run_notice;
 mod search;
@@ -69,6 +70,9 @@ pub use procedure::*;
 pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, SpawnRound, assess};
 pub use remote::{RemoteError, RepoRemote};
+pub use responder::{
+    REPORTER, SEEN_WITHIN, VIEWER, Watcher, first_responder, is_live, is_person_or_view,
+};
 pub use roadmap::{
     Adopt, CurrentPhase, DEFAULT_GATE, Destination, Drift, DriftKind, NEXT_SHOWN, NamedTask,
     Neighbour, NewRoot, ParentChange, PhaseState, Place, Placed, PlanFacts, PlanReason, PlanRun,

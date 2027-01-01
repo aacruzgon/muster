@@ -40,7 +40,7 @@ use crate::config::Environment;
 use crate::error::CliError;
 
 /// The agent name a report is sent as, unless `--agent` gives one.
-pub const REPORTER: &str = "muster-host";
+pub const REPORTER: &str = muster_core::REPORTER;
 
 /// The environment `command` runs in: for `host report`, one whose agent is
 /// [`REPORTER`], with no kind, launcher, run or orchestrator of its own, so the reporter is
