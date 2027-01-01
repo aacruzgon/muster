@@ -2432,7 +2432,7 @@ fn spawn_graph(
     thread::spawn(move || {
         let mut kept: Option<GraphRead> = None;
         // Beside what was read: a pass that reads nothing still moves the turn on.
-        let mut clock = clock;
+        let mut turns = crate::frontier::Turns::new(clock);
         while let Ok(mut ask) = ask_rx.recv() {
             while let Ok(newer) = ask_rx.try_recv() {
                 ask = newer;
@@ -2440,7 +2440,6 @@ fn spawn_graph(
             let (tasks, ready, hops, procedures_of) = ask;
             let mut snapshot = Snapshot::empty(Timestamp::now());
             (snapshot.tasks, snapshot.ready) = (tasks, ready);
-            let mut turns = crate::frontier::Turns::new(&mut clock);
             let read = crate::frontier::read(
                 &client,
                 &snapshot,
