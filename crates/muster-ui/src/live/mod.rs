@@ -866,13 +866,18 @@ impl View {
     /// one that answers no input waits for those still to come to the last, which it might
     /// ask for again from the first, unless everything is to be drawn again anyway.
     fn may_draw(&self) -> bool {
+        self.may_draw_at(Instant::now())
+    }
+
+    /// [`Self::may_draw`], were it `now`.
+    fn may_draw_at(&self, now: Instant) -> bool {
         let answers = self.pace.asked.is_some();
         let complete = self
             .painter
             .since()
-            .is_none_or(|since| answers || since.elapsed() >= ACK_WAIT)
+            .is_none_or(|since| answers || now.saturating_duration_since(since) >= ACK_WAIT)
             || self.shown.is_none();
-        complete && self.pace.left(answers, Instant::now()).is_zero()
+        complete && self.pace.left(answers, now).is_zero()
     }
 
     /// How long the loop may sleep: a tick, or less while a resize settles, images are
@@ -3537,7 +3542,12 @@ mod tests {
         // A tick's frame waits for them; one that answers a key doesn't.
         assert!(view.may_draw());
         view.pace.asked = None;
-        assert!(!view.may_draw());
+        // Until `ACK_WAIT` from when they were asked for. That is asked of stated moments: a busy
+        // machine can take as long to get from there to here.
+        let since = view.painter.since().expect("images in the making");
+        let nearly = super::ACK_WAIT.saturating_sub(Duration::from_millis(1));
+        assert!(!view.may_draw_at(since + nearly));
+        assert!(view.may_draw_at(since + super::ACK_WAIT));
         view.painter
             .collect(Instant::now() + Duration::from_secs(20))
             .expect("made");
@@ -3813,8 +3823,10 @@ mod tests {
         view.input(reply(&frame)).expect("handled");
         let first = super::kitty::FIRST_ID;
         assert_eq!(view.input(refusal(first)).expect("handled"), Step::Redraw);
-        // A drag has begun, so the frame that draws everything again isn't due yet.
-        view.resizing = Some((Instant::now(), Instant::now()));
+        // A drag has begun, so the frame that draws everything again isn't due yet; nor does it
+        // come due while a busy machine gets to the next line.
+        let never = Instant::now() + Duration::from_secs(3_600);
+        view.resizing = Some((never, never));
         assert!(view.send(true).expect("nothing to send"), "still to draw");
         assert_eq!(written(), "");
         view.resizing = None;
@@ -3894,12 +3906,19 @@ mod tests {
         view.frame().expect("sent");
         written();
         assert!(view.wait() < super::TICK, "looked at at the next tick");
-        std::thread::sleep(std::time::Duration::from_millis(110));
-        assert!(!view.may_draw());
+        // The reply is overdue by then, and the clock's frame not yet due. That is asked of
+        // that moment: a busy machine can take past `ACK_WAIT` between any two lines here.
+        let overdue = std::time::Duration::from_millis(110);
+        let sent = view.pace.last_sent().expect("a frame unparsed");
+        assert!(!view.may_draw_at(sent + overdue));
+        std::thread::sleep(overdue);
         view.send(false).expect("asked");
         let asked = written();
         assert!(asked.ends_with("H\x1b[6n"), "{asked:?}");
         assert!(!asked.contains("2026"), "a frame was sent");
+        // Asking is no reply: the clock's frame still waits for one.
+        view.pace.hold();
+        assert!(!view.may_draw());
         view.input(reply(&asked.replace("\x1b[6n", "\x1b[?2026l\x1b[6n")))
             .expect("handled");
         assert!(view.may_draw());

@@ -173,6 +173,13 @@ impl Pace {
         self.unparsed.iter().filter(|sent| sent.frame).count()
     }
 
+    /// When the last frame not known parsed was sent.
+    #[cfg(test)]
+    pub(crate) fn last_sent(&self) -> Option<Instant> {
+        let last = self.unparsed.iter().rfind(|sent| sent.frame);
+        last.map(|sent| sent.at)
+    }
+
     /// As if what is unparsed was sent this moment, and no time passes until it is parsed: a
     /// test of what waits for the pane's reply then waits for that alone.
     #[cfg(test)]
