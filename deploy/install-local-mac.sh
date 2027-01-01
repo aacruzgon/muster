@@ -352,7 +352,7 @@ for shim in deploy/launchd/launchd-run deploy/systemd/muster-surreal-start deplo
     note "$to is up to date"
   else
     change install -m 755 "$REPO/$shim" "$to"
-    if [[ "$shim" == */muster-surreal-start ]]; then surreal_changed=1; fi
+    if [[ "$shim" == */muster-surreal-start || "$shim" == */launchd-run ]]; then surreal_changed=1; fi
   fi
 done
 
