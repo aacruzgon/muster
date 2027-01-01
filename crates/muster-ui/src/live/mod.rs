@@ -3873,6 +3873,9 @@ mod tests {
             frames.push(written());
         }
         assert!(view.pace.asked.is_none(), "answered");
+        // With two unparsed, a key's frame may go after twice `OVERTAKE`, which a busy
+        // machine can take between any two lines here.
+        view.pace.hold();
         view.pace.asked = Some(Instant::now());
         view.input(reply(&frames[0])).expect("handled");
         assert_eq!(view.pace.behind(), super::pace::MOST_UNPARSED - 1);

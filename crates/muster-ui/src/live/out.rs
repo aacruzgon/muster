@@ -53,6 +53,9 @@ struct Out {
     abandoned: AtomicBool,
     /// Held by the thread whose text is being written.
     writing: Mutex<()>,
+    /// How long the write in progress may take nothing before [`Out::turn`] does without
+    /// it: [`STALL`], except in a test of the wait itself.
+    turn_stall: Duration,
 }
 
 /// The pane standard output is.
@@ -91,6 +94,7 @@ impl Out {
             stuck: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
             writing: Mutex::new(()),
+            turn_stall: STALL,
         }
     }
 
@@ -137,8 +141,8 @@ impl Out {
     }
 
     /// This thread's turn to write. It is waited for while the pane takes the write in
-    /// progress; after [`STALL`] without that it is done without, so a panic inside a
-    /// write doesn't wait for itself.
+    /// progress; after [`STALL`] without that (`turn_stall`) it is done without, so a
+    /// panic inside a write doesn't wait for itself.
     fn turn(&self) -> Option<MutexGuard<'_, ()>> {
         let since = Instant::now();
         loop {
@@ -148,7 +152,7 @@ impl Out {
                 Err(TryLockError::WouldBlock) => {}
             }
             let moved = *self.moved();
-            if moved.map_or(since, |m| m.max(since)).elapsed() >= STALL {
+            if moved.map_or(since, |m| m.max(since)).elapsed() >= self.turn_stall {
                 return None;
             }
             thread::sleep(Duration::from_millis(1));
@@ -459,7 +463,13 @@ mod tests {
     fn a_reset_from_another_thread_waits_for_the_frame_being_written() {
         let (master, slave) = pane();
         let slave = Arc::new(slave);
-        let out = Arc::new(Out::new());
+        // The reader is a thread of this test, which a busy machine may hold up for longer
+        // than `STALL`: the turn is then rightly done without. So it is waited for as long
+        // as `taken` reads.
+        let out = Arc::new(Out {
+            turn_stall: Duration::from_secs(60),
+            ..Out::new()
+        });
         let text = frame();
         let (writer, to, sent) = (Arc::clone(&out), Arc::clone(&slave), text.clone());
         let writer = thread::spawn(move || writer.write(&to, &sent));
@@ -471,6 +481,29 @@ mod tests {
         writer.join().expect("no panic").expect("written");
         let got = reader.join().expect("no panic");
         assert!(got == format!("{text}LEAVE").as_bytes(), "written into");
+    }
+
+    #[test]
+    fn a_write_that_goes_on_is_waited_for_past_the_stall() {
+        // What the pane itself goes by: the tests of the wait set their own.
+        assert_eq!(Out::new().turn_stall, STALL);
+        let out = Arc::new(Out {
+            turn_stall: Duration::from_millis(50),
+            ..Out::new()
+        });
+        let held = out.turn();
+        // The write in progress is taking bytes for as long as this test runs: its last
+        // ones are never older than the stall.
+        *out.moved() = Some(Instant::now() + Duration::from_secs(3_600));
+        let (done, got) = mpsc::channel();
+        let waiter = Arc::clone(&out);
+        thread::spawn(move || {
+            let _ = done.send(waiter.turn().is_some());
+        });
+        // Ten stalls on. A slow machine can only make this easier to pass.
+        assert!(got.recv_timeout(Duration::from_millis(500)).is_err());
+        drop(held);
+        assert_eq!(got.recv_timeout(Duration::from_secs(60)), Ok(true));
     }
 
     #[test]
