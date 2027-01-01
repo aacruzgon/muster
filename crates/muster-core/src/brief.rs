@@ -152,7 +152,7 @@ impl Brief {
         let (outside, all): (Vec<&BriefNote>, Vec<&BriefNote>) = self
             .notes
             .iter()
-            .partition(|n| n.kind == Some(NoteKind::Outside));
+            .partition(|n| n.kind == Some(NoteKind::Outside) && n.body.is_empty());
         let shown = all.len().saturating_sub(Self::LAST_NOTES);
         let notes = &all[shown..];
         if !self.notes.is_empty() {

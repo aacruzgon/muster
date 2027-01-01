@@ -47,7 +47,7 @@ pub fn outside_line(n: &NoteView) -> Option<String> {
     let mut line = if n.withheld {
         written_out(&n.body)
     } else {
-        withheld_text(n.body.chars().count() as u64)
+        n.body.clone()
     };
     if let Some(source) = &n.source {
         line.push(' ');

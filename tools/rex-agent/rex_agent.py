@@ -3508,7 +3508,7 @@ def render_brief(detail):
     blocks = [l["to"] for l in links if l.get("kind") == "blocks" and l.get("from") == tid]
     every = detail.get("notes") or []
     # Those from outside are counted, and push no other note out.
-    notes = [n for n in every if n.get("kind") != "outside"]
+    notes = [n for n in every if n.get("kind") != "outsider"]
     outside = len(every) - len(notes)
     title = " ".join(x for x in re.split(r"[\r\n]", t["title"]) if x)
     o = "# %s: %s\n\n" % (tid, title)
