@@ -61,7 +61,7 @@ pub fn first_responder<'a>(
         .min_by_key(|w| {
             let live = is_live(w.last_seen, now);
             (
-                !live,
+                live,
                 live.then(|| (!w.named.contains(project), w.first_seen)),
                 (!live).then_some(Reverse(w.last_seen)),
                 w.agent,

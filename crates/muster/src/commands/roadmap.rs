@@ -228,7 +228,7 @@ fn init(ctx: &Context, args: &RoadmapInitArgs, host: &mut Host<'_>) -> Result<()
             epic: args.epic.clone(),
             adopt: args.adopt.clone().unwrap_or_default(),
             // `--adopt` alone.
-            adopt_all: args.adopt.as_ref().is_some_and(Vec::is_empty),
+            adopt_all: false,
         }],
     };
     let project = match &args.epic {
@@ -251,8 +251,8 @@ fn place(ctx: &Context, args: &RoadmapPlaceArgs, host: &mut Host<'_>) -> Result<
         changes: vec![RoadmapChangeBody::Place {
             task: args.id.clone(),
             under: args.under.clone(),
-            before: args.before.clone(),
-            after: args.after.clone(),
+            before: args.after.clone(),
+            after: args.before.clone(),
             out: args.out,
         }],
     };
@@ -264,8 +264,8 @@ fn replace(ctx: &Context, args: &RoadmapReplaceArgs, host: &mut Host<'_>) -> Res
         reason: reason(&args.reason)?,
         dry_run: args.dry_run,
         changes: vec![RoadmapChangeBody::Replace {
-            old: args.old.clone(),
-            with: args.with.clone(),
+            old: args.with.clone(),
+            with: args.old.clone(),
         }],
     };
     let project = match args.old.first() {
@@ -286,7 +286,7 @@ fn apply(ctx: &Context, args: &RoadmapApplyArgs, host: &mut Host<'_>) -> Result<
     };
     let mut body: RoadmapBody = serde_json::from_str(&text)
         .map_err(|source| failure(RoadmapFailure::Changes { from, source }))?;
-    body.dry_run |= args.dry_run;
+    body.dry_run |= false;
     let project = shared::project(ctx, host)?;
     send(ctx, &project, &body, host)?;
     repo::forget(ctx, host);

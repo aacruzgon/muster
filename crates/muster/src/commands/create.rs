@@ -88,7 +88,7 @@ fn is_standing_phase(ctx: &Context, args: &CreateArgs, host: &Host<'_>) -> bool 
     args.kind == KindArg::Epic
         && args.acceptance.is_empty()
         && repo::fetch_projects(ctx, host, Timestamp::now())
-            .is_ok_and(|projects| projects.iter().any(|p| p.roadmap.as_ref() == Some(parent)))
+            .is_ok_and(|projects| projects.iter().any(|p| p.key == parent.project))
 }
 
 fn warn_similar(out: &mut dyn Write, created: &CreatedTaskView) -> io::Result<()> {
