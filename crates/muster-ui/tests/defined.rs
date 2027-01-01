@@ -8,10 +8,10 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
-use muster::client::Client;
+use muster::client::{Client, Policy};
 use muster::config::{Environment, Settings};
 use muster_core::ProjectKey;
 use muster_ui::canvas::{Canvas, Pixels};
@@ -27,6 +27,9 @@ use serde_json::{Value, json};
 #[expect(dead_code, reason = "others use the rest")]
 mod common;
 use common::fixture;
+
+/// What `musterd` says of a read that ran out of the store's time.
+const NO_TIME: &str = "database unavailable";
 
 #[derive(Default)]
 struct State {
@@ -71,10 +74,11 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             return Ok(());
         }
         Some((code, said)) => {
-            let exit = if code == 503 {
-                muster_core::ExitCode::Busy
-            } else {
-                muster_core::ExitCode::NotFound
+            // The store's own deadline is `unreachable`, which isn't sent again.
+            let exit = match (code, said) {
+                (503, NO_TIME) => muster_core::ExitCode::Unreachable,
+                (503, _) => muster_core::ExitCode::Busy,
+                _ => muster_core::ExitCode::NotFound,
             };
             let p = muster_api::Problem::new(exit, said).unwrap();
             (code, serde_json::to_string(&p).unwrap())
@@ -131,12 +135,27 @@ impl Stub {
         Self { dir, state }
     }
     fn client(&self) -> Client {
+        self.client_with(Policy::default())
+    }
+    /// A client whose limits only end a hang, so that a stalled runner isn't a server that
+    /// gives no answer.
+    fn patient(&self) -> Client {
+        self.client_with(Policy {
+            attempt: Duration::from_secs(50),
+            connect: Duration::from_secs(20),
+            deadline: Duration::from_secs(50),
+            unreachable: Duration::from_secs(50),
+            ..Policy::default()
+        })
+    }
+    fn client_with(&self, policy: Policy) -> Client {
         let s = Settings::load(&Environment {
             xdg_config_home: Some(self.dir.path().to_owned()),
             ..Environment::default()
         })
         .unwrap();
-        Client::new(s.server, s.token, "mac:muster-ui".parse().unwrap(), None)
+        let agent = "mac:muster-ui".parse().unwrap();
+        Client::with_policy(s.server, s.token, agent, None, policy)
     }
     fn bad(&self, path: &str, code: u16, said: &'static str) {
         self.state
@@ -162,7 +181,8 @@ fn read(
     before: Option<&GraphRead>,
     of: &[ProjectKey],
 ) -> Answer<GraphRead> {
-    frontier::read(&stub.client(), s, frontier::HOPS, before, of)
+    let turns = &mut frontier::Turns::once();
+    frontier::read(&stub.client(), s, frontier::HOPS, before, of, turns)
 }
 
 fn defined(a: &Answer<GraphRead>) -> Option<Vec<String>> {
@@ -292,6 +312,79 @@ fn a_graph_that_is_not_read_is_said() {
     }
     s.graph = Some(read(&stub, &s, None, &of));
     assert!(text(&s, 171).contains("graph forbidden"));
+}
+
+/// A project each, with open work, whose graph reads run out of the store's time on `stub`.
+const TIMING_OUT: [&str; 5] = ["api", "app", "cli", "doc", "web"];
+
+fn timing_out(stub: &Stub) -> Snapshot {
+    let mut s = fixture("graph");
+    let open = |t: &&muster_api::TaskView| t.status.known() != Some(&muster_core::Status::Closed);
+    let task = s.tasks.iter().find(open).expect("an open task").clone();
+    s.tasks = TIMING_OUT
+        .iter()
+        .map(|project| {
+            let mut task = task.clone();
+            task.id = format!("{project}-1").parse().unwrap();
+            stub.bad(&graph_path(project), 503, NO_TIME);
+            task
+        })
+        .collect();
+    s
+}
+
+fn graph_path(project: &str) -> String {
+    format!("/v1/projects/{project}/graph")
+}
+
+/// The graph reads the stub has had, a request sent again counted once.
+fn graphs(state: &Mutex<State>) -> Vec<String> {
+    let mut seen = state.lock().unwrap().seen.clone();
+    seen.retain(|p| p.ends_with("/graph"));
+    seen.dedup();
+    seen
+}
+
+/// `render` and `snapshot` have no next pass, so their read asks every project, however long
+/// the reads that fail take.
+#[test]
+fn a_single_read_asks_every_project_however_long_failures_take() {
+    let stub = Stub::new();
+    let s = timing_out(&stub);
+    // Each look at the clock is 3 s on: a budget would end the pass after two reads.
+    let mut at = Instant::now();
+    let clock = move || {
+        at += Duration::from_secs(3);
+        at
+    };
+    let got = frontier::read_all(&stub.patient(), &s, frontier::HOPS, &[], clock);
+    assert_eq!(graphs(&stub.state), TIMING_OUT.map(graph_path));
+    assert_eq!(got, Answer::Failed(NO_TIME.to_owned()));
+}
+
+/// Against a server whose graph reads all run out of the store's time, a pass starts no read
+/// once they have taken 6 s, and those after it reach the projects it left.
+#[test]
+fn graph_reads_that_time_out_are_budgeted_and_go_round() {
+    let stub = Stub::new();
+    let mut s = timing_out(&stub);
+    // A clock on which each request the server has had took 2 s.
+    let (state, start) = (Arc::clone(&stub.state), Instant::now());
+    let mut turns = frontier::Turns::new(move || {
+        let had = u32::try_from(graphs(&state).len()).unwrap();
+        start + Duration::from_secs(2) * had
+    });
+    let client = stub.patient();
+    let mut asked = 0;
+    for want in [["api", "app", "cli"], ["doc", "web", "api"]] {
+        let got = frontier::read(&client, &s, frontier::HOPS, None, &[], &mut turns);
+        let seen = graphs(&stub.state);
+        assert_eq!(seen[asked..], want.map(graph_path));
+        asked = seen.len();
+        assert_eq!(got, Answer::Failed(NO_TIME.to_owned()));
+        s.graph = Some(got);
+        assert!(text(&s, 171).contains("procedures not read: database unavailable"));
+    }
 }
 
 /// So is its failure over a graph read before, when the procedures never were.

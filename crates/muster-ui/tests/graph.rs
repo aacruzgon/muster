@@ -2,14 +2,17 @@
 //! is drawn and what was read, and what wasn't is said. The worlds are small, and their
 //! graphs are read by the UI's own reader from a walk like the server's.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
 use muster::client::ClientError;
 use muster_api::{Graph, Problem, ProjectGraph, TaskView};
 use muster_core::{ExitCode, ProjectKey, TaskId};
 use muster_ui::canvas::{Canvas, Frame, Pixels, Target};
-use muster_ui::frontier::{self, GRAPH_ROOTS, GraphRead};
+use muster_ui::frontier::{self, GRAPH_ROOTS, GraphRead, Turns};
 use muster_ui::graphic::{CellSize, Graphic};
 use muster_ui::model::Model;
 use muster_ui::screens::Screen;
@@ -228,6 +231,7 @@ impl World {
             s.taken_at,
             hops,
             previous,
+            &mut Turns::once(),
         );
         s.graph = Some(Answer::of(read));
         (s, asked)
@@ -1395,6 +1399,7 @@ fn a_project_whose_read_keeps_failing_leaves_the_others_read() {
             NOW.parse().unwrap(),
             2,
             previous,
+            &mut Turns::once(),
         );
         (read, asked)
     };
@@ -1449,6 +1454,7 @@ fn with_no_answer_from_the_server_no_more_projects_are_asked_for() {
         NOW.parse().unwrap(),
         2,
         None,
+        &mut Turns::once(),
     );
     assert!(read.is_err());
     assert_eq!(asked, 1);
@@ -1479,6 +1485,7 @@ fn an_older_servers_still_board_costs_no_request() {
             &s,
             2,
             previous,
+            &mut Turns::once(),
         );
         (read.unwrap(), asked.into_inner())
     };
@@ -1518,6 +1525,7 @@ fn a_projects_graph_kept_after_a_failure_is_asked_for_again() {
             NOW.parse().unwrap(),
             2,
             previous,
+            &mut Turns::once(),
         );
         (read.unwrap(), asked)
     };
@@ -1550,6 +1558,7 @@ fn what_a_projects_graph_left_out_or_a_failure_lost_is_said() {
             NOW.parse().unwrap(),
             2,
             previous,
+            &mut Turns::once(),
         )
     };
     // Cut to the first two open tasks and what is near them.
@@ -1590,4 +1599,189 @@ fn closed_work_that_was_left_out_is_said_and_qualifies_no_count() {
         hasnt(&page, "unblocks 2+");
         hasnt(&page, "no epic read");
     }
+}
+
+/// Passes over a board's projects as the view's reader makes them, on a clock that only the
+/// reads move.
+struct Reader {
+    now: Rc<Cell<Instant>>,
+    turns: Turns<Box<dyn FnMut() -> Instant>>,
+    /// The last pass that read anything.
+    kept: Option<GraphRead>,
+}
+
+impl Reader {
+    fn new() -> Self {
+        let now = Rc::new(Cell::new(Instant::now()));
+        let clock = Rc::clone(&now);
+        Self {
+            now,
+            turns: Turns::new(Box::new(move || clock.get())),
+            kept: None,
+        }
+    }
+
+    /// One pass over `w`, where a read of a project's graph takes as many seconds as `of` it
+    /// says, and fails as it says: the projects asked for, and the seconds the pass took.
+    fn pass(
+        &mut self,
+        w: &World,
+        of: impl Fn(&str) -> (u64, Option<ClientError>),
+    ) -> (Vec<String>, u64) {
+        let mut asked = Vec::new();
+        let began = self.now.get();
+        let read = frontier::read_projects_with(
+            |project, hops| {
+                asked.push(project.to_string());
+                let (secs, failure) = of(project.as_str());
+                self.now.set(self.now.get() + Duration::from_secs(secs));
+                match failure {
+                    Some(failure) => Err(failure),
+                    None => Ok(w.project_graph(project, hops, 2048)),
+                }
+            },
+            &w.tasks(),
+            NOW.parse().unwrap(),
+            2,
+            self.kept.as_ref(),
+            &mut self.turns,
+        );
+        if let Ok(read) = read {
+            self.kept = Some(read);
+        }
+        (asked, (self.now.get() - began).as_secs())
+    }
+
+    fn kept(&self) -> &GraphRead {
+        self.kept.as_ref().expect("a pass that read something")
+    }
+}
+
+/// What the server answers a read that ran out of the store's time.
+fn timed_out() -> ClientError {
+    let problem = Problem::new(ExitCode::Unreachable, "database unavailable").unwrap();
+    ClientError::Server(problem)
+}
+
+/// With every read timing out, a pass ends once they have taken 6 s, and the passes go round
+/// the projects, though none of them reads anything.
+#[test]
+fn every_project_is_asked_in_turn_when_every_read_times_out() {
+    let w = named(&[
+        "api-1", "app-1", "cli-1", "doc-1", "gfs-1", "ops-1", "uwb-1", "web-1",
+    ]);
+    let mut reader = Reader::new();
+    for want in [
+        ["api", "app", "cli"],
+        ["doc", "gfs", "ops"],
+        ["uwb", "web", "api"],
+        ["app", "cli", "doc"],
+    ] {
+        let (asked, secs) = reader.pass(&w, |_| (2, Some(timed_out())));
+        assert_eq!((asked, secs), (want.map(str::to_owned).to_vec(), 6));
+        assert_eq!(reader.kept, None);
+    }
+}
+
+/// A slow project that fails hides no other: the rest are read in the same pass while it
+/// leaves time, however long they take, and in the next when it doesn't.
+#[test]
+fn a_slow_project_hides_no_other() {
+    let w = named(&["app-1", "gfs-1", "web-1"]);
+    let slow = |secs: u64| {
+        move |project: &str| match project {
+            "app" => (secs, Some(timed_out())),
+            _ => (4, None),
+        }
+    };
+    let mut reader = Reader::new();
+    let (asked, _) = reader.pass(&w, slow(2));
+    assert_eq!(asked, ["app", "gfs", "web"]);
+    assert_eq!(reader.kept().not_read, 1);
+
+    let mut reader = Reader::new();
+    let (asked, secs) = reader.pass(&w, slow(9));
+    assert_eq!((asked, secs), (vec!["app".to_owned()], 9));
+    let (asked, _) = reader.pass(&w, slow(9));
+    assert_eq!(asked, ["gfs", "web", "app"]);
+    assert_eq!(reader.kept().not_read, 1);
+    // Those read stand, so only the slow one is asked for.
+    assert_eq!(reader.pass(&w, slow(9)).0, ["app"]);
+}
+
+/// What a pass doesn't reach is counted as not read, or keeps what was read of it under the
+/// failure's line, and the next pass asks for it first.
+#[test]
+fn what_a_pass_does_not_reach_is_said_and_asked_for_first() {
+    let mut w = named(&["api-1", "app-1", "cli-1", "doc-1", "gfs-1"]);
+    let page_of = |w: &World, read: &GraphRead| {
+        let mut s = Snapshot::empty(NOW.parse().unwrap());
+        s.answered_at = Some(s.taken_at);
+        s.tasks = w.tasks();
+        s.graph = Some(Answer::Answered(read.clone()));
+        page(&s, 171, &Options::default())
+    };
+    let names = |read: &GraphRead| -> Vec<String> {
+        let read = read.projects.iter();
+        read.map(|p| p.project.to_string()).collect()
+    };
+    let all = ["api", "app", "cli", "doc", "gfs"];
+    let mut reader = Reader::new();
+    let (asked, _) = reader.pass(&w, |p| (2, (p != "api").then(timed_out)));
+    assert_eq!(asked, ["api", "app", "cli", "doc"]);
+    assert_eq!(reader.kept().not_read, 4);
+    has(
+        &page_of(&w, reader.kept()),
+        "links of 4 of 5 open tasks not read",
+    );
+    // The one left out is first, and the read keeps the projects by key.
+    let (asked, _) = reader.pass(&w, |_| (2, None));
+    assert_eq!(asked, ["gfs", "app", "cli", "doc"]);
+    assert_eq!(
+        (names(reader.kept()), reader.kept().not_read),
+        (all.map(str::to_owned).to_vec(), 0)
+    );
+
+    for task in &mut w.tasks {
+        task["rev"] = json!(4);
+    }
+    let (asked, _) = reader.pass(&w, |_| (2, Some(timed_out())));
+    assert_eq!(asked, ["api", "app", "cli"]);
+    assert_eq!((names(reader.kept()).len(), reader.kept().not_read), (5, 0));
+    has(
+        &page_of(&w, reader.kept()),
+        "links as of 17:42: database unavailable",
+    );
+    let (asked, _) = reader.pass(&w, |_| (2, None));
+    assert_eq!(asked, ["doc", "gfs", "api", "app", "cli"]);
+    assert_eq!(reader.kept().failure, None);
+}
+
+/// With no answer at all a pass asks no more, and the next begins with the project after.
+#[test]
+fn after_no_answer_the_next_pass_begins_with_the_project_after() {
+    let w = named(&["app-1", "gfs-1", "web-1"]);
+    let hangs = |project: &str| {
+        let none = || ClientError::Broken {
+            server: "http://127.0.0.1:1".parse().unwrap(),
+            source: std::io::ErrorKind::TimedOut.into(),
+        };
+        (5, (project == "app").then(none))
+    };
+    let mut reader = Reader::new();
+    assert_eq!(reader.pass(&w, hangs).0, ["app"]);
+    assert_eq!(reader.pass(&w, hangs).0, ["gfs", "web", "app"]);
+    assert_eq!(reader.kept().not_read, 1);
+}
+
+/// When the project a pass would begin with has no open work left, it begins with the one after.
+#[test]
+fn a_turn_whose_project_is_gone_goes_to_the_one_after() {
+    let mut w = named(&["api-1", "app-1", "cli-1", "doc-1", "gfs-1"]);
+    let mut reader = Reader::new();
+    let (asked, _) = reader.pass(&w, |_| (2, Some(timed_out())));
+    assert_eq!(asked, ["api", "app", "cli"]);
+    w.tasks.retain(|task| task["id"] != "doc-1");
+    let (asked, _) = reader.pass(&w, |_| (2, Some(timed_out())));
+    assert_eq!(asked, ["gfs", "api", "app"]);
 }
