@@ -269,6 +269,43 @@ async fn cut_next_after_n_bytes_sends_them_and_loses_the_answer() {
     );
 }
 
+/// A cut keeps the server's side open for the grace that was set, and then closes it: the server
+/// reads its end, and can send nothing more.
+#[tokio::test]
+async fn a_cut_closes_the_servers_side_once_its_grace_is_over() {
+    // Longer than the usual 300 ms, so that a set grace that is ignored shows.
+    const GRACE: Duration = Duration::from_millis(700);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = FaultProxy::start(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    proxy.cut_grace(GRACE);
+    proxy.cut_next_after(3);
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    let (mut server, _) = listener.accept().await.unwrap();
+
+    let sent = Instant::now();
+    client.write_all(b"abc").await.unwrap();
+    assert!(is_closed(&mut client, HANG).await);
+    let got = until_closed(&mut server, HANG)
+        .await
+        .expect("the grace ends");
+    assert!(sent.elapsed() >= GRACE, "closed after {:?}", sent.elapsed());
+    assert_eq!(got, b"abc");
+    assert_eq!(proxy.cuts(), 1);
+
+    // The proxy closed the whole connection, not only its sending side, which would read the same
+    // here: what the server sends now is refused.
+    let refused = async {
+        while server.write_all(b"x").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(HANG, refused)
+        .await
+        .expect("the proxy reads no more");
+}
+
 #[tokio::test]
 async fn cut_next_after_counts_across_writes() {
     let (upstream, seen) = recording_server().await;
