@@ -525,6 +525,32 @@ class PostTest(CommentBase):
             if add[0] == "remote":
                 self.git(self.wt, "config", "remote.origin.url", "/srv/mirror")
 
+    def test_the_guard_reads_what_gh_repo_set_default_recorded(self):
+        command, key = "gh pr comment 5 --body hi", "remote.origin.gh-resolved"
+        self.git(self.wt, "remote", "set-url", "origin", "https://github.com/acme/other")
+        self.assertIsNone(self.ra.comment_rule(command, self.wt))
+        for value, refused in (("base", False), ("acme/other", False), ("acme/widgets", True),
+                               ("github.com/Acme/Widgets", True), ("ghe/acme/widgets", True),
+                               ("widgets", True), ("https://github.com/acme/other", True), ("", True)):
+            self.git(self.wt, "config", key, value)
+            why = self.ra.comment_rule(command, self.wt)
+            if refused:
+                self.assertIn("on the remote `origin`", why or "", value)
+            else:
+                self.assertIsNone(why, value)
+        self.git(self.wt, "config", key, "acme/widgets")
+        self.assertIsNone(self.ra.comment_rule(command + " -R acme/other", self.wt))  # -R comes first
+
+    def test_the_guard_takes_any_host_for_an_ssh_alias(self):
+        command = "gh pr comment 5 --body hi"
+        for url in ("git@gh.work:acme/widgets.git", "ssh://git@gh.work/Acme/Widgets",
+                    "work.example:acme/widgets", "https://example.org/acme/widgets"):
+            self.git(self.wt, "remote", "set-url", "origin", url)
+            self.assertIn("The remote `origin`", self.ra.comment_rule(command, self.wt) or "", url)
+            self.assertIsNone(self.ra.github_origin(self.wt), url)  # the poster takes no alias
+        self.git(self.wt, "remote", "set-url", "origin", "git@gh.work:acme/other.git")
+        self.assertIsNone(self.ra.comment_rule(command, self.wt))
+
     def test_only_a_github_url_names_the_repository(self):
         for url, good in (("https://github.com/acme/widgets", 1), ("https://git@GitHub.com/Acme/Widgets.git", 1),
                           ("ssh://git@ssh.github.com:443/acme/widgets.git", 1), ("github.com:acme/widgets", 1),
