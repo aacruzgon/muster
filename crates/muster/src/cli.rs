@@ -1864,6 +1864,13 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_gives_criteria_or_clears_them() {
+        let clear = ["edit", "uwb-1", "--clear-acceptance"];
+        assert!(parses(&clear));
+        assert!(!parses(&[&clear[..], &["--acceptance", "a"]].concat()));
+    }
+
+    #[test]
     fn ids_leases_and_numbers_are_parsed_at_the_boundary() {
         assert!(!parses(&["show", "uwb-017"]));
         assert!(!parses(&["claim", "uwb-1", "--lease", "0s"]));

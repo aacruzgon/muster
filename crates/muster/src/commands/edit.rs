@@ -152,12 +152,10 @@ mod tests {
     }
 
     #[test]
-    fn clear_acceptance_takes_every_criterion_away_and_goes_with_no_new_one() {
+    fn clear_acceptance_takes_every_criterion_away() {
         let rig = rig();
         rig.run(&["edit", "uwb-1", "--acceptance", "a", "--acceptance", "b"])
             .out();
-        let both = ["edit", "uwb-1", "--clear-acceptance", "--acceptance", "c"];
-        assert_eq!(rig.run(&both).code(), ExitCode::BadInput);
         let id = "uwb-1".parse().unwrap();
         assert_eq!(rig.task(&id).acceptance, ["a", "b"]);
         rig.run(&["edit", "uwb-1", "--clear-acceptance"]).out();
