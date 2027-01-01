@@ -172,6 +172,15 @@ pub(crate) enum VerifyError {
     /// A query failed.
     #[error(transparent)]
     Sql(#[from] SqlError),
+    /// One record alone is longer than the longest answer read.
+    #[error("{record} is too long to check")]
+    TooLong {
+        /// Its id, which names its table.
+        record: String,
+        /// The limit it passed.
+        #[source]
+        source: SqlError,
+    },
     /// Reading every task a page at a time gave another number of them than counting did.
     #[error(
         "read {read} tasks where the database counts {counted}: verify needs a database that \
@@ -194,7 +203,7 @@ impl VerifyError {
         match self {
             Self::Manifest(_) | Self::OtherSchema { .. } => ExitCode::BadInput,
             Self::OlderSchema { .. } => ExitCode::VersionMismatch,
-            Self::Sql(error) => error.exit_code(),
+            Self::Sql(error) | Self::TooLong { source: error, .. } => error.exit_code(),
             Self::Definition(_) | Self::Changed { .. } | Self::Answer => ExitCode::Internal,
         }
     }

@@ -7,7 +7,7 @@
 //! export (docs/data-model.md, "A range scan has no order"). An `ORDER BY` would sort the rest of
 //! the table for every page. An answer that is still too long, which takes records far larger than
 //! any the store writes, is asked for again at half the size. One record longer than an answer is an
-//! error.
+//! error that names it.
 //!
 //! **No snapshot.** `/sql` can't hold a transaction from one request to the next, and each statement
 //! outside one reads its own snapshot, so `verify` has never seen a table and its events at one
@@ -42,20 +42,28 @@ pub(super) fn array(value: &Value) -> Result<&[Value], VerifyError> {
         .ok_or(VerifyError::Answer)
 }
 
-/// The rows of `query`, given how many it may ask for: `limit`, which is halved for good when the
-/// answer is too long. One row that is too long is [`SqlError::TooLarge`].
+/// The rows of `query`, given the columns it selects and how many rows it may ask for: `limit`,
+/// which is halved for good when the answer is too long. One row that is too long is
+/// [`VerifyError::TooLong`], which names it: its `id` alone is asked for.
 async fn rows(
     sql: &Sql,
     limit: &mut usize,
-    query: impl Fn(usize) -> String,
+    columns: &str,
+    query: impl Fn(&str, usize) -> String,
 ) -> Result<Vec<Value>, VerifyError> {
     loop {
         // `LIMIT 0` answers no row, which reads as the end of the table.
         if *limit == 0 {
             return Err(VerifyError::Answer);
         }
-        match first(sql, &query(*limit)).await {
+        match first(sql, &query(columns, *limit)).await {
             Err(VerifyError::Sql(SqlError::TooLarge)) if *limit > 1 => *limit /= 2,
+            Err(VerifyError::Sql(source @ SqlError::TooLarge)) => {
+                let named = first(sql, &query("id", 1)).await?;
+                let row = array(&named)?.first().ok_or(VerifyError::Answer)?;
+                let record = text(row, "id")?.to_owned();
+                return Err(VerifyError::TooLong { record, source });
+            }
             Ok(Value::Array(rows)) => return Ok(rows),
             Ok(_) => return Err(VerifyError::Answer),
             Err(error) => return Err(error),
@@ -74,7 +82,8 @@ fn text<'a>(row: &'a Value, key: &str) -> Result<&'a str, VerifyError> {
 #[derive(Debug)]
 pub(super) struct Pages {
     table: &'static str,
-    columns: &'static str,
+    /// What is read of each record, its `id` first.
+    columns: String,
     condition: Option<&'static str>,
     limit: usize,
     /// The last record read.
@@ -87,7 +96,7 @@ impl Pages {
     pub(super) fn new(table: &'static str, columns: &'static str, limit: usize) -> Self {
         Self {
             table,
-            columns,
+            columns: format!("id, {columns}"),
             condition: None,
             limit,
             after: None,
@@ -101,7 +110,7 @@ impl Pages {
         self
     }
 
-    fn query(&self, limit: usize) -> String {
+    fn query(&self, columns: &str, limit: usize) -> String {
         let from = match &self.after {
             None => format!("{}:..", self.table),
             Some(id) => format!("{id}>.."),
@@ -109,10 +118,7 @@ impl Pages {
         let condition = self
             .condition
             .map_or_else(String::new, |condition| format!(" WHERE {condition}"));
-        format!(
-            "SELECT id, {} FROM {from}{condition} LIMIT {limit}",
-            self.columns
-        )
+        format!("SELECT {columns} FROM {from}{condition} LIMIT {limit}")
     }
 
     /// The next page, which has a row, or `None` after the last.
@@ -121,7 +127,10 @@ impl Pages {
             return Ok(None);
         }
         let mut limit = self.limit;
-        let rows = rows(sql, &mut limit, |limit| self.query(limit)).await?;
+        let rows = rows(sql, &mut limit, &self.columns, |columns, limit| {
+            self.query(columns, limit)
+        })
+        .await?;
         self.limit = limit;
         self.ended = rows.len() < limit;
         let Some(last) = rows.last() else {
@@ -196,7 +205,7 @@ pub(super) async fn events_in(
             first: &from,
             last: range.last,
         };
-        let page = rows(sql, &mut limit, |limit| {
+        let page = rows(sql, &mut limit, columns, |columns, limit| {
             events_query(rest, columns, verbs, limit, skip)
         })
         .await?;
@@ -226,11 +235,14 @@ mod tests {
     #[test]
     fn a_page_starts_after_the_last_record_read() {
         let mut pages = Pages::new("task", "rev", 10);
-        assert_eq!(pages.query(10), "SELECT id, rev FROM task:.. LIMIT 10");
+        assert_eq!(
+            pages.query(&pages.columns, 10),
+            "SELECT id, rev FROM task:.. LIMIT 10"
+        );
         pages.after = Some("task:['uwb', 7]".to_owned());
         assert_eq!(
-            pages.with("rev > 1").query(5),
-            "SELECT id, rev FROM task:['uwb', 7]>.. WHERE rev > 1 LIMIT 5"
+            pages.with("rev > 1").query("id", 5),
+            "SELECT id FROM task:['uwb', 7]>.. WHERE rev > 1 LIMIT 5"
         );
     }
 
