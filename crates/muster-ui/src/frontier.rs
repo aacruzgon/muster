@@ -355,7 +355,7 @@ pub fn read_projects_with(
             out.push(kept.clone());
             continue;
         }
-        if answers && spent < turns.budget {
+        if answers && spent < turns.budget && failed.is_none() {
             let began = (turns.clock)();
             match get(project, hops) {
                 Ok(graph) => {
