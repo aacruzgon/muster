@@ -68,12 +68,15 @@ pub enum CommandError {
         label: String,
     },
     /// An `edit` with nothing to set.
-    #[error("nothing to change: give --title, --body, --priority or --label")]
+    #[error("nothing to change: give --title, --body, --priority, --label or --acceptance")]
     NothingToChange,
     /// `show --brief` with `--json`: the brief is Markdown for a worker, and the task
     /// itself is `show`'s JSON.
     #[error("--brief prints Markdown, not JSON: leave out --json, or --brief for the task's JSON")]
     BriefIsText,
+    /// `roadmap --markdown` with `--json`.
+    #[error("--markdown prints Markdown, not JSON: leave out --json, or --markdown for the JSON")]
+    MarkdownIsText,
     /// A `muster schema` name that names no output.
     #[error("`{name}` names no output; the names are: {}", super::schema::names().join(", "))]
     UnknownSchema {

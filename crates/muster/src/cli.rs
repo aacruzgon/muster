@@ -123,6 +123,9 @@ pub enum Command {
     Search(SearchArgs),
     /// What blocks a task and what it blocks, as a tree.
     Graph(GraphArgs),
+    /// Where the project is: its phases in order, what is in flight, what is next and where the
+    /// plan and the work disagree. Its subcommands change the plan.
+    Roadmap(RoadmapArgs),
     /// Create a task.
     Create(CreateArgs),
     /// Change a task's fields.
@@ -297,6 +300,126 @@ pub struct GraphArgs {
     /// How many hops.
     #[arg(long, default_value = "3")]
     pub depth: NonZeroU32,
+}
+
+/// `muster roadmap`.
+#[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a flag of the command line"
+)]
+pub struct RoadmapArgs {
+    /// Change the plan instead of showing it. None of the other arguments goes with it.
+    #[command(subcommand)]
+    pub change: Option<RoadmapCommand>,
+    /// Only this phase, epic or task, with every open task under it.
+    pub id: Option<TaskId>,
+    /// Every project's roadmap, an entry each, as without a project to show. A server with one
+    /// project shows that one's, except with `--json`.
+    #[arg(long, conflicts_with_all = ["id", "closed", "drift", "markdown"])]
+    pub all: bool,
+    /// Show every phase in full, with its closed tasks.
+    #[arg(long, conflicts_with_all = ["drift", "markdown"])]
+    pub closed: bool,
+    /// List where the plan and the work disagree, and what to do about each.
+    #[arg(long, conflicts_with_all = ["id", "markdown"])]
+    pub drift: bool,
+    /// Print the plan as Markdown for a file: phases, gates, titles, ids and counts, with no
+    /// agent, machine, note or report in it; not with `--json`.
+    #[arg(long, conflicts_with = "id")]
+    pub markdown: bool,
+    /// Write that Markdown into this file instead, between the lines
+    /// `<!-- muster roadmap: begin -->` and `<!-- muster roadmap: end -->`.
+    #[arg(long, value_name = "FILE", requires = "markdown")]
+    pub into: Option<PathBuf>,
+}
+
+/// A change to a project's plan: all of it in one write, or none.
+#[derive(Debug, Subcommand)]
+pub enum RoadmapCommand {
+    /// Start the project's roadmap: name its root epic, and put epics under it as phases.
+    Init(RoadmapInitArgs),
+    /// Move a task or an epic to another place in the plan.
+    Place(RoadmapPlaceArgs),
+    /// Put tasks that exist in place of others, which are closed: a split or a merge. What waited
+    /// for the old ones waits for the new ones.
+    Replace(RoadmapReplaceArgs),
+    /// Make several changes at once, from a file.
+    Apply(RoadmapApplyArgs),
+}
+
+/// `muster roadmap init`.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("root").required(true).args(["title", "epic"])))]
+pub struct RoadmapInitArgs {
+    /// The title of a new epic, created as the root.
+    pub title: Option<String>,
+    /// Name this epic as the root instead. Naming the present one adopts more epics.
+    #[arg(long, value_name = "ID")]
+    pub epic: Option<TaskId>,
+    /// Put these epics under it, in this order; every epic under nothing when no id is given. An
+    /// open one without acceptance criteria is given one.
+    #[arg(long, value_name = "ID", num_args = 0..)]
+    pub adopt: Option<Vec<TaskId>>,
+    /// Why, for the event of each task that moves.
+    #[arg(long, default_value = "started the roadmap")]
+    pub reason: String,
+    /// Print what would change, and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// `muster roadmap place`.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("to").required(true).args(["under", "before", "after", "out"])))]
+pub struct RoadmapPlaceArgs {
+    /// The task or epic.
+    pub id: TaskId,
+    /// To the end of this epic.
+    #[arg(long, value_name = "EPIC")]
+    pub under: Option<TaskId>,
+    /// Just before this task, under what that is under.
+    #[arg(long, value_name = "TASK")]
+    pub before: Option<TaskId>,
+    /// Just after this task.
+    #[arg(long, value_name = "TASK")]
+    pub after: Option<TaskId>,
+    /// Out of the epic it is under.
+    #[arg(long)]
+    pub out: bool,
+    /// Why, for the event of each task that moves.
+    #[arg(long)]
+    pub reason: String,
+    /// Print what would change, and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// `muster roadmap replace`.
+#[derive(Debug, Args)]
+pub struct RoadmapReplaceArgs {
+    /// The tasks to replace, which are closed as superseded.
+    #[arg(required = true, value_name = "OLD")]
+    pub old: Vec<TaskId>,
+    /// The tasks that take their place, which exist already.
+    #[arg(long, required = true, num_args = 1.., value_name = "NEW")]
+    pub with: Vec<TaskId>,
+    /// Why, for the event of each task and the report of each one replaced.
+    #[arg(long)]
+    pub reason: String,
+    /// Print what would change, and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// `muster roadmap apply`.
+#[derive(Debug, Args)]
+pub struct RoadmapApplyArgs {
+    /// The changes as JSON, `{"reason": "...", "changes": [...]}`; `-` reads them from stdin.
+    pub file: PathBuf,
+    /// Print what would change, and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// `muster create`.
@@ -607,6 +730,10 @@ pub struct EditArgs {
     /// `+label` adds, `-label` removes.
     #[arg(long, allow_hyphen_values = true)]
     pub label: Vec<String>,
+    /// New acceptance criteria, one per flag, in place of all it has: for a phase of a roadmap,
+    /// its gate.
+    #[arg(long)]
+    pub acceptance: Vec<String>,
     /// Edit even while another agent holds the task.
     #[arg(long)]
     pub force: bool,
@@ -1432,6 +1559,69 @@ mod tests {
             args.extend_from_slice(with);
             assert!(!parses(&args), "{with:?}");
         }
+    }
+
+    #[test]
+    fn roadmap_shows_the_plan_or_changes_it() {
+        for shows in [
+            &["roadmap"][..],
+            &["roadmap", "app-3"],
+            &["roadmap", "app-3", "--closed"],
+            &["roadmap", "--all"],
+            &["roadmap", "--drift"],
+            &["roadmap", "--markdown", "--into", "docs/roadmap.md"],
+            // A global flag may stand anywhere, before the subcommand too.
+            &["roadmap", "--json", "--project", "app", "init", "App"],
+            &["roadmap", "init", "App", "--adopt"],
+            &["roadmap", "init", "App", "--adopt", "app-2", "app-3"],
+            &["roadmap", "init", "--epic", "app-1", "--adopt", "app-2"],
+            &["roadmap", "place", "app-1", "--out", "--reason", "r"],
+            &[
+                "roadmap",
+                "replace",
+                "app-1",
+                "app-2",
+                "--with",
+                "app-3",
+                "app-4",
+                "--reason",
+                "r",
+                "--dry-run",
+            ],
+            &["roadmap", "apply", "-", "--dry-run"],
+        ] {
+            assert!(parses(shows), "{shows:?}");
+        }
+        for refused in [
+            &["roadmap", "--all", "app-3"][..],
+            &["roadmap", "--all", "--drift"],
+            &["roadmap", "--into", "f.md"],
+            &["roadmap", "init"],
+            &["roadmap", "init", "App", "--epic", "app-1"],
+            // A change says why, and a place says one where.
+            &["roadmap", "place", "app-1", "--out"],
+            &["roadmap", "place", "app-1", "--reason", "r"],
+            &[
+                "roadmap", "place", "app-1", "--out", "--under", "app-2", "--reason", "r",
+            ],
+            &["roadmap", "replace", "app-1", "--reason", "r"],
+            &["roadmap", "apply"],
+        ] {
+            assert!(!parses(refused), "{refused:?}");
+        }
+        let init = |args: &[&str]| {
+            let words = ["muster", "roadmap", "init", "App"].iter().chain(args);
+            match Cli::try_parse_from(words).unwrap().command {
+                Command::Roadmap(RoadmapArgs {
+                    change: Some(RoadmapCommand::Init(init)),
+                    ..
+                }) => init.adopt.map(|ids| ids.len()),
+                other => panic!("not roadmap init: {other:?}"),
+            }
+        };
+        assert_eq!(init(&[]), None);
+        assert_eq!(init(&["--adopt"]), Some(0));
+        assert_eq!(init(&["--adopt", "app-2", "app-3"]), Some(2));
     }
 
     #[test]

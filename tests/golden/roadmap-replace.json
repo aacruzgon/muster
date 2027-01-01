@@ -1,0 +1,51 @@
+{
+  "closed": [
+    {
+      "id": "uwb-5",
+      "title": "Tune the filter"
+    }
+  ],
+  "dry_run": false,
+  "gated": [],
+  "links": [
+    {
+      "from": "uwb-6",
+      "kind": "blocks",
+      "to": "uwb-7"
+    },
+    {
+      "from": "uwb-5",
+      "kind": "relates_to",
+      "to": "uwb-6"
+    }
+  ],
+  "moved": [
+    {
+      "id": "uwb-6",
+      "replaces": [
+        {
+          "id": "uwb-5",
+          "title": "Tune the filter"
+        }
+      ],
+      "title": "Bump the crate",
+      "to": {
+        "id": "uwb-2",
+        "title": "Phase 1: one gateway"
+      },
+      "to_phase": {
+        "id": "uwb-2",
+        "title": "Phase 1: one gateway"
+      }
+    }
+  ],
+  "project": "uwb",
+  "ranked": [
+    {
+      "id": "uwb-4",
+      "title": "Fix the relay"
+    }
+  ],
+  "reason": "the crate does it",
+  "standing": []
+}

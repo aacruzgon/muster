@@ -1,6 +1,6 @@
 {
   "code": 1,
-  "detail": "nothing to change: give --title, --body, --priority or --label",
+  "detail": "nothing to change: give --title, --body, --priority, --label or --acceptance",
   "status": 422,
   "title": "Bad input or a refused rule",
   "type": "https://muster.local/errors/bad-input"

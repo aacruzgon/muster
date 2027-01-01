@@ -39,6 +39,7 @@ pub mod release;
 pub mod renew;
 pub mod reopen;
 pub mod report;
+pub mod roadmap;
 pub mod run;
 pub mod schema;
 pub mod search;
@@ -178,6 +179,7 @@ pub fn run(cli: &Cli, environment: &Environment) -> Result<(), CliError> {
         Command::List(a) => list::run(&ctx()?, a),
         Command::Search(a) => search::run(&ctx()?, a),
         Command::Graph(a) => graph::run(&ctx()?, a),
+        Command::Roadmap(a) => roadmap::run(&ctx()?, a),
         Command::Create(a) => create::run(&ctx()?, a),
         Command::Edit(a) => edit::run(&ctx()?, a),
         Command::Link(a) => link::run(&ctx()?, a),
