@@ -321,6 +321,293 @@ fn a_slow_request_whose_answer_is_lost_still_commits_within_the_grace() {
     });
 }
 
+#[test]
+fn temporary_old_test_on_a_stalled_runner() {
+    // It sleeps 100 ms, well inside the 300 ms grace, then writes.
+    const SLOW: Migration = Migration::new(
+        SchemaVersion(2),
+        "0002_slow",
+        "sleep(2s); SLEEP 100ms; CREATE probe:slow SET n = 222;\n",
+    );
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let admin = Connection::open(&options(&proxy.address(), server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let quick = MigrateOptions {
+            settle_timeout: Duration::from_secs(30),
+            poll_every: Duration::from_millis(20),
+        };
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..1], quick)
+            .await
+            .unwrap();
+        server.sql("DEFINE TABLE probe SCHEMALESS").await.unwrap();
+
+        // The runner reads the records, then sends the request; the cut comes as soon as the
+        // request has gone, so the store gets no answer, and the read beside it may get none.
+        proxy.cut_after(Request::surreal_query("CREATE probe:slow"));
+        let slow = [MIGRATIONS[0], SLOW];
+        let (lost, _) = tokio::join!(
+            migrate::migrate_with(&admin, &slow, quick),
+            migrate::applied(&admin),
+        );
+        assert_eq!(proxy.cuts(), 1, "the cut fired: {lost:?}");
+        assert!(!proxy.cut_is_armed());
+        assert!(lost.is_err(), "the answer was lost: {lost:?}");
+
+        let mut committed = false;
+        for _ in 0..40 {
+            if server.sql("SELECT VALUE n FROM probe:slow").await.unwrap() == vec![json!([222])] {
+                committed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(committed, "the slow request committed within the grace");
+    });
+}
+
+#[test]
+fn temporary_old_test_with_no_grace() {
+    // It sleeps 100 ms, well inside the 300 ms grace, then writes.
+    const SLOW: Migration = Migration::new(
+        SchemaVersion(2),
+        "0002_slow",
+        "SLEEP 100ms; CREATE probe:slow SET n = 222;\n",
+    );
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let admin = Connection::open(&options(&proxy.address(), server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let quick = MigrateOptions {
+            settle_timeout: Duration::from_secs(30),
+            poll_every: Duration::from_millis(20),
+        };
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..1], quick)
+            .await
+            .unwrap();
+        server.sql("DEFINE TABLE probe SCHEMALESS").await.unwrap();
+
+        // The runner reads the records, then sends the request; the cut comes as soon as the
+        // request has gone, so the store gets no answer, and the read beside it may get none.
+        proxy.temporary_mistake(Duration::ZERO);
+        proxy.cut_after(Request::surreal_query("CREATE probe:slow"));
+        let slow = [MIGRATIONS[0], SLOW];
+        let (lost, _) = tokio::join!(
+            migrate::migrate_with(&admin, &slow, quick),
+            migrate::applied(&admin),
+        );
+        assert_eq!(proxy.cuts(), 1, "the cut fired: {lost:?}");
+        assert!(!proxy.cut_is_armed());
+        assert!(lost.is_err(), "the answer was lost: {lost:?}");
+
+        let mut committed = false;
+        for _ in 0..40 {
+            if server.sql("SELECT VALUE n FROM probe:slow").await.unwrap() == vec![json!([222])] {
+                committed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(committed, "the slow request committed within the grace");
+    });
+}
+
+#[test]
+fn temporary_new_test_on_a_stalled_runner() {
+    // It sleeps for longer than the proxy's usual grace of 300 ms, then writes: it commits only
+    // under the grace set here. The `sleep` function, not the `SLEEP` statement, which needs a
+    // root user: refused to this one, it leaves the statements after it to run at once. So the
+    // record also says whether the request waited.
+    const SLOW: Migration = Migration::new(
+        SchemaVersion(2),
+        "0002_slow",
+        "LET $from = time::now(); sleep(2s); sleep(1s); \
+         CREATE probe:slow SET n = 222, waited = time::now() - $from >= 500ms;\n",
+    );
+    // Far more than a loaded machine needs, since the server cancels the request when it ends.
+    const GRACE: Duration = Duration::from_mins(10);
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let admin = Connection::open(&options(&proxy.address(), server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let quick = MigrateOptions {
+            settle_timeout: Duration::from_secs(30),
+            poll_every: Duration::from_millis(20),
+        };
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..1], quick)
+            .await
+            .unwrap();
+        server.sql("DEFINE TABLE probe SCHEMALESS").await.unwrap();
+
+        // The runner reads the records, then sends the request; the cut comes as soon as the
+        // request has gone, so the store gets no answer, and the read beside it may get none.
+        proxy.cut_grace(GRACE);
+        proxy.cut_after(Request::surreal_query("CREATE probe:slow"));
+        let slow = [MIGRATIONS[0], SLOW];
+        let (lost, _) = tokio::join!(
+            migrate::migrate_with(&admin, &slow, quick),
+            migrate::applied(&admin),
+        );
+        assert_eq!(proxy.cuts(), 1, "the cut fired: {lost:?}");
+        assert!(!proxy.cut_is_armed());
+        assert!(lost.is_err(), "the answer was lost: {lost:?}");
+
+        let committed = async {
+            loop {
+                let read = server.sql("SELECT VALUE [n, waited] FROM probe:slow");
+                let records = read.await.unwrap();
+                if records != vec![json!([])] {
+                    break records;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        // The limit only ends the wait for a request that was cancelled.
+        let records = tokio::time::timeout(Duration::from_secs(60), committed)
+            .await
+            .expect("the slow request committed within the grace");
+        assert_eq!(records, vec![json!([[222, true]])], "after its wait");
+    });
+}
+
+#[test]
+fn temporary_new_test_with_the_set_grace_ignored() {
+    // It sleeps for longer than the proxy's usual grace of 300 ms, then writes: it commits only
+    // under the grace set here. The `sleep` function, not the `SLEEP` statement, which needs a
+    // root user: refused to this one, it leaves the statements after it to run at once. So the
+    // record also says whether the request waited.
+    const SLOW: Migration = Migration::new(
+        SchemaVersion(2),
+        "0002_slow",
+        "LET $from = time::now(); sleep(1s); \
+         CREATE probe:slow SET n = 222, waited = time::now() - $from >= 500ms;\n",
+    );
+    // Far more than a loaded machine needs, since the server cancels the request when it ends.
+    const GRACE: Duration = Duration::from_mins(10);
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let admin = Connection::open(&options(&proxy.address(), server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let quick = MigrateOptions {
+            settle_timeout: Duration::from_secs(30),
+            poll_every: Duration::from_millis(20),
+        };
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..1], quick)
+            .await
+            .unwrap();
+        server.sql("DEFINE TABLE probe SCHEMALESS").await.unwrap();
+
+        // The runner reads the records, then sends the request; the cut comes as soon as the
+        // request has gone, so the store gets no answer, and the read beside it may get none.
+        proxy.cut_grace(GRACE);
+        proxy.temporary_mistake(Duration::from_millis(300));
+        proxy.cut_after(Request::surreal_query("CREATE probe:slow"));
+        let slow = [MIGRATIONS[0], SLOW];
+        let (lost, _) = tokio::join!(
+            migrate::migrate_with(&admin, &slow, quick),
+            migrate::applied(&admin),
+        );
+        assert_eq!(proxy.cuts(), 1, "the cut fired: {lost:?}");
+        assert!(!proxy.cut_is_armed());
+        assert!(lost.is_err(), "the answer was lost: {lost:?}");
+
+        let committed = async {
+            loop {
+                let read = server.sql("SELECT VALUE [n, waited] FROM probe:slow");
+                let records = read.await.unwrap();
+                if records != vec![json!([])] {
+                    break records;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        // The limit only ends the wait for a request that was cancelled.
+        let records = tokio::time::timeout(Duration::from_secs(60), committed)
+            .await
+            .expect("the slow request committed within the grace");
+        assert_eq!(records, vec![json!([[222, true]])], "after its wait");
+    });
+}
+
+#[test]
+fn temporary_new_test_with_no_grace() {
+    // It sleeps for longer than the proxy's usual grace of 300 ms, then writes: it commits only
+    // under the grace set here. The `sleep` function, not the `SLEEP` statement, which needs a
+    // root user: refused to this one, it leaves the statements after it to run at once. So the
+    // record also says whether the request waited.
+    const SLOW: Migration = Migration::new(
+        SchemaVersion(2),
+        "0002_slow",
+        "LET $from = time::now(); sleep(1s); \
+         CREATE probe:slow SET n = 222, waited = time::now() - $from >= 500ms;\n",
+    );
+    // Far more than a loaded machine needs, since the server cancels the request when it ends.
+    const GRACE: Duration = Duration::from_mins(10);
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let admin = Connection::open(&options(&proxy.address(), server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let quick = MigrateOptions {
+            settle_timeout: Duration::from_secs(30),
+            poll_every: Duration::from_millis(20),
+        };
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..1], quick)
+            .await
+            .unwrap();
+        server.sql("DEFINE TABLE probe SCHEMALESS").await.unwrap();
+
+        // The runner reads the records, then sends the request; the cut comes as soon as the
+        // request has gone, so the store gets no answer, and the read beside it may get none.
+        proxy.cut_grace(GRACE);
+        proxy.temporary_mistake(Duration::ZERO);
+        proxy.cut_after(Request::surreal_query("CREATE probe:slow"));
+        let slow = [MIGRATIONS[0], SLOW];
+        let (lost, _) = tokio::join!(
+            migrate::migrate_with(&admin, &slow, quick),
+            migrate::applied(&admin),
+        );
+        assert_eq!(proxy.cuts(), 1, "the cut fired: {lost:?}");
+        assert!(!proxy.cut_is_armed());
+        assert!(lost.is_err(), "the answer was lost: {lost:?}");
+
+        let committed = async {
+            loop {
+                let read = server.sql("SELECT VALUE [n, waited] FROM probe:slow");
+                let records = read.await.unwrap();
+                if records != vec![json!([])] {
+                    break records;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        // The limit only ends the wait for a request that was cancelled.
+        let records = tokio::time::timeout(Duration::from_secs(60), committed)
+            .await
+            .expect("the slow request committed within the grace");
+        assert_eq!(records, vec![json!([[222, true]])], "after its wait");
+    });
+}
+
 /// The cut is keyed on the commit: a count of bytes would cut whatever the connection sent next,
 /// and a ping of the SDK's could take the cut and leave the write to go through on a new
 /// connection.
