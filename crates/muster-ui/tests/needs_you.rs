@@ -191,6 +191,8 @@ fn pty() -> (File, File) {
     (File::from(master), slave)
 }
 
+static SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn answer(mut stream: TcpStream, board: &Board) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request = String::new();
@@ -198,6 +200,9 @@ fn answer(mut stream: TcpStream, board: &Board) -> std::io::Result<()> {
     let mut header = String::new();
     while reader.read_line(&mut header)? > 0 && !header.trim_end().is_empty() {
         header.clear();
+    }
+    if SLOW.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(1200));
     }
     let (tasks, checks) = board.lock().unwrap().clone();
     if tasks.is_null() {
@@ -329,6 +334,7 @@ fn a_burst_of_resumes_is_one_poll() {
     run.until(waits);
     thread::sleep(Duration::from_millis(500));
     let pid = Pid::from_child(&run.child);
+    SLOW.store(true, Ordering::Relaxed);
     let from = Instant::now();
     for _ in 0..20 {
         kill_process(pid, Signal::CONT).unwrap();
@@ -349,6 +355,29 @@ fn a_burst_of_resumes_is_one_poll() {
         thread::sleep(Duration::from_millis(5));
     }
     run.until_quiet();
+    let told = run.count(CLEAR_ALL);
+    assert!((2..=most).contains(&told), "{told}: {:?}", run.sent());
+    assert_eq!(run.count(waits), told, "{:?}", run.sent());
+}
+
+#[test]
+fn old_a_burst_of_resumes_is_one_poll() {
+    let board: Board = Arc::new(Mutex::new((json!(tasks()), json!([]))));
+    let run = Run::start_every(&board, "1h").read();
+    let waits = "muster/task/mus-61:state=blocked";
+    run.until(waits);
+    thread::sleep(Duration::from_millis(500));
+    let pid = Pid::from_child(&run.child);
+    SLOW.store(true, Ordering::Relaxed);
+    let from = Instant::now();
+    for _ in 0..20 {
+        kill_process(pid, Signal::CONT).unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    // The first poll's, the burst's, and one more for each 100 ms that a busy machine stretched
+    // the burst by, and for the last of it.
+    let most = 3 + usize::try_from(from.elapsed().as_millis() / 100).unwrap();
+    thread::sleep(Duration::from_secs(2));
     let told = run.count(CLEAR_ALL);
     assert!((2..=most).contains(&told), "{told}: {:?}", run.sent());
     assert_eq!(run.count(waits), told, "{:?}", run.sent());

@@ -4210,6 +4210,9 @@ mod tests {
             super::reads(
                 |now, _| {
                     polls += 1;
+                    if polls == 7 {
+                        thread::sleep(Duration::from_millis(900));
+                    }
                     let _ = at_tx.send(Instant::now());
                     // Five polls fail, then the server is back.
                     if polls <= 5 {
@@ -4250,6 +4253,59 @@ mod tests {
         for (gap, pause) in gaps.iter().zip(&asked) {
             assert!(gap >= pause, "{gaps:?}");
         }
+    }
+
+    #[test]
+    fn old_failing_polls_are_spaced_out_until_one_is_answered() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let every = Duration::from_millis(100);
+        let (tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel::<()>();
+        let (at_tx, at) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut polls = 0;
+            super::reads(
+                |now, _| {
+                    polls += 1;
+                    if polls == 7 {
+                        thread::sleep(Duration::from_millis(900));
+                    }
+                    let _ = at_tx.send(Instant::now());
+                    // Five polls fail, then the server is back.
+                    if polls <= 5 {
+                        Err(muster::client::ClientError::Status(503))
+                    } else {
+                        Ok(Snapshot::empty(now))
+                    }
+                },
+                |now| super::ForYou {
+                    agent: "mac:human".parse().expect("an agent"),
+                    at: now,
+                    push: crate::snapshot::Answer::TooOld,
+                    inbox: crate::snapshot::Answer::TooOld,
+                    last_read: None,
+                },
+                |_, _| crate::snapshot::Answer::TooOld,
+                every,
+                |next| tx.send(next).is_ok(),
+                &ask_rx,
+                mpsc::Receiver::recv_timeout,
+            );
+        });
+        let times: Vec<Instant> = (0..7)
+            .map(|_| at.recv_timeout(Duration::from_secs(20)).expect("a poll"))
+            .collect();
+        drop(ask_tx);
+        drop(rx);
+        reader.join().expect("the reader ends");
+        let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        for (gap, times) in gaps.iter().zip([1, 2, 4, 8, 16]) {
+            assert!(*gap >= every * times, "{gaps:?}");
+        }
+        assert!(gaps[5] < every * 8, "{gaps:?}");
     }
 
     #[test]
