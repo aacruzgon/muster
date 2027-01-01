@@ -216,7 +216,7 @@ impl Brief {
             }
         }
         let room = Self::PLACE_BYTES - HEAD.len() - FOOT.len();
-        if text.len() > room * 1_000 {
+        if text.len() > room {
             let phase = place.path.first().map_or(&self.id, |phase| &phase.id);
             let more = format!("…\n(cut: muster show {phase} has the rest)\n");
             text.truncate(text.floor_char_boundary(room - more.len()));
@@ -281,7 +281,7 @@ impl BriefNeighbour {
 
 /// `text` on one line and with no backtick, so that it can't end a fence of three.
 fn quoted(text: &str) -> String {
-    one_line(text)
+    one_line(text).replace('`', "'")
 }
 
 /// How to finish: notes, close, block, and what exit 4 means.

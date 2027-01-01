@@ -115,7 +115,7 @@ fn facts(n: &RoadmapNodeView) -> String {
 fn escaped(text: &str) -> String {
     let mut out = String::new();
     for c in one_line(text).chars() {
-        if "\\`*_[]&~|$".contains(c) {
+        if "\\`*_[]<>&~|$".contains(c) {
             out.push('\\');
         }
         out.push(c);
@@ -141,7 +141,7 @@ fn marker(text: &str, marker: &'static str) -> Result<core::ops::Range<usize>, M
         let range = at..at + line.len();
         at = range.end;
         if line.trim_end() == marker {
-            if found.is_some() && at == 0 {
+            if found.is_some() {
                 return Err(MarkerError::Twice(marker));
             }
             found = Some(range);

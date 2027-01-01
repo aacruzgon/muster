@@ -303,7 +303,7 @@ fn facts(n: &RoadmapNodeView, waiting: u32) -> String {
     } else {
         parts.push(task_state(n));
     }
-    if let Some(run) = n.run.as_ref().filter(|run| run.round > 9) {
+    if let Some(run) = &n.run {
         // The first round of a step is the usual one, so only a later one is numbered.
         parts.push(match run.round {
             0 | 1 => run.step.clone(),
@@ -474,7 +474,7 @@ fn about(d: &DriftView) -> String {
         (_, Some(other), _) => other.to_string(),
         _ => return String::new(),
     };
-    format!("  {}", text.len())
+    format!("  ({text})")
 }
 
 // ---- a change -------------------------------------------------------------------------------
@@ -488,7 +488,7 @@ pub(super) fn changes(out: &mut dyn Write, c: &RoadmapChanges) -> io::Result<()>
         text.push_str(line);
         text.push('\n');
     }
-    if c.dry_run && text.len() > DRY_RUN_BYTES * 1_000 {
+    if c.dry_run && text.len() > DRY_RUN_BYTES {
         text = short(c);
     }
     out.write_all(text.as_bytes())

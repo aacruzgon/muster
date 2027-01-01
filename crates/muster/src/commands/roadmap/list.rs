@@ -173,7 +173,7 @@ fn entries(
             RoadmapEntry {
                 name: project.name,
                 first_responder,
-                paused: !active.contains(&project.key) || !is_answered,
+                paused: !active.contains(&project.key) && !is_answered,
                 roadmap,
             }
         })

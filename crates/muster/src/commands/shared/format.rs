@@ -206,11 +206,7 @@ fn place_text(place: &PlaceView) -> String {
     } else {
         path.join(" › ")
     };
-    format!(
-        "{path} ({} of {})",
-        place.position.of,
-        place.position.of + 1
-    )
+    format!("{path} ({} of {})", place.position.at, place.position.of)
 }
 
 /// `text` with each line break a space: a title may hold one.
