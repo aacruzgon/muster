@@ -106,21 +106,8 @@ async fn the_direct_commands_hold_the_lock_while_they_reach_the_database() {
     let rig = Rig::new(&silent.local_addr().unwrap().to_string());
     rig.password("admin.pass", "unused");
     let lock_path = rig.socket().with_added_extension("lock");
-    let ids_file = rig.dir.path().join("ids.json");
-    fs::write(&ids_file, r#"["ev1"]"#).unwrap();
-    for command in [
-        Admin::Migrate,
-        Admin::ExpireAll { direct: true },
-        Admin::ArchiveEvents(ArchiveEventsCommand::Select {
-            out: rig.dir.path().join("selected.jsonl"),
-            limit: NonZeroU32::new(1).unwrap(),
-            direct: true,
-        }),
-        Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
-            ids_file,
-            direct: true,
-        }),
-    ] {
+    fs::write(rig.dir.path().join("ids.json"), r#"["ev1"]"#).unwrap();
+    for command in direct_commands(&rig) {
         let label = format!("{command:?}");
         let mut running = Box::pin(rig.run(command));
         let (_connection, _) = tokio::select! {
@@ -157,21 +144,8 @@ async fn a_live_socket_is_refused_even_when_the_lock_is_free() {
     assert_eq!(error.exit_code(), ExitCode::BadInput);
     assert!(error.to_string().contains("its lock was free"), "{error}");
 
-    let ids_file = rig.dir.path().join("ids.json");
-    fs::write(&ids_file, r#"["ev1"]"#).unwrap();
-    for command in [
-        Admin::Migrate,
-        Admin::ExpireAll { direct: true },
-        Admin::ArchiveEvents(ArchiveEventsCommand::Select {
-            out: rig.dir.path().join("selected.jsonl"),
-            limit: NonZeroU32::new(1).unwrap(),
-            direct: true,
-        }),
-        Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
-            ids_file,
-            direct: true,
-        }),
-    ] {
+    fs::write(rig.dir.path().join("ids.json"), r#"["ev1"]"#).unwrap();
+    for command in direct_commands(&rig) {
         let error = rig.run(command).await.err();
         assert!(
             matches!(&error, AdminError::Socket(SocketError::SocketInUse(socket)) if *socket == path),
@@ -438,9 +412,12 @@ async fn an_inaccessible_runtime_directory_prevents_direct_expiry() {
 }
 
 /// The commands that connect to SurrealDB themselves, so they must never run beside a server.
-fn direct_commands(rig: &Rig) -> [Admin; 4] {
+fn direct_commands(rig: &Rig) -> [Admin; 5] {
     [
         Admin::Migrate,
+        Admin::Verify {
+            manifest: rig.manifest(0, 0),
+        },
         Admin::ExpireAll { direct: true },
         Admin::ArchiveEvents(ArchiveEventsCommand::Select {
             out: rig.dir.path().join("archive.jsonl"),
