@@ -1406,6 +1406,12 @@ fn a_subscription_that_cant_be_looked_at_isnt_taken_for_removed() {
         assert_eq!(written.count("subscription_lost"), 0);
         assert_eq!(world.state.borrow().looked, 3);
         assert_eq!(world.state.borrow().subscribed, 1);
+
+        // The answer ended the row of failures, so the next one has the first pause.
+        world.set(|state| state.look_fails = 1);
+        clock.pass(SUBSCRIPTION_LOOK);
+        watcher.turn().unwrap();
+        assert_eq!(watcher.next_due(), clock.steady() + AFTER_FAILURE[0]);
     });
 }
 

@@ -157,7 +157,11 @@ fn a_run_that_is_not_done_or_not_green_is_refused_before_a_download() {
             json!({"status": "queued", "conclusion": null}),
             "isn't done (queued)",
         ),
-        (json!({"conclusion": "cancelled"}), "gh run rerun 42"),
+        (
+            json!({"conclusion": "cancelled"}),
+            "`gh run rerun 42` starts this run again, but it then replaces a newer commit's run \
+             that is waiting",
+        ),
         (json!({"conclusion": "failure"}), "ended as failure"),
     ];
     for (change, says) in cases {
