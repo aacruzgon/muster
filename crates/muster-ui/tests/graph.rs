@@ -1773,3 +1773,15 @@ fn after_no_answer_the_next_pass_begins_with_the_project_after() {
     assert_eq!(reader.pass(&w, hangs).0, ["gfs", "web", "app"]);
     assert_eq!(reader.kept().not_read, 1);
 }
+
+/// When the project a pass would begin with has no open work left, it begins with the one after.
+#[test]
+fn a_turn_whose_project_is_gone_goes_to_the_one_after() {
+    let mut w = named(&["api-1", "app-1", "cli-1", "doc-1", "gfs-1"]);
+    let mut reader = Reader::new();
+    let (asked, _) = reader.pass(&w, |_| (2, Some(timed_out())));
+    assert_eq!(asked, ["api", "app", "cli"]);
+    w.tasks.retain(|task| task["id"] != "doc-1");
+    let (asked, _) = reader.pass(&w, |_| (2, Some(timed_out())));
+    assert_eq!(asked, ["gfs", "api", "app"]);
+}
