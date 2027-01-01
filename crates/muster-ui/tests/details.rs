@@ -51,6 +51,8 @@ fn add_note(s: &mut Snapshot, task: &str, author: &str, at: Timestamp) {
         kind: serde_json::from_value(serde_json::json!("progress")).unwrap(),
         body: "pushed one more commit".to_owned(),
         created_at: at,
+        source: None,
+        withheld: false,
     });
 }
 
@@ -568,6 +570,8 @@ fn a_persons_note_cuts_the_run_it_falls_in() {
         kind: serde_json::from_value(serde_json::json!("progress")).unwrap(),
         body: "Use the second port.".to_owned(),
         created_at: at,
+        source: None,
+        withheld: false,
     });
     let after = agent(&s, "mac:r4-notifier").touch.unwrap();
     assert_eq!(after.human, Some(at));

@@ -144,6 +144,7 @@ pub(super) fn convert(
                 kind: NoteKind::Progress,
                 body: format!("Beads comment by {}:\n\n{}", comment.author, comment.text),
                 created_at: comment.created_at,
+                source: None,
             };
             draft.note(*line, note)?;
         }

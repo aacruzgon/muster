@@ -89,11 +89,11 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(
             report.applied,
-            (1..=21).map(SchemaVersion).collect::<Vec<_>>()
+            (1..=22).map(SchemaVersion).collect::<Vec<_>>()
         );
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, []);
-        assert_eq!(report.before, Some(SchemaVersion(21)));
+        assert_eq!(report.before, Some(SchemaVersion(22)));
 
         // The files themselves, a second time, through root, into the STRICT database.
         let initial = server.sql(MIGRATIONS[0].text()).await.unwrap();
@@ -147,7 +147,8 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
                 "0018_task_created_by",
                 "0019_agent_orchestrator",
                 "0020_roadmap",
-                "0021_event_archive_later"
+                "0021_event_archive_later",
+                "0022_note_source"
             ])
         );
 
@@ -191,7 +192,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
         };
         // A newer binary's migration, recorded.
         server
-            .sql("CREATE schema_migration:22 SET name = '0022_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:23 SET name = '0023_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
@@ -199,8 +200,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 e,
                 MigrateError::DatabaseNewer {
-                    database: SchemaVersion(22),
-                    binary: SchemaVersion(21),
+                    database: SchemaVersion(23),
+                    binary: SchemaVersion(22),
                 }
             ),
             "{e:?}"
@@ -217,8 +218,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::Newer {
-                    database: SchemaVersion(22),
-                    binary: SchemaVersion(21)
+                    database: SchemaVersion(23),
+                    binary: SchemaVersion(22)
                 })
             ),
             "{source:?}"
@@ -243,7 +244,7 @@ fn an_unmigrated_database_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::NotMigrated {
-                    binary: SchemaVersion(21)
+                    binary: SchemaVersion(22)
                 })
             ),
             "{source:?}"
@@ -301,7 +302,7 @@ fn a_wrong_schema_version_is_told_from_a_transient_failure() {
         let _ = migrate::migrate(&admin).await.unwrap();
         assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
         server
-            .sql("CREATE schema_migration:22 SET name = '0022_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:23 SET name = '0023_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = SurrealStore::open(as_user(&server, &musterd))
@@ -757,6 +758,119 @@ fn the_roadmap_migration_adds_two_fields_widens_three_sets_and_keeps_every_row()
         let read = store.roadmap(&query, "2026-12-30T00:00:00Z".parse().unwrap());
         let plan = read.await.unwrap();
         assert_eq!((plan.root.map(|r| r.id), plan.open), (root, 1));
+    });
+}
+
+/// Rows of every table that `0022_note_source.surql` touches, as schema 21 holds them.
+const NOTES_BEFORE_SOURCES: &str = "CREATE project:app SET name = 'App', next_number = 3; \
+     CREATE task:['app', 1] SET project = project:app, title = 'Work'; \
+     CREATE task:['app', 2] SET project = project:app, title = 'More'; \
+     CREATE note:a SET task = task:['app', 1], author = 'mac:a', kind = 'finding', \
+      body = 'one', created_at = time::now(), task_rev = 2, task_seq = 0; \
+     CREATE note:b SET task = task:['app', 1], author = 'mac:a', kind = 'report', \
+      body = 'two', created_at = time::now(), task_rev = 3, task_seq = 0; \
+     CREATE subscription:['mac:a', NONE] SET agent = 'mac:a', notices = {'step',}; \
+     CREATE notice:['mac:a', 1] SET agent = 'mac:a', kind = 'step', \
+      task = task:['app', 1], source = 'old', detail = 'pr: build', \
+      created_at = time::now();";
+
+/// `0022_note_source.surql` over rows of every table it touches, two notes of one task among
+/// them: each is unchanged, with no source; the two note kinds, the notice kind and a
+/// subscription to it are taken, which the schema before refuses; what isn't in a set, a source
+/// that is too long and a second note of one source are still refused; and the file runs again
+/// cleanly.
+#[test]
+fn the_note_source_migration_widens_three_sets_and_keeps_every_row() {
+    run(|| async {
+        let Some((server, admin)) = server().await else {
+            return;
+        };
+        let _ = migrate::migrate_with(
+            &admin,
+            &MIGRATIONS[..21],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        server.sql(NOTES_BEFORE_SOURCES).await.unwrap();
+        let note = |id: &str, task: u32, rev: u32, kind: &str, source: &str| {
+            format!(
+                "CREATE note:{id} SET task = task:['app', {task}], author = 'mac:a', \
+                   kind = '{kind}', body = 'new', created_at = time::now(), task_rev = {rev}, \
+                   task_seq = 0, source = {source}"
+            )
+        };
+        let widened = [
+            note("c", 1, 4, "comment", "NONE"),
+            note("d", 1, 5, "outside", "NONE"),
+            "UPDATE subscription:['mac:a', NONE] SET notices = {'step', 'comment'}".to_owned(),
+            "CREATE notice:['mac:a', 2] SET agent = 'mac:a', kind = 'comment', \
+               task = task:['app', 1], source = 'new', created_at = time::now()"
+                .to_owned(),
+        ];
+        for sql in &widened {
+            assert!(server.sql(sql).await.is_err(), "before it: {sql}");
+        }
+        let rows = "SELECT * FROM project, task, note, subscription, notice";
+        let before = server.sql(rows).await.unwrap()[0].clone();
+        assert_eq!(before.as_array().unwrap().len(), 7);
+
+        let report = migrate::migrate_with(
+            &admin,
+            &MIGRATIONS[..22],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.applied, [SchemaVersion(22)]);
+        assert_eq!(server.sql(rows).await.unwrap()[0], before);
+        for text in MIGRATIONS[21].requests() {
+            server.sql(text).await.unwrap();
+        }
+        assert_eq!(server.sql(rows).await.unwrap()[0], before);
+
+        // The store opens only on the newest schema.
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let work = "app-1".parse().unwrap();
+        let old = store.notes(&work).await.unwrap();
+        assert_eq!(old.len(), 2);
+        assert!(old.iter().all(|n| n.source.is_none()), "{old:?}");
+        for sql in &widened {
+            server.sql(sql).await.unwrap();
+        }
+        let longest = format!("'{}'", "s".repeat(300));
+        for taken in [
+            note("e", 1, 6, "comment", &longest),
+            note("f", 2, 2, "comment", &longest),
+        ] {
+            server.sql(&taken).await.unwrap();
+        }
+        for refused in [
+            note("g", 1, 7, "comment", &longest),
+            note("g", 1, 7, "comment", "''"),
+            note("g", 1, 7, "comment", &format!("'{}'", "s".repeat(301))),
+            note("g", 1, 7, "comments", "NONE"),
+            "UPDATE subscription:['mac:a', NONE] SET notices = {'comments',}".to_owned(),
+            "UPDATE notice:['mac:a', 2] SET kind = 'comments'".to_owned(),
+        ] {
+            assert!(server.sql(&refused).await.is_err(), "{refused}");
+        }
+        let notes = store.notes(&work).await.unwrap();
+        let kinds: Vec<_> = notes.iter().map(|n| n.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                muster_core::NoteKind::Finding,
+                muster_core::NoteKind::Report,
+                muster_core::NoteKind::Comment,
+                muster_core::NoteKind::Outside,
+                muster_core::NoteKind::Comment,
+            ]
+        );
+        assert_eq!(notes[4].source.as_ref().unwrap().as_str().len(), 300);
     });
 }
 

@@ -37,9 +37,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use muster_core::{
     Actor, AgentId, BlockedOn, DisplayStatus, EventId, EventTask, EventVerb, HistoryEntry,
-    HistoryPosition, InvariantViolation, Link, LinkKind, Note, NoteKind, Outcome, ProjectKey,
-    Readiness, Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskNumber, TaskRecord,
-    Title, assess,
+    HistoryPosition, InvariantViolation, Link, LinkKind, Note, NoteKind, NoteSource, Outcome,
+    ProjectKey, Readiness, Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskNumber,
+    TaskRecord, Title, assess,
 };
 use serde::Deserialize;
 use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, ToSql as _, Value};
@@ -52,6 +52,7 @@ use crate::{
 };
 
 const ID: Param = Param::new("id");
+const SOURCE: Param = Param::new("source");
 const IDS: Param = Param::new("ids");
 const UP: Param = Param::new("up");
 const DOWN: Param = Param::new("down");
@@ -422,6 +423,8 @@ struct Place {
 
 // A note's place is its `note_added` event's, so notes come back in commit order.
 const NOTES: &str = "SELECT * FROM note WHERE task = $id ORDER BY task_rev, task_seq, id";
+/// The task's note of one source, through `note_source`, which holds at most one.
+const NOTE_OF_SOURCE: &str = "SELECT * FROM note WHERE source = $source AND task = $id ORDER BY id";
 const EVENTS: &str = "SELECT *, record::id(id) AS key FROM event WHERE task = $id \
     ORDER BY task_rev, task_seq";
 // A page of a task's notes or events (GitHub #443): first each entry's place and size, from
@@ -1825,6 +1828,8 @@ struct NoteRow {
     kind: NoteKind,
     body: String,
     created_at: Timestamp,
+    #[serde(default)]
+    source: Option<NoteSource>,
 }
 
 /// [`crate::Store::notes`]: a task's notes in commit order.
@@ -1858,9 +1863,23 @@ fn notes_from(id: &TaskId, rows: Vec<serde_json::Value>) -> Result<Vec<Note>, Fa
                 kind: n.kind,
                 body: n.body,
                 created_at: n.created_at,
+                source: n.source,
             })
         })
         .collect()
+}
+
+/// The note of task `id` made from `source`, if it has one.
+pub(crate) async fn note_of_source(
+    tx: &Tx,
+    id: &TaskId,
+    source: &NoteSource,
+) -> Result<Option<Note>, Fail> {
+    let stmt = Stmt::new(NOTE_OF_SOURCE)
+        .bind(ID, task_record(id))
+        .bind(SOURCE, source.to_string());
+    let mut res = tx.run(stmt).await?;
+    Ok(notes_from(id, rows(&mut res, 0)?)?.pop())
 }
 
 #[derive(Debug, Deserialize)]

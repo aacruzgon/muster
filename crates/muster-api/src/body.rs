@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    BlockedOn, ClaimToken, Credential, Lease, LinkKind, NoteKind, NoticeKind, NoticeNumber,
-    Outcome, Priority, ProjectKey, ProjectName, PushTarget, TaskId, TaskKind, Title,
+    BlockedOn, ClaimToken, Credential, Lease, LinkKind, NoteKind, NoteSource, NoticeKind,
+    NoticeNumber, Outcome, Priority, ProjectKey, ProjectName, PushTarget, TaskId, TaskKind, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -289,6 +289,13 @@ pub struct NoteBody {
     pub kind: NoteKind,
     /// The text.
     pub body: String,
+    /// What the note was made from, such as a comment's link and the time of its last edit.
+    /// If the task has a note of this source already, nothing is written and the answer is
+    /// that note, whatever this one says. The CLI sends it only when there is one, so a server
+    /// older than it reads every other request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::note_source_or_null, required = false)]
+    pub source: Option<NoteSource>,
 }
 
 /// `POST /v1/projects`.

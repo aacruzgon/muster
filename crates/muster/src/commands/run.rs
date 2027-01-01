@@ -1348,6 +1348,7 @@ impl Record {
                     let note = NoteBody {
                         kind: NoteKind::Report,
                         body: text.clone(),
+                        source: None,
                     };
                     handover.request(
                         || shared::post::<_, NoteView>(ctx, &path("/notes"), &note).map(drop),

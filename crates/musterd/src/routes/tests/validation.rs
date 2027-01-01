@@ -146,7 +146,7 @@ async fn a_remote_that_is_not_a_remote_url_is_refused_and_not_mapped() {
 }
 
 #[tokio::test]
-async fn a_note_kind_is_one_of_the_four_and_the_rest_are_refused() {
+async fn a_note_kind_is_one_of_the_set_and_the_rest_are_refused() {
     let app = App::new();
     app.project().await;
     let task = app.task("Work").await;
@@ -159,7 +159,7 @@ async fn a_note_kind_is_one_of_the_four_and_the_rest_are_refused() {
             .await;
         bad(&reply);
     }
-    for kind in ["progress", "finding", "question", "report"] {
+    for kind in ["progress", "finding", "question", "report", "comment"] {
         app.post(
             &format!("/tasks/{task}/notes"),
             &json!({"kind": kind, "body": "x"}),

@@ -1267,6 +1267,9 @@ pub enum NoticeArg {
     /// The project's roadmap changed. Only when named. No server sends it yet, and it is
     /// refused until one does.
     Plan,
+    /// Somebody commented on the task's pull request. Only when named. No server sends it
+    /// yet, and it is refused until one does.
+    Comment,
 }
 
 /// An edge's kind.

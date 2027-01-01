@@ -114,6 +114,7 @@ pub(super) async fn release<S: Store + 'static>(
     TaskPath(id): TaskPath,
     Write { ctx, body }: Write<ReleaseBody>,
 ) -> ApiResult<Response> {
+    super::later::outside_note(body.note_kind)?;
     let note = body.note().map(|(kind, text)| NewNote {
         kind,
         body: text.to_owned(),
@@ -210,17 +211,19 @@ pub(super) async fn defer<S: Store + 'static>(
     Ok(reply(written, &respond))
 }
 
-/// `POST /v1/tasks/{id}/notes`. The author is the caller, never the body.
+/// `POST /v1/tasks/{id}/notes`. The author is the caller, never the body. One with a `source`
+/// that a note of the task has writes nothing, and is answered with that note.
 pub(super) async fn add_note<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
     TaskPath(id): TaskPath,
     Write { ctx, body }: Write<NoteBody>,
 ) -> ApiResult<Response> {
+    super::later::outside_note(body.kind)?;
     let respond = stored(StatusCode::CREATED, |n: &Note| NoteView::from(n));
     let written = state
         .store()
-        .add_note(&ctx, &id, body.kind, body.body, &respond)
+        .add_note(&ctx, &id, body.kind, body.body, body.source, &respond)
         .await?;
     state.search().changed(&id);
     Ok(reply(written, &respond))

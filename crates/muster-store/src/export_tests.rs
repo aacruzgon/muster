@@ -392,6 +392,7 @@ async fn writes_between_pages_are_invisible(store: &SurrealStore) {
             &uwb(4),
             muster_core::NoteKind::Progress,
             "written during the export".to_owned(),
+            None,
             &rsp,
         )
         .await
@@ -438,6 +439,7 @@ async fn writes_between_sizes_and_pages_are_invisible(store: &SurrealStore) {
                 &uwb(task),
                 muster_core::NoteKind::Progress,
                 format!("note {n}"),
+                None,
                 &rsp,
             )
             .await
@@ -495,6 +497,7 @@ async fn writes_between_sizes_and_pages_are_invisible(store: &SurrealStore) {
             &uwb(4),
             muster_core::NoteKind::Progress,
             "written during the export".to_owned(),
+            None,
             &rsp,
         )
         .await
@@ -695,6 +698,7 @@ fn a_notes_size_in_surrealql_is_its_text_len() {
                     &uwb(1),
                     muster_core::NoteKind::Progress,
                     body.clone(),
+                    None,
                     &rsp,
                 )
                 .await

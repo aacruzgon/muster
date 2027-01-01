@@ -147,6 +147,8 @@ enum Step {
         task: u32,
         by: Option<i64>,
     },
+    /// A note: the first and the last agent offer theirs under one source, whose first note
+    /// answers every later one, and the other names none.
     Note {
         who: usize,
         task: u32,
@@ -389,6 +391,7 @@ impl<S: Store> Side<S> {
                         &id(*task),
                         NoteKind::Question,
                         format!("at {now}"),
+                        who.is_multiple_of(2).then(|| "a comment".parse().unwrap()),
                         &response,
                     )
                     .await
@@ -672,6 +675,7 @@ fn by_hand() -> [Vec<Step>; 5] {
             Step::Reap,
             end,
             Step::Note { who: 0, task: 1 },
+            Step::Note { who: 2, task: 1 },
             Step::Reopen { task: 1 },
             Step::Unblock { task: 1 },
         ]

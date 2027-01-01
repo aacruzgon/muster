@@ -75,7 +75,14 @@ async fn task<S: Store>(store: &S, project: &ProjectKey, title: &str, body: &str
 async fn note<S: Store>(store: &S, id: &TaskId, body: &str) {
     let _ = fresh(
         store
-            .add_note(&ctx(), id, NoteKind::Progress, body.to_owned(), &response)
+            .add_note(
+                &ctx(),
+                id,
+                NoteKind::Progress,
+                body.to_owned(),
+                None,
+                &response,
+            )
             .await
             .unwrap(),
     );

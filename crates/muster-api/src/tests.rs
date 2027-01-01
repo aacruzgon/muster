@@ -289,9 +289,50 @@ fn a_release_note_is_progress_unless_the_body_names_its_kind() {
     assert_eq!(schema["properties"]["note_kind"]["default"], "progress");
     assert_eq!(
         schema["properties"]["note_kind"]["enum"],
-        serde_json::json!(["progress", "finding", "question", "report"])
+        serde_json::json!([
+            "progress", "finding", "question", "report", "comment", "outside"
+        ])
     );
     assert_eq!(schema["required"], serde_json::json!(["token"]));
+}
+
+/// A note's source and `withheld` are left out when there is nothing to say, so a note without
+/// them reads and writes as it always did; a source that isn't one line of 1 to 300 characters
+/// is refused.
+#[test]
+fn a_notes_source_is_optional_and_checked_at_the_boundary() {
+    let plain = json!({"kind": "comment", "body": "b"});
+    let body: NoteBody = serde_json::from_value(plain.clone()).unwrap();
+    assert_eq!(body.source, None);
+    assert_eq!(serde_json::to_value(&body).unwrap(), plain);
+    let null = json!({"kind": "comment", "body": "b", "source": null});
+    assert_eq!(serde_json::from_value::<NoteBody>(null).unwrap(), body);
+    let with = |source: &str| {
+        let body = json!({"kind": "outside", "body": "b", "source": source});
+        serde_json::from_value::<NoteBody>(body)
+    };
+    let longest = "s".repeat(300);
+    assert_eq!(with(&longest).unwrap().source.unwrap().as_str(), longest);
+    for refused in ["", " ", "two\nlines", &format!("{longest}s")] {
+        assert!(with(refused).is_err(), "{refused:?}");
+    }
+
+    let mut note = muster_core::Note {
+        task: "uwb-1".parse().unwrap(),
+        author: "mac:w1".parse().unwrap(),
+        kind: muster_core::NoteKind::Comment,
+        body: "b".into(),
+        created_at: t0(),
+        source: None,
+    };
+    let view = serde_json::to_value(NoteView::from(&note)).unwrap();
+    assert_eq!(view.get("source"), None);
+    assert_eq!(view.get("withheld"), None);
+    let read: NoteView = serde_json::from_value(view).unwrap();
+    assert_eq!((read.source, read.withheld), (None, false));
+    note.source = Some("s".parse().unwrap());
+    let view = serde_json::to_value(NoteView::from(&note)).unwrap();
+    assert_eq!(view["source"], "s");
 }
 
 #[test]
@@ -630,6 +671,8 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
         kind: muster_core::NoteKind::Finding.into(),
         body: "it drops frames".into(),
         created_at: t0(),
+        source: Some("https://example.com/pull/1#issuecomment-2".parse().unwrap()),
+        withheld: true,
     };
     let by_agent = HistoryView {
         id: "ev1".parse().unwrap(),
