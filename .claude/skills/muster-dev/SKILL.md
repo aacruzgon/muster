@@ -91,7 +91,7 @@ them; it says how to do the work they govern.
 The audit is a Muster task (`Audit PR #N: ...`, [audit tasks](../../../docs/development/audit.md#audit-tasks)).
 An auditor (a worker that didn't write the change) audits the head,
 reading CI's results and running the PC's heavier checks when the audit needs them. It pushes
-fixes with tests, comments its report, and sets the `audit` commit status on the head it
+fixes with tests, comments its report (`rex-agent comment`, never `gh pr comment`), and sets the `audit` commit status on the head it
 audited. Any later push leaves the new head unaudited, so it needs a re-audit; the orchestrator
 never sets `audit` itself. The orchestrator merges with `gh pr merge <n> --merge` only when
 every CI run on the head is `success` or `skipped`, `gh pr checks` shows `check`, `check-macos`,

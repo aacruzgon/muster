@@ -55,6 +55,7 @@ rex-agent status [--all] [--json]                             # alias: ls; with 
 rex-agent result NAME
 rex-agent close NAME [--remove-worktree] [--done | --blocked REASON] [--force]  # releases its Muster task (see Muster)
 rex-agent quota [--json] [--provider P] [--account A] [--refresh]   # capacity per account (see Quota)
+rex-agent comment N --body-file FILE [--reply-to ID] | N --review FILE | --issue N --body-file FILE | --check  # on GitHub, as the App (see Rules)
 rex-agent --host HOST COMMAND ...                             # run on another machine (see Across machines)
 rex-agent config                                              # the settings in force, as JSON
 ```
@@ -861,6 +862,21 @@ rex-agent spawn --account work [--require-quota] ...
   of them, so replace them before you put any of it on GitHub, and say so in the brief if the
   repository has no rule of its own. Muster's is `docs/development/privacy.md`, with the
   placeholders and a check.
+- **Comments on GitHub go through `rex-agent comment`** where the settings have `[comments]`: it posts
+  under the name of the user's GitHub App, so an agent's words are never taken for the user's. You post
+  that way too. It takes a file in the worker's worktree or share folder (yours: the checkout you run it
+  in), at most 60,000 bytes, and refuses a symbolic link that leads out, a second hard link, anything
+  in `.git` or in another checkout inside that folder, and text that looks like a private key or a token
+  or that holds a Muster token of this machine. `--review FILE` is JSON, `{"body": ..., "comments":
+  [{"path", "line", "body"}]}`, and always a comment, never an approval. It posts only on the repository of the checkout: a worker's own, as
+  recorded at the spawn, and for you the one you run it in, so `cd` to a checkout of the repository you
+  want to post on (`--repo` may only repeat it). A worker already running when `[comments]` was turned
+  on has no record, and its checkout's present origin counts. It runs as one plain command, with no
+  variable set for it. It prints the link. If it refuses, it posts nothing: the worker puts the text in
+  its report. The guard refuses a worker `gh pr comment`, `gh pr review`, `gh issue comment`, a `close`
+  or `reopen` with `--comment`, and the same through `gh api`, on the repositories in the App's
+  `app.toml`, and any command that names the App's folder; the worker's file tools can't open that
+  folder either. `--check` tries the setup, prints the App's name and posts nothing.
 - **Workers never answer the user:** the guard refuses `muster decision answer` of a decision
   addressed to `person`, or whose addressee it can't read, from a Claude or agy worker.
 - **Workers never read what strangers wrote:** the guard refuses `muster show --outside` from a
@@ -955,6 +971,7 @@ another file (a spawn passes it on to the worker).
 | `self`, `hosts` | hostname, none | other machines (see above) |
 | `agents_session` | `"agents"` | the Rex session an SSH spawn opens its worker in |
 | `max_windows` | `64` | `fanout` claims nothing while its Rex session has this many tabs open |
+| `comments` | unset | `[comments] app = "<folder>"`: the GitHub App's folder (`app.toml`, `app.pem`), which turns on `rex-agent comment` and the guard's rule for comments; `gh` and `openssl` if they aren't in a system folder |
 | `build_dirs`, `build_dir_roots` | unset | `rex-agent build-dirs` |
 
 The Codex and agy rules are enforced by `spawn`, not left to the orchestrator's memory.
