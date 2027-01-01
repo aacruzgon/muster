@@ -419,9 +419,9 @@ impl Report {
 }
 
 /// `musterd admin verify`, as `muster_admin`. It holds the admin lock, so it refuses while
-/// `musterd` runs, and a `musterd` started meanwhile waits: a write between two pages could make a
-/// sound task look damaged ([`pages`]). `restore-test` calls [`verify`] and takes no lock, since its
-/// server is its own.
+/// `musterd` runs, and a `musterd` started meanwhile in the same runtime directory waits: a write
+/// between two pages could make a sound task look damaged ([`pages`]). `restore-test` calls
+/// [`verify`] and takes no lock, since its server is its own.
 pub(crate) async fn command(
     setup: &Setup,
     env: &Env,

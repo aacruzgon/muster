@@ -12,9 +12,10 @@
 //! **No snapshot.** `/sql` can't hold a transaction from one request to the next, and each statement
 //! outside one reads its own snapshot, so `verify` has never seen a table and its events at one
 //! moment. It needs a database that nothing writes to, and has one: `restore-test` starts it, and
-//! `musterd admin verify` holds the admin lock, so no `musterd` of this machine's runs. Then every
-//! read sees the same database, however many there are. The history check still counts the tasks it
-//! reads, so a task that came meanwhile, or that a page left out, is an error and not a pass.
+//! `musterd admin verify` holds the admin lock, so no `musterd` ran in the runtime directories it
+//! looks in when it began, and none starts in its own. Then every read sees the same database,
+//! however many there are. The history check still counts the tasks it reads, so a task that came
+//! meanwhile, or that a page left out, is an error and not a pass.
 //!
 //! **The statement cache.** 4.0.1 keeps the compiled form of a statement only if all that changes
 //! in it is a record it reads from, `FROM $id`, or the key of one (its `exec/vm/serve.rs`,
