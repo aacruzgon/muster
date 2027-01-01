@@ -11,10 +11,10 @@
 //! compares the task with ([`Kept`]).
 //!
 //! **No statement asks for each event whether a later one is there.** SurrealDB 4.0.1 answers
-//! such a subquery by reading the whole table, for each event: its planner seeks only an index
-//! on the joined field alone, and `event_task` has three. So the selection reads the events in
-//! the order of `event_task`, in which each task's come together, and judges a task once it has
-//! all of them ([`walk`]). It goes task by task, and not by age, and says where it stopped.
+//! such a subquery by reading the whole table, for each event (docs/data-model.md, "The archive's
+//! later events migration"). So the selection reads the events in the order of `event_task`, in
+//! which each task's come together, and judges a task once it has all of them ([`walk`]). It goes
+//! task by task, and not by age, and says where it stopped.
 //!
 //! The delete writes the cut-off to `event_archive:run`, and beside it, for each task, which of
 //! its events stay. It deletes the events and removes those records again, in one transaction.
