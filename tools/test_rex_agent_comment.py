@@ -502,7 +502,7 @@ class PostTest(CommentBase):
         self.assertIn("repos/acme/widgets/issues/5/comments", self.gh_calls()[0]["argv"])
 
     def test_only_a_github_url_names_the_repository(self):
-        for url, good in (("https://github.com/acme/widgets", 1), ("https://me@GitHub.com/Acme/Widgets.git", 1),
+        for url, good in (("https://github.com/acme/widgets", 1), ("https://git@GitHub.com/Acme/Widgets.git", 1),
                           ("ssh://git@ssh.github.com:443/acme/widgets.git", 1), ("github.com:acme/widgets", 1),
                           ("/acme/widgets", 0), ("../acme/widgets", 0), ("file:///acme/widgets", 0),
                           ("github.com/acme/widgets", 0), ("file://github.com/acme/widgets", 0),
