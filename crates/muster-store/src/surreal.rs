@@ -3399,7 +3399,7 @@ pub(crate) mod tests {
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:22; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:23; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
