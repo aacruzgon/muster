@@ -879,19 +879,28 @@ async fn pump_down(
     close_cut(from, to, Side::ServerToClient, shared).await;
 }
 
+/// TEMPORARY: which mistake `close_cut` makes; 0 for none. Each test runs in its own process.
+pub static PLANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// The end of a cut connection: the client's side closes now; the server's stays open for the
 /// grace, with what it says discarded.
 async fn close_cut(mut from: OwnedReadHalf, to: OwnedWriteHalf, side: Side, shared: &Shared) {
     let grace = shared.control.borrow().cut_grace;
+    let plant = PLANT.load(Ordering::SeqCst);
     match side {
         Side::ClientToServer => {
             drop(from); // the client's read side
-            sleep(grace).await;
+            if plant == 1 {
+                std::future::pending::<()>().await; // never closes the server's side
+            }
+            sleep(if plant == 3 { CUT_GRACE } else { grace }).await; // 3: ignores the set grace
             drop(to);
         }
         Side::ServerToClient => {
-            drop(to); // the client's write side
+            // 4: the client's write side is held until the server's side is done with.
+            let _held = (plant == 4).then_some(to);
             let mut sink = vec![0_u8; CHUNK];
+            let grace = if plant == 2 { Duration::MAX } else { grace }; // 2: no end to the drain
             timeout(grace, async {
                 while let Ok(len) = from.read(&mut sink).await {
                     if len == 0 {

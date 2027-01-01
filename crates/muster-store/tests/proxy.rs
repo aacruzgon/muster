@@ -261,6 +261,16 @@ fn a_write_sent_in_full_commits_but_its_answer_is_lost() {
 /// and the request never ran.
 #[test]
 fn a_slow_request_whose_answer_is_lost_still_commits_within_the_grace() {
+    slow_request_commits();
+}
+
+#[test]
+fn planted_4_the_client_never_hears_of_the_cut() {
+    muster_testkit::proxy::PLANT.store(4, std::sync::atomic::Ordering::SeqCst);
+    slow_request_commits();
+}
+
+fn slow_request_commits() {
     // It sleeps for longer than the proxy's usual grace of 300 ms, then writes: it commits only
     // under the grace set here. The `sleep` function, not the `SLEEP` statement, which needs a
     // root user: refused to this one, it leaves the statements after it to run at once. So the

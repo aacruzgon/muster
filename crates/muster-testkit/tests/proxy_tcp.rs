@@ -272,7 +272,29 @@ async fn cut_next_after_n_bytes_sends_them_and_loses_the_answer() {
 /// A cut keeps the server's side open for the grace that was set, and then closes it: the server
 /// reads its end, and can send nothing more.
 #[tokio::test]
+async fn planted_1_never_closes_the_servers_side() {
+    muster_testkit::proxy::PLANT.store(1, std::sync::atomic::Ordering::SeqCst);
+    grace_ends().await;
+}
+
+#[tokio::test]
+async fn planted_2_drains_without_end() {
+    muster_testkit::proxy::PLANT.store(2, std::sync::atomic::Ordering::SeqCst);
+    grace_ends().await;
+}
+
+#[tokio::test]
+async fn planted_3_ignores_the_set_grace() {
+    muster_testkit::proxy::PLANT.store(3, std::sync::atomic::Ordering::SeqCst);
+    grace_ends().await;
+}
+
+#[tokio::test]
 async fn a_cut_closes_the_servers_side_once_its_grace_is_over() {
+    grace_ends().await;
+}
+
+async fn grace_ends() {
     // Longer than the usual 300 ms, so that a set grace that is ignored shows.
     const GRACE: Duration = Duration::from_millis(700);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
