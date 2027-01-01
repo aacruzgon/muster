@@ -2317,7 +2317,10 @@ fn spawn_reads(client: Client, you: Client, every: Duration) -> (Waiting, mpsc::
             |now| ForYou::fetch(&you, now),
             |snapshot, previous| History::answer(&client, snapshot, previous),
             every,
-            |next| theirs.upgrade().map(|w| leave(&w, next)).is_some(),
+            |next| {
+                let _ = theirs.upgrade().map(|w| leave(&w, next));
+                true
+            },
             &ask_rx,
             Receiver::recv_timeout,
         );
