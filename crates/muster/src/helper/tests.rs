@@ -483,12 +483,12 @@ fn only_a_dead_kept_connection_outlasts_the_limit_for_an_unreachable_server() {
         // A second connection, open to the end of the case, holds the port once the listener
         // is gone: it refuses connections, and no other test's server can be given it and
         // answer in this one's place.
-        let held = (
+        let holding = (
             TcpStream::connect(address).unwrap(),
             listener.accept().unwrap().0,
         );
         // Not even one that names it, as std's `SO_REUSEADDR` would otherwise let it.
-        SockRef::from(&held.1).set_reuse_address(false).unwrap();
+        SockRef::from(&holding.1).set_reuse_address(false).unwrap();
         // Answers one request, and takes no other connection.
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
