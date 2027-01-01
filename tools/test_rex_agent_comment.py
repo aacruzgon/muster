@@ -89,7 +89,7 @@ class Hub:
         self.repositories = [REPO]
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
         self.server.hub = self
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
         self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
 
     def answer(self, method, path, body):
