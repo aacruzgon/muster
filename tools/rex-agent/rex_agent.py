@@ -11593,10 +11593,10 @@ def comment_program(name):
     for path in [os.path.expanduser(named)] if named else [os.path.join(d, name) for d in COMMENT_PROGRAM_DIRS]:
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
-    raise CommentError("no %s at %s: name it in rex-agent's settings, under [comments]"
-                       % (name, named) if named else
-                       "no %s in %s: name it in rex-agent's settings, under [comments]"
-                       % (name, ", ".join(COMMENT_PROGRAM_DIRS)))
+    # git only reads the checkout's origin, which --repo says as well.
+    raise CommentError("no %s at %s: %s" % (
+        name, named or " or ".join(COMMENT_PROGRAM_DIRS), "give --repo OWNER/NAME" if name == "git" else
+        "name it in rex-agent's settings, under [comments]"))
 
 
 def check_app_key(folder):

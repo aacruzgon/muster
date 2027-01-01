@@ -468,7 +468,8 @@ class SetupTest(CommentBase):
         self.settings('app = "%s"\n' % self.app)
         os.environ["PATH"] = self.bin
         with mock.patch.object(self.ra, "COMMENT_PROGRAM_DIRS", ("/nowhere",)):
-            self.refused("under [comments]", "5", "--body-file", "body.md")
+            self.refused("give --repo", "5", "--body-file", "body.md")  # no git to read origin with
+            self.refused("under [comments]", "5", "--repo", REPO, "--body-file", "body.md")
 
     def test_check_tries_the_setup_and_posts_nothing(self):
         code, out, err = self.comment("--check")
