@@ -21,13 +21,17 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALLER = os.path.join(REPO, "deploy", "install-local-mac.sh")
 PREFIX = "test.muster"
 
-# $HOME/stop says where the next run stops: the name of a file, once installed, or `migrate`.
+# $HOME/stop says where the next run stops: the name of a file, once installed, `migrate`, or
+# `bootstrap LABEL`.
 LOG = 'printf \'%s\\n\' "$(basename "$0") $*" >> "$HOME/calls"\n'
 STUBS = {
     "uname": 'case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n',
     "launchctl": LOG + """case "$1" in
   print) [ -e "$HOME/jobs/${2##*/}" ] ;;
-  bootstrap) touch "$HOME/jobs/$(basename "$3" .plist)" ;;
+  bootstrap)
+    name=$(basename "$3" .plist)
+    [ "$(cat "$HOME/stop" 2>/dev/null)" != "bootstrap $name" ] || exit 5
+    touch "$HOME/jobs/$name" ;;
   bootout) rm "$HOME/jobs/${2##*/}" ;;
 esac
 """,
@@ -154,6 +158,19 @@ class RestartRecords(unittest.TestCase):
                             ("at the migration, in step 5", "migrate")):
             with self.subTest(where):
                 self.stopped_run_then_two_more("backup", plist, stop)
+
+    def test_a_record_stays_until_the_agent_is_loaded_again(self):
+        for kind in ("surreal", "backup"):
+            with self.subTest(kind):
+                label = "%s.%s" % (PREFIX, kind)
+                self.write("Library/LaunchAgents/%s.plist" % label, "old\n")
+                self.write("stop", "bootstrap " + label)
+                calls = self.install(fails=True)
+                self.assertEqual((self.changes(calls, kind), self.records()),
+                                 (["bootout", "bootstrap"], [".%s-restart-pending" % kind]))
+                self.write("stop", "")
+                calls = self.install()
+                self.assertEqual((self.changes(calls, kind), self.records()), (["bootstrap"], []))
 
 
 if __name__ == "__main__":
