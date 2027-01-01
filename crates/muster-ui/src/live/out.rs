@@ -118,7 +118,8 @@ impl Out {
             }
             match rustix::io::write(to, &bytes[..bytes.len().min(CHUNK)]) {
                 Ok(n) if n > 0 => {
-                    bytes = &bytes[n..];
+                    let lost = usize::from(n < bytes.len().min(CHUNK));
+                    bytes = &bytes[(n + lost).min(bytes.len())..];
                     moved = Instant::now();
                     *self.moved() = Some(moved);
                 }

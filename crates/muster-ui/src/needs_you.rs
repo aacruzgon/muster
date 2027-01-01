@@ -566,7 +566,6 @@ pub fn run(client: &Client, every: Duration) -> anyhow::Result<()> {
         again = match resumes.recv_timeout(every) {
             Ok(()) => {
                 thread::sleep(SETTLE);
-                while resumes.try_recv().is_ok() {}
                 true
             }
             Err(RecvTimeoutError::Timeout) => false,

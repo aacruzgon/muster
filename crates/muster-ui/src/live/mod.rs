@@ -2499,7 +2499,7 @@ fn reads(
         failures = if next.failure.is_some() {
             failures.saturating_add(1)
         } else {
-            0
+            failures.saturating_sub(1)
         };
         if !send(next) {
             return;
