@@ -102,6 +102,32 @@ async fn delay_slows_each_chunk_and_zero_removes_it() {
     round_trip(&mut client, b"fast", HANG).await;
 }
 
+/// Removing the delay lets go what already waits in it, not only what comes after: a chunk left
+/// to wait it out would hold up everything behind it.
+#[tokio::test]
+async fn removing_the_delay_delivers_what_already_waits_in_it() {
+    let (proxy, _echo) = proxied_echo().await;
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    round_trip(&mut client, b"warm", HANG).await;
+
+    proxy.delay(HANG * 10);
+    client.write_all(b"held").await.unwrap();
+    eventually("the proxy to read the held bytes", || {
+        proxy.bytes_from_client() == 8
+    })
+    .await;
+    let mut buf = [0_u8; 4];
+    let waited = tokio::time::timeout(Duration::from_millis(300), client.read(&mut buf)).await;
+    assert!(waited.is_err(), "the bytes wait, got {waited:?}");
+
+    proxy.delay(Duration::ZERO);
+    tokio::time::timeout(HANG, client.read_exact(&mut buf))
+        .await
+        .expect("the held bytes came once the delay was removed")
+        .unwrap();
+    assert_eq!(&buf, b"held");
+}
+
 #[tokio::test]
 async fn drop_traffic_holds_everything_without_closing_and_forward_delivers_it() {
     let (proxy, _echo) = proxied_echo().await;
