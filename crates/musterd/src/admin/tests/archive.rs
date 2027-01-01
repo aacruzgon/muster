@@ -82,8 +82,7 @@ async fn over_the_socket_uses_musterds_clock_writes_mode_600_jsonl_and_deletes_i
     let rig = Rig::new("127.0.0.1:1");
     let fixed_now: Timestamp = "2026-12-09T02:00:00Z".parse().unwrap();
     let expected_cutoff = fixed_now.checked_sub(EVENT_RETENTION).unwrap();
-    let clock = MemClock::new(fixed_now);
-    let store = Arc::new(MemStore::new(clock));
+    let store = Arc::new(MemStore::new(MemClock::new(fixed_now)));
 
     let mut seq = 0;
     let t1 = seed_two_revisions(

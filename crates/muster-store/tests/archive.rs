@@ -2046,8 +2046,8 @@ fn measure_the_archive_at_n4s_scale() {
                 let page = store.archivable_events(Timestamp::now(), from.as_ref(), limit(1000));
                 let page = page.await.unwrap();
                 selects.push(asked.elapsed());
-                // As many ids as one request of the job's over the admin socket holds.
-                for ids in ids(&page.events).chunks(100) {
+                // About as many ids as one request of the job's over the admin socket holds.
+                for ids in ids(&page.events).chunks(110) {
                     let asked = Instant::now();
                     taken += delete_now(&store, ids).await;
                     deletes.push(asked.elapsed());

@@ -160,7 +160,7 @@ const HISTORIES: &str = concat!(brief!(), "event WHERE task IN $tasks");
 const SIZES: &str = "RETURN array::map($ids, |$id| \
      (SELECT VALUE bytes::len(encoding::cbor::encode([before, after])) FROM ONLY $id))";
 
-/// Only the whole rows that fit the reply budget, in the candidates' order.
+/// Only the whole rows that fit the reply budget, by `at`, then id.
 const SELECT: &str = "SELECT *, record::id(id) AS key, \
      IF task != NONE { record::id(task) } ELSE { NONE } AS task_key \
      FROM $ids ORDER BY at, id";
@@ -463,7 +463,7 @@ async fn sizes(tx: &Tx, ids: Vec<RecordId>) -> Result<Vec<u64>, Fail> {
     Ok(res.take(0)?)
 }
 
-/// How many of `ids`, the oldest candidates, fit `budgets`; `sizes` reads their sizes, in the
+/// How many of `ids`, the first candidates, fit `budgets`; `sizes` reads their sizes, in the
 /// same snapshot as their full read.
 ///
 /// Sizing an event reads it whole, so this sizes the first alone, then twice as many at a time,
