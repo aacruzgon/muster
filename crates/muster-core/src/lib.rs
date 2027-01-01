@@ -29,7 +29,7 @@ mod task;
 mod task_text;
 
 pub use agent::{Agent, AgentKind};
-pub use brief::{Brief, BriefNote};
+pub use brief::{Brief, BriefNeighbour, BriefNote, BriefPlace};
 pub use display::DisplayStatus;
 pub use error::{ExitCode, UnknownExitCode};
 pub use event::{

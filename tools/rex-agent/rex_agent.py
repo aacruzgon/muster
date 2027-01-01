@@ -3485,7 +3485,8 @@ BRIEF_LAST_NOTES = 5
 
 def render_brief(detail):
     """muster_core::Brief::render, for a CLI without `show --brief`: the same Markdown from
-    `muster --json show ID --notes`. Keep in step with crates/muster-core/src/brief.rs."""
+    `muster --json show ID --notes`. Keep in step with crates/muster-core/src/brief.rs, but for
+    its "Where this fits": a CLI that old doesn't read a task's place in the roadmap."""
     t = detail["task"]
     tid = t["id"]
     links = detail.get("links") or []
