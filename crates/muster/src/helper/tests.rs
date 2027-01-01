@@ -518,6 +518,9 @@ fn only_a_dead_kept_connection_outlasts_the_limit_for_an_unreachable_server() {
             ErrorKind::ConnectionRefused,
             "{kept:?}"
         );
+        // FORCING: a listener that names the port is turned away.
+        let came = TcpListener::bind(address).map_err(|e| e.kind());
+        assert_eq!(came.map(drop), Err(ErrorKind::AddrInUse), "{kept:?}");
         let began = Instant::now();
         let e = note(&client(policy)).unwrap_err();
         let took = began.elapsed();
@@ -950,6 +953,11 @@ fn a_restarted_server_is_connected_to_again() {
     read(&home.client(&first.url(), patient()));
     assert!(first.seen().iter().all(|s| s.connection == 0));
     first.stop();
+    // FORCING: the connections that were open still hold the port, so no port 0 is given it
+    // before `Keeping::on` takes it again.
+    let other = tokio::net::TcpSocket::new_v4().unwrap();
+    let came = other.bind(first.address).map_err(|e| e.kind());
+    assert_eq!(came, Err(ErrorKind::AddrInUse));
     let second = Keeping::on(first.address, |_, _| ok(r#"{"a":2}"#));
     for _ in 0..2 {
         assert_eq!(
@@ -1049,6 +1057,9 @@ fn a_helper_that_cant_connect_leaves_it_to_the_command_and_ends() {
     // Held, so that no other test's server answers there.
     let port = RefusingPort::hold();
     let home = Home::new(&port.url());
+    // FORCING: a listener that names the port is turned away.
+    let came = TcpListener::bind(port.addr()).map_err(|e| e.kind());
+    assert_eq!(came.map(drop), Err(ErrorKind::AddrInUse));
     let running = home.serve(options());
     let policy = Policy {
         deadline: Duration::from_millis(400),
@@ -1196,4 +1207,97 @@ fn a_helper_is_started_once_and_with_nothing_secret() {
             .count(),
         1
     );
+}
+
+// FORCING: the two tests as they were, with the port taken.
+#[test]
+fn forced_old_only_a_dead_kept_connection() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Kept {
+        /// Open, but nobody reads it, as when the network dropped it.
+        Dead,
+        /// Closed by the server, as when `musterd` stops.
+        Closed,
+        /// None: the command has no helper.
+        None,
+    }
+
+    let default = Policy::default();
+    assert_eq!(default.unreachable, Duration::from_secs(3));
+    assert_eq!(default.deadline, Duration::from_secs(5));
+    // The same two limits, shorter.
+    let policy = Policy {
+        attempt: Duration::from_millis(500),
+        connect: Duration::from_millis(200),
+        unreachable: Duration::from_millis(600),
+        deadline: Duration::from_millis(1500),
+        ..default
+    };
+    for (kept, limit) in [
+        (Kept::Dead, policy.deadline),
+        (Kept::Closed, policy.unreachable),
+        (Kept::None, policy.unreachable),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
+        // Answers one request, and takes no other connection.
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(listener);
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let answer = b"HTTP/1.1 200 OK\r\nMuster-API-Version: 1\r\nMuster-Min-CLI-Version: 0.1.0\r\nContent-Length: 2\r\n\r\n{}";
+            stream.write_all(answer).unwrap();
+            stream
+        });
+        let home = Home::new(&url);
+        let _served = (kept != Kept::None).then(|| home.serve(options()));
+        let client = |policy| match kept {
+            Kept::None => direct(&url, policy),
+            _ => home.client(&url, policy),
+        };
+        read(&client(patient()));
+        let stream = server.join().unwrap();
+        let _open = (kept == Kept::Dead).then_some(stream);
+        // FORCING: in the case that failed, another test's server is given the freed port.
+        let _other = (kept == Kept::None)
+            .then(|| Keeping::on(address, |_, _| Reply::Answer(401, "{}".to_owned())));
+        let began = Instant::now();
+        let e = note(&client(policy)).unwrap_err();
+        let took = began.elapsed();
+        assert_eq!(e.exit_code(), ExitCode::Unreachable, "{kept:?}");
+        let ClientError::Unreachable { deadline, .. } = &e else {
+            panic!("{kept:?}: {e:?}");
+        };
+        assert_eq!(*deadline, limit, "{kept:?}");
+        // It used that time, less the last pause.
+        assert!(took + policy.backoff * 3 / 2 >= limit, "{kept:?}: {took:?}");
+    }
+}
+
+#[test]
+fn forced_old_a_helper_that_cant_connect() {
+    let mut server = Keeping::start(|_, _| ok(r#"{"a":1}"#));
+    let home = Home::new(&server.url());
+    server.stop();
+    // FORCING: another test's server is given the freed port.
+    let _other = Keeping::on(server.address, |_, _| Reply::Answer(401, "{}".to_owned()));
+    let running = home.serve(options());
+    let policy = Policy {
+        deadline: Duration::from_millis(400),
+        unreachable: Duration::from_millis(400),
+        ..Policy::default()
+    };
+    let error = |client: Client| {
+        let e = client.read::<Value>("/ready", &[]).unwrap_err();
+        crate::error::CliError::from(e).problem()
+    };
+    let through = error(home.client(&server.url(), policy));
+    assert_eq!(through, error(direct(&server.url(), policy)));
+    ends(running);
 }
