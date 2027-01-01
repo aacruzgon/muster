@@ -94,6 +94,11 @@ fn init_adopts_the_epics_it_names_in_their_order_or_every_one_or_none() {
     assert_eq!(order(&rig), ["app-1", "app-2"]);
 }
 
+/// The order of [`planned`]'s nodes with these tasks under `app-3`.
+fn all<'a>(tasks: [&'a str; 3]) -> Vec<&'a str> {
+    [&["app-1", "app-3"][..], &tasks, &["app-2"]].concat()
+}
+
 #[test]
 fn place_moves_a_task_to_each_kind_of_place_and_says_from_where() {
     let rig = planned();
@@ -101,12 +106,6 @@ fn place_moves_a_task_to_each_kind_of_place_and_says_from_where() {
         let words = ["roadmap", "place", "app-6", "--reason", "why not"].iter();
         let out = rig.run(&words.chain(args).copied().collect::<Vec<_>>());
         out.out().to_owned()
-    };
-    let all = |tasks: [&str; 3]| {
-        let mut ids = vec!["app-1", "app-3"];
-        ids.extend(tasks);
-        ids.push("app-2");
-        ids
     };
     let text = place(&["--under", "app-3"]);
     assert_eq!(
@@ -674,12 +673,12 @@ fn the_markdown_block_has_the_plan_and_names_nobody() {
 #[test]
 fn into_replaces_the_block_in_a_file_and_leaves_a_file_without_one_alone() {
     let rig = planned();
-    let file = rig.work().join("roadmap.md");
-    let args = ["roadmap", "--markdown", "--into", "roadmap.md"];
+    let file = rig.work().join("the-plan.md");
+    let args = ["roadmap", "--markdown", "--into", "the-plan.md"];
     let old =
         "# Plan\n\n<!-- muster roadmap: begin -->\nold\n<!-- muster roadmap: end -->\n\nend\n";
     std::fs::write(&file, old).unwrap();
-    assert_eq!(app(&rig, &args), "wrote app's roadmap into roadmap.md\n");
+    assert_eq!(app(&rig, &args), "wrote app's roadmap into the-plan.md\n");
     let text = std::fs::read_to_string(&file).unwrap();
     let block = app(&rig, &["roadmap", "--markdown"]);
     assert_eq!(text, format!("# Plan\n\n{block}\nend\n"));

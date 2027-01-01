@@ -1569,7 +1569,7 @@ mod tests {
             &["roadmap", "app-3", "--closed"],
             &["roadmap", "--all"],
             &["roadmap", "--drift"],
-            &["roadmap", "--markdown", "--into", "docs/roadmap.md"],
+            &["roadmap", "--markdown", "--into", "docs/the-plan.md"],
             // A global flag may stand anywhere, before the subcommand too.
             &["roadmap", "--json", "--project", "app", "init", "App"],
             &["roadmap", "init", "App", "--adopt"],
