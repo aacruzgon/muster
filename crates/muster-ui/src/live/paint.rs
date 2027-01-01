@@ -161,13 +161,6 @@ impl Painter {
         self.busy().then_some(self.since)
     }
 
-    /// As if what is being made was asked for this moment, and no time passes after: a test of
-    /// what waits for the images then waits for them alone.
-    #[cfg(test)]
-    pub(crate) fn hold(&mut self) {
-        self.since = Instant::now() + Duration::from_secs(3_600);
-    }
-
     /// Takes in what has been made, waiting until `until` for all of it.
     ///
     /// # Errors
