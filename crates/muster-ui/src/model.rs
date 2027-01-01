@@ -1749,7 +1749,9 @@ fn strips(
                 .and_then(|d| d.notes.clone())
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|n| n.created_at >= claim.claimed_at)
+                // A stranger's comment says nothing of the holder: not that it is at work, nor
+                // that its report has been answered.
+                .filter(|n| n.created_at >= claim.claimed_at && !crate::focus::is_outside(n))
                 .collect::<Vec<_>>();
             let seen_until = match snapshot.busy_notes.get(&t.id) {
                 Some(read_at) => *read_at,

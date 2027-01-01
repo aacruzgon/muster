@@ -17,6 +17,7 @@ use muster_core::TaskId;
 
 use super::{NARROW_BELOW, Screen, fitted_keys, section, tab_row, team, too_narrow};
 use crate::canvas::{Canvas, Pen, width};
+use crate::focus::outside_line;
 use crate::keys::{self, Does, On, may, must};
 use crate::markdown::{self, Line};
 use crate::model::{DeferralForm, Model};
@@ -291,7 +292,11 @@ fn lines(
                 (format!(" ({}):", n.kind), p.quiet),
             ];
             out.extend(runs(&spans, room));
-            out.extend(markdown(&n.body, 4, room, style));
+            if let Some(line) = outside_line(n) {
+                out.extend(runs(&[("    ".to_owned(), p.quiet), (line, p.value)], room));
+            } else {
+                out.extend(markdown(&n.body, 4, room, style));
+            }
         }
     }
     if let Some(events) = &detail.events {

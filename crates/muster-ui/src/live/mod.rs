@@ -19,6 +19,7 @@ mod cells;
 mod kitty;
 mod marks;
 mod out;
+mod outside;
 mod pace;
 mod paint;
 mod term;
@@ -45,6 +46,7 @@ use ratatui_core::layout::Rect;
 pub use self::kitty::Medium;
 use self::kitty::{Files, Images, Slot};
 use self::marks::Marks;
+use self::outside::Outside;
 use self::pace::{ACK_WAIT, Cell, Pace};
 use self::paint::{Job, Painter};
 use self::term::{Asked, Input, Pane, PaneSize, Quit};
@@ -81,6 +83,9 @@ pub enum Source {
         /// A fifth, acting as you: it moves your read position when you mark notices
         /// read, the one thing the UI writes.
         act: Box<Client>,
+        /// A sixth, reading as you what people from outside wrote, and only when you press its
+        /// key; none in a worker's environment, where no person is.
+        outside: Option<Box<Client>>,
     },
     /// A snapshot file: a still view, for review.
     File(Box<Snapshot>),
@@ -316,6 +321,8 @@ struct View {
     focus_ask: Option<mpsc::Sender<FocusAsk>>,
     /// What the focus reader read.
     focus_read: Option<Receiver<Dossiers>>,
+    /// What people from outside wrote on the task whose sheet is open.
+    outside: Outside,
     /// The dependency graph: what is asked of it and its reader.
     graph: GraphPane,
     /// The Agents tab: its grouping, folds, scroll and selection.
@@ -659,6 +666,7 @@ impl View {
             details: Vec::new(),
             focus_ask: r.focus_ask,
             focus_read: r.focus_read,
+            outside: r.outside,
             graph: GraphPane::new(r.graph_ask, r.graph_read),
             team: TeamPane::default(),
             inbox: InboxPane::new(r.marks),
@@ -729,6 +737,7 @@ impl View {
             }
             dirty |= self.take_polls();
             dirty |= self.take_marks();
+            dirty |= self.outside.take();
             if let Some(rx) = &self.graph.read {
                 while let Ok(read) = rx.try_recv() {
                     self.snapshot.graph = Some(read);
@@ -887,7 +896,7 @@ impl View {
         if self.painter.busy() {
             wait = wait.min(IMAGES_TICK);
         }
-        if self.inbox.marks.waiting() {
+        if self.inbox.marks.waiting() || self.outside.waiting() {
             wait = wait.min(MARKS_TICK);
         }
         let now = Instant::now();
@@ -1353,6 +1362,7 @@ impl View {
                 Some((Focus::Task(_), _)) => On::Task,
                 Some((Focus::Agent(_), _)) => On::Agent,
                 Some((Focus::NeedsYou, _)) => On::Queue,
+                Some((Focus::Outside(_), _)) => On::Outside,
                 None => On::view(self.screen),
             }
         }
@@ -1391,7 +1401,9 @@ impl View {
             // As far as there is: the frame stops at the last line.
             Does::Last => return self.scroll(i32::MAX),
             Does::First => return self.scroll(i32::MIN),
-            Does::Brief | Does::ItsAgent | Does::ItsTask => return self.detail_key(does),
+            Does::Brief | Does::ItsAgent | Does::ItsTask | Does::Outside => {
+                return self.detail_key(does);
+            }
             // Only the task view shows the style, so only there does a key change it.
             Does::Style => return self.toggle_style(),
             Does::ByStep | Does::MoreHops | Does::FewerHops | Does::Critical | Does::Panel => {
@@ -1418,6 +1430,7 @@ impl View {
                     let _ = tx.send(());
                 }
                 self.ask_focus();
+                self.ask_outside();
                 self.ask_graph();
                 self.note = Some(("reading now".to_owned(), Instant::now() + NOTE_FOR));
                 // A terminal can drop images without a word, and only you see it.
@@ -1449,6 +1462,7 @@ impl View {
                 self.most = u16::MAX;
                 return Step::Redraw;
             }
+            Some(Focus::Task(id)) if does == Does::Outside => Some(Focus::Outside(id)),
             Some(Focus::Task(id)) => {
                 let task = self.snapshot.tasks.iter().find(|t| t.id == id);
                 let holder = task.and_then(|t| crate::focus::holder(t).cloned());
@@ -1457,7 +1471,7 @@ impl View {
             Some(Focus::Agent(agent)) => crate::focus::claims(&self.snapshot, &agent)
                 .first()
                 .map(|t| Focus::Task(t.id.clone())),
-            Some(Focus::NeedsYou) | None => None,
+            Some(Focus::NeedsYou | Focus::Outside(_)) | None => None,
         };
         next.map_or(Step::Stay, |focus| self.open(focus))
     }
@@ -1666,7 +1680,16 @@ impl View {
             self.details.push((focus, 0));
         }
         self.ask_focus();
+        self.ask_outside();
         Step::Redraw
+    }
+
+    /// Asks for what people from outside wrote, when its sheet is the one on top: you opened it,
+    /// or asked to read now. No poll does.
+    fn ask_outside(&mut self) {
+        if let Some((Focus::Outside(id), _)) = self.details.last() {
+            self.outside.ask(id);
+        }
     }
 
     /// Asks the focus reader for the detail screen on top: its tasks, each at its
@@ -1675,7 +1698,7 @@ impl View {
         let (Some(tx), Some((focus, _))) = (&self.focus_ask, self.details.last()) else {
             return;
         };
-        if *focus == Focus::NeedsYou {
+        if matches!(focus, Focus::NeedsYou | Focus::Outside(_)) {
             return;
         }
         let wanted = crate::focus::wanted(&self.snapshot, focus, Timestamp::now());
@@ -1813,8 +1836,11 @@ impl View {
             match focus.clone() {
                 Focus::Task(id) => self.read_task(&id, now),
                 Focus::Agent(agent) => self.read_agent(&agent, now),
-                Focus::NeedsYou => {}
+                Focus::NeedsYou | Focus::Outside(_) => {}
             }
+        }
+        if !matches!(self.details.last(), Some((Focus::Outside(_), _))) {
+            self.outside.close();
         }
         let tz = self.tz.clone();
         let mut model = Model::drawn(&self.snapshot, now, drawn_at, tz, self.stale_after);
@@ -1857,6 +1883,15 @@ impl View {
                     self.text_form,
                     *scroll,
                     &mut self.queue,
+                ),
+                Focus::Outside(id) => screens::outside::draw(
+                    &model,
+                    &mut canvas,
+                    self.screen,
+                    id,
+                    self.text_form,
+                    *scroll,
+                    self.outside.reading(),
                 ),
             };
             *scroll = (*scroll).min(most);
@@ -2345,6 +2380,7 @@ struct Readers {
     graph_ask: Option<mpsc::Sender<GraphAsk>>,
     graph_read: Option<Receiver<Answer<GraphRead>>>,
     marks: Marks,
+    outside: Outside,
 }
 
 /// Starts the readers of `source`: none for a file, which is the snapshot; for a server,
@@ -2361,6 +2397,7 @@ fn readers(source: Source, now: Timestamp) -> Readers {
             graph_ask: None,
             graph_read: None,
             marks: Marks::default(),
+            outside: Outside::default(),
         },
         Source::Server {
             client,
@@ -2369,6 +2406,7 @@ fn readers(source: Source, now: Timestamp) -> Readers {
             focus,
             graph,
             act,
+            outside,
         } => {
             let (waiting, ask_tx) = spawn_reads(*client, *you, every);
             let (focus_tx, focus_rx) = spawn_focus(*focus);
@@ -2384,6 +2422,7 @@ fn readers(source: Source, now: Timestamp) -> Readers {
                 graph_ask: Some(graph_tx),
                 graph_read: Some(graph_rx),
                 marks: Marks::start(*act),
+                outside: outside.map_or_else(Outside::default, |you| Outside::start(*you)),
             }
         }
     }
@@ -2809,6 +2848,7 @@ mod tests {
             details: Vec::new(),
             focus_ask: None,
             focus_read: None,
+            outside: super::Outside::default(),
             graph: super::GraphPane::default(),
             team: super::TeamPane::default(),
             inbox: super::InboxPane::default(),
@@ -4662,6 +4702,144 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("kept"), [7]);
     }
 
+    /// The frame on screen, a line a row, and that nothing in it acts on the pane.
+    fn on_screen(view: &mut View) -> String {
+        view.frame().expect("a frame");
+        let cells = view.shown.as_ref().expect("a frame");
+        let mut out = String::new();
+        super::cells::draw(&mut out, None, cells);
+        only_our_escapes(&out);
+        (0..cells.area.height)
+            .map(|y| {
+                let row = (0..cells.area.width).map(|x| cells[(x, y)].symbol());
+                row.collect::<String>().trim_end().to_owned() + "\n"
+            })
+            .collect()
+    }
+
+    /// Waits for the text from outside that the open sheet asked for.
+    fn outside_came(view: &mut View) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !view.outside.take() {
+            assert!(Instant::now() < end, "no answer");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `u` in a task's detail reads what people from outside wrote, as you, and nothing else
+    /// does. It is quoted, with what a pane would act on written out; no snapshot holds it, and
+    /// it goes with its sheet.
+    #[test]
+    fn what_strangers_wrote_is_read_at_a_key_and_goes_with_its_sheet() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let asked = || ASKED.load(Ordering::SeqCst);
+        let mut view = still(None, None);
+        view.snapshot =
+            serde_json::from_str(include_str!("../../tests/fixtures/agent-detail.json"))
+                .expect("the fixture");
+        view.outside = super::Outside::with(|id| {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            let note = serde_json::json!({
+                "task": id, "author": "pc:ci-reporter", "kind": "outside",
+                "body": format!("{HOSTILE}\n\nzebrafinch \u{202e}here"),
+                "created_at": "2026-12-08T10:00:00Z", "source": "https://example.com/2 t"
+            });
+            Ok(vec![serde_json::from_value(note).expect("a note")])
+        });
+        let id: muster_core::TaskId = "mus-74".parse().expect("an id");
+        view.open(Focus::Task(id.clone()));
+        view.key('r');
+        let _ = on_screen(&mut view);
+        assert_eq!(asked(), 0, "only the key asks");
+
+        assert_eq!(view.key('u'), Step::Redraw);
+        assert_eq!(view.on(), On::Outside);
+        assert!(on_screen(&mut view).contains("reading it as you"));
+        outside_came(&mut view);
+        let shown = on_screen(&mut view);
+        for expected in [
+            "UNTRUSTED: people who can't write to the repository",
+            "https://example.com/2 t",
+            "  > x\\u{1b}]52;c;ZXZpbA==\\u{7}\\u{1b}]0;owned",
+            "  >\n   > zebrafinch \\u{202e}here\n",
+            "@mus-74/outside",
+        ] {
+            assert!(shown.contains(expected), "{expected:?}:\n{shown}");
+        }
+        let snapshot = serde_json::to_string(&view.snapshot).expect("JSON");
+        assert!(
+            !snapshot.contains("zebrafinch"),
+            "the text is in a snapshot"
+        );
+        // To read now reads it again, and shows what it has until then.
+        view.key('r');
+        assert!(on_screen(&mut view).contains("zebrafinch"));
+        outside_came(&mut view);
+        assert_eq!(asked(), 2);
+
+        assert_eq!(view.back(), Step::Redraw);
+        assert!(!on_screen(&mut view).contains("zebrafinch"));
+        assert_eq!(view.details, [(Focus::Task(id), 0)]);
+        // Opened again, it is read again: nothing was kept.
+        view.key('u');
+        assert!(on_screen(&mut view).contains("reading it as you"));
+    }
+
+    /// No screen shows the text of a note from outside, whatever the server sent with it: only
+    /// its length and its link.
+    #[test]
+    fn no_screen_shows_what_strangers_wrote() {
+        let text = include_str!("../../tests/fixtures/since-you-left.json");
+        let mut s: Value = serde_json::from_str(text).expect("the fixture");
+        for d in s["details"].as_array_mut().expect("the details") {
+            for n in d["notes"].as_array_mut().into_iter().flatten() {
+                n["kind"] = Value::from("outside");
+                n["body"] = Value::from("zebrafinch PR #9");
+                n["source"] = Value::from("https://example.com/2 t");
+            }
+        }
+        let s: Snapshot = serde_json::from_value(s).expect("a snapshot");
+        let mut view = still(None, None);
+        view.snapshot = s.clone();
+        for (cols, rows) in [(200, 120), (60, 200)] {
+            (view.size.cols, view.size.rows) = (cols, rows);
+            for tab in ['1', '2', '3', '4', '5', '6'] {
+                view.key(tab);
+                let shown = on_screen(&mut view);
+                assert!(!shown.contains("zebrafinch"), "{tab} at {cols}:\n{shown}");
+            }
+            let noted = s.details.iter().filter(|d| {
+                let notes = d.notes.as_ref();
+                notes.is_some_and(|notes| !notes.is_empty())
+            });
+            let mut seen = 0;
+            for d in noted {
+                view.open(Focus::Task(d.task.id.clone()));
+                for brief in [false, true] {
+                    if brief {
+                        view.key('b');
+                    }
+                    let shown = on_screen(&mut view);
+                    assert!(!shown.contains("zebrafinch"), "{brief}, {cols}:\n{shown}");
+                    let length = "Withheld: 16 characters from outside";
+                    assert!(shown.contains(length), "{brief}, {cols}:\n{shown}");
+                }
+                view.back();
+                let shown = on_screen(&mut view);
+                let keys = shown.lines().rfind(|l| !l.trim().is_empty());
+                assert!(
+                    cols < 200 || keys.is_some_and(|k| k.contains("from outside")),
+                    "its key:\n{shown}"
+                );
+                view.back();
+                seen += 1;
+            }
+            assert!(seen > 0, "the fixture has no notes");
+        }
+    }
+
     #[test]
     fn a_detail_opens_over_the_screen_and_escape_steps_back_through_them() {
         let mut view = still(None, None);
@@ -5385,6 +5563,7 @@ mod tests {
                 focus: client(),
                 graph: client(),
                 act: client(),
+                outside: Some(client()),
             };
             let readers = super::readers(source, jiff::Timestamp::UNIX_EPOCH);
             assert_eq!(readers.stale_after, jiff::SignedDuration::from_secs(after));
