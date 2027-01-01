@@ -74,17 +74,22 @@ impl<C: FnMut() -> Instant> Turns<C> {
             next: None,
         }
     }
+
+    /// Passes with no budget: each asks for every project.
+    const fn unbudgeted(clock: C) -> Self {
+        Self {
+            clock,
+            budget: Duration::MAX,
+            next: None,
+        }
+    }
 }
 
 impl Turns<fn() -> Instant> {
     /// For a single pass: with no next one to ask what it leaves, it asks for every project.
     #[must_use]
     pub fn once() -> Self {
-        Self {
-            clock: Instant::now,
-            budget: Duration::MAX,
-            next: None,
-        }
+        Self::unbudgeted(Instant::now)
     }
 }
 
@@ -508,6 +513,20 @@ pub fn read(
             ..read
         }
     }))
+}
+
+/// [`read`] once, as `muster-ui render` and `snapshot` do: with nothing read before, and no
+/// next pass to ask what it would leave, every project is asked, however long the reads that
+/// fail take by `clock`.
+pub fn read_all(
+    client: &Client,
+    snapshot: &Snapshot,
+    hops: u8,
+    procedures_of: &[ProjectKey],
+    clock: impl FnMut() -> Instant,
+) -> Answer<GraphRead> {
+    let turns = &mut Turns::unbudgeted(clock);
+    read(client, snapshot, hops, None, procedures_of, turns)
 }
 
 /// The procedures of `projects`, one request a project, and a line for each that wasn't read.

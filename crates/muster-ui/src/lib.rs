@@ -41,7 +41,7 @@ pub mod words;
 
 use std::io::Write as _;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use clap::Parser as _;
@@ -234,9 +234,7 @@ fn read_once(focus: Option<&Focus>, graph: GraphReads) -> anyhow::Result<Snapsho
             Vec::new()
         };
         let hops = frontier::HOPS;
-        // One read, with no next pass to ask for what it would leave.
-        let turns = &mut frontier::Turns::once();
-        let read = frontier::read(&client, &snapshot, hops, None, &procedures_of, turns);
+        let read = frontier::read_all(&client, &snapshot, hops, &procedures_of, Instant::now);
         snapshot.graph = Some(read);
     }
     if let Some(focus) = focus {

@@ -314,29 +314,60 @@ fn a_graph_that_is_not_read_is_said() {
     assert!(text(&s, 171).contains("graph forbidden"));
 }
 
-/// Against a server whose graph reads all run out of the store's time, a pass starts no read
-/// once they have taken 6 s, and those after it reach the projects it left.
-#[test]
-fn graph_reads_that_time_out_are_budgeted_and_go_round() {
-    let (stub, mut s) = (Stub::new(), fixture("graph"));
+/// A project each, with open work, whose graph reads run out of the store's time on `stub`.
+const TIMING_OUT: [&str; 5] = ["api", "app", "cli", "doc", "web"];
+
+fn timing_out(stub: &Stub) -> Snapshot {
+    let mut s = fixture("graph");
     let open = |t: &&muster_api::TaskView| t.status.known() != Some(&muster_core::Status::Closed);
     let task = s.tasks.iter().find(open).expect("an open task").clone();
-    let projects = ["api", "app", "cli", "doc", "web"];
-    s.tasks = projects
+    s.tasks = TIMING_OUT
         .iter()
         .map(|project| {
             let mut task = task.clone();
             task.id = format!("{project}-1").parse().unwrap();
-            stub.bad(&format!("/v1/projects/{project}/graph"), 503, NO_TIME);
+            stub.bad(&graph_path(project), 503, NO_TIME);
             task
         })
         .collect();
-    let graphs = |state: &Mutex<State>| -> Vec<String> {
-        let mut seen = state.lock().unwrap().seen.clone();
-        seen.retain(|p| p.ends_with("/graph"));
-        seen.dedup();
-        seen
+    s
+}
+
+fn graph_path(project: &str) -> String {
+    format!("/v1/projects/{project}/graph")
+}
+
+/// The graph reads the stub has had, a request sent again counted once.
+fn graphs(state: &Mutex<State>) -> Vec<String> {
+    let mut seen = state.lock().unwrap().seen.clone();
+    seen.retain(|p| p.ends_with("/graph"));
+    seen.dedup();
+    seen
+}
+
+/// `render` and `snapshot` have no next pass, so their read asks every project, however long
+/// the reads that fail take.
+#[test]
+fn a_single_read_asks_every_project_however_long_failures_take() {
+    let stub = Stub::new();
+    let s = timing_out(&stub);
+    // Each look at the clock is 3 s on: a budget would end the pass after two reads.
+    let mut at = Instant::now();
+    let clock = move || {
+        at += Duration::from_secs(3);
+        at
     };
+    let got = frontier::read_all(&stub.patient(), &s, frontier::HOPS, &[], clock);
+    assert_eq!(graphs(&stub.state), TIMING_OUT.map(graph_path));
+    assert_eq!(got, Answer::Failed(NO_TIME.to_owned()));
+}
+
+/// Against a server whose graph reads all run out of the store's time, a pass starts no read
+/// once they have taken 6 s, and those after it reach the projects it left.
+#[test]
+fn graph_reads_that_time_out_are_budgeted_and_go_round() {
+    let stub = Stub::new();
+    let mut s = timing_out(&stub);
     // A clock on which each request the server has had took 2 s.
     let (state, start) = (Arc::clone(&stub.state), Instant::now());
     let mut turns = frontier::Turns::new(move || {
@@ -348,8 +379,7 @@ fn graph_reads_that_time_out_are_budgeted_and_go_round() {
     for want in [["api", "app", "cli"], ["doc", "web", "api"]] {
         let got = frontier::read(&client, &s, frontier::HOPS, None, &[], &mut turns);
         let seen = graphs(&stub.state);
-        let want = want.map(|project| format!("/v1/projects/{project}/graph"));
-        assert_eq!(seen[asked..], want);
+        assert_eq!(seen[asked..], want.map(graph_path));
         asked = seen.len();
         assert_eq!(got, Answer::Failed(NO_TIME.to_owned()));
         s.graph = Some(got);
