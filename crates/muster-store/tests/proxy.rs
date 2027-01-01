@@ -119,10 +119,26 @@ fn delay_slows_a_store_call() {
             "took {:?}",
             started.elapsed()
         );
-        // A delay past the call's deadline, removed before it: the call would fail with it.
+        // A delay past the call's deadline, removed once a request waits in it. Which one doesn't
+        // matter: the SDK sends some of its own, a `detach` after each call and a ping every 5
+        // seconds, and what waits holds up all that comes after it.
+        //
+        // The first call's `detach` may have been read before `before` is, and wait already: then
+        // no more bytes are read until the delay goes, so the wait for them ends by itself.
         proxy.delay(deadline * 10);
-        proxy.delay(Duration::ZERO);
-        store.check_clock().await.unwrap();
+        let before = proxy.bytes_from_client();
+        let (called, ()) = tokio::join!(store.check_clock(), async {
+            let more = async {
+                while proxy.bytes_from_client() == before {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(1), more)
+                .await
+                .ok();
+            proxy.delay(Duration::ZERO);
+        });
+        called.unwrap();
     });
 }
 
@@ -292,6 +308,9 @@ fn a_slow_request_whose_answer_is_lost_still_commits_within_the_grace() {
     });
 }
 
+/// The cut is keyed on the commit: a count of bytes would cut whatever the connection sent next,
+/// and a ping of the SDK's could take the cut and leave the write to go through on a new
+/// connection.
 #[test]
 fn a_write_cut_short_is_not_applied() {
     run(|| async {
@@ -300,9 +319,9 @@ fn a_write_cut_short_is_not_applied() {
         };
         store.check_clock().await.unwrap();
         old_request(&server, "aaaa").await;
-        proxy.cut_next_after(8); // a few bytes of the first frame, not all of it
+        proxy.cut_short(Request::surreal_rpc("commit"));
         let lost = store.purge_requests(cutoff()).await;
-        assert!(lost.is_err());
+        assert!(lost.is_err(), "the commit never arrived whole: {lost:?}");
         assert_eq!(proxy.cuts(), 1);
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(requests(&server).await, 1, "half a request writes nothing");

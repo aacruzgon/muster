@@ -3,10 +3,10 @@
 //! SurrealDB's RPC sends in them. It reads only; what it forwards is the bytes it was given.
 //!
 //! The SDK (4.0.1) sends each RPC request as one binary frame holding a CBOR map with `id` (an
-//! integer the SDK picks) and `method` (`begin`, `query`, `commit`, `health`, ...); the server
+//! integer the SDK picks) and `method` (`begin`, `query`, `commit`, ...); the server
 //! answers each in one binary frame, a map with the same `id` and a `result` or an `error`.
-//! Requests on one connection are answered in any order, and the SDK sends a `health` ping
-//! of its own every 5 seconds, so an answer is known by its `id`, never by its place.
+//! Requests on one connection are answered in any order, and the SDK sends a `ping` of its own
+//! every 5 seconds, without an `id`, so an answer is known by its `id`, never by its place.
 
 /// How many bytes of a frame's payload are kept for [`rpc_fields`]. The SDK's maps put `id`
 /// and `method` first (their keys sort first), and the answers a test targets are short.
