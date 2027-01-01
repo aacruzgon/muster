@@ -5388,23 +5388,18 @@ def github_repository(text):
     return "%s/%s" % (parts[0].lower(), name[:-4] if name.endswith(".git") else name)
 
 
-def remote_urls(place, git="git", env=None):
-    """{a remote's name: the URL that git fetches it from, as written} of the git checkout at `place`."""
-    try:
-        p = subprocess.run([git, "-C", place, "config", "--get-regexp", r"^remote\..*\.url$"],
-                           capture_output=True, text=True, timeout=10, env=env)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {}
-    out = {}
-    for line in p.stdout.splitlines():
-        key, _, url = line.partition(" ")
-        out.setdefault(key[len("remote."):-len(".url")], url)  # of more than one, git fetches from the first
-    return out
-
-
 def github_remotes(place):
-    """{a remote's name: github_repository of its URL} of the git checkout at `place`."""
-    return {name: github_repository(url) for name, url in remote_urls(place).items()}
+    """github_repository of every URL that `git remote -v` lists at `place`, which is what gh reads:
+    each remote's fetch and push URLs, after insteadOf. gh takes a push URL where the fetch URL,
+    the first, names no repository, as a local path doesn't."""
+    try:
+        p = subprocess.run(["git", "-C", place, "remote", "-v"], capture_output=True, text=True,
+                           timeout=10)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    # "name<TAB>URL (fetch)", after which a partial clone has its filter.
+    return [github_repository(url) for url in
+            re.findall(r"\t(.+) \((?:fetch|push)\)(?: \[[^\]\n]*\])?$", p.stdout, re.M)]
 
 
 _GITHUB_URL = re.compile(r"(?:https?|ssh|git)://(?:[^/@\s]+@)?(?:www\.|ssh\.)?github\.com(?::\d+)?/|"
@@ -5414,11 +5409,19 @@ _GITHUB_URL = re.compile(r"(?:https?|ssh|git)://(?:[^/@\s]+@)?(?:www\.|ssh\.)?gi
 def github_origin(place, git="git", env=None):
     """The repository that `rex-agent comment` posts on from the git checkout at `place`: its origin's,
     "owner/name" in lower case, or None. Unlike github_repository, which the guard uses, it takes
-    only a URL that says github.com: a local path or an ssh alias could be any repository. Without
-    `env`, git gets this process's environment but for GIT_*, which could name another repository."""
+    only a URL that says github.com: a local path or an ssh alias could be any repository. Of several
+    URLs git fetches from the first; newer gits drop those before an empty one and older ones don't,
+    so with an empty one it takes none. Without `env`, git gets this process's environment but for
+    GIT_*, which could name another repository."""
     if env is None:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    url = remote_urls(place, git, env).get("origin") or ""
+    try:
+        p = subprocess.run([git, "-C", place, "config", "--get-all", "remote.origin.url"],
+                           capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    urls = p.stdout.splitlines()
+    url = urls[0] if urls and "" not in urls else ""
     return github_repository(url) if _GITHUB_URL.match(url) else None
 
 
@@ -5585,7 +5588,7 @@ def comment_rule(command, cwd):
             if named:
                 on = [github_repository(x) for x in named]
             else:  # gh takes the repository of its folder, which a `cd` may have changed
-                on = [r for place in worker_places(cwd) for r in github_remotes(place).values()]
+                on = [r for place in worker_places(cwd) for r in github_remotes(place)]
             if on and not any(r is None or r in ours for r in on):
                 continue
         return ("rex-agent blocked this command (%s): agents post on GitHub under the App's name, "

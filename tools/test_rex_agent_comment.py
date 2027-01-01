@@ -501,6 +501,30 @@ class PostTest(CommentBase):
         self.assertEqual(self.comment("5", "--body-file", "body.md")[0], 0)
         self.assertIn("repos/acme/widgets/issues/5/comments", self.gh_calls()[0]["argv"])
 
+    def test_an_empty_url_of_origin_names_no_repository(self):
+        """git 2.54 drops the URLs before it and fetches from those after; older gits don't."""
+        self.app_toml('app_id = 1\nrepositories = ["acme/widgets", "acme/other"]\n')
+        for urls in (("", "https://github.com/acme/other.git"), ("",)):
+            self.git(self.wt, "config", "--replace-all", "remote.origin.url", "https://github.com/acme/widgets")
+            for url in urls:
+                self.git(self.wt, "config", "--add", "remote.origin.url", url)
+            self.refused("has no github.com URL", "5", "--body-file", "body.md")
+
+    def test_the_guard_looks_at_every_url_of_a_remote(self):
+        """gh takes a push URL where the fetch URL is a local path, say."""
+        ours, command = "https://github.com/acme/widgets", "gh pr comment 5 --body hi"
+        self.git(self.wt, "remote", "set-url", "origin", "/srv/mirror")
+        for add in (("remote", "set-url", "--add", "origin", ours),
+                    ("config", "remote.origin.pushurl", ours),
+                    ("config", "url.%s.insteadOf" % ours, "/srv/mirror")):
+            self.assertIsNone(self.ra.comment_rule(command, self.wt), add)
+            self.git(self.wt, *add)
+            self.assertIn("gh pr comment", self.ra.comment_rule(command, self.wt) or "", add)
+            key = add[1] if add[0] == "config" else "remote.origin.url"
+            self.git(self.wt, "config", "--unset-all", key)
+            if add[0] == "remote":
+                self.git(self.wt, "config", "remote.origin.url", "/srv/mirror")
+
     def test_only_a_github_url_names_the_repository(self):
         for url, good in (("https://github.com/acme/widgets", 1), ("https://git@GitHub.com/Acme/Widgets.git", 1),
                           ("ssh://git@ssh.github.com:443/acme/widgets.git", 1), ("github.com:acme/widgets", 1),
