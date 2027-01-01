@@ -9,7 +9,8 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::event::{Actor, EventVerb, HistoryEntry};
 use crate::ids::{AgentId, EventId, ProjectKey, TaskId};
-use crate::notice::{HealthLevel, NewNotice, Notice, NoticeKind};
+use crate::note::NoteKind;
+use crate::notice::{HealthLevel, NewNotice, Notice, NoticeDetail, NoticeKind};
 use crate::subscription::Subscription;
 use crate::task::{BlockedOn, Claim, Revision};
 
@@ -22,6 +23,22 @@ pub fn snapshot_holder(snapshot: Option<&serde_json::Value>) -> Option<AgentId> 
 /// What a `blocked` event's `after` snapshot says the task waits on, if it says.
 pub fn snapshot_blocked_on(snapshot: Option<&serde_json::Value>) -> Option<BlockedOn> {
     serde_json::from_value(snapshot?.get("blocked")?.get("on")?.clone()).ok()
+}
+
+/// The kind of the note that a `note_added` event's `after` snapshot records, if this build
+/// knows it.
+pub fn snapshot_note_kind(snapshot: Option<&serde_json::Value>) -> Option<NoteKind> {
+    serde_json::from_value(snapshot?.get("kind")?.clone()).ok()
+}
+
+/// What a `comment` notice says of a note of this kind: one of two fixed texts, with nothing in
+/// them that a commenter chose. None for a note that is nobody's comment.
+const fn comment_text(kind: NoteKind) -> Option<&'static str> {
+    match kind {
+        NoteKind::Comment => Some("a person commented on the pull request"),
+        NoteKind::Outside => Some("somebody from outside commented, for a person to read"),
+        NoteKind::Progress | NoteKind::Finding | NoteKind::Question | NoteKind::Report => None,
+    }
 }
 
 /// The agents a subscriber notice of `kind` about a task in `project` goes to: each agent
@@ -88,9 +105,12 @@ pub fn revision_source(rev: Revision) -> String {
 ///
 /// - the holder whose claim the event ended: `expired` for an expiry; `taken_back` for a
 ///   release, close or block made by another agent;
-/// - the holder of the claim the commit began with: `note_added` for another agent's note;
-/// - subscribers: `claimed`, `expired`, `blocked`, `closed`, and `ready` for a task created,
-///   unblocked or reopened that is ready now ([`EventFacts::ready`]).
+/// - the holder of the claim the commit began with: `note_added` for another agent's note, but
+///   not for one from outside;
+/// - subscribers: `claimed`, `expired`, `blocked`, `closed`, `ready` for a task created,
+///   unblocked or reopened that is ready now ([`EventFacts::ready`]), and `comment` for a note
+///   of what a person or somebody from outside wrote on the pull request. The holder has its
+///   `note_added` for a person's, and no `comment` beside it.
 ///
 /// A `ready` for the tasks a close leaves ready is [`ready_notices`]'s, since those are other
 /// tasks. A run's and a decision's events have their own rules, [`crate::run_notices`] and
@@ -107,6 +127,11 @@ pub fn event_notices(
     let by = |agent: &AgentId| matches!(&entry.actor, Actor::Agent(a) if a == agent);
     let mut told: BTreeSet<(AgentId, NoticeKind)> = BTreeSet::new();
     let ended = snapshot_holder(entry.before.as_ref());
+    let note = match entry.verb {
+        EventVerb::NoteAdded => snapshot_note_kind(entry.after.as_ref()),
+        _ => None,
+    };
+    let comment = note.and_then(comment_text);
     match entry.verb {
         EventVerb::Expired => {
             if let Some(holder) = ended {
@@ -118,7 +143,7 @@ pub fn event_notices(
                 told.insert((holder, NoticeKind::TakenBack));
             }
         }
-        EventVerb::NoteAdded => {
+        EventVerb::NoteAdded if note != Some(NoteKind::Outside) => {
             // The report a run's end keeps as a note is its author's, whoever passed the step.
             let author = entry.after.as_ref().and_then(|after| after.get("author"));
             let wrote = |h: &AgentId| author.and_then(|a| a.as_str()) == Some(&h.to_string());
@@ -136,11 +161,15 @@ pub fn event_notices(
         EventVerb::Created | EventVerb::Unblocked | EventVerb::Reopened if facts.ready => {
             Some(NoticeKind::Ready)
         }
+        EventVerb::NoteAdded => comment.map(|_| NoticeKind::Comment),
         _ => None,
     };
     if let Some(kind) = subscriber_kind {
         for agent in subscribers(subscriptions, Some(&task.project), kind, now) {
-            told.insert((agent, kind));
+            let has_note_added = note == Some(NoteKind::Comment) && facts.holder == Some(&agent);
+            if !has_note_added {
+                told.insert((agent, kind));
+            }
         }
     }
     told.into_iter()
@@ -152,7 +181,9 @@ pub fn event_notices(
             source: event_source(&entry.id),
             created_at: now,
             health: None,
-            detail: None,
+            detail: comment
+                .filter(|_| kind == NoticeKind::Comment)
+                .map(NoticeDetail::new),
         })
         .collect()
 }
@@ -337,7 +368,7 @@ mod tests {
     use super::*;
     use crate::event::{EventTask, HistoryPosition};
     use crate::ids::{ClaimEpoch, ClaimToken};
-    use crate::notice::{HealthChange, NoticeDetail, NoticeNumber};
+    use crate::notice::{HealthChange, NoticeNumber};
 
     fn agent(s: &str) -> AgentId {
         s.parse().unwrap()
@@ -505,6 +536,80 @@ mod tests {
             };
             let told = event_notices(&facts, &[], now());
             assert_eq!(told.len(), notices, "{author}");
+        }
+    }
+
+    /// A person's comment reaches the holder as `note_added` and the subscribers as `comment`;
+    /// one from outside is no `note_added`, and a holder that names `comment` is told of it as
+    /// any subscriber is. The lines are compared whole.
+    #[test]
+    fn a_comment_is_told_by_its_kind_in_fixed_words() {
+        let holder = agent("mac:w1");
+        let subs = [
+            sub("mac:orch", Some("uwb"), &[NoticeKind::Comment]),
+            sub("mac:w1", None, &[NoticeKind::Comment]),
+            sub("mac:other", None, &[NoticeKind::Step, NoticeKind::Closed]),
+            sub("mac:web", Some("web"), &[NoticeKind::Comment]),
+        ];
+        let lines = |kind: &str, actor: &str| -> Vec<(String, NoticeKind, String)> {
+            let entry = HistoryEntry {
+                after: Some(json!({"kind": kind, "author": actor})),
+                ..entry(EventVerb::NoteAdded, actor, None)
+            };
+            let facts = EventFacts {
+                entry: &entry,
+                holder: Some(&holder),
+                ready: false,
+            };
+            event_notices(&facts, &subs, now())
+                .into_iter()
+                .map(|n| {
+                    assert_eq!(n.check(), Ok(()));
+                    let n = n.numbered(NoticeNumber::FIRST);
+                    (n.agent.to_string(), n.kind, summary(&n))
+                })
+                .collect()
+        };
+        let line = |who: &str, kind: NoticeKind, text: &str| {
+            (who.to_owned(), kind, format!("uwb-17: {text}"))
+        };
+        let person = line(
+            "mac:orch",
+            NoticeKind::Comment,
+            "a person commented on the pull request",
+        );
+        assert_eq!(
+            lines("comment", "pc:ci-reporter"),
+            [
+                person.clone(),
+                line(
+                    "mac:w1",
+                    NoticeKind::NoteAdded,
+                    "another agent added a note"
+                ),
+            ]
+        );
+        // The holder's own note tells it nothing, by either name.
+        assert_eq!(lines("comment", "mac:w1"), [person]);
+        let outside = "somebody from outside commented, for a person to read";
+        assert_eq!(
+            lines("outside", "pc:ci-reporter"),
+            [
+                line("mac:orch", NoticeKind::Comment, outside),
+                line("mac:w1", NoticeKind::Comment, outside),
+            ]
+        );
+        // Any other note, one of a kind that this build doesn't know included, is as before.
+        for kind in ["progress", "finding", "question", "report", "plan"] {
+            assert_eq!(
+                lines(kind, "mac:orch"),
+                [line(
+                    "mac:w1",
+                    NoticeKind::NoteAdded,
+                    "another agent added a note"
+                )],
+                "{kind}"
+            );
         }
     }
 

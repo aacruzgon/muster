@@ -499,9 +499,7 @@ fn may_report(
         Some(StepBy::NotAuthor | StepBy::TaskHolder) if run.authors.contains(agent) => {
             Err(GateError::Author)
         }
-        Some(StepBy::Person) if agent.name() != "human" || launcher.is_some() => {
-            Err(GateError::Reporter)
-        }
+        Some(StepBy::Person) if !crate::is_person(agent, launcher) => Err(GateError::Reporter),
         _ => Ok(()),
     }
 }
