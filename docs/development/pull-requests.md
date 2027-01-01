@@ -127,6 +127,8 @@ Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them an
 - `cargo fmt --all --check`;
 - targeted tests of what changed, `cargo test -p <crate> <filter>`, under `mac-cargo-lock` (a script of this deployment's Mac, not in the repository, that lets two builds run at once).
 
+**On Linux, the `launchd-run` tests need `/bin/dash`** (`xtask/tests/launchd_run.rs`): the shim's first line names it. Without it, the tests that run the shim under that line skip and pass, each printing `SKIPPED` with its name (nextest shows it only with `--success-output immediate`); where `CI` is set, they fail instead. Install your distribution's `dash` package to run them.
+
 **CI runs the workspace-wide checks,** on Linux and macOS, `cargo test`, `cargo clippy`, `cargo doc` and `cargo deny`, which is why a pull request is opened as a draft [early](#who-does-what).
 
 **Heavier work that CI can't do runs on the PC:** a migration on a copy of real data, strace proofs, load runs, and anything that needs the PC's own setup. It uses scratch ports and scratch directories ([scratch servers](../../.claude/skills/muster-dev/references/machines.md#scratch-servers)), builds with `CARGO_BUILD_JOBS=8` or fewer at low priority, one workspace build at a time, and never touches the live server. An auditor reads CI's results, and may run these checks on the PC when its audit needs them.
