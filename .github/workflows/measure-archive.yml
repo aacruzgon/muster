@@ -1,0 +1,31 @@
+# TEMPORARY: measures the archive's statements (muster-943). Reverted before the audit.
+name: Measure archive
+on:
+  push:
+    branches: [agent/m-archscale943]
+permissions:
+  contents: read
+concurrency:
+  group: measure-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [first, drained]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/install-tools.sh surreal
+      - name: Measure
+        run: |
+          pw="$(openssl rand -hex 16)"
+          SURREAL_USER=root SURREAL_PASS="$pw" "$MUSTER_SURREAL_BIN" start --bind 127.0.0.1:23999 --log warn \
+            --no-defaults --deny-net --deny-scripting \
+            "surrealkv:$RUNNER_TEMP/db?sync=every&block_cache_capacity=134217728&max_memtable_size=67108864" &
+          for _ in $(seq 100); do curl -fsS -m 1 http://127.0.0.1:23999/health && break; sleep 0.2; done
+          python3 -I -B .github/measure/archive.py 23999 "$pw" "${{ matrix.scenario }}" 500000
