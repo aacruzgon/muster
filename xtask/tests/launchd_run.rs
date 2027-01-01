@@ -25,18 +25,17 @@ fn interpreter() -> Option<String> {
     let shell = first.strip_prefix("#!").unwrap().trim();
     if cfg!(target_os = "linux") && !Path::new(shell).exists() {
         let thread = std::thread::current();
-        let test = thread.name().unwrap_or("a test");
+        let caller = thread.name().unwrap_or("a test");
         assert!(
             std::env::var_os("CI").is_none(),
-            "{test}: no {shell} on CI, which deploy/launchd/launchd-run runs under"
+            "{caller}: no {shell} on CI, which deploy/launchd/launchd-run runs under"
+        );
+        let skipped = format!(
+            "SKIPPED {caller}: no {shell}, which deploy/launchd/launchd-run runs under; install \
+             your distribution's dash package (docs/development/pull-requests.md)\n"
         );
         // Not `eprintln!`, which libtest captures for a test that passes.
-        writeln!(
-            std::io::stderr(),
-            "SKIPPED {test}: no {shell}, which deploy/launchd/launchd-run runs under; install \
-             your distribution's dash package (docs/development/pull-requests.md)"
-        )
-        .unwrap();
+        std::io::stderr().write_all(skipped.as_bytes()).unwrap();
         return None;
     }
     Some(shell.to_owned())
