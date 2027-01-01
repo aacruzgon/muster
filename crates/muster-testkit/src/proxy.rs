@@ -41,8 +41,8 @@
 //! write. Only within the grace: SurrealDB 4.0.1 cancels a request still running when its
 //! WebSocket closes, so a write that takes longer is not committed (measured in T1's audit: a
 //! request that took 250 ms committed, one that took 400 ms did not). That matters to
-//! [`FaultProxy::cut_after`] and [`FaultProxy::cut_next_after`] only: an answer lost by [`FaultProxy::lose_answer`] was
-//! already sent.
+//! [`FaultProxy::cut_after`] and [`FaultProxy::cut_next_after`] only: an answer lost by
+//! [`FaultProxy::lose_answer`] was already sent.
 //!
 //! The proxy and its connections stop when the handle is dropped.
 
