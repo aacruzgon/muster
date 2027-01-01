@@ -1854,8 +1854,8 @@ async fn a_database_with_every_change_of_state_passes_after_the_archive() {
     everything(&store).await;
     Box::pin(every_change_of_state(&store, &"uwb".parse().unwrap())).await;
     let (_, before) = counts(&server).await;
-    let placed = rows(&server, PLACED).await;
-    let placed = placed.as_array().unwrap();
+    let placed = json!([{"task": "task:['uwb', 2]"}, {"task": "task:['uwb', 13]"}]);
+    assert_eq!(rows(&server, PLACED).await, placed);
 
     let later = Timestamp::now() + SignedDuration::from_hours(24 * 800);
     let selected = store
@@ -1897,8 +1897,7 @@ async fn a_database_with_every_change_of_state_passes_after_the_archive() {
     let kept: Vec<u64> = serde_json::from_value(kept).unwrap();
     assert_eq!(u64::try_from(kept.len()).unwrap(), tasks);
     assert!(kept.iter().all(|n| (1..=3).contains(n)), "{kept:?}");
-    assert_ne!(placed.as_slice(), []);
-    assert_eq!(rows(&server, PLACED).await, json!(placed));
+    assert_eq!(rows(&server, PLACED).await, placed);
     let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
     assert_eq!(
         out,
