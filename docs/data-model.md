@@ -368,18 +368,18 @@ Migration `0021_event_archive_later.surql` changes how the [`append_only` guard]
 
 | 2,000,000 events of 500,000 tasks, nine in ten old enough | Before | After |
 | --- | --- | --- |
-| A selected batch of 1,000 | stopped at 20 s, unfinished | 0.14 s, 0.19 at the longest of 30 |
+| A selected batch of 1,000 | stopped at 20 s, unfinished | 0.17 s, 0.24 at the longest of 30 |
 | The check before a delete | 1.8 s for one event; 20 events stopped at 20 s, unfinished | part of the delete |
 | The guard, for a delete of one event / of three | 1.8 s / 10.0 s | part of the delete |
-| A delete of 110 events, as one request of the job holds | not run: each event alone took over 1.8 s | 0.11 s, 0.19 at the longest of 150 |
-| A delete of 1,000, as `--direct` does | not run | 0.87 s |
-| 30,000 events selected and deleted | not run | 32 s |
-| A whole walk of what an archive leaves, 1,100,000 events, that finds nothing | stopped at 20 s, unfinished | 12.8 s, in two calls |
+| A delete of 110 events, as one request of the job holds | not run: each event alone took over 1.8 s | 0.15 s, 0.16 at the longest of 150 |
+| A delete of 1,000, as `--direct` does | not run | 1.2 s |
+| 30,000 events selected and deleted | not run | 44 s |
+| A whole walk of what an archive leaves, 1,100,000 events, that finds nothing | stopped at 20 s, unfinished | 14.9 s, in two calls |
 
 The "before" column is the statements themselves, sent over HTTP (20 events' check to 1,600,000 events, the walk's selection to 1,050,000). The "after" one is the store's calls in an optimised build.
 
 - **Now the archive names the events that stay,** up to five for each task ([Backup](backup-and-recovery.md#event-retention)), in `event_archive:[project, number]`. The guard reads those by their ids, which costs the same however large the table is. **It trusts none of them:** an event counts only if it is there, is about the same task, comes later by `(task_rev, task_seq)` and is of the kind asked for. So a delete that names none, or names wrong ones, is refused, and the guard is as strict as it was.
-- **The guard filters that list, `[WHERE ...]`, and never `SELECT`s from it.** With a `SELECT` from a list in a table's event, a large enough transaction on 4.0.1 keeps 12 MiB reserved for each of its statements, a create too, until it ends. Past the memory SurrealDB gives all queries together (2 GiB unless set) each further statement waits a second: an import at its limits, which takes 18 s, passed 120 s. The test `import_at_its_limits_reads_back_from_the_feed` fails then.
+- **The guard filters that list, `[WHERE ...]`, and never `SELECT`s from it.** With a `SELECT` from a list in a table's event, a large enough transaction on 4.0.1 keeps 12 MiB reserved for each of its statements, a create too, until it ends. Past the memory SurrealDB gives all queries together (2 GiB unless set) each further statement waits a second: on CI an import at its limits, which takes 18 to 26 s, passed 120 s. The test `import_at_its_limits_reads_back_from_the_feed` fails then.
 - **The selection walks the events in `event_task`'s order,** where each task's come together, and judges a task once it has read them all. A seek of each old event's task would cost more: one took 0.2 to 0.35 ms, and reading on along the index 15 µs an event. The delete does seek its tasks' events, 32 tasks to a statement: for an `IN` of more values than that, 4.0.1 reads the whole table (`MAX_IN_EXPANSION_SIZE`).
 - **A rollback to an older `musterd`** is refused by its schema check, as after any migration, so none runs that doesn't name the events.
 
