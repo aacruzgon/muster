@@ -761,6 +761,19 @@ fn the_roadmap_migration_adds_two_fields_widens_three_sets_and_keeps_every_row()
     });
 }
 
+/// Rows of every table that `0022_note_source.surql` touches, as schema 21 holds them.
+const NOTES_BEFORE_SOURCES: &str = "CREATE project:app SET name = 'App', next_number = 3; \
+     CREATE task:['app', 1] SET project = project:app, title = 'Work'; \
+     CREATE task:['app', 2] SET project = project:app, title = 'More'; \
+     CREATE note:a SET task = task:['app', 1], author = 'mac:a', kind = 'finding', \
+      body = 'one', created_at = time::now(), task_rev = 2, task_seq = 0; \
+     CREATE note:b SET task = task:['app', 1], author = 'mac:a', kind = 'report', \
+      body = 'two', created_at = time::now(), task_rev = 3, task_seq = 0; \
+     CREATE subscription:['mac:a', NONE] SET agent = 'mac:a', notices = {'step',}; \
+     CREATE notice:['mac:a', 1] SET agent = 'mac:a', kind = 'step', \
+      task = task:['app', 1], source = 'old', detail = 'pr: build', \
+      created_at = time::now();";
+
 /// `0022_note_source.surql` over rows of every table it touches, two notes of one task among
 /// them: each is unchanged, with no source; the two note kinds, the notice kind and a
 /// subscription to it are taken, which the schema before refuses; what isn't in a set, a source
@@ -779,22 +792,7 @@ fn the_note_source_migration_widens_three_sets_and_keeps_every_row() {
         )
         .await
         .unwrap();
-        server
-            .sql(
-                "CREATE project:app SET name = 'App', next_number = 3; \
-                 CREATE task:['app', 1] SET project = project:app, title = 'Work'; \
-                 CREATE task:['app', 2] SET project = project:app, title = 'More'; \
-                 CREATE note:a SET task = task:['app', 1], author = 'mac:a', kind = 'finding', \
-                   body = 'one', created_at = time::now(), task_rev = 2, task_seq = 0; \
-                 CREATE note:b SET task = task:['app', 1], author = 'mac:a', kind = 'report', \
-                   body = 'two', created_at = time::now(), task_rev = 3, task_seq = 0; \
-                 CREATE subscription:['mac:a', NONE] SET agent = 'mac:a', notices = {'step',}; \
-                 CREATE notice:['mac:a', 1] SET agent = 'mac:a', kind = 'step', \
-                   task = task:['app', 1], source = 'old', detail = 'pr: build', \
-                   created_at = time::now();",
-            )
-            .await
-            .unwrap();
+        server.sql(NOTES_BEFORE_SOURCES).await.unwrap();
         let note = |id: &str, task: u32, rev: u32, kind: &str, source: &str| {
             format!(
                 "CREATE note:{id} SET task = task:['app', {task}], author = 'mac:a', \

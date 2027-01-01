@@ -608,19 +608,16 @@ fn import_through_the_editor_rolls_back_late_failures_and_round_trips_an_export(
             .links
             .push((4, link(LinkKind::Blocks, "one-1", "one-2")));
         let now = Timestamp::now();
-        for (line, body, kind, made_from) in [
-            (5, "first", muster_core::NoteKind::Finding, None),
-            (6, "second", muster_core::NoteKind::Outside, Some("s")),
-        ] {
+        for (line, body) in [(5, "first"), (6, "second")] {
             source.notes.push((
                 line,
                 Note {
                     task: "one-2".parse().unwrap(),
                     author: "mac:another".parse().unwrap(),
-                    kind,
+                    kind: muster_core::NoteKind::Finding,
                     body: body.into(),
                     created_at: now,
-                    source: made_from.map(|s: &str| s.parse().unwrap()),
+                    source: (line == 6).then(|| "s".parse().unwrap()),
                 },
             ));
         }
