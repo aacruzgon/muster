@@ -18,8 +18,8 @@ use tokio::time::timeout;
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a query may take: `verify` reads whole tables.
 const QUERY_TIMEOUT: Duration = Duration::from_mins(10);
-/// The longest answer read. Most admin queries ask for counts and ids; `verify` sizes its pages
-/// of runs from this.
+/// The longest answer read. Most admin queries ask for counts and ids; `verify` reads tables in
+/// pages, and halves one that is longer than this.
 pub(crate) const MAX_ANSWER: usize = 16 * 1024 * 1024;
 
 /// Where SurrealDB listens, from `musterd.toml`'s `database_url`.
@@ -140,6 +140,8 @@ pub(crate) struct Sql {
     endpoint: Endpoint,
     token: String,
     scope: Option<(String, String)>,
+    /// The longest answer read: [`MAX_ANSWER`], but for a test.
+    max_answer: usize,
 }
 
 impl std::fmt::Debug for Sql {
@@ -164,6 +166,7 @@ impl Sql {
             endpoint: endpoint.clone(),
             token,
             scope: None,
+            max_answer: MAX_ANSWER,
         })
     }
 
@@ -186,6 +189,7 @@ impl Sql {
             endpoint: endpoint.clone(),
             token,
             scope: None,
+            max_answer: MAX_ANSWER,
         }
         .on(namespace, database))
     }
@@ -193,6 +197,14 @@ impl Sql {
     /// The same session, on `namespace`'s `database`.
     pub(crate) fn on(mut self, namespace: &str, database: &str) -> Self {
         self.scope = Some((namespace.to_owned(), database.to_owned()));
+        self
+    }
+
+    /// The same session, reading no answer over `bytes`: a small database is then as large to a
+    /// test as a large one is to [`MAX_ANSWER`].
+    #[cfg(test)]
+    pub(crate) fn answers_up_to(mut self, bytes: usize) -> Self {
+        self.max_answer = bytes;
         self
     }
 
@@ -212,7 +224,8 @@ impl Sql {
                 .header("Surreal-NS", namespace)
                 .header("Surreal-DB", database);
         }
-        let (status, body) = send(&self.endpoint, request, query.to_owned(), QUERY_TIMEOUT).await?;
+        let most = (self.max_answer, QUERY_TIMEOUT);
+        let (status, body) = send(&self.endpoint, request, query.to_owned(), most).await?;
         if status != StatusCode::OK {
             return Err(SqlError::Refused {
                 status: status.as_u16(),
@@ -253,7 +266,8 @@ async fn sign_in(endpoint: &Endpoint, user: &str, credentials: &Value) -> Result
         .method(Method::POST)
         .uri("/signin")
         .header(header::CONTENT_TYPE, "application/json");
-    let (status, body) = send(endpoint, request, credentials.to_string(), SIGN_IN_TIMEOUT).await?;
+    let most = (MAX_ANSWER, SIGN_IN_TIMEOUT);
+    let (status, body) = send(endpoint, request, credentials.to_string(), most).await?;
     if status != StatusCode::OK {
         return Err(SqlError::SignIn {
             user: user.to_owned(),
@@ -266,12 +280,12 @@ async fn sign_in(endpoint: &Endpoint, user: &str, credentials: &Value) -> Result
         .ok_or(SqlError::Unexpected)
 }
 
-/// One request on a connection of its own.
+/// One request on a connection of its own, for an answer of at most so many bytes within so long.
 async fn send(
     endpoint: &Endpoint,
     request: axum::http::request::Builder,
     body: String,
-    within: Duration,
+    (max_answer, within): (usize, Duration),
 ) -> Result<(StatusCode, Bytes), SqlError> {
     let unreachable = |source: Box<dyn std::error::Error + Send + Sync>| SqlError::Unreachable {
         url: endpoint.http_url(),
@@ -297,7 +311,7 @@ async fn send(
             .await
             .map_err(|e| unreachable(e.into()))?;
         let status = response.status();
-        let body = Limited::new(response.into_body(), MAX_ANSWER)
+        let body = Limited::new(response.into_body(), max_answer)
             .collect()
             .await
             .map_err(|e| {
@@ -392,7 +406,8 @@ mod tests {
         let ask = async |length| {
             let endpoint = answering(length).await;
             let request = Request::builder().method(Method::POST).uri("/sql");
-            send(&endpoint, request, String::new(), SIGN_IN_TIMEOUT).await
+            let most = (MAX_ANSWER, SIGN_IN_TIMEOUT);
+            send(&endpoint, request, String::new(), most).await
         };
         let (_, body) = ask(MAX_ANSWER).await.unwrap();
         assert_eq!(body.len(), MAX_ANSWER);

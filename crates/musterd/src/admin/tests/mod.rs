@@ -11,6 +11,7 @@ mod runs;
 mod socket;
 mod tokens;
 mod verify;
+mod verify_pages;
 
 use std::fs::{self, File};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
