@@ -7,7 +7,7 @@ Audit pull request #{pr} (`{branch}`, task `{id}`) at `{head}`, by the audit pro
 - Look hardest at: what the pull request's "Notes for the auditor" name, and whatever they leave out.
 - Checks: read CI's results for the head (`gh pr checks {pr}`), and run what `docs/development/pull-requests.md` allows on your machine ("What runs where").
 - A question only the user can answer: `muster decision raise {id} --question "<text>"`, before your verdict. The run waits for the answer before the merge.
-- Report: a comment on the pull request (`gh pr comment {pr} --body-file <file>`), with the head you audited.
+- Report: a comment on the pull request, with the head you audited: `rex-agent comment {pr} --body-file <file>`, the file in your worktree or share folder. If it refuses, put the report in your final message and say so; never post it as the owner.
 
 Then end the round in one of three ways, as "Verdicts" in `docs/development/audit.md` says:
 

@@ -90,6 +90,19 @@ subject on `main`. Write long text to a file and pass `--body-file`: in double q
 runs any backticks or `$(...)` in it, and `rex-agent`'s guard hook refuses a merge or a kill by
 pattern found there.
 
+**Comments on GitHub** go through `rex-agent comment`, which posts under the App's name, never as the
+owner ([how](../../../../docs/operations.md#how-agents-post-on-github)). The file must be in your
+worktree or share folder:
+
+```sh
+rex-agent comment <n> --body-file <file>                   # on a pull request
+rex-agent comment <n> --reply-to <id> --body-file <file>   # an answer to a comment on the code
+rex-agent comment <n> --review <file.json>                 # a review, with comments on the code
+rex-agent comment --issue <n> --body-file <file>           # on an issue
+```
+
+If it refuses, put the text in your report. A comment by the App is an agent's text, like a note.
+
 When the work is done and CI is green: finish the body, then `gh pr ready <n>`, which starts the
 macOS run. Fix what fails there too.
 
@@ -143,7 +156,7 @@ From [Labels](../../../../docs/development/pull-requests.md#labels) and `.github
 **The audit** ([procedure](../../../../docs/development/audit.md)) is done by a separate
 worker, never the author. It reads CI's results,
 runs the [checks that fit](#checks) the Mac or the PC, reads every changed line against the docs, writes missing tests, pushes fixes (each with a test
-that fails first) to the PR's branch, comments its report (`gh pr comment <n> --body-file`), and
+that fails first) to the PR's branch, comments its report (`rex-agent comment <n> --body-file <file>`), and
 sets the status on the head it audited:
 
 ```sh

@@ -512,6 +512,49 @@ Both run [`deploy/watchdog/install-watchdog.sh`](../deploy/watchdog/install-watc
 - **Its memory** is bounded by the unit's `MemoryMax=192M`: `gh event listen` holds about 27 MiB for each of at most four pull requests. That comes on top of the 1,904 MiB that [N9](requirements.md#non-functional) gives SurrealDB and `musterd`.
 - **On a Mac that runs `musterd`** it is a LaunchAgent, installed by `install-local-mac.sh --reporter` with the same options ([Quick start on macOS](quickstart-macos.md#ci-results-from-github)).
 
+### How agents post on GitHub
+
+[`rex-agent comment`](ci-events.md#how-our-agents-post) posts an agent's comments under the name of a GitHub App of the owner's, so that nobody, the reporter included, takes an agent's words for the owner's. It is opt-in, per machine, and takes no `sudo`. The user does this once:
+
+1. **Register the App** on GitHub, under Settings > Developer settings > GitHub Apps > New GitHub App. Name: `muster-agent`, or another if that is taken, since names are unique across GitHub. Homepage: the repository's address. Webhook: turn **Active** off. Repository permissions: **Pull requests: Read and write** and **Issues: Read and write**, and nothing else ([what each is for](ci-events.md#what-the-app-may-do)). Where it can be installed: **Only on this account**.
+2. **Install it** on the owner's account, for **Only select repositories**: this one.
+3. **Make a private key for each machine** whose agents post, and move the download there:
+
+   ```sh
+   mkdir -p ~/.config/muster-agent && chmod 700 ~/.config/muster-agent
+   mv ~/Downloads/<the download>.pem ~/.config/muster-agent/app.pem
+   chmod 600 ~/.config/muster-agent/app.pem
+   ```
+4. **Write `~/.config/muster-agent/app.toml`**, with the App id from its settings page. It holds no secret:
+
+   ```toml
+   app_id = 123456
+   repositories = ["OWNER/NAME"]
+   # installation_id = 1234567   # optional: `rex-agent comment --check` prints it. It saves one call
+   ```
+5. **Install `rex-agent`** (`bash tools/rex-agent/install.sh`), and add this to `~/.config/rex-agent/config.toml`. The command and the guard's rule are on from then, and workers that start later also get the folder denied to their file tools:
+
+   ```toml
+   [comments]
+   app = "~/.config/muster-agent"
+   ```
+6. **Try it:** `rex-agent comment --check` gets a token, prints the App's name, permissions and repositories, and revokes the token. It warns of a missing permission or one too many, and posts nothing.
+7. **Let an agent post one comment** on an open pull request. The command says whether Pull requests: write was enough or GitHub wanted Issues: write as well. Record the answer here: *not known yet*.
+
+Then [define `pr` again](ci-events.md#setting-up-the-app), since its audit brief names the command.
+
+| To | Do |
+| --- | --- |
+| Post on a pull request | `rex-agent comment N --body-file FILE`; an answer to a comment on the code: `--reply-to ID`; a review: `rex-agent comment N --review FILE`, in JSON |
+| Post on an issue | `rex-agent comment --issue N --body-file FILE` |
+| Change the key | Make a new one in the App's settings, move it over `app.pem`, run `--check`, then delete the old one on GitHub |
+| End it after a leak | Delete that key in the App's settings on GitHub. The other machines' keys go on working |
+| Turn it off | Take `[comments]` out of `rex-agent`'s settings. Agents then can't post at all by this repository's rules, and put the text in their reports |
+
+- **It refuses, and posts nothing,** when anything is missing or too open: the setting, `app.toml`, the key, its mode. It says which. Nothing falls back to the owner's sign-in.
+- **What it takes:** a file in the worker's worktree or share folder, as `rex-agent`'s own record of the run names them, or in the checkout that any other caller runs it in. Runs count only under `~/.claude/rex-agent`, and settings only from `~/.config/rex-agent`, so a machine that moves either with `REX_AGENT_HOME` or `REX_AGENT_CONFIG` can't use the command.
+- **It needs** `python3` 3.11 or later, and `openssl`, `git` and `gh` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin`, or `gh` and `openssl` named in `[comments]`.
+
 ### Not added
 
 - **No Prometheus or Grafana on the PC.** They would take memory and disk on a machine that is already over-committed: Muster's 2 GB (N9) sits beside the PC's other work. `/metrics` stays the standard text format, so anyone can scrape it from another machine.
