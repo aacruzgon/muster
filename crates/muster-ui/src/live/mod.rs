@@ -3537,6 +3537,9 @@ mod tests {
         // A tick's frame waits for them; one that answers a key doesn't.
         assert!(view.may_draw());
         view.pace.asked = None;
+        // Until `ACK_WAIT` from when they were asked for, which a busy machine can take to get
+        // from there to here.
+        view.painter.hold();
         assert!(!view.may_draw());
         view.painter
             .collect(Instant::now() + Duration::from_secs(20))
@@ -3894,12 +3897,19 @@ mod tests {
         view.frame().expect("sent");
         written();
         assert!(view.wait() < super::TICK, "looked at at the next tick");
-        std::thread::sleep(std::time::Duration::from_millis(110));
-        assert!(!view.may_draw());
+        // The reply is overdue by then, and the clock's frame not yet due. That is asked of
+        // that moment: a busy machine can take past `ACK_WAIT` between any two lines here.
+        let overdue = std::time::Duration::from_millis(110);
+        let sent = view.pace.last_sent().expect("a frame unparsed");
+        assert!(!view.pace.left(false, sent + overdue).is_zero());
+        std::thread::sleep(overdue);
         view.send(false).expect("asked");
         let asked = written();
         assert!(asked.ends_with("H\x1b[6n"), "{asked:?}");
         assert!(!asked.contains("2026"), "a frame was sent");
+        // Asking is no reply: the clock's frame still waits for one.
+        view.pace.hold();
+        assert!(!view.may_draw());
         view.input(reply(&asked.replace("\x1b[6n", "\x1b[?2026l\x1b[6n")))
             .expect("handled");
         assert!(view.may_draw());
