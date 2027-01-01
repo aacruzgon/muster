@@ -4,13 +4,15 @@ the agent has to be restarted, so that after a run that stopped in between, the 
 it, once.
 
 The script runs for real, on Linux and on macOS, but HOME is a temporary folder, and what would
-reach outside it (`uname`, `launchctl`, `plutil`, `nc`, `curl`, `shasum`, `tar`, SurrealDB and the
-binaries it installs) is a stand-in, as is `install`, which can stop a run. Nothing asks this
-machine's launchd or a server.
+reach outside it (`uname`, `launchctl`, `plutil`, `mktemp`, `nc`, `curl`, `shasum`, `tar`,
+SurrealDB and the binaries it installs) is a stand-in, as is `install`, which can stop a run.
+Nothing asks this machine's launchd or a server, and each test checks that it left nothing in this
+machine's temporary folder.
 
 Run: python3 -I -B -m unittest discover -s tools -p 'test_install_local_mac.py'
 """
 
+import glob
 import os
 import shutil
 import subprocess
@@ -36,6 +38,8 @@ STUBS = {
 esac
 """,
     "plutil": "",
+    # macOS's own ignores TMPDIR, and a stopped run leaves its files behind.
+    "mktemp": '/usr/bin/mktemp "$@" "$HOME/tmp.XXXXXX"\n',
     "nc": "exit 1\n",  # nothing listens on the ports
     "curl": 'while [ $# -gt 1 ]; do if [ "$1" = -o ]; then : >"$2"; fi; shift; done\n',
     "shasum": "cat >/dev/null\n",
@@ -54,6 +58,14 @@ BINARIES = {
 esac
 """,
 }
+
+
+def system_temp():
+    """Where `mktemp` puts its files unless told otherwise; macOS's ignores TMPDIR."""
+    if os.uname().sysname == "Darwin":
+        return subprocess.check_output(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
+                                       text=True).strip()
+    return "/tmp"
 
 
 def script(path, body):
@@ -75,16 +87,19 @@ class RestartRecords(unittest.TestCase):
             script(os.path.join(self.stubs, name), body)
         for name, body in BINARIES.items():
             script(os.path.join(self.built, name), body)
-        script(self.path("release-surreal"), 'echo "4.0.1 for macos"\n')
+        # It names HOME, so that a copy left outside can be told to be this test's.
+        script(self.path("release-surreal"), '# %s\necho "4.0.1 for macos"\n' % self.home)
         script(self.path(".local/opt/muster/surreal-4.0.1"), 'echo "4.0.1 for macos"\n')
         os.makedirs(self.path("jobs"))
         # The first backup's manifest, which the script would otherwise wait for.
         self.write(".local/share/muster/exports/muster-20270101T000000Z.manifest.json", "{}")
         self.environment = {"HOME": self.home, "PATH": self.stubs + ":/usr/bin:/bin",
-                            "MUSTER_LABEL_PREFIX": PREFIX}
-        # Never this machine's launchd.
-        self.assertEqual(shutil.which("launchctl", path=self.environment["PATH"]),
-                         os.path.join(self.stubs, "launchctl"))
+                            "TMPDIR": self.home, "MUSTER_LABEL_PREFIX": PREFIX}
+        # Never this machine's launchd, nor anything else that has a stand-in.
+        for name in STUBS:
+            self.assertEqual(shutil.which(name, path=self.environment["PATH"]),
+                             os.path.join(self.stubs, name))
+        self.addCleanup(self.assert_nothing_left_outside)
         self.first = self.install()
 
     def path(self, name):
@@ -98,6 +113,21 @@ class RestartRecords(unittest.TestCase):
     def read(self, name):
         with open(self.path(name)) as f:
             return f.read()
+
+    def assert_nothing_left_outside(self):
+        """No file or folder of `mktemp`'s in the system's temporary folder names this HOME: the
+        script's rendered plists do, and so does the SurrealDB it unpacks."""
+        left = []
+        for entry in glob.glob(os.path.join(system_temp(), "tmp.*")):
+            item = os.path.join(entry, "surreal") if os.path.isdir(entry) else entry
+            try:
+                if os.path.isfile(item):
+                    with open(item, "rb") as f:
+                        if os.fsencode(self.home) in f.read(1 << 16):
+                            left.append(entry)
+            except OSError:
+                pass  # gone meanwhile, or another user's
+        self.assertEqual(left, [], "left outside the test's folder")
 
     def install(self, *args, fails=False):
         """Runs the installer; the calls it made."""
