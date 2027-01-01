@@ -362,7 +362,6 @@ mod tests {
         // In pieces that aren't a whole number of chunks: the pane's buffer then has room
         // for part of one, and takes part.
         let writer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(700));
             let out = Out::new();
             for piece in sent.as_bytes().chunks(1500) {
                 out.write(&slave, std::str::from_utf8(piece).expect("ASCII"))?;
@@ -453,10 +452,7 @@ mod tests {
         let out = Arc::new(Out::new());
         let text = frame();
         let (writer, to, sent) = (Arc::clone(&out), Arc::clone(&slave), text.clone());
-        let writer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(700));
-            writer.write(&to, &sent)
-        });
+        let writer = thread::spawn(move || writer.write(&to, &sent));
         let (tell, begun) = mpsc::channel();
         let whole = text.len() + "LEAVE".len();
         let reader = thread::spawn(move || taken(&master, whole, Some(&tell)));
@@ -481,66 +477,5 @@ mod tests {
             .recv_timeout(Duration::from_secs(20))
             .expect("restored");
         assert_eq!(taken(&master, "LEAVE".len(), None), b"LEAVE");
-    }
-
-    /// What the terminal reads until nothing has come for half a second, at most 997
-    /// bytes each millisecond, telling `began` at the first.
-    fn old_taken(mut master: &File, began: Option<&mpsc::Sender<()>>) -> Vec<u8> {
-        let mut all = Vec::new();
-        let mut buf = [0_u8; 997];
-        let wait = Timespec {
-            tv_sec: 0,
-            tv_nsec: 500_000_000,
-        };
-        while poll(&mut [PollFd::new(master, PollFlags::IN)], Some(&wait)) != Ok(0) {
-            let n = master.read(&mut buf).expect("read");
-            all.extend_from_slice(&buf[..n]);
-            if let Some(began) = began {
-                let _ = began.send(());
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        all
-    }
-
-    #[test]
-    fn old_a_slow_pane_gets_every_byte_in_order() {
-        let (master, slave) = pane();
-        let text = frame();
-        let sent = text.clone();
-        // In pieces that aren't a whole number of chunks: the pane's buffer then has room
-        // for part of one, and takes part.
-        let writer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(700));
-            let out = Out::new();
-            for piece in sent.as_bytes().chunks(1500) {
-                out.write(&slave, std::str::from_utf8(piece).expect("ASCII"))?;
-            }
-            Ok::<_, io::Error>(slave)
-        });
-        let got = old_taken(&master, None);
-        assert_eq!(got.len(), text.len());
-        assert!(got == text.as_bytes(), "bytes lost or out of place");
-        writer.join().expect("no panic").expect("written");
-    }
-
-    #[test]
-    fn old_a_reset_from_another_thread_waits_for_the_frame_being_written() {
-        let (master, slave) = pane();
-        let slave = Arc::new(slave);
-        let out = Arc::new(Out::new());
-        let text = frame();
-        let (writer, to, sent) = (Arc::clone(&out), Arc::clone(&slave), text.clone());
-        let writer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(700));
-            writer.write(&to, &sent)
-        });
-        let (tell, begun) = mpsc::channel();
-        let reader = thread::spawn(move || old_taken(&master, Some(&tell)));
-        begun.recv().expect("the frame is on its way");
-        out.restore(&slave, "LEAVE");
-        writer.join().expect("no panic").expect("written");
-        let got = reader.join().expect("no panic");
-        assert!(got == format!("{text}LEAVE").as_bytes(), "written into");
     }
 }
