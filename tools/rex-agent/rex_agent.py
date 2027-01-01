@@ -3866,7 +3866,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         meta["orchestrator"] = {"name": me_agy["name"], "agent": "agy"}
     meta["push"] = not a.no_push
     if comments_app():  # the one repository that this worker may post on (comment_repository)
-        meta["origin"] = github_remotes(cwd).get("origin")
+        meta["origin"] = github_origin(cwd)
     share = os.path.join(share_root(), name)
     try:
         os.makedirs(share, exist_ok=True)
@@ -5388,8 +5388,8 @@ def github_repository(text):
     return "%s/%s" % (parts[0].lower(), name[:-4] if name.endswith(".git") else name)
 
 
-def github_remotes(place, git="git", env=None):
-    """{a remote's name: github_repository of its URL} of the git checkout at `place`."""
+def remote_urls(place, git="git", env=None):
+    """{a remote's name: the URL that git fetches it from, as written} of the git checkout at `place`."""
     try:
         p = subprocess.run([git, "-C", place, "config", "--get-regexp", r"^remote\..*\.url$"],
                            capture_output=True, text=True, timeout=10, env=env)
@@ -5398,8 +5398,28 @@ def github_remotes(place, git="git", env=None):
     out = {}
     for line in p.stdout.splitlines():
         key, _, url = line.partition(" ")
-        out[key[len("remote."):-len(".url")]] = github_repository(url)
+        out.setdefault(key[len("remote."):-len(".url")], url)  # of more than one, git fetches from the first
     return out
+
+
+def github_remotes(place):
+    """{a remote's name: github_repository of its URL} of the git checkout at `place`."""
+    return {name: github_repository(url) for name, url in remote_urls(place).items()}
+
+
+_GITHUB_URL = re.compile(r"(?:https?|ssh|git)://(?:[^/@\s]+@)?(?:www\.|ssh\.)?github\.com(?::\d+)?/|"
+                         r"(?:[^/@:\s]+@)?(?:ssh\.)?github\.com:", re.I)
+
+
+def github_origin(place, git="git", env=None):
+    """The repository that `rex-agent comment` posts on from the git checkout at `place`: its origin's,
+    "owner/name" in lower case, or None. Unlike github_repository, which the guard uses, it takes
+    only a URL that says github.com: a local path or an ssh alias could be any repository. Without
+    `env`, git gets this process's environment but for GIT_*, which could name another repository."""
+    if env is None:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    url = remote_urls(place, git, env).get("origin") or ""
+    return github_repository(url) if _GITHUB_URL.match(url) else None
 
 
 def _flags(args, shorts, longs):
@@ -11491,7 +11511,8 @@ def fd_path(fd):
 
 
 def read_comment_file(path, folders):
-    """The text of the file at `path`, if it is a regular file in one of `folders`. What is checked is
+    """The text of the file at `path`, if it is a regular file in one of `folders` (the checkout first)
+    and not in another git checkout in there. What is checked is
     the file that was opened, and the text comes from the same handle, so neither a symbolic link nor
     a swap gets another file past the check. The folders themselves are opened by open_folder."""
     try:  # O_NONBLOCK: a pipe without a writer mustn't hold it up
@@ -11519,6 +11540,12 @@ def read_comment_file(path, folders):
                                % (path, ", ".join(folders)))
         if ".git" in inside.lower().split("/"):
             raise CommentError("%s is in a .git folder" % path)
+        # A submodule or a clone in there is another project, with an origin of its own. The checkout has
+        # a .git at its top; a share folder that has one is such a clone itself.
+        below = inside.split("/")[:-1]
+        if any(os.path.lexists(os.path.join(root, *below[:n], ".git"))
+               for n in range(1 if folder == folders[0] else 0, len(below) + 1)):
+            raise CommentError("%s is in another git checkout, inside the folder you may post from" % path)
         # A hard link made since the count above can be the path that the system gave. So that path
         # must still lead to this very file, on this device, and be its only one.
         top = open_folder(os.path.dirname(real))
@@ -11846,10 +11873,10 @@ def comment_repository(named, app, folder, meta):
     so that the text of one project can't land on another, a private one's on a public one for example.
     It is the origin that was recorded as a worker was spawned, since a worker can change its
     checkout's. Without such a record it is the checkout's present one. `named` may only repeat it."""
-    origin = meta["origin"] if meta and "origin" in meta else github_remotes(
-        folder, comment_program("git"), {"HOME": _real_home(), "LC_ALL": "C"}).get("origin")
+    origin = meta["origin"] if meta and "origin" in meta else github_origin(
+        folder, comment_program("git"), {"HOME": _real_home(), "LC_ALL": "C"})
     if not origin:
-        raise CommentError("can't tell the repository: origin of %s names none on GitHub" % folder)
+        raise CommentError("can't tell the repository: origin of %s has no github.com URL" % folder)
     if named and github_repository(named) != origin:
         raise CommentError("it posts only on the repository of your checkout (%s), not on %s"
                            % (origin, named))

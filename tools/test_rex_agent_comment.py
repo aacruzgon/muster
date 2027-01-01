@@ -495,6 +495,24 @@ class PostTest(CommentBase):
         os.chdir(self.home)
         self.refused("in a git checkout", "5", "--repo", "acme/widgets", "--body-file", self.body)
 
+    def test_of_two_urls_of_origin_the_one_that_git_fetches_from_counts(self):
+        self.git(self.wt, "remote", "set-url", "--add", "origin", "https://github.com/acme/other.git")
+        self.app_toml('app_id = 1\nrepositories = ["acme/widgets", "acme/other"]\n')
+        self.assertEqual(self.comment("5", "--body-file", "body.md")[0], 0)
+        self.assertIn("repos/acme/widgets/issues/5/comments", self.gh_calls()[0]["argv"])
+
+    def test_only_a_github_url_names_the_repository(self):
+        for url, good in (("https://github.com/acme/widgets", 1), ("https://me@GitHub.com/Acme/Widgets.git", 1),
+                          ("ssh://git@ssh.github.com:443/acme/widgets.git", 1), ("github.com:acme/widgets", 1),
+                          ("/acme/widgets", 0), ("../acme/widgets", 0), ("file:///acme/widgets", 0),
+                          ("github.com/acme/widgets", 0), ("file://github.com/acme/widgets", 0),
+                          ("work:acme/widgets.git", 0), ("git@work:acme/widgets.git", 0),
+                          ("https://github.com.example.org/acme/widgets", 0), ("https://github/acme/widgets", 0),
+                          ("https://github.com@example.org/acme/widgets", 0), ("git@example.org:acme/widgets", 0)):
+            self.git(self.wt, "remote", "set-url", "origin", url)
+            self.assertEqual(self.ra.github_origin(self.wt), "acme/widgets" if good else None, url)
+        self.refused("has no github.com URL", "5", "--body-file", "body.md")
+
     def test_arguments_that_do_not_go_together(self):
         for args in ((), ("5",), ("5", "--issue", "6", "--body-file", "body.md"),
                      ("5", "--review", "body.md", "--body-file", "body.md"),
@@ -657,6 +675,25 @@ class WhatMayBePublishedTest(CommentBase):
         os.symlink(other, sub)
         for path in ("sub/x.md", os.path.join(other, "x.md")):
             self.refused("without following a symbolic link", "5", "--body-file", path)
+
+    def test_a_file_of_another_checkout_inside_the_folder(self):
+        for top in (self.wt, self.share):
+            inner = self.checkout(os.path.join(top, "sub", "inner"), "https://github.com/acme/other.git")
+            linked = os.path.join(top, "linked")  # a submodule and a linked worktree have a .git file
+            self.write(os.path.join(linked, ".git"), "gitdir: %s/.git\n" % inner)
+            for path in (os.path.join(inner, "deep", "x.md"), os.path.join(linked, "x.md")):
+                self.write(path, "Another project's words.\n")
+                self.refused("in another git checkout", "5", "--body-file", path)
+        self.write(os.path.join(self.wt, "sub", "y.md"), "Our words.\n")
+        self.assertEqual(self.comment("5", "--body-file", "sub/y.md")[0], 0)
+        os.unlink(os.path.join(self.bin, "calls"))
+        self.touched, self.hub.calls = [], []
+        os.environ["REX_AGENT_RUN"] = ""
+        self.refused("in another git checkout", "5", "--body-file", "sub/inner/deep/x.md")
+        os.environ["REX_AGENT_RUN"] = self.run_folder
+        own = self.write(os.path.join(self.share, "z.md"), "Of the clone that the share folder is.\n")
+        self.git(self.share, "init", "-q")
+        self.refused("in another git checkout", "5", "--body-file", own)
 
     def test_a_hard_link_made_while_the_file_is_opened(self):
         """The system may then give the new name as the file's path, and a name that is gone again, or
@@ -995,6 +1032,9 @@ class SpawnTest(CommentBase):
 
     def test_a_spawn_records_the_repository_where_the_setting_is_on(self):
         self.assertEqual(self.spawned("s1")["origin"], "acme/widgets")
+        other = self.checkout(os.path.join(self.home, "other"), "https://github.com/acme/other.git")
+        with mock.patch.dict(os.environ, GIT_DIR=os.path.join(other, ".git")):  # the spawner's own
+            self.assertEqual(self.spawned("s3")["origin"], "acme/widgets")
         self.settings("")
         self.assertNotIn("origin", self.spawned("s2"))
 
