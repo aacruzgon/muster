@@ -352,7 +352,7 @@ async fn more(mem: &mut Mem) {
         let ctx = mem.ctx(who);
         let _ = fresh(
             mem.store
-                .add_note(&ctx, &tid(task), kind, body.to_owned(), &rsp)
+                .add_note(&ctx, &tid(task), kind, body.to_owned(), None, &rsp)
                 .await
                 .unwrap(),
         );
@@ -430,6 +430,7 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
                     &tid("pj-6"),
                     NoteKind::Finding,
                     "found it".to_owned(),
+                    None,
                     &rsp,
                 )
                 .await
@@ -443,6 +444,7 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
                     &tid("pj-6"),
                     NoteKind::Question,
                     "is it \"quoted\"?\nand a line".to_owned(),
+                    None,
                     &rsp,
                 )
                 .await

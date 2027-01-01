@@ -63,12 +63,12 @@ use muster_core::{
     ClaimToken, Closure, Credential, EventId, EventTask, EventVerb, ExpiryDecision, HistoryEntry,
     HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, Lease,
     LeaseLost, LeasePolicy, Link, LinkKind, Machine, MachineReading, MachineSample, NewNotice,
-    Note, NoteKind, Notice, NoticeKind, NoticeNumber, Outcome, ParentChange, Project, ProjectKey,
-    ProjectName, PushTarget, Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat,
-    RepoMatch, Revision, SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId,
-    TaskKind, TaskParts, TaskRecord, TaskState, Versionstamp, assess, decide_claim, decide_edit,
-    decide_expire_all, decide_expiry, decide_holder_action, decide_renewal, granted_lease,
-    transition,
+    Note, NoteKind, NoteSource, Notice, NoticeKind, NoticeNumber, Outcome, ParentChange, Project,
+    ProjectKey, ProjectName, PushTarget, Readiness, ReadinessFacts, RenewDecision, RenewMode,
+    Repeat, RepoMatch, Revision, SearchField, SearchText, Status, Subscription, SystemActor, Task,
+    TaskId, TaskKind, TaskParts, TaskRecord, TaskState, Versionstamp, assess, decide_claim,
+    decide_edit, decide_expire_all, decide_expiry, decide_holder_action, decide_renewal,
+    granted_lease, transition,
 };
 use muster_store::{
     AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
@@ -2404,11 +2404,19 @@ impl Store for MemStore {
         task: &TaskId,
         kind: NoteKind,
         body: String,
+        source: Option<NoteSource>,
         respond: Respond<'_, Note>,
     ) -> StoreResult<Written<Note>> {
         self.write(ctx, respond, |tx| {
             tx.task(task)?;
-            add_note(tx, task, kind, body)
+            // A source is written once: the first note of it is the answer.
+            let made_from = |n: &&StoredNote| n.note.task == *task && n.note.source == source;
+            if source.is_some()
+                && let Some(first) = tx.st.notes.iter().find(made_from)
+            {
+                return Ok(first.note.clone());
+            }
+            add_sourced_note(tx, task, kind, body, source)
         })
     }
 
@@ -3005,8 +3013,19 @@ impl Store for MemStore {
     }
 }
 
-/// Attaches a note by the transaction's actor, with its `note_added` event.
+/// [`add_sourced_note`], with no source.
 fn add_note(tx: &mut Tx<'_>, task: &TaskId, kind: NoteKind, body: String) -> StoreResult<Note> {
+    add_sourced_note(tx, task, kind, body, None)
+}
+
+/// Attaches a note by the transaction's actor, with its `note_added` event.
+fn add_sourced_note(
+    tx: &mut Tx<'_>,
+    task: &TaskId,
+    kind: NoteKind,
+    body: String,
+    source: Option<NoteSource>,
+) -> StoreResult<Note> {
     let Actor::Agent(author) = tx.actor.clone() else {
         return Err(StoreError::Invariant(
             muster_core::InvariantViolation::StatusAndClaim,
@@ -3018,6 +3037,7 @@ fn add_note(tx: &mut Tx<'_>, task: &TaskId, kind: NoteKind, body: String) -> Sto
         kind,
         body,
         created_at: tx.now,
+        source,
     };
     record_note(tx, &note)?;
     Ok(note)

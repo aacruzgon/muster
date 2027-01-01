@@ -116,6 +116,7 @@ impl Fx {
                     &id(task),
                     NoteKind::Progress,
                     body.to_owned(),
+                    None,
                     &rsp,
                 )
                 .await

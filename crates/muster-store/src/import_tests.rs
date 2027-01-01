@@ -303,6 +303,7 @@ fn background_import_reads_only_projects_and_keeps_adjacent_events() {
                 id,
                 muster_core::NoteKind::Finding,
                 "ordinary".into(),
+                None,
                 &|_| respond(&Imported::default()),
             )
             .await
@@ -607,15 +608,19 @@ fn import_through_the_editor_rolls_back_late_failures_and_round_trips_an_export(
             .links
             .push((4, link(LinkKind::Blocks, "one-1", "one-2")));
         let now = Timestamp::now();
-        for (line, body) in [(5, "first"), (6, "second")] {
+        for (line, body, kind, made_from) in [
+            (5, "first", muster_core::NoteKind::Finding, None),
+            (6, "second", muster_core::NoteKind::Outside, Some("s")),
+        ] {
             source.notes.push((
                 line,
                 Note {
                     task: "one-2".parse().unwrap(),
                     author: "mac:another".parse().unwrap(),
-                    kind: muster_core::NoteKind::Finding,
+                    kind,
                     body: body.into(),
                     created_at: now,
+                    source: made_from.map(|s: &str| s.parse().unwrap()),
                 },
             ));
         }
@@ -678,6 +683,7 @@ fn import_through_the_editor_rolls_back_late_failures_and_round_trips_an_export(
         }
         assert_eq!(copy, exported);
         assert_eq!(copy.notes.len(), 2);
+        assert_eq!(copy.notes[1].source, Some("s".parse().unwrap()));
         let again = ctx("mac:agent", "again", 2, now);
         let refused = store.import(&again, &source, &respond).await.unwrap_err();
         assert!(
@@ -781,6 +787,7 @@ fn import_refused_after_its_writes_leaves_nothing() {
                 kind: muster_core::NoteKind::Finding,
                 body: "written, then rolled back".into(),
                 created_at: now,
+                source: None,
             },
         ));
         // `a-1` has a parent already: only the crossing link's own check, after the pages
@@ -1020,6 +1027,7 @@ fn import_at_its_limits_reads_back_from_the_feed() {
                     kind: muster_core::NoteKind::Finding,
                     body: "n".repeat(135),
                     created_at: now,
+                    source: None,
                 },
             ));
         }

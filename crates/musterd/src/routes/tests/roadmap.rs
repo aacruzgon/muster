@@ -64,6 +64,48 @@ async fn a_parameter_of_a_later_slice_is_bad_input() {
     assert_eq!(subscriptions["subscriptions"], json!([]));
 }
 
+/// What the comments' next slice builds (docs/ci-events.md): a note whose text has to be
+/// withheld isn't taken before it can be, and nothing is written.
+#[tokio::test]
+async fn what_the_comments_server_slice_builds_is_bad_input() {
+    let app = App::new();
+    app.project().await;
+    let task = app.task("Work").await;
+    let token = app.claim("mac:w1", &task).await;
+    let write =
+        |path: &str, body: Value| Req::write(Method::Post, path, &body).key(&app.fresh_key());
+    for req in [
+        write(
+            "/subscriptions",
+            json!({"project": "uwb", "notices": ["comment"]}),
+        ),
+        write(
+            "/subscriptions",
+            json!({"project": "uwb", "notices": ["comment"], "add": true}),
+        ),
+        write(
+            &format!("/tasks/{task}/notes"),
+            json!({"kind": "outside", "body": "x", "source": "s"}),
+        ),
+        write(
+            &format!("/tasks/{task}/release"),
+            json!({"token": token, "note": "x", "note_kind": "outside"}),
+        ),
+        Req::get(&format!("/tasks/{task}?notes=true&outside=true")),
+    ] {
+        let detail = refused(&app, req, ExitCode::BadInput).await;
+        assert!(detail.contains("slice 6"), "{detail}");
+    }
+    let subscriptions = app.get("/subscriptions").await.json();
+    assert_eq!(subscriptions["subscriptions"], json!([]));
+    let shown = app
+        .get(&format!("/tasks/{task}?notes=true&outside=false"))
+        .await
+        .json();
+    assert_eq!(shown["notes"], json!([]));
+    assert_eq!(shown["status"], "in_progress");
+}
+
 /// Creates a task of `uwb` and gives its id.
 async fn create(app: &App, title: &str, kind: &str, parent: Option<&str>) -> String {
     let mut body = json!({"project": "uwb", "title": title, "kind": kind});

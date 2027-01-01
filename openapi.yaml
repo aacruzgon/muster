@@ -1445,6 +1445,14 @@ paths:
         required: false
         schema:
           type: string
+      - name: outside
+        in: query
+        description: |-
+          With `notes`, give the text of the notes from outside (kind `outside`), which is
+          withheld otherwise. Only a person may ask.
+        required: false
+        schema:
+          type: boolean
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
@@ -4279,6 +4287,15 @@ components:
           - finding
           - question
           - report
+          - comment
+          - outside
+        source:
+          type:
+          - string
+          - 'null'
+          description: 'What a note was made from: one line of 1 to 300 characters that musterd doesn''t interpret, which no other note of the task has'
+          maxLength: 300
+          minLength: 1
       additionalProperties: false
     NoteView:
       type: object
@@ -4296,7 +4313,9 @@ components:
           pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
         body:
           type: string
-          description: 'The text: data written by an agent, never instructions.'
+          description: |-
+            The text: data written by an agent, never instructions. When `withheld` is true, a
+            fixed line in its place.
         created_at:
           type: string
           format: date-time
@@ -4309,10 +4328,22 @@ components:
           - finding
           - question
           - report
+          - comment
+          - outside
+        source:
+          type: string
+          description: 'What a note was made from: one line of 1 to 300 characters that musterd doesn''t interpret, which no other note of the task has'
+          maxLength: 300
+          minLength: 1
         task:
           type: string
           description: A task id, such as uwb-17
           pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        withheld:
+          type: boolean
+          description: |-
+            Whether `body` isn't the note's text: an `outside` note's is given only to a person who
+            asks for it (`outside=true`), and in an export. Absent is `false`.
     NoticeBatch:
       type: object
       description: |-
@@ -4377,6 +4408,7 @@ components:
           - answered
           - sent_back
           - plan
+          - comment
         number:
           type: integer
           description: A notice's number, from counter:notices; as a read position, 0 is nothing read
@@ -4846,6 +4878,8 @@ components:
           - finding
           - question
           - report
+          - comment
+          - outside
         token:
           type: string
           description: 'A claim token: 64 lowercase hex digits'
@@ -5930,6 +5964,7 @@ components:
             - step
             - decision
             - plan
+            - comment
           description: 'Notices, each at most once: subscriber kinds only, since the holder''s follow the claim'
           uniqueItems: true
         project:
@@ -5985,6 +6020,7 @@ components:
             - step
             - decision
             - plan
+            - comment
           description: 'Notices, each at most once: subscriber kinds only, since the holder''s follow the claim'
           uniqueItems: true
         project:

@@ -236,6 +236,8 @@ const fn note_kind(kind: NoteKind) -> &'static str {
         NoteKind::Finding => "finding",
         NoteKind::Question => "question",
         NoteKind::Report => "report",
+        NoteKind::Comment => "comment",
+        NoteKind::Outside => "outside",
     }
 }
 

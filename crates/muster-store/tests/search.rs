@@ -738,7 +738,7 @@ fn plain_words_find_what_the_in_memory_store_finds() {
                     let body = sentence(words, &PLAIN);
                     note(&server, &id, &body).await;
                     let _ = fresh(
-                        mem.add_note(&ctx(), &id, NoteKind::Progress, body, &response)
+                        mem.add_note(&ctx(), &id, NoteKind::Progress, body, None, &response)
                             .await
                             .unwrap(),
                     );
@@ -789,7 +789,7 @@ async fn write_long_text<S: Store>(store: &S, key: &ProjectKey) -> [TaskId; 3] {
     ] {
         let _ = fresh(
             store
-                .add_note(&ctx(), id, NoteKind::Progress, text, &response)
+                .add_note(&ctx(), id, NoteKind::Progress, text, None, &response)
                 .await
                 .unwrap(),
         );
@@ -918,7 +918,7 @@ fn a_large_dense_body_is_replaced_inside_the_default_deadline() {
         let _ = inside_the_deadline(async |attempt| {
             let note = dense(20 + attempt, BYTES, "otter", "tapir");
             bounded
-                .add_note(&ctx(), &id, NoteKind::Progress, note, &response)
+                .add_note(&ctx(), &id, NoteKind::Progress, note, None, &response)
                 .await
         })
         .await;

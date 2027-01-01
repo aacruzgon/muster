@@ -357,6 +357,7 @@ async fn note(
             id,
             NoteKind::Finding,
             body.to_owned(),
+            None,
             &response,
         )
         .await
@@ -1496,6 +1497,121 @@ fn notes_take_their_events_place_and_read_in_commit_order() {
             "{e:?}"
         );
         assert_eq!((event_count(&server).await, note_count(&server).await), n);
+    });
+}
+
+/// A note of `source` on `id`.
+async fn sourced(
+    store: &SurrealStore,
+    who: &str,
+    id: &TaskId,
+    body: &str,
+    source: &str,
+) -> Result<Note, StoreError> {
+    let source = Some(source.parse().unwrap());
+    store
+        .add_note(
+            &at(who, t0()),
+            id,
+            NoteKind::Comment,
+            body.to_owned(),
+            source,
+            &response,
+        )
+        .await
+        .map(fresh)
+}
+
+/// A source is written once on a task: a repeat, by anybody and with any text, writes no note,
+/// no event and no `rev`, and is answered with the first. Another task, another source and no
+/// source are other notes. The index refuses a second one that root writes past the store.
+#[test]
+fn a_source_is_written_once_on_each_task() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let (id, other) = (create(&store, "a").await, create(&store, "b").await);
+        let source = "https://example.com/pull/1#issuecomment-2 2026-12-29T22:10:00Z";
+        let first = sourced(&store, A, &id, "keep it", source).await.unwrap();
+        assert_eq!(first.source.as_ref().unwrap().as_str(), source);
+        assert_eq!(store.notes(&id).await.unwrap(), [first.clone()]);
+        let n = (
+            event_count(&server).await,
+            note_count(&server).await,
+            rev(&server, &id).await,
+        );
+        let again = sourced(&store, B, &id, "another text", source)
+            .await
+            .unwrap();
+        assert_eq!(again, first);
+        assert_eq!(
+            (
+                event_count(&server).await,
+                note_count(&server).await,
+                rev(&server, &id).await
+            ),
+            n
+        );
+
+        let _ = sourced(&store, A, &other, "keep it", source).await.unwrap();
+        let _ = sourced(&store, A, &id, "edited", "a later edit")
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let _ = note(&store, A, t0(), &id, "no source").await.unwrap();
+        }
+        assert_eq!(store.notes(&id).await.unwrap().len(), 4);
+        assert_eq!(store.notes(&other).await.unwrap().len(), 1);
+
+        let by_hand = |source: &str| {
+            format!(
+                "CREATE note SET task = {}, author = 'mac:x', kind = 'comment', body = 'x', \
+                 created_at = time::now(), task_rev = 900, task_seq = 0, source = '{source}';",
+                record(&id)
+            )
+        };
+        let refused = server.sql(&by_hand(source)).await.unwrap_err();
+        assert!(refused.to_string().contains("note_source"), "{refused}");
+        server.sql(&by_hand("a third")).await.unwrap();
+    });
+}
+
+/// Two reporters offer one comment at once: the write that is paused before its commit
+/// conflicts, and its retry is answered with the note of the one that committed.
+#[test]
+fn two_writes_of_one_source_at_once_leave_one_note() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "a").await;
+        let pause = Pause::new();
+        let (writer, paused_store, task) = (pause.writer(), store.clone(), id.clone());
+        let paused = tokio::spawn(async move {
+            paused_store
+                .add_note(
+                    &at(A, t0()),
+                    &task,
+                    NoteKind::Comment,
+                    "from the first".to_owned(),
+                    Some("s".parse().unwrap()),
+                    &|note: &Note| {
+                        writer.hold();
+                        response(note)
+                    },
+                )
+                .await
+        });
+        pause.reached().await;
+        let won = sourced(&store, B, &id, "from the second", "s")
+            .await
+            .unwrap();
+        pause.release();
+        let lost = fresh(paused.await.unwrap().unwrap());
+        assert_eq!(pause.calls(), 2);
+        assert_eq!(lost, won);
+        assert_eq!(store.notes(&id).await.unwrap(), [won]);
     });
 }
 

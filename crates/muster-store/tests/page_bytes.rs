@@ -706,7 +706,14 @@ fn history_pages_are_the_cut_of_the_whole_history() {
         ];
         for (n, text) in (0..).zip(&texts) {
             let note = store
-                .add_note(&ctx(2 * n), &id, NoteKind::Progress, text.clone(), &stored)
+                .add_note(
+                    &ctx(2 * n),
+                    &id,
+                    NoteKind::Progress,
+                    text.clone(),
+                    None,
+                    &stored,
+                )
                 .await;
             let _ = note.unwrap();
             let patch = TaskPatch {

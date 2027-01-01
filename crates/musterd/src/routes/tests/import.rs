@@ -133,6 +133,62 @@ async fn an_import_keeps_a_tasks_creator_and_invents_none() {
     }
 }
 
+/// A note's source and both new kinds go through an export's lines and back; a line whose text
+/// was withheld, and a second note of one source on a task, are refused at their line.
+#[tokio::test]
+async fn an_import_keeps_a_notes_source_and_refuses_a_withheld_text() {
+    let note = |task: &str, kind: &str, more: Value| {
+        let mut line = json!({"record": "note", "task": task, "author": "mac:reporter",
+            "kind": kind, "body": "text", "created_at": "2026-12-29T22:10:00Z"});
+        line.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        line.to_string()
+    };
+    let lines = [
+        note("uwb-1", "comment", json!({"source": "s"})),
+        note("uwb-1", "outside", json!({"source": "t"})),
+        // The same source on another task is another note.
+        note("uwb-2", "outside", json!({"source": "s"})),
+    ];
+    let app = App::new();
+    let file = format!("{EXPORT}{}", lines.join("\n"));
+    app.send(request(&app, &file)).await.expect(StatusCode::OK);
+    let exported = app.get("/export").await.text();
+    for line in &lines {
+        let line: Value = serde_json::from_str(line).unwrap();
+        assert!(
+            exported
+                .lines()
+                .any(|l| serde_json::from_str::<Value>(l).unwrap() == line),
+            "{line}: {exported}"
+        );
+    }
+
+    for (line, why) in [
+        (
+            note("uwb-1", "outside", json!({"source": "u", "withheld": true})),
+            "withheld",
+        ),
+        (
+            note("uwb-1", "finding", json!({"source": "s"})),
+            "same source",
+        ),
+    ] {
+        let app = App::new();
+        let problem = app
+            .send(request(&app, &format!("{file}\n{line}")))
+            .await
+            .expect_problem(ExitCode::BadInput);
+        let detail = problem.detail();
+        assert!(
+            detail.contains("line 9:") && detail.contains(why),
+            "{detail}"
+        );
+        assert_eq!(app.store.projects().await.unwrap(), []);
+    }
+}
+
 #[tokio::test]
 async fn import_rejects_an_existing_empty_project_and_bad_lines_without_partial_writes() {
     let app = App::new();

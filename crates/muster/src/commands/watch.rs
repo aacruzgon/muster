@@ -36,6 +36,7 @@ pub(super) const fn kind(k: NoticeArg) -> NoticeKind {
         NoticeArg::Step => NoticeKind::Step,
         NoticeArg::Decision => NoticeKind::Decision,
         NoticeArg::Plan => NoticeKind::Plan,
+        NoticeArg::Comment => NoticeKind::Comment,
     }
 }
 

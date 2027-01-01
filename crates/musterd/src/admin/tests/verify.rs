@@ -178,6 +178,7 @@ async fn tasks_in_every_state(store: &SurrealStore, [uwb, other]: &[ProjectKey; 
                 &held,
                 NoteKind::Finding,
                 "found".to_owned(),
+                None,
                 &answered,
             )
             .await
@@ -2024,6 +2025,7 @@ async fn a_torn_claim_takeover_or_release_is_a_finding() {
                 &noted,
                 NoteKind::Progress,
                 "halfway".to_owned(),
+                None,
                 &answered,
             )
             .await

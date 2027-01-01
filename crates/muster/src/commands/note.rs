@@ -35,6 +35,7 @@ pub(super) fn execute(ctx: &Context, args: &NoteArgs, host: &mut Host<'_>) -> Re
             Some(text) => text,
             None => host.stdin_text()?,
         },
+        source: None,
     };
     let note: NoteView = shared::post(ctx, &shared::task_path(&args.id, "/notes"), &body)?;
     host.emit(ctx.output, &note, |out| format::noted(out, &note))

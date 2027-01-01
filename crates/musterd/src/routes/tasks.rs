@@ -226,8 +226,10 @@ fn show_params(mut q: Query) -> ApiResult<ShowParams> {
         events_after: q.values_of("events_after")?,
         notes_limit: q.count("notes_limit")?,
         notes_after: q.values_of("notes_after")?,
+        outside: q.flag("outside")?,
     };
     q.finish()?;
+    super::later::outside_text(params.outside)?;
     Ok(params)
 }
 

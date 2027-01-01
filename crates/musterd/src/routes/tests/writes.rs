@@ -387,6 +387,49 @@ async fn a_note_is_added_by_the_caller() {
     );
 }
 
+/// A second note of one source, under another key and by anybody, writes nothing and is
+/// answered with the first.
+#[tokio::test]
+async fn a_note_of_a_source_the_task_has_is_answered_with_the_first() {
+    let app = App::new();
+    app.project().await;
+    let task = app.task("Work").await;
+    let path = format!("/tasks/{task}/notes");
+    let source = "https://example.com/pull/1#issuecomment-2 2026-12-29T22:10:00Z";
+    let first = app
+        .post(
+            &path,
+            &json!({"kind": "comment", "body": "keep it", "source": source}),
+        )
+        .await;
+    first.expect(StatusCode::CREATED);
+    assert_eq!(first.json()["source"], source);
+    assert_eq!(first.json()["kind"], "comment");
+    let before = app.get(&format!("/tasks/{task}?notes=true")).await.json();
+    let again = app
+        .send(
+            Req::write(
+                Method::Post,
+                &path,
+                &json!({"kind": "finding", "body": "another", "source": source}),
+            )
+            .agent("mac:other")
+            .key("\"again\""),
+        )
+        .await;
+    again.expect(StatusCode::CREATED);
+    assert_eq!(again.json(), first.json());
+    let after = app.get(&format!("/tasks/{task}?notes=true")).await.json();
+    assert_eq!(after, before);
+    assert_eq!(after["notes"], json!([first.json()]));
+    app.post(
+        &path,
+        &json!({"kind": "comment", "body": "x", "source": "two\nlines"}),
+    )
+    .await
+    .expect_problem(ExitCode::BadInput);
+}
+
 #[tokio::test]
 async fn the_subscriptions_read_are_the_callers_own_and_live() {
     let app = &App::new();

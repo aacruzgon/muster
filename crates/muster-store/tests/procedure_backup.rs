@@ -307,7 +307,14 @@ async fn neighbours(store: &SurrealStore) {
         let task = task.parse().unwrap();
         for body in ["first", "second"] {
             let _ = store
-                .add_note(&at(ORCH), &task, NoteKind::Finding, body.into(), &response)
+                .add_note(
+                    &at(ORCH),
+                    &task,
+                    NoteKind::Finding,
+                    body.into(),
+                    None,
+                    &response,
+                )
                 .await
                 .unwrap();
         }
