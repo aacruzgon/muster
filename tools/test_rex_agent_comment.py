@@ -501,8 +501,73 @@ class PostTest(CommentBase):
         self.assertEqual(self.comment("5", "--body-file", "body.md")[0], 0)
         self.assertIn("repos/acme/widgets/issues/5/comments", self.gh_calls()[0]["argv"])
 
+    def test_an_empty_url_of_origin_names_no_repository(self):
+        """git 2.54 drops the URLs before it and fetches from those after; older gits don't."""
+        self.app_toml('app_id = 1\nrepositories = ["acme/widgets", "acme/other"]\n')
+        for urls in (("", "https://github.com/acme/other.git"), ("",)):
+            self.git(self.wt, "config", "--replace-all", "remote.origin.url", "https://github.com/acme/widgets")
+            for url in urls:
+                self.git(self.wt, "config", "--add", "remote.origin.url", url)
+            self.refused("has no github.com URL", "5", "--body-file", "body.md")
+
+    def test_the_guard_looks_at_every_url_of_a_remote(self):
+        """gh takes a push URL where the fetch URL is a local path, say."""
+        ours, command = "https://github.com/acme/widgets", "gh pr comment 5 --body hi"
+        self.git(self.wt, "remote", "set-url", "origin", "/srv/mirror")
+        for add in (("remote", "set-url", "--add", "origin", ours),
+                    ("config", "remote.origin.pushurl", ours),
+                    ("config", "url.%s.insteadOf" % ours, "/srv/mirror")):
+            self.assertIsNone(self.ra.comment_rule(command, self.wt), add)
+            self.git(self.wt, *add)
+            self.assertIn("gh pr comment", self.ra.comment_rule(command, self.wt) or "", add)
+            key = add[1] if add[0] == "config" else "remote.origin.url"
+            self.git(self.wt, "config", "--unset-all", key)
+            if add[0] == "remote":
+                self.git(self.wt, "config", "remote.origin.url", "/srv/mirror")
+
+    def test_the_guard_reads_what_gh_repo_set_default_recorded(self):
+        command, key = "gh pr comment 5 --body hi", "remote.origin.gh-resolved"
+        self.git(self.wt, "remote", "set-url", "origin", "https://github.com/acme/other")
+        self.assertIsNone(self.ra.comment_rule(command, self.wt))
+        for value, refused in (("base", False), ("acme/other", False), ("acme/widgets", True),
+                               ("github.com/Acme/Widgets", True), ("ghe/acme/widgets", True),
+                               ("widgets", True), ("https://github.com/acme/other", True), ("", True)):
+            self.git(self.wt, "config", key, value)
+            why = self.ra.comment_rule(command, self.wt)
+            if refused:
+                self.assertIn("on the remote `origin`", why or "", value)
+            else:
+                self.assertIsNone(why, value)
+        self.git(self.wt, "config", key, "acme/widgets")
+        self.assertIsNone(self.ra.comment_rule(command + " -R acme/other", self.wt))  # -R comes first
+
+    def test_the_guard_takes_any_host_for_an_ssh_alias(self):
+        command = "gh pr comment 5 --body hi"
+        for url in ("git@gh.work:acme/widgets.git", "ssh://git@gh.work/Acme/Widgets",
+                    "work.example:acme/widgets", "https://example.org/acme/widgets"):
+            self.git(self.wt, "remote", "set-url", "origin", url)
+            self.assertIn("The remote `origin`", self.ra.comment_rule(command, self.wt) or "", url)
+            self.assertIsNone(self.ra.github_origin(self.wt), url)  # the poster takes no alias
+        self.git(self.wt, "remote", "set-url", "origin", "git@gh.work:acme/other.git")
+        self.assertIsNone(self.ra.comment_rule(command, self.wt))
+
+    def test_a_percent_encoded_path(self):
+        """gh decodes it, so the guard does too; the poster refuses it."""
+        command = "gh pr comment 5 --body hi"
+        for url in ("https://github.com/acme/wid%67ets", "git@gh.work:%61cme/widgets.git",
+                    "https://example.org/acme%2Fwidgets"):
+            self.git(self.wt, "remote", "set-url", "origin", url)
+            self.assertIn("The remote `origin`", self.ra.comment_rule(command, self.wt) or "", url)
+            self.assertIsNone(self.ra.github_origin(self.wt), url)
+        self.git(self.wt, "remote", "set-url", "origin", "https://github.com/acme/wid%67ets")
+        self.refused("has no github.com URL", "5", "--body-file", "body.md")
+        self.git(self.wt, "remote", "set-url", "origin", "https://github.com/acme/other")
+        self.git(self.wt, "config", "remote.origin.gh-resolved", "acme/wid%67ets")
+        self.assertIn("on the remote `origin`", self.ra.comment_rule(command, self.wt) or "")
+
     def test_only_a_github_url_names_the_repository(self):
         for url, good in (("https://github.com/acme/widgets", 1), ("https://git@GitHub.com/Acme/Widgets.git", 1),
+                          ("https://x%40y:git@github.com/acme/widgets", 1),
                           ("ssh://git@ssh.github.com:443/acme/widgets.git", 1), ("github.com:acme/widgets", 1),
                           ("/acme/widgets", 0), ("../acme/widgets", 0), ("file:///acme/widgets", 0),
                           ("github.com/acme/widgets", 0), ("file://github.com/acme/widgets", 0),
