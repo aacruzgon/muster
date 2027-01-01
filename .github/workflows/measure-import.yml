@@ -1,0 +1,60 @@
+# TEMPORARY: times the import and the archive, and plants mistakes in the guard (muster-943). Reverted before the audit.
+name: Measure import
+on:
+  push:
+    branches: [agent/m-archscale943]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: symbols
+jobs:
+  import:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [import, measure, planted]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/retry-network.sh rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: "false"
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+      - run: .github/scripts/install-tools.sh surreal nextest
+      - name: Run
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          case "$VARIANT" in
+            import)
+              python3 .github/measure/time.py
+              for turn in 1 2; do
+                cargo nextest run --profile ci -p muster-store --lib --all-features --locked --no-capture \
+                  -E 'test(=import::tests::import_at_its_limits_reads_back_from_the_feed)' > out.txt 2>&1 || true
+                grep -E 'PASS|FAIL|panicked|^error|TimedOut' out.txt | head -20
+                python3 .github/measure/sum.py out.txt
+              done ;;
+            measure)
+              export CARGO_PROFILE_DEV_OPT_LEVEL=3
+              cargo nextest run --profile ci -p muster-store --test archive --all-features --locked --run-ignored only \
+                --no-capture -E 'test(measure_the_archive_at_n4s_scale)' ;;
+            planted)
+              for mistake in no-place any-task none-is-later selects; do
+                echo "== planted: $mistake"
+                python3 .github/measure/plant.py "$mistake"
+                tests='binary(archive)'
+                [ "$mistake" = selects ] && tests='test(=import::tests::import_at_its_limits_reads_back_from_the_feed)'
+                cargo nextest run --profile ci -p muster-store --lib --test archive --all-features --locked --no-fail-fast -E "$tests" \
+                  && { echo "== $mistake WASN'T CAUGHT"; missed=1; } || echo "== $mistake was caught"
+                git checkout -- schema
+              done
+              exit "${missed:-0}" ;;
+          esac
