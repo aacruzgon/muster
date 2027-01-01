@@ -740,8 +740,7 @@ impl Client {
                 return Err(ClientError::Request(failure));
             }
             let cut = cut_short(&failure, limits, &self.policy);
-            // PLANTED: a written request no longer earns the whole deadline.
-            reached |= false & written;
+            reached |= written;
             let limit = self.limit(reached);
             let pause = jitter(self.policy.backoff);
             if start.elapsed() + pause >= limit {
