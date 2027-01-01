@@ -430,11 +430,11 @@ for kind in surreal musterd backup; do
 done
 
 say "5. SurrealDB, the database users and the schema"
-restarted surreal
 if restarting surreal; then unload "$LABEL_SURREAL"; fi
 load "$LABEL_SURREAL"
 wait_for "http://127.0.0.1:$SURREAL_PORT/health" 60 ||
   die "SurrealDB didn't answer on 127.0.0.1:$SURREAL_PORT within 60 s: see $LOGS/surreal.log"
+restarted surreal
 # A migration runs with musterd stopped (docs/operations.md, "Install and update"), and
 # define-users signs out a running musterd, which then needs a restart anyway.
 unload "$LABEL_MUSTERD"
@@ -469,9 +469,9 @@ server = \"http://127.0.0.1:$PORT\"
 machine = \"$MACHINE\""
 
 say "7. the hourly backup"
-restarted backup
 if restarting backup; then unload "$LABEL_BACKUP"; fi
 load "$LABEL_BACKUP"
+restarted backup
 # Its first run starts at once; doctor's backup checks below need its manifest.
 if ((!DRY_RUN)) && ! compgen -G "$DATA/exports/muster-2*.manifest.json" >/dev/null; then
   deadline=$((SECONDS + 180))

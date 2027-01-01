@@ -39,6 +39,7 @@ esac
 """,
     "plutil": "",
     # macOS's own ignores TMPDIR, and a stopped run leaves its files behind.
+    "mktemp": '/usr/bin/mktemp "$@" "$HOME/tmp.XXXXXX"\n',
     "nc": "exit 1\n",  # nothing listens on the ports
     "curl": 'while [ $# -gt 1 ]; do if [ "$1" = -o ]; then : >"$2"; fi; shift; done\n',
     "shasum": "cat >/dev/null\n",
