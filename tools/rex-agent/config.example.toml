@@ -85,6 +85,18 @@ build_dir_roots = []
 # match = ["claude-", "gpt-"]
 # max = 1
 
+# `rex-agent comment`: agents post on GitHub under the name of a GitHub App of yours, so that their
+# words are never taken for yours. `app` is the folder with the App's app.toml (app_id,
+# repositories = ["OWNER/NAME"], and installation_id if you like) and its private key app.pem (mode
+# 600, the folder 700). With it set, the guard hook refuses workers `gh pr comment` and the like on
+# those repositories, and keeps them out of the folder. Unset (the default), nothing changes.
+# `gh` and `openssl` are looked for in /usr/bin, /bin, /usr/local/bin and /opt/homebrew/bin, never
+# on PATH; name them here if they are elsewhere.
+# [comments]
+# app = "~/.config/muster-agent"
+# gh = "/opt/gh/bin/gh"
+# openssl = "/opt/openssl/bin/openssl"
+
 # Other machines running rex-agent, reached over SSH with key auth (BatchMode: no password
 # prompts). None by default. Without a [hosts] table here, ~/.config/rex-agent/hosts.json is
 # read if present ({"self": "mac", "hosts": {"pc": {"ssh": "user@pc"}}}).

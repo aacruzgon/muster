@@ -19,6 +19,8 @@ end of every turn, so the orchestrator waits on a file instead of reading the sc
   rex-agent status [NAME...]
   rex-agent result NAME
   rex-agent close NAME [--remove-worktree]
+  rex-agent comment N --body-file FILE [--reply-to ID] | N --review FILE | --issue N --body-file FILE
+                                  (post on GitHub under the GitHub App's name; --check tries the setup)
   rex-agent quota [--json] [--provider P] [--account A] [--refresh]
                                   (each provider account's usage, resets and exhaustion)
   rex-agent --host HOST COMMAND ...   (run COMMAND on another host over SSH)
@@ -143,6 +145,7 @@ CONFIG_DEFAULTS = {
     "codex_efforts": [],     # the efforts a Codex worker may run; the first is the default ([]: any)
     "agy_models": [],        # the models an agy worker may run; the first is the default ([]: any)
     "pools": {},             # {"NAME": {"agent", "match": [model prefix], "max"}}: live workers per account
+    "comments": {},          # {"app": the GitHub App's folder, "gh", "openssl"}: `rex-agent comment` ({}: off)
 }
 _CONFIG = []  # (path or None, the settings in force, the file's unknown keys), once read
 
@@ -209,6 +212,15 @@ def _config_errors(raw):
                     or p.get("max", 1) < 1:
                 errs.append('pools.%s is a table with agent = "codex" or "agy", match = a list of '
                             "model-name prefixes (empty: every model) and max = a number from 1" % n)
+    comments = raw.get("comments", {})
+    # An unknown key is refused here: a misspelt `app` would leave the guard's rule off unnoticed.
+    if not isinstance(comments, dict) or set(comments) - {"app", "gh", "openssl"} \
+            or comments and "app" not in comments \
+            or not all(isinstance(v, str) and os.path.isabs(os.path.expanduser(v))
+                       for v in comments.values()):
+        errs.append("comments is a table with app = the folder that holds the GitHub App's app.toml "
+                    "and app.pem, and, if they aren't in a system folder, gh and openssl: each an "
+                    "absolute path")
     return errs
 
 
@@ -4833,9 +4845,9 @@ def pr_only_repo(cwd):
         d = parent
 
 
-def worker_pr_only_repo(cwd):
-    """A pull-request-only repository this worker belongs to: the one at the hook's cwd, or the
-    worker's own repository or worktree from its meta.json, wherever the command runs."""
+def worker_places(cwd):
+    """The folders a worker's command may be about: the hook's cwd, and the worker's own repository
+    and worktree from its meta.json, wherever the command runs."""
     places = [cwd]
     run = os.environ.get("REX_AGENT_RUN")
     if run:
@@ -4845,11 +4857,266 @@ def worker_pr_only_repo(cwd):
             places += [meta.get("repo"), meta.get("worktree"), meta.get("cwd")]
         except (OSError, ValueError):
             pass
-    for place in places:
-        if place and os.path.isdir(place):
-            root = pr_only_repo(place)
-            if root:
-                return root
+    return [place for place in places if place and os.path.isdir(place)]
+
+
+def worker_pr_only_repo(cwd):
+    """A pull-request-only repository this worker belongs to (worker_places), else None."""
+    for place in worker_places(cwd):
+        root = pr_only_repo(place)
+        if root:
+            return root
+    return None
+
+
+# The rule for comments on GitHub (docs/ci-events.md, "How our agents post"): where the settings
+# have [comments], agents post under the GitHub App's name, with `rex-agent comment`.
+
+class CommentError(Exception):
+    """Why `rex-agent comment` posts nothing, in rex-agent's own words: never a secret, nor what
+    GitHub, gh or openssl printed."""
+
+
+def read_app(folder):
+    """The App's app.toml: {"app_id": text, "installation_id": number or None, "repositories":
+    ["OWNER/NAME"]}. It holds no secret. Raises CommentError."""
+    path = os.path.join(folder, "app.toml")
+    try:
+        import tomllib
+    except ImportError:
+        raise CommentError("%s needs Python 3.11+ (tomllib)" % path) from None
+    try:
+        with open(path, "rb") as f:
+            raw = tomllib.load(f)
+    except OSError as e:
+        raise CommentError("can't read %s: %s" % (path, e.strerror)) from None
+    except ValueError:
+        raise CommentError("%s isn't valid TOML" % path) from None
+    app, installation, repos = (raw.get(k) for k in ("app_id", "installation_id", "repositories"))
+    if type(app) is int and app > 0:
+        app = str(app)
+    if not isinstance(app, str) or not re.fullmatch(r"[A-Za-z0-9.]{1,64}", app):
+        raise CommentError("%s needs app_id, the App's id from its settings page" % path)
+    if installation is not None and (type(installation) is not int or installation < 1):
+        raise CommentError("%s: installation_id is a number" % path)
+    if not isinstance(repos, list) or not repos or not all(
+            isinstance(r, str) and re.fullmatch(r"[A-Za-z0-9-]+/(?!\.{1,2}\Z)[\w.-]+", r, re.A)
+            for r in repos):
+        raise CommentError('%s needs repositories = ["OWNER/NAME"], those that agents post on' % path)
+    return {"app_id": app, "installation_id": installation, "repositories": repos}
+
+
+def comments_app():
+    """The App's folder by the settings, or None where they have no [comments]."""
+    app = config()["comments"].get("app")
+    return os.path.expanduser(app) if app else None
+
+
+def guarded_comments():
+    """(the App's folder, its repositories) for the guard; None where the settings have no
+    [comments]. The repositories are None, which is all of them, when they can't be read."""
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            folder = comments_app()
+    except SystemExit:  # the settings are broken, which mustn't turn the rule off
+        try:
+            with open(config_file(), errors="replace") as f:
+                if "comments" not in f.read():
+                    return None
+        except OSError:
+            return None
+        return os.path.expanduser("~/.config/muster-agent"), None
+    if not folder:
+        return None
+    try:
+        return folder, read_app(folder)["repositories"]
+    except CommentError:
+        return folder, None
+
+
+def github_repository(text):
+    """The repository that a gh argument, a URL or a git remote names: "owner/name" in lower case;
+    "" for one on another host than github.com; None if it names none, or one that can't be read."""
+    from urllib.parse import urlsplit
+    if re.search(r"[$`{]", text):
+        return None
+    host, path = "github.com", text
+    if "://" in text:
+        try:
+            parts = urlsplit(text)
+            host, path = (parts.hostname or "").lower(), parts.path
+        except ValueError:
+            return None
+    elif re.match(r"[^/]+:", text):  # git@github.com:owner/name.git, or an ssh alias
+        host, _, path = text.partition(":")
+        host = host.rpartition("@")[2].lower()
+    parts = [x for x in path.split("/") if x]
+    if "://" not in text and len(parts) > 2 and "." in parts[0]:  # gh's HOST/OWNER/REPO
+        host = parts.pop(0).lower()
+    if "." in host and host != "github.com" and not host.endswith(".github.com"):
+        return ""
+    if host == "api.github.com" and parts[:1] == ["repos"]:
+        parts.pop(0)
+    if len(parts) < 2:
+        return None
+    name = parts[1].lower()
+    return "%s/%s" % (parts[0].lower(), name[:-4] if name.endswith(".git") else name)
+
+
+def github_remotes(place, git="git", env=None):
+    """{a remote's name: github_repository of its URL} of the git checkout at `place`."""
+    try:
+        p = subprocess.run([git, "-C", place, "config", "--get-regexp", r"^remote\..*\.url$"],
+                           capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+    out = {}
+    for line in p.stdout.splitlines():
+        key, _, url = line.partition(" ")
+        out[key[len("remote."):-len(".url")]] = github_repository(url)
+    return out
+
+
+def _flags(args, shorts, longs):
+    """(the words of ARGS that aren't flags, [(flag, value or "")]), as gh reads them: SHORTS are
+    the letters of the short flags that take a value, LONGS the long flags that do."""
+    words, flags, i = [], [], 0
+    while i < len(args):
+        x = args[i]
+        i += 1
+        if x == "--":
+            words += args[i:]
+            break
+        if x.startswith("--"):
+            name, has, value = x.partition("=")
+            if not has and name in longs and i < len(args):
+                value, i = args[i], i + 1
+            flags.append((name, value))
+        elif x.startswith("-") and len(x) > 1:
+            for k, letter in enumerate(x[1:], 2):
+                if letter in shorts:
+                    value = x[k + 1:] if x[k:k + 1] == "=" else x[k:]
+                    if not value and i < len(args):
+                        value, i = args[i], i + 1
+                    flags.append(("-" + letter, value))
+                    break
+                flags.append(("-" + letter, ""))
+        else:
+            words.append(x)
+    return words, flags
+
+
+# A GraphQL mutation that writes, changes, hides or removes a comment or a review.
+_COMMENT_MUTATION = re.compile(r"\b(?:add|update|delete|submit|dismiss|minimize|unminimize)"
+                               r"(?!Discussion)\w*(?:Comment|Review)\w*\s*\(")
+
+
+def gh_comment(seg):
+    """What the simple command SEG does to a comment or a review on GitHub, and the repositories it
+    names: (text, [argument]), the list None when a repository can't be told at all. None if it
+    does nothing to one."""
+    if os.path.basename(seg[0]) != "gh":
+        return None
+    words, _ = _flags(seg[1:], "R", {"--repo"})
+    if words[:1] == ["api"]:
+        words, flags = _flags(seg[1:], "HXfFqtp", {
+            "--header", "--method", "--field", "--raw-field", "--input", "--jq", "--template",
+            "--preview", "--cache", "--hostname"})
+        host = [v for f, v in flags if f == "--hostname"]
+        if host and github_repository("https://%s/o/r" % host[-1]) == "":
+            return None
+        path = (words[1:2] or [""])[0]
+        if path.strip("/").split("/")[-1] == "graphql":
+            return ("a GraphQL mutation", None) if any(map(_COMMENT_MUTATION.search, seg)) else None
+        method = [v.upper() for f, v in flags if f in ("-X", "--method")]
+        fields = {"-f", "-F", "--field", "--raw-field", "--input"} & {f for f, _ in flags}
+        if (method[-1] if method else "POST" if fields else "GET") in ("GET", "HEAD"):
+            return None
+        route = re.sub(r"\Ahttps?://[^/]*", "", path).lstrip("/")
+        if not re.search(r"(?:\A|/)(?:comments|replies|reviews)(?:[/?]|\Z)", route):
+            return None
+        if route.startswith("repos/{owner}/{repo}/"):
+            return "gh api", []  # gh fills it in, as for a command that names none
+        if route.startswith("repos/"):
+            return "gh api", [route[len("repos/"):]]
+        # A gist's comments, say, are in no repository; `$URL/comments` may be in any.
+        return ("gh api", None) if re.match(r"repositories/|[$`]", route) else None
+    if words[:1] not in (["pr"], ["issue"]) or len(words) < 2:
+        return None
+    kind, verb = words[:2]
+    if verb in ("comment", "review") and (kind, verb) != ("issue", "review"):
+        words, flags = _flags(seg[1:], "RbF", {"--repo", "--body", "--body-file"})
+    elif verb in ("close", "reopen"):
+        words, flags = _flags(seg[1:], "Rcr", {"--repo", "--comment", "--reason", "--duplicate-of"})
+        if not any(f in ("-c", "--comment") for f, _ in flags):
+            return None
+        verb += " --comment"
+    else:
+        return None
+    named = [v for f, v in flags if f in ("-R", "--repo")]
+    return "gh %s %s" % (kind, verb), named[-1:] + [x for x in words[2:] if "://" in x]
+
+
+def names_app_folder(command, folder):
+    """Whether the text of COMMAND names the App's FOLDER, in any of the usual spellings. The case
+    counts for nothing, as on the Mac's disk."""
+    text = re.sub(r"/(?:\.?/)+", "/", re.sub(r"[\\'\"]", "", command)).lower()
+    home = os.path.expanduser("~").rstrip("/").lower() + "/"
+    for path in {folder.rstrip("/").lower(), os.path.realpath(folder).lower()}:
+        forms = [path]
+        if path.startswith(home):
+            tail = path[len(home):]
+            forms += [h + "/" + tail for h in ("~", "$home", "${home}")]
+            forms += [tail] if "/" in tail else []
+        if any(re.search(re.escape(x) + r"(?![\w-])", text) for x in forms):
+            return True
+    base = re.escape(os.path.basename(folder.rstrip("/")).lower())  # after a `cd` to its parent
+    return bool(re.search(r"(?<![\w-])%s/(?:app\.(?:pem|toml)|\*)" % base, text))
+
+
+def comment_rule(command, cwd):
+    """Why a command goes around how agents post on GitHub, as the guard's whole message, or None."""
+    guarded = guarded_comments()
+    if not guarded:
+        return None
+    folder, repositories = guarded
+    if names_app_folder(command, folder):
+        return ("rex-agent blocked this command: it names %s, which holds the key of the GitHub App "
+                "that agents post through. Only `rex-agent comment` uses that folder. If you only "
+                "need the words, such as in a commit message, pass them in a file." % folder)
+    segments = _segments(command)
+    for seg in segments:
+        if os.path.basename(seg[0]) != "rex-agent" \
+                or _positionals(seg[1:], {"--host", "-H"})[:1] != ["comment"]:
+            continue
+        if seg[1] != "comment" or re.search(
+                r"REX_AGENT_(?:RUN|HOME|CONFIG)\b|(?<!\w)HOME=|\benv\s+(?:-\S+\s+)*(?:-i|-\s|--ignore-e)",
+                command):
+            return ("rex-agent blocked this command: run `rex-agent comment` on this machine, as one "
+                    "plain command and in your own environment, which says whose files it may post.")
+    ours = {r.lower() for r in repositories or ()}
+    for seg in segments:
+        found = gh_comment(seg)
+        if not found:
+            continue
+        what, named = found
+        if repositories is not None and named is not None:
+            named = named or re.findall(r"\bGH_REPO=[\"']?([^\s\"';&|]+)", command) \
+                or [x for x in [os.environ.get("GH_REPO")] if x]
+            if named:
+                on = [github_repository(x) for x in named]
+            else:  # gh takes the repository of its folder, which a `cd` may have changed
+                on = [r for place in worker_places(cwd) for r in github_remotes(place).values()]
+            if on and not any(r is None or r in ours for r in on):
+                continue
+        return ("rex-agent blocked this command (%s): agents post on GitHub under the App's name, "
+                "never as the owner. Write the text to a file in your worktree or share folder, and "
+                "run one plain command, outside your sandbox if you have one: `rex-agent comment N "
+                "--body-file FILE` on a pull request, with `--reply-to ID` to answer a comment on the "
+                "code, `rex-agent comment N --review FILE` for a review, or `rex-agent comment "
+                "--issue N --body-file FILE` on an issue. It only adds: it edits, hides and deletes "
+                "nothing, and to close with a comment, comment first. If it refuses, put the text in "
+                "your report. If this is another repository, name it with `-R OWNER/NAME`." % what)
     return None
 
 
@@ -4889,6 +5156,9 @@ def _broken_rule(command, cwd):
                     "with `gh pr create`, report its number and stop (%s, docs/development/"
                     "pull-requests.md). If the command only mentions a merge in text, pass the text "
                     "with -F/--body-file." % (what, root, PR_ONLY_FILE))
+    what = comment_rule(command, cwd)
+    if what:
+        return what
     what = persons_decision(command)
     if what:
         return ("rex-agent blocked this command (decision %s): only the user answers a decision "
@@ -5281,13 +5551,21 @@ def agy_worker_settings(d, cwd, hooks_dir, share):
     folders, never the user's own trustedWorkspaces (#349), which on the Mac held their home, so
     it may read the user's git config by rule (git_global_config_paths)."""
     trust = [cwd, hooks_dir] + ([share] if share else [])
+    app = comments_app()
     return write_agy_settings(d, trust, read_only=git_paths(cwd) + git_global_config_paths(),
                               writable=git_write_paths(cwd) + ([share] if share else []),
-                              denied=agy_denied_writes(d, cwd, hooks_dir), non_workspace=False)
+                              denied=agy_denied_writes(d, cwd, hooks_dir) + ([app] if app else []),
+                              hidden=[app] if app else [], non_workspace=False,
+                              commands=AGY_ALLOWED_COMMANDS + ((COMMENT_COMMAND,) if app else ()))
+
+
+# What a worker may run outside its sandbox where the settings have [comments]: it reads only the
+# task's own files (comment_folders), so it isn't a way out for any other.
+COMMENT_COMMAND = "rex-agent comment"
 
 
 def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_workspace=None,
-                       commands=AGY_ALLOWED_COMMANDS):
+                       commands=AGY_ALLOWED_COMMANDS, hidden=()):
     """Per-session `--settings` file trusting the worker's own `folders` and nothing else: the
     user's own trustedWorkspaces aren't inherited (#349; this file's list replaces theirs, and
     theirs held their home on the Mac). It allows reads of `read_only`, such as its worktree's
@@ -5295,7 +5573,8 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
     file? Read: <worktree>/.git" on its first git command; and writes to `writable`
     (git_write_paths), without which its sandbox fails a commit with "Operation not permitted"
     on the index lock; and `commands`, run without a prompt (AGY_ALLOWED_COMMANDS). Writes to
-    `denied` are refused (agy_denied_writes), by its file tools and its terminal sandbox alike.
+    `denied` are refused (agy_denied_writes), by its file tools and its terminal sandbox alike, and
+    so are reads of `hidden` (the GitHub App's folder).
     Of the user's own permissions, the deny and ask rules are kept whole (an `ask` rule makes an
     interactive worker stop and ask; a headless one is refused it (agy's docs, not measured here);
     not copying one would lose that restriction; the user's decision, 2026-12-22), and of their
@@ -5329,11 +5608,12 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
         if "command(%s)" % c not in allow:
             allow.append("command(%s)" % c)
     deny = list(perms.get("deny") or [])
-    for path in denied:
-        for p in (path, os.path.realpath(path)):
-            rule = "write_file(%s)" % p
-            if p and rule not in deny:
-                deny.append(rule)
+    for kind, paths in (("write_file", denied), ("read_file", hidden)):
+        for path in paths:
+            for p in (path, os.path.realpath(path)):
+                rule = "%s(%s)" % (kind, p)
+                if p and rule not in deny:
+                    deny.append(rule)
     ask = perms.get("ask") if isinstance(perms.get("ask"), list) else []
     ask = [r for r in ask if isinstance(r, str)]
     if allow != list(perms.get("allow") or []) or deny != list(perms.get("deny") or []) \
@@ -5986,7 +6266,11 @@ def claude_has_hook(event):
 
 def worker_settings(audit=False):
     """The --settings a Claude worker runs with: rex-agent's hooks, for workers only. AUDIT, for
-    an auditor whose task serves a procedure run, adds the hook that reports its pushes."""
+    an auditor whose task serves a procedure run, adds the hook that reports its pushes. Where the
+    settings have [comments], its file tools can't open the GitHub App's folder (`//` begins an
+    absolute path in Claude Code's rules, and Edit covers every tool that writes)."""
+    app = comments_app()
+    hidden = sorted({app, os.path.realpath(app)}) if app else []
     hook = lambda ev, **more: {"hooks": [dict(
         more, type="command", command="%s hook %s" % (shlex.quote(SELF), ev))]}
     return {"hooks": {"Stop": [hook("stop")],
@@ -6019,7 +6303,10 @@ def worker_settings(audit=False):
             # only its proxy out. Only a plain `muster <subcommand> ...` command, and never
             # `muster run` (MUSTER_UNSANDBOXED): a pipe stays sandboxed.
             # Nothing else changes: this list is added to the user's own, and turns no sandbox on.
-            "sandbox": {"excludedCommands": list(CLAUDE_UNSANDBOXED)}}
+            "sandbox": {"excludedCommands": list(CLAUDE_UNSANDBOXED)
+                        + ([COMMENT_COMMAND + " *"] if app else [])},
+            **({"permissions": {"deny": ["%s(/%s/**)" % (tool, p) for p in hidden
+                                         for tool in ("Read", "Edit")]}} if app else {})}
 
 
 # Claude Code's `excludedCommands` patterns: `X *` matches X with or without arguments, and only
@@ -10602,6 +10889,561 @@ def add_fanout(sub):
     r.set_defaults(fn=cmd_fanout_run)
 
 
+# ---------------------------------------------------------------- comment: posting as the GitHub App
+#
+# `rex-agent comment` posts on GitHub under the name of the owner's GitHub App, so that an agent's
+# words are never taken for the owner's (docs/ci-events.md, "How our agents post"). A worker runs it
+# outside its sandbox and what it posts is public, so it takes only the task's own files, and no
+# text that looks like a secret. `openssl` alone opens the App's key. The signed token that proves
+# the key, and the installation token GitHub gives for it, are in no argument, file or output: only
+# `gh` gets the second, in its environment. Without the setup it refuses, and never posts as the
+# owner instead.
+
+GITHUB_API = "https://api.github.com"
+COMMENT_BYTES = 60000
+COMMENT_PROGRAM_DIRS = ("/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin")
+COMMENT_CALL_SECONDS = 30
+APP_TOKEN_SECONDS = 300  # how long the signed JSON Web Token is valid
+COMMENT_ON_PR = {"pull_requests": "write"}
+COMMENT_ON_ISSUE = {"issues": "write"}
+SECRET_FORMS = (  # (what it is called, how it looks); long enough that prose about one passes
+    ("a private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY")),
+    ("a GitHub token", re.compile(r"gh[pousr]_[A-Za-z0-9]{10}|github_pat_[A-Za-z0-9_]{10}")),
+    ("an API key (sk-)", re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16}")),
+    ("an AWS key", re.compile(r"(?<![A-Za-z0-9])A[KS]IA[A-Z0-9]{16}")),
+    ("a Slack token", re.compile(r"xox[a-z]-[A-Za-z0-9-]{10}")),
+    ("an age key", re.compile(r"(?i)AGE-SECRET-KEY-1[a-z0-9]{10}")),
+    ("a JSON Web Token", re.compile(r"eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8}", re.A)),
+)
+
+
+class CommentUnsure(CommentError):
+    """The post was sent and no answer came, so the comment may be there."""
+
+
+def comment_environment():
+    """Refuses an environment in which the caller, not this machine's setup, would say which runs
+    and which settings count, and drops what would change how this process talks to GitHub: its
+    certificates, and a file that TLS keys are logged to (Python reads both by itself)."""
+    home = _real_home()
+    if os.path.realpath(os.path.expanduser("~")) != os.path.realpath(home):
+        raise CommentError("HOME isn't this user's own home folder")
+    if os.path.realpath(HOME) != os.path.realpath(os.path.join(home, ".claude", "rex-agent")):
+        raise CommentError("REX_AGENT_HOME names another folder than ~/.claude/rex-agent, the only "
+                           "one whose runs this command takes")
+    path = config_file()
+    if path and os.path.realpath(os.path.dirname(os.path.abspath(path))) != os.path.realpath(CONFIG_DIR):
+        raise CommentError("REX_AGENT_CONFIG names other settings than those in ~/.config/rex-agent, "
+                           "the only ones this command takes")
+    for k in list(os.environ):
+        if k.upper().startswith(("SSL", "OPENSSL")):
+            del os.environ[k]
+
+
+def checkout_of(path):
+    """The root of the git checkout that holds `path`, else None."""
+    d = os.path.realpath(path)
+    while not os.path.lexists(os.path.join(d, ".git")):
+        if d == os.path.dirname(d):
+            return None
+        d = os.path.dirname(d)
+    return d
+
+
+def comment_folders():
+    """The folders whose files the caller may post, its checkout first: a worker's worktree (or the
+    checkout it was started in) and its share folder, as rex-agent's own record of the run names
+    them; for any other caller, such as the orchestrator, the checkout it runs in."""
+    run = os.environ.get("REX_AGENT_RUN")
+    if run:
+        d = os.path.realpath(run)
+        meta = None
+        # REX_AGENT_RUN is the caller's word: a folder anywhere else could name any folder as its own.
+        if os.path.dirname(d) == os.path.realpath(RUNS) and NAME_RE.match(os.path.basename(d)):
+            meta = read_json(os.path.join(d, "meta.json"))
+        if not isinstance(meta, dict):
+            raise CommentError("REX_AGENT_RUN doesn't name one of rex-agent's own runs (%s)" % RUNS)
+        cwd = meta.get("cwd")
+        folders = [meta.get("worktree") or cwd and (checkout_of(cwd) or cwd), meta.get("share")]
+    else:
+        folders = [checkout_of(os.getcwd())]
+    folders = [f for f in folders if f and os.path.isdir(f) and not holds_home(f)]
+    if not folders:
+        raise CommentError("run it in a git checkout below your home folder: only its files can be "
+                           "posted")
+    return folders
+
+
+def fd_path(fd):
+    """The real path of an open file or folder, from the system and not from the name it was opened
+    by."""
+    if sys.platform == "darwin":
+        import fcntl
+        return os.fsdecode(fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), bytes(1024)).split(b"\0")[0])
+    return os.readlink("/proc/self/fd/%d" % fd)
+
+
+def read_comment_file(path, folders):
+    """The text of the file at `path`, if it is a regular file in one of `folders`. What is checked is
+    the file that was opened, and the text comes from the same handle, so neither a symbolic link nor
+    a swap gets another file past the check."""
+    def opened(name, flags):
+        try:
+            return os.open(name, os.O_RDONLY | os.O_CLOEXEC | flags)
+        except (OSError, ValueError) as e:
+            raise CommentError("can't open %s: %s" % (name, getattr(e, "strerror", None) or "bad name"))
+
+    fd = opened(path, os.O_NONBLOCK | os.O_NOCTTY)  # a pipe without a writer mustn't hold it up
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CommentError("%s isn't a regular file" % path)
+        if st.st_nlink != 1:
+            raise CommentError("%s has a second hard link, so it may be a file from elsewhere" % path)
+        real, inside = fd_path(fd), None
+        for folder in folders:
+            top = opened(folder, os.O_DIRECTORY)
+            try:
+                root = fd_path(top).rstrip("/") + "/"
+            finally:
+                os.close(top)
+            if real.startswith(root):
+                inside = real[len(root):]
+                break
+        if inside is None:
+            raise CommentError("%s is outside the folders whose files you may post: %s"
+                               % (path, ", ".join(folders)))
+        if ".git" in inside.lower().split("/"):
+            raise CommentError("%s is in a .git folder" % path)
+        data = b""
+        while len(data) <= COMMENT_BYTES:
+            part = os.read(fd, COMMENT_BYTES + 1 - len(data))
+            if not part:
+                break
+            data += part
+    except OSError as e:
+        raise CommentError("can't read %s: %s" % (path, e.strerror)) from None
+    finally:
+        os.close(fd)
+    if len(data) > COMMENT_BYTES:
+        raise CommentError("%s has more than %d bytes" % (path, COMMENT_BYTES))
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CommentError("%s isn't UTF-8 text" % path) from None
+    if not text.strip():
+        raise CommentError("%s is empty" % path)
+    return text
+
+
+def muster_tokens():
+    """[(what it is, the token)]: every Muster token this machine's files hold, to compare a text
+    with. The CLI's own rules say where the machine token is (crates/muster/src/config.rs). One that
+    is there and can't be read is an error: nothing could say that the text doesn't hold it."""
+    out = [("a claim token", os.environ.get("MUSTER_TOKEN"))]
+    for name in all_runs():
+        claim = read_json(os.path.join(run_dir(name), "muster.json"))
+        if isinstance(claim, dict):
+            out.append(("a claim token", claim.get("token")))
+    roots = [os.path.join(_real_home(), ".config"), os.environ.get("XDG_CONFIG_HOME") or ""]
+    for folder in {os.path.join(root, "muster") for root in roots if os.path.isabs(root)}:
+        try:
+            token = os.path.join(folder, "token")
+            try:
+                with open(os.path.join(folder, "config.toml"), "rb") as f:
+                    import tomllib
+                    named = tomllib.load(f).get("token_path")
+                if isinstance(named, str):
+                    token = os.path.join(folder, os.path.expanduser(named))
+            except FileNotFoundError:
+                pass
+            with open(token, errors="replace") as f:
+                out.append(("this machine's Muster token", f.read(4096).strip()))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, ImportError):
+            raise CommentError("can't read the Muster token that %s names, to check that the text "
+                               "doesn't hold it" % folder) from None
+    return [(what, token) for what, token in out if isinstance(token, str) and len(token) >= 16]
+
+
+def check_secrets(where, text, tokens):
+    """Raises CommentError if `text` holds a secret. It names the kind and the line, never the text.
+    A Muster token is found in capitals, and with spaces or line breaks in it, too."""
+    for what, form in SECRET_FORMS:
+        found = form.search(text)
+        if found:
+            raise CommentError("line %d of %s has what looks like %s"
+                               % (text.count("\n", 0, found.start()) + 1, where, what))
+    kept, lines, line = [], [], 1
+    for c in text:
+        if c.isspace():
+            line += c == "\n"
+        else:
+            kept.append(c.lower()[:1])
+            lines.append(line)
+    joined = "".join(kept)
+    for what, token in tokens:
+        at = joined.find(token.lower())
+        if at >= 0:
+            raise CommentError("line %d of %s has %s" % (lines[at], where, what))
+
+
+def strings_in(value, where):
+    """(where it is, the text) for every text in parsed JSON, the keys included."""
+    if isinstance(value, str):
+        yield where, value
+    elif isinstance(value, list):
+        for i, x in enumerate(value):
+            yield from strings_in(x, "%s[%d]" % (where, i))
+    elif isinstance(value, dict):
+        for k, x in value.items():
+            yield "a key in " + where, k
+            yield from strings_in(x, "%s in %s" % (k, where))
+
+
+def read_review(text, path):
+    """The review in a --review file, as GitHub takes it: {"body", "commit_id", "comments": [{"path",
+    "line", "side", "start_line", "start_side", "body"}]}, the body required. Always a COMMENT."""
+    try:
+        raw = json.loads(text)
+    except (ValueError, RecursionError):
+        raise CommentError("%s isn't valid JSON" % path) from None
+
+    def need(ok, what):
+        if not ok:
+            raise CommentError("%s: %s" % (path, what))
+
+    filled = lambda x: isinstance(x, str) and bool(x.strip())
+    need(isinstance(raw, dict) and not set(raw) - {"body", "event", "commit_id", "comments"},
+         "a review is an object with body and, as needed, commit_id and comments")
+    need(raw.get("event", "COMMENT") == "COMMENT",
+         "a review is always sent as COMMENT, never to approve or to request changes")
+    need(filled(raw.get("body")), "a review needs a body")
+    need("commit_id" not in raw or isinstance(raw["commit_id"], str)
+         and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", raw["commit_id"]), "commit_id is a full hash")
+    comments = raw.get("comments", [])
+    need(isinstance(comments, list), "comments is a list")
+    for i, c in enumerate(comments):
+        need(isinstance(c, dict) and filled(c.get("path")) and filled(c.get("body"))
+             and not set(c) - {"path", "line", "side", "start_line", "start_side", "body"}
+             and type(c.get("line")) is int and type(c.get("start_line", 1)) is int
+             and all(c.get(k, "RIGHT") in ("LEFT", "RIGHT") for k in ("side", "start_side")),
+             "comments[%d] needs path, line and body, and may have side, start_line and start_side "
+             "(LEFT or RIGHT)" % i)
+    return dict(raw, event="COMMENT")
+
+
+def comment_program(name):
+    """The absolute path of openssl, gh or git: the settings' own, else from a system folder, never
+    from the caller's PATH."""
+    named = config()["comments"].get(name)
+    for path in [os.path.expanduser(named)] if named else [os.path.join(d, name) for d in COMMENT_PROGRAM_DIRS]:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    raise CommentError("no %s at %s: name it in rex-agent's settings, under [comments]"
+                       % (name, named) if named else
+                       "no %s in %s: name it in rex-agent's settings, under [comments]"
+                       % (name, ", ".join(COMMENT_PROGRAM_DIRS)))
+
+
+def check_app_key(folder):
+    """The path of the App's key, once its folder and the file are seen to be the user's alone. Looks
+    at their permissions only, never at what the file holds."""
+    key = os.path.join(folder, "app.pem")
+    try:
+        top, st = os.stat(folder), os.lstat(key)
+    except OSError as e:
+        raise CommentError("can't find the App's key %s: %s" % (key, e.strerror)) from None
+    if top.st_uid != os.getuid() or top.st_mode & 0o077:
+        raise CommentError("%s must be yours and have mode 700" % folder)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o177:
+        raise CommentError("%s must be a regular file of yours with mode 600" % key)
+    return key
+
+
+def app_jwt(app, key):
+    """The JSON Web Token that proves the App's key to GitHub, signed by openssl, which alone opens
+    the key. It begins a minute ago, as GitHub's pages advise for clocks that differ."""
+    import base64
+    coded = lambda data: base64.urlsafe_b64encode(data).rstrip(b"=")
+    start = int(time.time()) - 60
+    signed = b".".join(coded(json.dumps(x).encode()) for x in (
+        {"alg": "RS256", "typ": "JWT"},
+        {"iat": start, "exp": start + APP_TOKEN_SECONDS, "iss": app["app_id"]}))
+    try:
+        # A session of its own has no terminal, so a key with a passphrase fails instead of asking.
+        p = subprocess.run([comment_program("openssl"), "dgst", "-sha256", "-sign", key], input=signed,
+                           capture_output=True, env={"LC_ALL": "C"}, cwd="/", start_new_session=True,
+                           timeout=COMMENT_CALL_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        p = None
+    if p is None or p.returncode != 0 or not p.stdout:
+        raise CommentError("openssl couldn't sign with %s: is it the App's private key?" % key)
+    return (signed + b"." + coded(p.stdout)).decode()
+
+
+def github_call(method, path, bearer, body=None):
+    """(HTTP status, the answer's JSON or None) of one call to GitHub. http.client reads no proxy
+    setting and follows no redirect, so the bearer goes nowhere else."""
+    import http.client
+    import ssl
+    from urllib.parse import urlsplit
+    url = urlsplit(GITHUB_API)
+    if url.scheme == "https":
+        conn = http.client.HTTPSConnection(url.hostname, url.port, timeout=COMMENT_CALL_SECONDS,
+                                           context=ssl.create_default_context())
+    else:  # the tests' stand-in
+        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=COMMENT_CALL_SECONDS)
+    try:
+        conn.request(method, path, body=None if body is None else json.dumps(body), headers={
+            "Authorization": "Bearer " + bearer, "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json", "User-Agent": "rex-agent",
+            "X-GitHub-Api-Version": "2022-11-28"})
+        answer = conn.getresponse()
+        status, data = answer.status, answer.read(4 * 1024 * 1024)
+    except (OSError, http.client.HTTPException) as e:
+        raise CommentError("couldn't reach GitHub (%s)" % type(e).__name__) from None
+    finally:
+        conn.close()
+    try:
+        return status, json.loads(data)
+    except ValueError:
+        return status, None
+
+
+def app_call(method, path, bearer, want, what, body=None):
+    """github_call, whose answer must have the status WANT and be an object, else CommentError."""
+    status, out = github_call(method, path, bearer, body)
+    if status == want and isinstance(out, dict):
+        return out
+    why = {401: "GitHub doesn't take the App's key: is app_id right, and app.pem this App's key?",
+           403: "is the App suspended?", 404: "is the App installed there?",
+           422: "has the App these permissions, and is it installed on the repository?"}.get(status, "")
+    raise CommentError("GitHub refused %s (HTTP %d)%s" % (what, status, why and ": " + why))
+
+
+def app_installation(app, jwt, repository):
+    """The id of the App's installation: app.toml's, else GitHub's answer for the repository."""
+    if app["installation_id"]:
+        return app["installation_id"]
+    out = app_call("GET", "/repos/%s/installation" % repository, jwt, 200,
+                   "the App's installation on %s" % repository)
+    if type(out.get("id")) is not int:
+        raise CommentError("GitHub's answer has no installation id")
+    return out["id"]
+
+
+@contextlib.contextmanager
+def app_token(jwt, installation, permissions, repository=None):
+    """An installation token with these permissions only, and for this one repository if it is given.
+    It is revoked at the end, whatever happened in between."""
+    body = {"permissions": permissions}
+    if repository:
+        body["repositories"] = [repository.partition("/")[2]]
+    out = app_call("POST", "/app/installations/%d/access_tokens" % installation, jwt, 201,
+                   "a token with " + ", ".join("%s: %s" % kv for kv in permissions.items()), body)
+    token = out.get("token")
+    if not isinstance(token, str) or not re.fullmatch(r"[\w.~+/=-]{8,}", token, re.A):
+        raise CommentError("GitHub's answer has no token")
+    try:
+        yield token
+    finally:
+        try:
+            status = github_call("DELETE", "/installation/token", token)[0]
+        except CommentError:
+            status = None
+        if status != 204:
+            sys.stderr.write("rex-agent: couldn't revoke the token of this post; it ends by itself "
+                             "within the hour\n")
+
+
+def gh_post(path, payload, token):
+    """POSTs `payload` with gh: (HTTP status, the new comment's link or None). gh gets an environment
+    of its own, with the token and an empty folder for its settings, so neither the owner's sign-in
+    nor the caller's variables reach it. What it prints is kept back."""
+    import tempfile
+    gh = comment_program("gh")
+    with tempfile.TemporaryDirectory(prefix="rex-agent-gh-") as empty:
+        env = {"GH_TOKEN": token, "GH_CONFIG_DIR": empty, "HOME": empty, "LC_ALL": "C",
+               "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "GH_TELEMETRY": "0",
+               "NO_COLOR": "1"}
+        try:
+            p = subprocess.run([gh, "api", "--include", "--hostname", "github.com", "--method", "POST",
+                                path, "--input", "-"], input=json.dumps(payload).encode(),
+                               capture_output=True, env=env, cwd=empty, timeout=2 * COMMENT_CALL_SECONDS)
+        except OSError as e:
+            raise CommentError("can't run %s: %s" % (gh, e.strerror)) from None
+        except subprocess.TimeoutExpired:
+            p = None
+    head = re.match(rb"HTTP/[\d.]+ (\d{3})\b", p.stdout) if p else None
+    if not head:
+        raise CommentUnsure("gh got no answer from GitHub, so the comment may be there or not: look "
+                            "before you post it again")
+    status, link = int(head[1]), None
+    if status in (200, 201):
+        try:
+            link = json.loads(re.split(rb"\r?\n\r?\n", p.stdout, maxsplit=1)[1]).get("html_url")
+        except (IndexError, ValueError, AttributeError):
+            pass
+        if not isinstance(link, str) or not re.fullmatch(r"https://github\.com/[\w./#-]+", link, re.A):
+            link = None
+    return status, link
+
+
+def comment_repository(named, app, folder):
+    """The repository to post on, as app.toml spells it: the one named, else the checkout's origin.
+    One that app.toml doesn't list is refused."""
+    wanted = github_repository(named) if named else github_remotes(
+        folder, comment_program("git"), {"HOME": _real_home(), "LC_ALL": "C"}).get("origin")
+    for r in app["repositories"]:
+        if r.lower() == wanted:
+            return r
+    if not wanted:
+        raise CommentError("can't tell the repository%s: give --repo OWNER/NAME"
+                           % (" from " + named if named else ", since origin of %s names none" % folder))
+    raise CommentError("%s isn't among the repositories in the App's app.toml" % (named or wanted))
+
+
+def comment_check(app, jwt):
+    """`rex-agent comment --check`: tries the setup, posts nothing. Returns whether it can post."""
+    about = app_call("GET", "/app", jwt, 200, "the App")
+    installation = app_installation(app, jwt, app["repositories"][0])
+    granted = app_call("GET", "/app/installations/%d" % installation, jwt, 200,
+                       "the App's installation").get("permissions")
+    granted = granted if isinstance(granted, dict) else {}
+    with app_token(jwt, installation, {"metadata": "read"}) as token:
+        out = app_call("GET", "/installation/repositories?per_page=100", token, 200,
+                       "the list of the App's repositories")
+    found = [r.get("full_name") for r in out.get("repositories") or [] if isinstance(r, dict)]
+    found = [one_line(r, 200) for r in found if isinstance(r, str)]
+    shown = lambda x: one_line(str(x), 100)
+    print("App: %s, whose comments are by %s[bot]" % (shown(about.get("name")), shown(about.get("slug"))))
+    print("permissions: " + ", ".join("%s: %s" % (shown(k), shown(v)) for k, v in sorted(granted.items())))
+    print("repositories: " + ", ".join(found))
+    if not app["installation_id"]:
+        print("installation_id = %d   # may go into app.toml, which then saves one call" % installation)
+    good = True
+    for k in ("pull_requests", "issues"):
+        if granted.get(k) != "write":
+            good = False
+            print("warning: the App has no %s: write" % k)
+    extra = sorted(set(granted) - {"pull_requests", "issues", "metadata"})
+    if extra:
+        print("warning: the App has more permissions than it needs: " + ", ".join(map(shown, extra)))
+    if out.get("total_count") == len(found):  # else there are more than one page
+        for r in app["repositories"]:
+            if r.lower() not in [x.lower() for x in found]:
+                good = False
+                print("warning: the App isn't installed on %s" % r)
+    return good
+
+
+def comment(a):
+    """Posts what the arguments say, or raises CommentError. Returns whether all is well."""
+    comment_environment()
+    folder = comments_app()
+    if not folder:
+        raise CommentError("it isn't set up on this machine: rex-agent's settings have no [comments] "
+                           "(docs/operations.md, \"How agents post on GitHub\")")
+    number = a.issue if a.issue is not None else a.number
+    if a.check:
+        if any(x is not None for x in (number, a.reply_to, a.review, a.body_file, a.repo)):
+            raise CommentError("--check takes nothing else")
+    elif (a.number is None) == (a.issue is None):
+        raise CommentError("give a pull request's number, or --issue and an issue's")
+    elif (a.body_file is None) == (a.review is None):
+        raise CommentError("give --body-file, or --review for a review")
+    elif a.review is not None and a.reply_to is not None \
+            or a.issue is not None and (a.review is not None or a.reply_to is not None):
+        raise CommentError("--review, --reply-to and --issue don't go together")
+    else:  # the text first, before anything touches the key
+        folders = comment_folders()
+        path = a.review if a.review is not None else a.body_file
+        text = read_comment_file(path, folders)
+        tokens = muster_tokens()
+        check_secrets(path, text, tokens)
+        payload = {"body": text}
+        if a.review is not None:
+            payload = read_review(text, path)
+            for where, part in strings_in(payload, path):  # JSON can spell a secret with escapes
+                check_secrets(where, part, tokens)
+    app = read_app(folder)
+    repository = None if a.check else comment_repository(a.repo, app, folders[0])
+    jwt = app_jwt(app, check_app_key(folder))
+    if a.check:
+        return comment_check(app, jwt)
+    route, tries = "repos/%s/issues/%d/comments" % (repository, number), [COMMENT_ON_PR]
+    if a.issue is not None:
+        tries = [COMMENT_ON_ISSUE]
+    elif a.reply_to is not None:
+        route = "repos/%s/pulls/%d/comments/%d/replies" % (repository, number, a.reply_to)
+    elif a.review is not None:
+        route = "repos/%s/pulls/%d/reviews" % (repository, number)
+    else:  # GitHub lists a pull request's conversation under both permissions
+        tries = [COMMENT_ON_PR, dict(COMMENT_ON_PR, **COMMENT_ON_ISSUE)]
+    installation = app_installation(app, jwt, repository)
+    for permissions in tries:
+        with app_token(jwt, installation, permissions, repository) as token:
+            status, link = gh_post(route, payload, token)
+        if status != 403:
+            break
+    if status not in (200, 201):
+        raise CommentError("GitHub refused the post (HTTP %d)%s" % (status, {
+            403: ": the App may not write there", 404: ": there is no such number on %s, or the App "
+            "isn't installed there" % repository, 422: ": it doesn't take this text, or a line that the "
+            "change doesn't have"}.get(status, "")))
+    if len(tries) > 1:
+        sys.stderr.write("rex-agent: Pull requests: write was enough\n" if permissions is tries[0] else
+                         "rex-agent: GitHub refused Pull requests: write alone (403); it took Issues: "
+                         "write as well\n")
+    print(link or "posted, but GitHub's answer has no link")
+    return True
+
+
+def cmd_comment(a):
+    def stop(signum, _):
+        raise SystemExit(128 + signum)  # so that the token is revoked on the way out
+
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, stop)
+    try:
+        good = comment(a)
+    except CommentUnsure as e:
+        die(str(e))
+    except CommentError as e:
+        die("comment: %s%s" % (e, "" if a.check else ". Nothing was posted"))
+    except Exception as e:  # its own words could hold what mustn't be shown
+        die("comment: failed (%s). Look whether it was posted before you try again" % type(e).__name__)
+    if not good:
+        sys.exit(1)
+
+
+def add_comment(sub):
+    def number(text):
+        if not re.fullmatch(r"[1-9][0-9]{0,17}", text, re.A):
+            raise argparse.ArgumentTypeError("%r isn't a number" % text)
+        return int(text)
+
+    c = sub.add_parser("comment", help="post on GitHub under the GitHub App's name, never the owner's: "
+                       "a comment, an answer, a review, or a comment on an issue")
+    c.add_argument("number", nargs="?", type=number, metavar="N", help="the pull request")
+    c.add_argument("--issue", type=number, metavar="N", help="comment on this issue instead")
+    c.add_argument("--body-file", metavar="FILE",
+                   help="the text: a file in your worktree or share folder, at most %d bytes"
+                        % COMMENT_BYTES)
+    c.add_argument("--reply-to", type=number, metavar="ID",
+                   help="answer this comment on the code (the number in its link, after discussion_r)")
+    c.add_argument("--review", metavar="FILE",
+                   help='a review, in JSON: {"body": ..., "commit_id": ..., "comments": [{"path": ..., '
+                        '"line": ..., "side": "RIGHT", "body": ...}]}')
+    c.add_argument("--repo", metavar="OWNER/NAME", help="default: your checkout's origin")
+    c.add_argument("--check", action="store_true",
+                   help="try the setup, print the App's name, permissions and repositories, and post "
+                        "nothing")
+    c.set_defaults(fn=cmd_comment)
+
+
 def forward_to_host(host, args):
     """`rex-agent --host HOST CMD ...`: run CMD there, stdin and output passed through. A
     worker spawned this way pushes its reports back to this session."""
@@ -10711,6 +11553,7 @@ def main():
     s.set_defaults(fn=cmd_spawn)
 
     add_fanout(sub)
+    add_comment(sub)
 
     w = sub.add_parser("wait", help="wait until workers finish a turn or get blocked")
     w.add_argument("names", nargs="*", help="default: every active worker")
