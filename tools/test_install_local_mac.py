@@ -28,15 +28,6 @@ PREFIX = "test.muster"
 LOG = 'printf \'%s\\n\' "$(basename "$0") $*" >> "$HOME/calls"\n'
 STUBS = {
     "uname": 'case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n',
-    "launchctl": LOG + """case "$1" in
-  print) [ -e "$HOME/jobs/${2##*/}" ] ;;
-  bootstrap)
-    name=$(basename "$3" .plist)
-    [ "$(cat "$HOME/stop" 2>/dev/null)" != "bootstrap $name" ] || exit 5
-    touch "$HOME/jobs/$name" ;;
-  bootout) rm "$HOME/jobs/${2##*/}" ;;
-esac
-""",
     "plutil": "",
     # macOS's own ignores TMPDIR, and a stopped run leaves its files behind.
     "mktemp": '/usr/bin/mktemp "$@" "$HOME/tmp.XXXXXX"\n',
