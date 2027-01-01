@@ -68,3 +68,8 @@ test-group = "races"
 [[profile.default.overrides]]
 filter = 'package(muster-store) & binary(/^(export|reply_cap|search|meta_matches_mem|roadmap_matches_mem)$/)'
 priority = 40
+
+# TEMPORARY: bounds the old copy, which hangs on macOS.
+[[profile.ci.overrides]]
+filter = 'test(old_a_slow_pane)'
+slow-timeout = { period = "60s", terminate-after = 2 }

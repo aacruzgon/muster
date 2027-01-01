@@ -373,10 +373,11 @@ mod tests {
         // for part of one, and takes part.
         let writer = thread::spawn(move || {
             let out = Out::new();
-            for piece in sent.as_bytes().chunks(1500) {
+            for piece in sent.as_bytes().chunks(1500).take(2) {
                 out.write(&slave, std::str::from_utf8(piece).expect("ASCII"))?;
             }
-            Ok::<_, io::Error>(slave)
+            drop(slave);
+            Err::<File, _>(io::Error::other("forced: the writer fails"))
         });
         let got = taken(&master, text.len(), None);
         assert_eq!(got.len(), text.len());
@@ -487,5 +488,57 @@ mod tests {
             .recv_timeout(Duration::from_secs(20))
             .expect("restored");
         assert_eq!(taken(&master, "LEAVE".len(), None), b"LEAVE");
+    }
+
+    /// What the terminal reads until it has `least` bytes and then nothing has come for
+    /// half a second, at most 997 bytes each millisecond, telling `began` at the first.
+    fn old_taken(mut master: &File, least: usize, began: Option<&mpsc::Sender<()>>) -> Vec<u8> {
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut all = Vec::new();
+        let mut buf = [0_u8; 997];
+        let wait = Timespec {
+            tv_sec: 0,
+            tv_nsec: 500_000_000,
+        };
+        loop {
+            if poll(&mut [PollFd::new(master, PollFlags::IN)], Some(&wait)) == Ok(0) {
+                if all.len() >= least {
+                    return all;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "only {} of {least} bytes came",
+                    all.len()
+                );
+                continue;
+            }
+            let n = master.read(&mut buf).expect("read");
+            all.extend_from_slice(&buf[..n]);
+            if let Some(began) = began {
+                let _ = began.send(());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn old_a_slow_pane_gets_every_byte_in_order() {
+        let (master, slave) = pane();
+        let text = frame();
+        let sent = text.clone();
+        // In pieces that aren't a whole number of chunks: the pane's buffer then has room
+        // for part of one, and takes part.
+        let writer = thread::spawn(move || {
+            let out = Out::new();
+            for piece in sent.as_bytes().chunks(1500).take(2) {
+                out.write(&slave, std::str::from_utf8(piece).expect("ASCII"))?;
+            }
+            drop(slave);
+            Err::<File, _>(io::Error::other("forced: the writer fails"))
+        });
+        let got = old_taken(&master, text.len(), None);
+        assert_eq!(got.len(), text.len());
+        assert!(got == text.as_bytes(), "bytes lost or out of place");
+        writer.join().expect("no panic").expect("written");
     }
 }
