@@ -1535,7 +1535,10 @@ fn a_source_is_written_once_on_each_task() {
         let source = "https://example.com/pull/1#issuecomment-2 2026-12-29T22:10:00Z";
         let first = sourced(&store, A, &id, "keep it", source).await.unwrap();
         assert_eq!(first.source.as_ref().unwrap().as_str(), source);
-        assert_eq!(store.notes(&id).await.unwrap(), [first.clone()]);
+        assert_eq!(
+            store.notes(&id).await.unwrap(),
+            std::slice::from_ref(&first)
+        );
         let n = (
             event_count(&server).await,
             note_count(&server).await,

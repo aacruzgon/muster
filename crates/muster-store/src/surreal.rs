@@ -3381,7 +3381,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:22 SET name = '0022_future', applied_at = time::now()",
+                "CREATE schema_migration:23 SET name = '0023_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -3392,7 +3392,7 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(22),
+                        database: crate::SchemaVersion(23),
                         binary: crate::SchemaVersion(22),
                     }
                 ),
