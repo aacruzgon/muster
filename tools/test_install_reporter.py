@@ -78,7 +78,7 @@ class Base(unittest.TestCase):
     system = "Linux"
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(prefix="tmp__")
         self.addCleanup(tmp.cleanup)
         self.home = os.path.join(os.path.realpath(tmp.name), "home")
         self.stubs = os.path.join(os.path.realpath(tmp.name), "stubs")
