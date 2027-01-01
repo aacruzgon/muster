@@ -117,7 +117,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
-      SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+      SHARD: ${{ matrix.shard }}
       # One test per CPU (docs/development/pull-requests.md, "The test step").
       NEXTEST_TEST_THREADS: "4"
       # Make any skip in crates/muster/tests/token_fd.rs (missing python3, or a sandbox refusing
