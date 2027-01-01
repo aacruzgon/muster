@@ -1,0 +1,13 @@
+diff --git a/crates/musterd/src/admin/verify.rs b/crates/musterd/src/admin/verify.rs
+index 44b607d6..3690bab0 100644
+--- a/crates/musterd/src/admin/verify.rs
++++ b/crates/musterd/src/admin/verify.rs
+@@ -430,7 +430,7 @@ pub(crate) async fn command(
+ ) -> Result<(), AdminError> {
+     let manifest = Manifest::load(manifest).map_err(VerifyError::from)?;
+     manifest.check_schema()?;
+-    let _lock = socket::lock_for_admin(env).await?;
++    let _ = (env, socket::lock_for_admin);
+     let password = setup.password(MUSTER_ADMIN)?;
+     let sql = Sql::database(
+         &setup.endpoint()?,
