@@ -1437,8 +1437,9 @@ async fn a_torn_unlink_and_link_back_still_pass() {
     let _ = fresh(store.link(&orch, edge, &answered).await.unwrap());
     // Each wrote an event on both ends, and a `placed` event on the child.
     assert_eq!(counts(&server).await, (tasks, events + 6));
-    let torn = "OPTION IMPORT; DELETE event WHERE verb IN ['linked', 'unlinked'] \
-                OR (verb = 'placed' AND task_rev > 1);";
+    // The parent was created, claimed and given its child, at revisions 1 to 3.
+    let torn = "OPTION IMPORT; DELETE event WHERE (task = task:['uwb', 1] AND task_rev > 3) \
+                OR (task = task:['uwb', 2] AND task_rev > 1);";
     server.sql(torn).await.unwrap();
     assert_eq!(counts(&server).await, (tasks, events));
     rig.run(verify(&rig.manifest(tasks, events))).await.ok();
@@ -1896,7 +1897,7 @@ async fn a_database_with_every_change_of_state_passes_after_the_archive() {
     let kept: Vec<u64> = serde_json::from_value(kept).unwrap();
     assert_eq!(u64::try_from(kept.len()).unwrap(), tasks);
     assert!(kept.iter().all(|n| (1..=3).contains(n)), "{kept:?}");
-    assert!(!placed.is_empty());
+    assert_ne!(placed.as_slice(), []);
     assert_eq!(rows(&server, PLACED).await, json!(placed));
     let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
     assert_eq!(
