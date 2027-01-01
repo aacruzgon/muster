@@ -110,6 +110,24 @@ impl Run {
         self.sent().matches(what).count()
     }
 
+    /// Waits until the program has asked the server nothing, and sent the pane nothing, for
+    /// 2 s.
+    fn until_quiet(&self) {
+        let now = || {
+            let sent = self.out.lock().unwrap().len();
+            (self.asked.load(Ordering::Relaxed), sent)
+        };
+        let end = Instant::now() + Duration::from_secs(60);
+        let (mut last, mut since) = (now(), Instant::now());
+        while since.elapsed() < Duration::from_secs(2) {
+            assert!(Instant::now() < end, "it goes on: {:?}", self.sent());
+            thread::sleep(Duration::from_millis(5));
+            if now() != last {
+                (last, since) = (now(), Instant::now());
+            }
+        }
+    }
+
     /// Waits until the last thing sent is that every record is cleared.
     fn until_all_cleared(&self) {
         let end = Instant::now() + Duration::from_secs(30);
@@ -319,7 +337,18 @@ fn a_burst_of_resumes_is_one_poll() {
     // The first poll's, the burst's, and one more for each 100 ms that a busy machine stretched
     // the burst by, and for the last of it.
     let most = 3 + usize::try_from(from.elapsed().as_millis() / 100).unwrap();
-    thread::sleep(Duration::from_secs(2));
+    // The burst's own report, however long its poll takes; then until nothing more comes, for
+    // one too many to show.
+    let end = Instant::now() + Duration::from_secs(60);
+    while run.count(waits) < 2 {
+        assert!(
+            Instant::now() < end,
+            "no report of the burst: {:?}",
+            run.sent()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    run.until_quiet();
     let told = run.count(CLEAR_ALL);
     assert!((2..=most).contains(&told), "{told}: {:?}", run.sent());
     assert_eq!(run.count(waits), told, "{:?}", run.sent());
