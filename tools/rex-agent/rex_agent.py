@@ -3865,6 +3865,8 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
     elif me_agy:
         meta["orchestrator"] = {"name": me_agy["name"], "agent": "agy"}
     meta["push"] = not a.no_push
+    if comments_app():  # the one repository that this worker may post on (comment_repository)
+        meta["origin"] = github_remotes(cwd).get("origin")
     share = os.path.join(share_root(), name)
     try:
         os.makedirs(share, exist_ok=True)
@@ -5440,7 +5442,7 @@ def gh_comment(seg):
     does nothing to one."""
     if os.path.basename(seg[0]) != "gh":
         return None
-    words, _ = _flags(seg[1:], "R", {"--repo"})
+    words, _ = _flags(seg[1:], "RbFc", {"--repo", "--body", "--body-file", "--comment"})
     if words[:1] == ["api"]:
         words, flags = _flags(seg[1:], "HXfFqtp", {
             "--header", "--method", "--field", "--raw-field", "--input", "--jq", "--template",
@@ -5456,6 +5458,7 @@ def gh_comment(seg):
         if (method[-1] if method else "POST" if fields else "GET") in ("GET", "HEAD"):
             return None
         route = re.sub(r"\Ahttps?://[^/]*", "", path).lstrip("/")
+        route = re.sub(r":(owner|repo)\b", r"{\1}", route)  # gh's older spelling, which it still fills in
         if not re.search(r"(?:\A|/)(?:comments|replies|reviews)(?:[/?]|\Z)", route):
             return None
         if route.startswith("repos/{owner}/{repo}/"):
@@ -5497,6 +5500,25 @@ def names_app_folder(command, folder):
     return bool(re.search(r"(?<![\w-])%s/(?:app\.(?:pem|toml)|\*)" % base, text))
 
 
+def _plain(cmd):
+    """Whether CMD, from _commands, stands in the command line by itself: no assignment, wrapper,
+    shell's text or keyword in front of it."""
+    raw = cmd.raw or cmd
+    return raw.outer is None and raw.words[:1] == cmd.words[:1]
+
+
+def _own_gh_repo(cmd):
+    """The GH_REPO that a `gh` command's own assignments give it, as [text] or []. What comes after
+    the `gh`, such as a comment's text, is no assignment."""
+    found = []
+    for word in (cmd.raw or cmd).words:
+        if os.path.basename(word) == "gh":
+            break
+        if word.startswith("GH_REPO="):
+            found = [word[len("GH_REPO="):]]
+    return found
+
+
 def comment_rule(command, cwd):
     """Why a command goes around how agents post on GitHub, as the guard's whole message, or None."""
     guarded = guarded_comments()
@@ -5507,25 +5529,31 @@ def comment_rule(command, cwd):
         return ("rex-agent blocked this command: it names %s, which holds the key of the GitHub App "
                 "that agents post through. Only `rex-agent comment` uses that folder. If you only "
                 "need the words, such as in a commit message, pass them in a file." % folder)
-    segments = _segments(command)
-    for seg in segments:
+    commands = _commands(command)
+    for cmd in commands:
+        seg = cmd.words
         if os.path.basename(seg[0]) != "rex-agent" \
                 or _positionals(seg[1:], {"--host", "-H"})[:1] != ["comment"]:
             continue
-        if seg[1] != "comment" or re.search(
-                r"REX_AGENT_(?:RUN|HOME|CONFIG)\b|(?<!\w)HOME=|\benv\s+(?:-\S+\s+)*(?:-i|-\s|--ignore-e)",
-                command):
+        # Its environment says whose files it may post and, by PYTHONPATH and the like, even what it
+        # runs, and this command runs outside the sandbox. So nothing may set a variable for it.
+        if seg[1] != "comment" or not _plain(cmd) or re.search(
+                r"REX_AGENT_(?:RUN|HOME|CONFIG)\b|(?<!\w)(?:HOME|PATH|PYTHON\w*|(?:LD|DYLD)_\w+|"
+                r"(?:OPEN)?SSL\w*)\+?=", command) or any(
+                c.words[0] in ("export", "unset", "typeset", "source", ".")
+                or c.words[0] == "declare" and c.words[1:2] and c.words[1].startswith("-")
+                or c.words[:1] == ["set"] and len(c.words) > 1 for c in commands):
             return ("rex-agent blocked this command: run `rex-agent comment` on this machine, as one "
-                    "plain command and in your own environment, which says whose files it may post.")
+                    "plain command and in your own environment, with no variable set for it: that "
+                    "environment says whose files it may post.")
     ours = {r.lower() for r in repositories or ()}
-    for seg in segments:
-        found = gh_comment(seg)
+    for cmd in commands:
+        found = gh_comment(cmd.words)
         if not found:
             continue
         what, named = found
         if repositories is not None and named is not None:
-            named = named or re.findall(r"\bGH_REPO=[\"']?([^\s\"';&|]+)", command) \
-                or [x for x in [os.environ.get("GH_REPO")] if x]
+            named = named or _own_gh_repo(cmd) or [x for x in [os.environ.get("GH_REPO")] if x]
             if named:
                 on = [github_repository(x) for x in named]
             else:  # gh takes the repository of its folder, which a `cd` may have changed
@@ -11390,8 +11418,9 @@ def comment_environment():
 
 
 def checkout_of(path):
-    """The root of the git checkout that holds `path`, else None."""
-    d = os.path.realpath(path)
+    """The root of the git checkout that holds `path`, else None. It is found by the path's spelling:
+    a link that a worker put in place of a folder isn't followed here, and open_folder refuses it."""
+    d = os.path.abspath(path)
     while not os.path.lexists(os.path.join(d, ".git")):
         if d == os.path.dirname(d):
             return None
@@ -11400,13 +11429,13 @@ def checkout_of(path):
 
 
 def comment_folders():
-    """The folders whose files the caller may post, its checkout first: a worker's worktree (or the
-    checkout it was started in) and its share folder, as rex-agent's own record of the run names
-    them; for any other caller, such as the orchestrator, the checkout it runs in."""
-    run = os.environ.get("REX_AGENT_RUN")
+    """(the folders whose files the caller may post, the checkout whose origin is its repository, a
+    worker's own record or None). A worker's folders are its worktree (or the checkout it was started in)
+    and its share folder, as rex-agent's own record of the run names them; any other caller's, such
+    as the orchestrator's, is the checkout it runs in."""
+    run, meta = os.environ.get("REX_AGENT_RUN"), None
     if run:
         d = os.path.realpath(run)
-        meta = None
         # REX_AGENT_RUN is the caller's word: a folder anywhere else could name any folder as its own.
         if os.path.dirname(d) == os.path.realpath(RUNS) and NAME_RE.match(os.path.basename(d)):
             meta = read_json(os.path.join(d, "meta.json"))
@@ -11416,11 +11445,32 @@ def comment_folders():
         folders = [meta.get("worktree") or cwd and (checkout_of(cwd) or cwd), meta.get("share")]
     else:
         folders = [checkout_of(os.getcwd())]
+    checkout = folders[0]
     folders = [f for f in folders if f and os.path.isdir(f) and not holds_home(f)]
-    if not folders:
+    if checkout not in folders:
         raise CommentError("run it in a git checkout below your home folder: only its files can be "
                            "posted")
-    return folders
+    return folders, checkout, meta
+
+
+def open_folder(path):
+    """An open handle of the folder at `path`, reached from the root one name at a time, none of them
+    a symbolic link: a worker can put a link in place of a folder it may write, such as its share
+    folder, and the files behind it aren't the task's."""
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", 0)
+    fd = os.open("/", flags)
+    for name in os.path.abspath(path).split("/"):
+        if not name:
+            continue
+        try:
+            below = os.open(name, flags, dir_fd=fd)
+        except (OSError, ValueError):
+            raise CommentError("can't open %s without following a symbolic link (at %r)"
+                               % (path, name)) from None
+        finally:
+            os.close(fd)
+        fd = below
+    return fd
 
 
 def fd_path(fd):
@@ -11435,14 +11485,11 @@ def fd_path(fd):
 def read_comment_file(path, folders):
     """The text of the file at `path`, if it is a regular file in one of `folders`. What is checked is
     the file that was opened, and the text comes from the same handle, so neither a symbolic link nor
-    a swap gets another file past the check."""
-    def opened(name, flags):
-        try:
-            return os.open(name, os.O_RDONLY | os.O_CLOEXEC | flags)
-        except (OSError, ValueError) as e:
-            raise CommentError("can't open %s: %s" % (name, getattr(e, "strerror", None) or "bad name"))
-
-    fd = opened(path, os.O_NONBLOCK | os.O_NOCTTY)  # a pipe without a writer mustn't hold it up
+    a swap gets another file past the check. The folders themselves are opened by open_folder."""
+    try:  # O_NONBLOCK: a pipe without a writer mustn't hold it up
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY)
+    except (OSError, ValueError) as e:
+        raise CommentError("can't open %s: %s" % (path, getattr(e, "strerror", None) or "bad name")) from None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -11451,7 +11498,7 @@ def read_comment_file(path, folders):
             raise CommentError("%s has a second hard link, so it may be a file from elsewhere" % path)
         real, inside = fd_path(fd), None
         for folder in folders:
-            top = opened(folder, os.O_DIRECTORY)
+            top = open_folder(folder)
             try:
                 root = fd_path(top).rstrip("/") + "/"
             finally:
@@ -11489,11 +11536,21 @@ def muster_tokens():
     """[(what it is, the token)]: every Muster token this machine's files hold, to compare a text
     with. The CLI's own rules say where the machine token is (crates/muster/src/config.rs). One that
     is there and can't be read is an error: nothing could say that the text doesn't hold it."""
+    def held(name, file):
+        try:
+            with open(os.path.join(run_dir(name), file)) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            raise CommentError("can't read %s, to check that the text doesn't hold its claim token"
+                               % os.path.join(run_dir(name), file)) from None
+
     out = [("a claim token", os.environ.get("MUSTER_TOKEN"))]
     for name in all_runs():
         # `retask` moves muster.json to the new claim, and meta.json may still hold the one before.
-        meta = read_json(os.path.join(run_dir(name), "meta.json"))
-        for claim in (read_json(os.path.join(run_dir(name), "muster.json")),
+        meta = held(name, "meta.json")
+        for claim in (held(name, "muster.json"),
                       meta.get("muster") if isinstance(meta, dict) else None):
             if isinstance(claim, dict):
                 out.append(("a claim token", claim.get("token")))
@@ -11593,9 +11650,8 @@ def comment_program(name):
     for path in [os.path.expanduser(named)] if named else [os.path.join(d, name) for d in COMMENT_PROGRAM_DIRS]:
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
-    # git only reads the checkout's origin, which --repo says as well.
     raise CommentError("no %s at %s: %s" % (
-        name, named or " or ".join(COMMENT_PROGRAM_DIRS), "give --repo OWNER/NAME" if name == "git" else
+        name, named or " or ".join(COMMENT_PROGRAM_DIRS), "install it there" if name == "git" else
         "name it in rex-agent's settings, under [comments]"))
 
 
@@ -11635,12 +11691,25 @@ def app_jwt(app, key):
     return (signed + b"." + coded(p.stdout)).decode()
 
 
+_stopped = []  # the signals that asked `rex-agent comment` to stop
+
+
+def go_on():
+    """Ends the command here if a signal asked for it. The signals are only noted as they come, and
+    looked at between two steps, so that none can cut off the call that returns a token, or the one
+    that revokes it."""
+    if _stopped:
+        raise CommentError("stopped by a signal")
+
+
 def github_call(method, path, bearer, body=None):
     """(HTTP status, the answer's JSON or None) of one call to GitHub. http.client reads no proxy
     setting and follows no redirect, so the bearer goes nowhere else."""
     import http.client
     import ssl
     from urllib.parse import urlsplit
+    if method != "DELETE":  # a token is revoked all the same
+        go_on()
     url = urlsplit(GITHUB_API)
     if url.scheme == "https":
         conn = http.client.HTTPSConnection(url.hostname, url.port, timeout=COMMENT_CALL_SECONDS,
@@ -11689,7 +11758,8 @@ def app_installation(app, jwt, repository):
 @contextlib.contextmanager
 def app_token(jwt, installation, permissions, repository=None):
     """An installation token with these permissions only, and for this one repository if it is given.
-    It is revoked at the end, whatever happened in between."""
+    It is revoked at the end, whatever happened in between: no signal ends the command by itself
+    (go_on), so only a kill that can't be caught, or an answer that got lost, leaves one to its hour."""
     body = {"permissions": permissions}
     if repository:
         body["repositories"] = [repository.partition("/")[2]]
@@ -11720,22 +11790,32 @@ def gh_post(path, payload, token):
         env = {"GH_TOKEN": token, "GH_CONFIG_DIR": empty, "HOME": empty, "LC_ALL": "C",
                "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "GH_TELEMETRY": "0",
                "NO_COLOR": "1"}
+        go_on()
         try:
-            p = subprocess.run([gh, "api", "--include", "--hostname", "github.com", "--method", "POST",
-                                path, "--input", "-"], input=json.dumps(payload).encode(),
-                               capture_output=True, env=env, cwd=empty, timeout=2 * COMMENT_CALL_SECONDS)
+            p = subprocess.Popen([gh, "api", "--include", "--hostname", "github.com", "--method", "POST",
+                                  path, "--input", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, env=env, cwd=empty)
         except OSError as e:
             raise CommentError("can't run %s: %s" % (gh, e.strerror)) from None
-        except subprocess.TimeoutExpired:
-            p = None
-    head = re.match(rb"HTTP/[\d.]+ (\d{3})\b", p.stdout) if p else None
+        text, out, end = json.dumps(payload).encode(), b"", time.monotonic() + 2 * COMMENT_CALL_SECONDS
+        while True:
+            try:
+                out = p.communicate(text, timeout=0.2)[0]
+                break
+            except subprocess.TimeoutExpired:
+                text = None  # communicate goes on with what it has
+                if _stopped or time.monotonic() > end:
+                    p.kill()
+                    p.communicate()
+                    break
+    head = re.match(rb"HTTP/[\d.]+ (\d{3})\b", out)
     if not head:
         raise CommentUnsure("gh got no answer from GitHub, so the comment may be there or not: look "
                             "before you post it again")
     status, link = int(head[1]), None
     if status in (200, 201):
         try:
-            link = json.loads(re.split(rb"\r?\n\r?\n", p.stdout, maxsplit=1)[1]).get("html_url")
+            link = json.loads(re.split(rb"\r?\n\r?\n", out, maxsplit=1)[1]).get("html_url")
         except (IndexError, ValueError, AttributeError):
             pass
         if not isinstance(link, str) or not re.fullmatch(r"https://github\.com/[\w./#-]+", link, re.A):
@@ -11743,17 +11823,26 @@ def gh_post(path, payload, token):
     return status, link
 
 
-def comment_repository(named, app, folder):
+def comment_repository(named, app, folder, meta):
     """The repository to post on, as app.toml spells it: the one named, else the checkout's origin.
-    One that app.toml doesn't list is refused."""
-    wanted = github_repository(named) if named else github_remotes(
-        folder, comment_program("git"), {"HOME": _real_home(), "LC_ALL": "C"}).get("origin")
+    One that app.toml doesn't list is refused. A worker posts on its own checkout's only, so that the
+    text of one project can't land on another, a private one's on a public one for example: the origin recorded as it was spawned, since it can change its checkout's (one that an
+    older rex-agent spawned has no such record)."""
+    wanted, worker = github_repository(named) if named else None, meta is not None
+    if worker or not named:
+        origin = meta["origin"] if worker and "origin" in meta else github_remotes(
+            folder, comment_program("git"), {"HOME": _real_home(), "LC_ALL": "C"}).get("origin")
+        if named and origin and wanted != origin:
+            raise CommentError("a worker posts only on the repository of its own checkout (%s), not on %s"
+                               % (origin, named))
+        wanted = origin
     for r in app["repositories"]:
         if r.lower() == wanted:
             return r
     if not wanted:
-        raise CommentError("can't tell the repository%s: give --repo OWNER/NAME"
-                           % (" from " + named if named else ", since origin of %s names none" % folder))
+        raise CommentError("can't tell the repository: %s" % (
+            "origin of %s names none%s" % (folder, "" if worker else ". Give --repo OWNER/NAME")
+            if worker or not named else "%s isn't OWNER/NAME" % named))
     raise CommentError("%s isn't among the repositories in the App's app.toml" % (named or wanted))
 
 
@@ -11810,7 +11899,7 @@ def comment(a):
             or a.issue is not None and (a.review is not None or a.reply_to is not None):
         raise CommentError("--review, --reply-to and --issue don't go together")
     else:  # the text first, before anything touches the key
-        folders = comment_folders()
+        folders, checkout, meta = comment_folders()
         path = a.review if a.review is not None else a.body_file
         text = read_comment_file(path, folders)
         tokens = muster_tokens()
@@ -11821,7 +11910,7 @@ def comment(a):
             for where, part in strings_in(payload, path):  # JSON can spell a secret with escapes
                 check_secrets(where, part, tokens)
     app = read_app(folder)
-    repository = None if a.check else comment_repository(a.repo, app, folders[0])
+    repository = None if a.check else comment_repository(a.repo, app, checkout, meta)
     jwt = app_jwt(app, check_app_key(folder))
     if a.check:
         return comment_check(app, jwt)
@@ -11854,17 +11943,16 @@ def comment(a):
 
 
 def cmd_comment(a):
-    def stop(signum, _):
-        raise SystemExit(128 + signum)  # so that the token is revoked on the way out
-
-    for s in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(s, stop)
+    _stopped.clear()
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, lambda signum, _: _stopped.append(signum))  # go_on acts on it
+    code = lambda: 128 + _stopped[0] if _stopped else 1
     try:
         good = comment(a)
     except CommentUnsure as e:
-        die(str(e))
+        die("comment: %s" % e, code())
     except CommentError as e:
-        die("comment: %s%s" % (e, "" if a.check else ". Nothing was posted"))
+        die("comment: %s%s" % (e, "" if a.check else ". Nothing was posted"), code())
     except Exception as e:  # its own words could hold what mustn't be shown
         die("comment: failed (%s). Look whether it was posted before you try again" % type(e).__name__)
     if not good:
@@ -11889,7 +11977,8 @@ def add_comment(sub):
     c.add_argument("--review", metavar="FILE",
                    help='a review, in JSON: {"body": ..., "commit_id": ..., "comments": [{"path": ..., '
                         '"line": ..., "side": "RIGHT", "body": ...}]}')
-    c.add_argument("--repo", metavar="OWNER/NAME", help="default: your checkout's origin")
+    c.add_argument("--repo", metavar="OWNER/NAME", help="default: your checkout's origin, and "
+                   "a worker may name no other")
     c.add_argument("--check", action="store_true",
                    help="try the setup, print the App's name, permissions and repositories, and post "
                         "nothing")

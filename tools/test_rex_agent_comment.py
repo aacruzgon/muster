@@ -6,6 +6,7 @@ is made for the test, and the real `openssl` signs with it. HOME is a temporary 
 Run: python3 -I -B -m unittest discover -s tools -p 'test_rex_agent_comment.py'
 """
 
+import argparse
 import base64
 import contextlib
 import http.server
@@ -42,7 +43,7 @@ MACHINE = "fedcba9876543210" * 4
 
 # Stands in for gh: notes what it was given, then answers as its `answers` file says, in turn.
 GH = """#!%s -IB
-import json, os, sys
+import json, os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(here, "calls"), "a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ), "cwd": os.getcwd(),
@@ -53,6 +54,9 @@ with open(os.path.join(here, "answers")) as f:
 with open(os.path.join(here, "answers"), "w") as f:
     json.dump(answers[1:] or answers, f)
 status, body = answers[0]
+if "signal" in body:  # to the command that waits for this answer
+    os.kill(os.getppid(), body["signal"])
+    time.sleep(body["sleep"])
 if status:
     print("HTTP/2.0 %%d Words\\r\\nX-Any: header\\r\\n\\r" %% status)
 print(json.dumps(body))
@@ -85,6 +89,7 @@ class GitHub(http.server.BaseHTTPRequestHandler):
 class Hub:
     def __init__(self):
         self.calls, self.tokens, self.refuse = [], [], {}
+        self.signal = {}  # {method: a signal that reaches the command while it waits for the answer}
         self.granted = {"pull_requests": "write", "issues": "write", "metadata": "read"}
         self.repositories = [REPO]
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
@@ -93,6 +98,9 @@ class Hub:
         self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
 
     def answer(self, method, path, body):
+        if method in self.signal:
+            os.kill(os.getpid(), self.signal[method])
+            time.sleep(0.05)
         for (m, part), status in self.refuse.items():
             if m == method and part in path:
                 return status, {"message": "words of GitHub's own"}
@@ -218,7 +226,7 @@ class CommentBase(launch.Base):
     def comment(self, *args):
         """(exit status, stdout, stderr) of `rex-agent comment ARGS`, run in this process."""
         out, err, code = io.StringIO(), io.StringIO(), 0
-        before = [(s, signal.getsignal(s)) for s in (signal.SIGTERM, signal.SIGHUP)]
+        before = [(s, signal.getsignal(s)) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)]
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                     mock.patch.object(sys, "argv", ["rex-agent", "comment", *args]):
@@ -388,19 +396,70 @@ class PostTest(CommentBase):
         code, out, _ = self.comment("5", "--body-file", "body.md")
         self.assertEqual((code, out), (0, "posted, but GitHub's answer has no link\n"))
 
-    def test_the_token_is_revoked_when_the_command_is_stopped(self):
-        with mock.patch.object(self.ra, "gh_post", lambda *_: os.kill(os.getpid(), signal.SIGTERM)
-                               or time.sleep(5)):
-            self.assertEqual(self.comment("5", "--body-file", "body.md")[0], 128 + signal.SIGTERM)
-        self.assertEqual([c[2] for c in self.hub.made("DELETE")], self.hub.tokens)
+    def test_the_token_is_revoked_whenever_a_signal_comes(self):
+        """While the token is asked for, while gh posts, while it is revoked, and a second signal
+        while the first is dealt with."""
+        term, hup, intr = signal.SIGTERM, signal.SIGHUP, signal.SIGINT
+        for posting, calls, code, says in (
+                (None, {"POST": term}, 128 + term, "Nothing was posted"),
+                (None, {"POST": term, "DELETE": hup}, 128 + term, "Nothing was posted"),
+                (term, {}, 128 + term, "look before you post it again"),
+                (intr, {"DELETE": hup}, 128 + intr, "look before you post it again"),
+                (None, {"DELETE": term}, 0, "")):  # it was posted, and the link says where
+            self.hub.calls, self.hub.tokens, self.hub.signal = [], [], calls
+            self.gh_answers([201, {"html_url": LINK, **({"signal": posting, "sleep": 20} if posting else {})}])
+            began = time.monotonic()
+            got, out, err = self.comment("5", "--body-file", "body.md")
+            self.assertEqual((got, out), (code, "" if code else LINK + "\n"), (posting, calls, err))
+            self.assertIn(says, err)
+            self.assertNotIn("Traceback", err)
+            self.assertLess(time.monotonic() - began, 10)
+            self.assertEqual(len(self.hub.tokens), 1)
+            self.assertEqual([c[2] for c in self.hub.made("DELETE")], self.hub.tokens, (posting, calls))
+
+    def test_a_stopped_command_does_not_try_again(self):
+        self.gh_answers([403, {"signal": signal.SIGTERM, "sleep": 0}])
+        code, _, err = self.comment("5", "--body-file", "body.md")
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertIn("Nothing was posted", err)
         self.assertEqual(len(self.hub.tokens), 1)
+        self.assertEqual([c[2] for c in self.hub.made("DELETE")], self.hub.tokens)
+
+    def test_gh_gets_no_more_than_its_time(self):
+        self.gh_answers([201, {"html_url": LINK, "signal": 0, "sleep": 20}])
+        with mock.patch.object(self.ra, "COMMENT_CALL_SECONDS", 1):
+            code, _, err = self.comment("5", "--body-file", "body.md")
+        self.assertEqual(code, 1)
+        self.assertIn("look before you post it again", err)
+        self.assertEqual([c[2] for c in self.hub.made("DELETE")], self.hub.tokens)
 
     def test_an_installation_id_in_app_toml_saves_the_lookup(self):
         self.app_toml('app_id = "Iv1.abc"\ninstallation_id = 9\nrepositories = ["acme/widgets"]\n')
         self.assertEqual(self.comment("5", "--body-file", "body.md")[0], 0)
         self.assertEqual(self.hub.calls[0][:2], ("POST", "/app/installations/9/access_tokens"))
 
-    def test_the_repository_is_the_checkouts_or_the_named_one_and_always_a_listed_one(self):
+    def test_a_worker_posts_only_on_its_own_checkouts_repository(self):
+        self.app_toml('app_id = 1\nrepositories = ["acme/widgets", "acme/other"]\n')
+        meta = {"worktree": self.wt, "share": self.share}
+        for recorded in ({}, {"origin": "acme/widgets"}):
+            self.write(os.path.join(self.run_folder, "meta.json"), json.dumps(dict(meta, **recorded)))
+            for more in ((), ("--issue", "5"), ("5", "--reply-to", "1")):
+                args = more or ("5",)
+                self.refused("a worker posts only on the repository of its own checkout (acme/widgets), not "
+                             "on acme/other", *args, "--repo", "acme/other", "--body-file", "body.md")
+            self.assertEqual(self.comment("5", "--repo", "ACME/Widgets", "--body-file", "body.md")[0], 0)
+            os.unlink(os.path.join(self.bin, "calls"))
+        # What was recorded at the spawn counts, whatever the worker has made of its checkout since.
+        self.git(self.wt, "remote", "set-url", "origin", "git@github.com:acme/other.git")
+        self.refused("its own checkout (acme/widgets)", "5", "--repo", "acme/other", "--body-file", "body.md")
+        self.assertEqual(self.comment("5", "--body-file", "body.md")[0], 0)
+        self.assertIn("repos/acme/widgets/issues/5/comments", self.gh_calls()[0]["argv"])
+        os.unlink(os.path.join(self.bin, "calls"))
+        self.write(os.path.join(self.run_folder, "meta.json"), json.dumps(dict(meta, origin=None)))
+        self.refused("can't tell the repository", "5", "--repo", "acme/widgets", "--body-file", "body.md")
+
+    def test_any_other_caller_may_name_a_listed_repository(self):
+        del os.environ["REX_AGENT_RUN"]
         self.app_toml('app_id = 1\nrepositories = ["acme/widgets", "acme/other"]\n')
         self.assertEqual(self.comment("5", "--repo", "ACME/Other", "--body-file", "body.md")[0], 0)
         self.assertIn("repos/acme/other/issues/5/comments", self.gh_calls()[0]["argv"])
@@ -410,7 +469,7 @@ class PostTest(CommentBase):
         self.git(self.wt, "remote", "set-url", "origin", "https://github.com/acme/fork.git")
         self.refused("isn't among the repositories", "5", "--body-file", "body.md")
         self.git(self.wt, "remote", "remove", "origin")
-        self.refused("give --repo", "5", "--body-file", "body.md")
+        self.refused("Give --repo", "5", "--body-file", "body.md")
 
     def test_arguments_that_do_not_go_together(self):
         for args in ((), ("5",), ("5", "--issue", "6", "--body-file", "body.md"),
@@ -468,7 +527,8 @@ class SetupTest(CommentBase):
         self.settings('app = "%s"\n' % self.app)
         os.environ["PATH"] = self.bin
         with mock.patch.object(self.ra, "COMMENT_PROGRAM_DIRS", ("/nowhere",)):
-            self.refused("give --repo", "5", "--body-file", "body.md")  # no git to read origin with
+            self.refused("no git at /nowhere", "5", "--body-file", "body.md")
+            del os.environ["REX_AGENT_RUN"]  # this caller's --repo needs no git
             self.refused("under [comments]", "5", "--repo", REPO, "--body-file", "body.md")
 
     def test_check_tries_the_setup_and_posts_nothing(self):
@@ -544,6 +604,35 @@ class WhatMayBePublishedTest(CommentBase):
         for path in ("link.md", "up/outside.md", outside):
             self.assertNotIn("Private", self.refused("is outside the folders", "5", "--body-file", path))
 
+    def test_a_link_in_place_of_a_folder_is_never_followed(self):
+        """In place of the share folder, the worktree, or a folder on the way to either."""
+        private = os.path.join(self.home, "private")
+        for path in ("x.md", "wt/x.md", "share/x.md"):
+            self.write(os.path.join(private, path), "Private words.\n")
+        os.chdir(self.home)
+        for folder, inside in ((self.share, "x.md"), (self.wt, "x.md"),
+                               (os.path.dirname(self.wt), "wt/x.md"), (os.path.dirname(self.wt), "share/x.md")):
+            os.rename(folder, folder + ".away")
+            os.symlink(private, folder)
+            for path in (os.path.join(folder, inside), os.path.join(private, inside)):
+                err = self.refused("without following a symbolic link", "5", "--body-file", path)
+                self.assertNotIn("Private words", err)
+            os.unlink(folder)
+            os.rename(folder + ".away", folder)
+
+    def test_a_link_in_place_of_the_folder_a_worker_was_started_in(self):
+        sub, other = os.path.join(self.wt, "sub"), self.checkout(os.path.join(self.home, "private"))
+        self.write(os.path.join(other, "x.md"), "Private words.\n")
+        self.write(os.path.join(self.run_folder, "meta.json"), json.dumps({"cwd": sub, "share": self.share}))
+        os.makedirs(sub)
+        self.assertEqual(self.comment("5", "--body-file", "body.md")[0], 0)  # its checkout's files
+        os.unlink(os.path.join(self.bin, "calls"))
+        self.touched, self.hub.calls = [], []
+        os.rmdir(sub)
+        os.symlink(other, sub)
+        for path in ("sub/x.md", os.path.join(other, "x.md")):
+            self.refused("without following a symbolic link", "5", "--body-file", path)
+
     def test_the_size_and_the_form(self):
         path = os.path.join(self.wt, "long.md")
         self.write(path, "é" * 30000)
@@ -603,6 +692,12 @@ class WhatMayBePublishedTest(CommentBase):
         self.write(os.path.join(muster, "config.toml"), 'token_path = "sub/t"\n')
         os.environ["XDG_CONFIG_HOME"] = os.path.join(self.home, "elsewhere")
         self.refused("this machine's Muster token", "5", "--body-file", "body.md")
+
+    def test_a_claim_that_cannot_be_read_is_an_error(self):
+        for name in ("muster.json", "meta.json"):
+            path = self.write(os.path.join(self.ra.run_dir("other"), name), "{")
+            self.refused("can't read %s" % path, "5", "--body-file", "body.md")
+            os.unlink(path)
 
     def test_a_review_only_comments(self):
         good = {"path": "a", "line": 1, "body": "b"}
@@ -691,6 +786,10 @@ class GuardTest(CommentBase):
                 "gh api -X POST " + api + "pulls/5/reviews/9/events -f event=APPROVE",
                 "gh api https://api.github.com/" + api + "issues/5/comments -f body=x",
                 "gh api 'repos/{owner}/{repo}/issues/5/comments' -f body=x",
+                "gh api repos/:owner/:repo/issues/5/comments -f body=x",
+                "gh api repos/:owner/widgets/issues/5/comments -f body=x",
+                "gh pr --body hi comment 5", "gh pr -b hi comment 5", "gh issue -F x comment 5",
+                "gh pr comment 5 -b 'set GH_REPO=acme/other first'", "gh pr comment 5 -b GH_REPO=acme/other",
                 "gh api repos/$R/issues/5/comments -f body=x", "gh api -X $M " + api + "issues/5/comments",
                 "gh api repositories/99/issues/5/comments -f body=x",
                 "gh api graphql -f query='mutation{addComment(input:{subjectId:\"x\",body:\"y\"}){clientMutationId}}'",
@@ -700,6 +799,8 @@ class GuardTest(CommentBase):
                 said = self.blocked(wrapped % command)
                 self.assertIn("rex-agent comment N --body-file", said or "", wrapped % command)
         for command in ("sh -c 'gh pr comment 5 -b hi'", 'bash -lc "gh issue comment 5 -F x"',
+                        "GH_REPO=acme/other true; gh pr comment 5 -b hi",
+                        "sh -c 'GH_REPO=acme/other true; gh pr comment 5 -b hi'",
                         "echo x | xargs gh pr comment 5 -b", 'echo "$(gh pr comment 5 -b hi)"'):
             self.assertIn("(gh ", self.blocked(command) or "", command)
 
@@ -725,7 +826,9 @@ class GuardTest(CommentBase):
                         "gh pr comment 5 -R ghe.example.com/acme/widgets -b hi",
                         "gh api repos/acme/other/issues/5/comments -f body=x",
                         "gh api --hostname ghe.example.com repos/acme/widgets/issues/5/comments -f body=x",
-                        "GH_REPO=acme/other gh pr comment 5 -b hi"):
+                        "GH_REPO=acme/other gh pr comment 5 -b hi", "env GH_REPO='acme/other' gh pr comment 5 -b hi",
+                        "sh -c 'GH_REPO=acme/other gh pr comment 5 -b hi'",
+                        "GH_REPO=acme/other gh api repos/:owner/:repo/issues/5/comments -f body=x"):
             self.assertIsNone(self.blocked(command), command)
         # Without a name, every checkout that is the worker's counts, since a `cd` may come first.
         self.assertIn("-R OWNER/NAME", self.blocked("gh pr comment 5 -b hi", self.other))
@@ -769,8 +872,18 @@ class GuardTest(CommentBase):
                         "env -u REX_AGENT_RUN rex-agent comment 5 --body-file y",
                         "unset REX_AGENT_RUN; rex-agent comment 5 --body-file y",
                         "env -i rex-agent comment 5 --body-file y", "HOME=/tmp/x rex-agent comment 5 --body-file y",
-                        "rex-agent --host pc comment 5 --body-file y"):
-            self.assertIn("in your own environment", self.blocked(command) or "", command)
+                        "rex-agent --host pc comment 5 --body-file y",
+                        "PYTHONPATH=x rex-agent comment 5 --body-file y", "env PYTHONPATH=x rex-agent comment --check",
+                        "PATH=x:$PATH rex-agent comment 5 --body-file y", "ANY=x rex-agent comment 5 --body-file y",
+                        "PATH+=:x; rex-agent comment --check", "export PYTHONPATH=x; rex-agent comment --check",
+                        "export ANY=x && rex-agent comment --check", "declare -x ANY=x; rex-agent comment --check",
+                        "set -a; ANY=x; rex-agent comment --check", ". ./env; rex-agent comment --check",
+                        "DYLD_INSERT_LIBRARIES=x rex-agent comment --check", "OPENSSL_CONF=x rex-agent comment --check",
+                        "PYTHONPATH=x sh -c 'rex-agent comment --check'", "timeout 5 rex-agent comment --check"):
+            self.assertIn("with no variable set for it", self.blocked(command) or "", command)
+        for command in ("cd x && rex-agent comment 5 --body-file y", "F=x; rex-agent comment 5 --body-file $F",
+                        "rex-agent comment --check; echo PATH"):
+            self.assertIsNone(self.blocked(command), command)
 
 
 class WorkerSettingsTest(CommentBase):
@@ -805,6 +918,32 @@ class WorkerSettingsTest(CommentBase):
             with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
                 self.ra.config()
             self.assertIn("comments is a table", err.getvalue())
+
+
+class SpawnTest(CommentBase):
+    def spawned(self, name):
+        """The record that _spawn writes of a worker started in the worktree; nothing is started."""
+        a = argparse.Namespace(role=None, orchestrator=None, no_push=True, worktree=False, permission_mode=None,
+                               codex_arg=None, split=False)
+        opened = argparse.Namespace(returncode=0, stdout=json.dumps({"block_ids": ["block:x"]}), stderr="")
+        d = self.ra.run_dir(name)
+        with contextlib.ExitStack() as stack:
+            for what, stand_in in (
+                    ("own_claude_session", None), ("own_agy_session", None), ("share_root", self.share),
+                    ("codex_extra_roots", False), ("start_trust_watch", None), ("ensure_codex_watcher", None),
+                    ("rex", opened)):
+                stack.enter_context(mock.patch.object(self.ra, what, lambda *_, got=stand_in, **__: got))
+            stack.enter_context(mock.patch.object(self.ra.shutil, "which", lambda n, *_: "/bin/" + n))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            self.ra._spawn(a, "session:s", name, d, "brief", self.wt, "codex", None, None, [], None, None,
+                           None, [])
+        with open(os.path.join(d, "meta.json")) as f:
+            return json.load(f)
+
+    def test_a_spawn_records_the_repository_where_the_setting_is_on(self):
+        self.assertEqual(self.spawned("s1")["origin"], "acme/widgets")
+        self.settings("")
+        self.assertNotIn("origin", self.spawned("s2"))
 
 
 class RealPathTest(CommentBase):
