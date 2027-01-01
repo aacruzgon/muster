@@ -84,7 +84,7 @@ pub(crate) fn lines(page: &ExportPage) -> Result<Bytes, serde_json::Error> {
         }
         ExportPage::Notes(notes) => {
             for note in notes {
-                push(&ExportLine::Note(NoteView::from(note)))?;
+                push(&ExportLine::Note(NoteView::whole(note)))?;
             }
         }
     }

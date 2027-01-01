@@ -12,7 +12,7 @@ use muster_api::{
     LinkView, ListParams, NoteView, PlaceView, ReadyParams, SearchHitView, SearchParams,
     SearchResults, ShowParams, TaskDetail, TaskList, TaskView,
 };
-use muster_core::{ExitCode, Task, TaskId};
+use muster_core::{ExitCode, Note, Task, TaskId, is_person};
 use muster_store::{
     EditGuard, HistoryRequest, Missing, NewTask, ProcedureStart, ReadyQuery, SearchHit,
     ShowRequest, Store, StoreError, StoreResult, TaskFilter, TaskPatch, TransactionTimedOut,
@@ -22,7 +22,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
 use super::similar;
-use super::support::{Query, Seen, TaskPath, Write, bad_input, json, reply, stored, task_view};
+use super::support::{
+    Launcher, Query, Seen, TaskPath, Write, bad_input, json, reply, stored, task_view,
+};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::metrics::Metrics;
@@ -229,7 +231,9 @@ fn show_params(mut q: Query) -> ApiResult<ShowParams> {
         outside: q.flag("outside")?,
     };
     q.finish()?;
-    super::later::outside_text(params.outside)?;
+    if params.outside && !params.notes {
+        return Err(bad_input("outside needs notes=true"));
+    }
     Ok(params)
 }
 
@@ -550,13 +554,31 @@ where
 /// and events when asked for, all from one read ([`Store::show`]). A page is cut at
 /// [`PAGE_BYTES`] as well as at its limit; unpaged, `muster show` of a task with 25 MiB of
 /// notes took `musterd` to its 368M limit (GitHub #443).
+///
+/// The text of a note from outside is withheld, and given only with `outside=true`, which only a
+/// person may ask: the rule that decisions have ([`is_person`], docs/security.md).
 pub(super) async fn show<S: Store + 'static>(
     State(state): State<AppState<S>>,
-    _: Seen,
+    Seen(agent): Seen,
+    Launcher(launcher): Launcher,
     TaskPath(id): TaskPath,
     query: Query,
 ) -> ApiResult<Response> {
     let params = show_params(query)?;
+    // Before the read: who asks decides it, whatever the task has.
+    if params.outside && !is_person(&agent, launcher.as_deref()) {
+        return Err(bad_input(
+            "only a person may read what was written outside (outside=true): an agent named \
+             `human` that names no launcher",
+        ));
+    }
+    let view = |n: &Note| {
+        if params.outside {
+            NoteView::whole(n)
+        } else {
+            NoteView::from(n)
+        }
+    };
     let request = ShowRequest {
         notes: history_request(
             "notes",
@@ -581,7 +603,7 @@ pub(super) async fn show<S: Store + 'static>(
     let detail = state.store().show(&id, &request).await?;
     let notes = params
         .notes
-        .then(|| detail.notes.iter().map(NoteView::from).collect());
+        .then(|| detail.notes.iter().map(view).collect());
     let events = if params.events {
         Some(
             detail
