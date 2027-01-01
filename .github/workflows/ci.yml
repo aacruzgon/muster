@@ -273,7 +273,7 @@ jobs:
       - name: Install the pinned toolchain
         run: .github/scripts/retry-network.sh rustup toolchain install
       # A prebuilt, checksummed binary, where cargo-deny-action builds a Docker image.
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deny@0.22.0
       # cargo deny reads whether a crate is yanked from cargo's index cache in CARGO_HOME, and
