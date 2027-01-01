@@ -424,8 +424,7 @@ struct Place {
 // A note's place is its `note_added` event's, so notes come back in commit order.
 const NOTES: &str = "SELECT * FROM note WHERE task = $id ORDER BY task_rev, task_seq, id";
 /// The task's note of one source, through `note_source`, which holds at most one.
-const NOTE_OF_SOURCE: &str =
-    "SELECT * FROM note WHERE source = $source AND record::id(task) = record::id($id) ORDER BY id";
+const NOTE_OF_SOURCE: &str = "SELECT * FROM note WHERE source = $source AND task = $id ORDER BY id";
 const EVENTS: &str = "SELECT *, record::id(id) AS key FROM event WHERE task = $id \
     ORDER BY task_rev, task_seq";
 // A page of a task's notes or events (GitHub #443): first each entry's place and size, from
