@@ -2,9 +2,10 @@
 """Monthly Muster event archive and retention job (roadmap B3; docs/backup-and-recovery.md).
 
 Moves events older than 365 days (computed from `musterd`'s clock, excluding each task's
-newest event by `(task_rev, task_seq)` and its newest that records its status) into a dated,
-zstd-compressed, age-encrypted JSONL archive in `MUSTER_EXPORT_DIR` with a SHA-256 manifest,
-and only then deletes those events from SurrealDB via `musterd admin archive-events`.
+newest event by `(task_rev, task_seq)` and its newest that records its status, its procedure
+run, its decisions or its place in the plan) into a dated, zstd-compressed, age-encrypted
+JSONL archive in `MUSTER_EXPORT_DIR` with a SHA-256 manifest, and only then deletes those
+events from SurrealDB via `musterd admin archive-events`.
 
 Crash-safety protocol (no loss and no duplicates across a crash at any point):
   1. Acquire an exclusive lock on `.archive.lock` in `MUSTER_EXPORT_DIR`.

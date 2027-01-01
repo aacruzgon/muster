@@ -624,8 +624,8 @@ pub struct ArchivableEvents {
     /// The cut-off they were selected by: [`event_archive_cutoff`] of `musterd`'s clock.
     pub cutoff: Timestamp,
     /// The oldest events with `at` before `cutoff`, by `at`, then id, never a task's newest
-    /// event (its highest `(task_rev, task_seq)`) nor its newest that records its status
-    /// ([`muster_core::EventVerb::records_status`]), whatever their age.
+    /// event (its highest `(task_rev, task_seq)`) nor its newest that records its status, its
+    /// run, its decisions or its place ([`Store::archivable_events`]), whatever their age.
     pub events: Vec<HistoryEntry>,
     /// Whether more eligible events remain after this batch.
     pub has_more: bool,
