@@ -6,8 +6,8 @@ it, once.
 The script runs for real, on Linux and on macOS, but HOME is a temporary folder, and what would
 reach outside it (`uname`, `launchctl`, `plutil`, `mktemp`, `nc`, `curl`, `shasum`, `tar`,
 SurrealDB and the binaries it installs) is a stand-in, as is `install`, which can stop a run.
-Nothing asks this machine's launchd or a server, and each test checks that it left nothing in this
-machine's temporary folder.
+Nothing asks this machine's launchd or a server, and each test checks that no rendered plist or
+unpacked SurrealDB of its own is left in this machine's temporary folder.
 
 Run: python3 -I -B -m unittest discover -s tools -p 'test_install_local_mac.py'
 """
@@ -95,8 +95,10 @@ class RestartRecords(unittest.TestCase):
         self.write(".local/share/muster/exports/muster-20270101T000000Z.manifest.json", "{}")
         self.environment = {"HOME": self.home, "PATH": self.stubs + ":/usr/bin:/bin",
                             "TMPDIR": self.home, "MUSTER_LABEL_PREFIX": PREFIX}
-        # Never this machine's launchd, nor anything else that has a stand-in.
-        for name in STUBS:
+        # Never this machine's launchd, nor anything else that reaches outside HOME. Named here, not
+        # read from STUBS, so that taking a stand-in out fails before the script runs.
+        for name in ("uname", "launchctl", "plutil", "mktemp", "nc", "curl", "shasum", "tar",
+                     "install"):
             self.assertEqual(shutil.which(name, path=self.environment["PATH"]),
                              os.path.join(self.stubs, name))
         self.addCleanup(self.assert_nothing_left_outside)
@@ -115,8 +117,8 @@ class RestartRecords(unittest.TestCase):
             return f.read()
 
     def assert_nothing_left_outside(self):
-        """No file or folder of `mktemp`'s in the system's temporary folder names this HOME: the
-        script's rendered plists do, and so does the SurrealDB it unpacks."""
+        """No rendered plist or unpacked SurrealDB of this test's is left in the system's temporary
+        folder: both name HOME, in a `tmp.*` file or in the `surreal` of a `tmp.*` folder."""
         left = []
         for entry in glob.glob(os.path.join(system_temp(), "tmp.*")):
             item = os.path.join(entry, "surreal") if os.path.isdir(entry) else entry
