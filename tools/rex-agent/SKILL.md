@@ -868,10 +868,12 @@ rex-agent spawn --account work [--require-quota] ...
   in), at most 60,000 bytes, and refuses a symbolic link that leads out, a second hard link, anything
   in `.git`, and text that looks like a private key or a token or that holds a Muster token of this
   machine. `--review FILE` is JSON, `{"body": ..., "comments": [{"path", "line", "body"}]}`, and always a
-  comment, never an approval. A worker posts only on its own checkout's repository; you may name another
-  from `app.toml` with `--repo`. It runs as one plain command, with no variable set for it. It prints
-  the link. If it refuses, it posts nothing: the worker puts the text in its report. The guard refuses a worker `gh pr comment`, `gh pr review`, `gh issue comment`,
-  a `close` or `reopen` with `--comment`, and the same through `gh api`, on the repositories in the
+  comment, never an approval. It posts only on the repository of the checkout: a worker's own, as
+  recorded at the spawn, and for you the one you run it in, so `cd` to a checkout of the repository you
+  want to post on (`--repo` may only repeat it). A worker already running when `[comments]` was turned
+  on has no record, and its checkout's present origin counts. It runs as one plain command, with no
+  variable set for it. It prints the link. If it refuses, it posts nothing: the worker puts the text in
+  its report. The guard refuses a worker `gh pr comment`, `gh pr review`, `gh issue comment`, a `close` or `reopen` with `--comment`, and the same through `gh api`, on the repositories in the
   App's `app.toml`, and any command that names the App's folder; the worker's file tools can't open
   that folder either. `--check` tries the setup, prints the App's name and posts nothing.
 - **Workers never answer the user:** the guard refuses `muster decision answer` of a decision
