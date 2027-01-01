@@ -3530,7 +3530,7 @@ dependencies = [
  "muster-store",
  "muster-testkit",
  "musterd",
- "nix",
+ "nix 0.32.0",
  "proptest",
  "rcgen",
  "rustls",
@@ -3754,6 +3754,18 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
  "memoffset",
 ]
 
@@ -3916,7 +3928,7 @@ dependencies = [
  "hyper",
  "itertools 0.15.0",
  "md-5 0.11.0",
- "nix",
+ "nix 0.31.4",
  "parking_lot",
  "percent-encoding",
  "quick-xml",
