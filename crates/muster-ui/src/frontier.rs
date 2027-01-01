@@ -47,8 +47,9 @@ pub const GRAPH_ROOTS: usize = 100;
 
 /// The most a pass spends on reads of projects' graphs that fail before it starts no other
 /// ([`Turns`]). One that runs out of the store's 2 s takes a little over that, so the third
-/// ends it; it is more than the 5 s one request is given, and less than the 10 s between the
-/// view's polls.
+/// ends it, and the 6 s are less than the 10 s between the view's polls. It doesn't cut a read
+/// short: the last runs to its end, and one answered busy is sent up to three times, each
+/// with 5 s of its own and a second between.
 pub const FAILED_READS: Duration = Duration::from_secs(6);
 
 /// How one pass after another over the projects' graphs ([`read_projects_with`]) shares out
