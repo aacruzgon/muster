@@ -829,10 +829,10 @@ mod tests {
         assert_eq!(last.unwrap().text(), GUARD);
         let guard = flat(GUARD);
         for each in [
-            "(SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later \
-             WHERE task = $before.task AND ",
+            "(type::record('event_archive', record::id($before.task)).later ?? []) \
+             [WHERE task = $before.task AND ",
             "AND (task_rev > $before.task_rev OR (task_rev = $before.task_rev \
-             AND task_seq > $before.task_seq))) != []",
+             AND task_seq > $before.task_seq))] != []",
         ] {
             assert_eq!(guard.matches(each).count(), KINDS.len(), "{each}");
         }

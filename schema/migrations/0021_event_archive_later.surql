@@ -8,6 +8,12 @@
 -- it that stay, and the guard reads those by their ids. It trusts none of them: each counts only
 -- if it is there, is the task's, is later and is of the kind asked for. Like event_archive:run,
 -- these records are written and removed in the delete's own transaction.
+--
+-- It filters the list, [WHERE ...], and doesn't SELECT from it: with a SELECT from a list in a
+-- table's event, a large transaction on 4.0.1 keeps 12 MiB reserved for each of its statements, a
+-- create too, until it ends. An import at its limits then passed the 2 GiB that all queries share,
+-- and waited a second at each statement after. Without the record the list is NONE, which a
+-- filter would leave NONE, so it is read as empty.
 DEFINE FIELD IF NOT EXISTS later ON event_archive TYPE option<array<record<event>>>;
 
 -- never updated; deleted only by the archive, and only an event older than its cut-off, which is
@@ -23,38 +29,38 @@ DEFINE EVENT OVERWRITE append_only ON event
     AND event_archive:run.cutoff <= time::now() - 365d
     AND event_archive:run.cutoff > time::now() - 365d - 1m
     AND ($before.task = NONE OR (
-      (SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later
-        WHERE task = $before.task
+      (type::record('event_archive', record::id($before.task)).later ?? [])
+        [WHERE task = $before.task
         AND (task_rev > $before.task_rev
-          OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != []
+          OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))] != []
       AND ($before.verb NOT IN ['created', 'claimed', 'revived', 'released', 'expired',
           'closed', 'blocked', 'unblocked', 'reopened']
-        OR (SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later
-          WHERE task = $before.task
+        OR (type::record('event_archive', record::id($before.task)).later ?? [])
+          [WHERE task = $before.task
           AND verb IN ['created', 'claimed', 'revived', 'released', 'expired', 'closed',
             'blocked', 'unblocked', 'reopened']
           AND (task_rev > $before.task_rev
-            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != [])
+            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))] != [])
       AND ($before.verb NOT IN ['procedure_started', 'step_reported', 'step_passed',
           'step_failed', 'step_reset', 'step_breached', 'procedure_detached', 'procedure_ended']
-        OR (SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later
-          WHERE task = $before.task
+        OR (type::record('event_archive', record::id($before.task)).later ?? [])
+          [WHERE task = $before.task
           AND verb IN ['procedure_started', 'step_reported', 'step_passed', 'step_failed',
             'step_reset', 'step_breached', 'procedure_detached', 'procedure_ended']
           AND (task_rev > $before.task_rev
-            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != [])
+            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))] != [])
       AND ($before.verb NOT IN ['decision_raised', 'decision_answered']
-        OR (SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later
-          WHERE task = $before.task
+        OR (type::record('event_archive', record::id($before.task)).later ?? [])
+          [WHERE task = $before.task
           AND verb IN ['decision_raised', 'decision_answered']
           AND (task_rev > $before.task_rev
-            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != [])
+            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))] != [])
       AND ($before.verb NOT IN ['placed']
-        OR (SELECT VALUE id FROM type::record('event_archive', record::id($before.task)).later
-          WHERE task = $before.task
+        OR (type::record('event_archive', record::id($before.task)).later ?? [])
+          [WHERE task = $before.task
           AND verb IN ['placed']
           AND (task_rev > $before.task_rev
-            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))) != [])
+            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq))] != [])
     ))
   ))
   THEN { THROW 'events are append-only' };
