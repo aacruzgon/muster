@@ -151,12 +151,10 @@ impl EventVerb {
             | Self::ProcedureDetached
             | Self::ProcedureEnded => Records::Run,
             Self::DecisionRaised | Self::DecisionAnswered => Records::Decisions,
-            Self::Edited
-            | Self::Deferred
-            | Self::Linked
-            | Self::Unlinked
-            | Self::NoteAdded
-            | Self::Placed => Records::Nothing,
+            Self::Edited | Self::Deferred | Self::Linked | Self::Unlinked | Self::NoteAdded => {
+                Records::Nothing
+            }
+            Self::Placed => Records::Place,
         }
     }
 
@@ -182,6 +180,14 @@ impl EventVerb {
     pub const fn records_decisions(self) -> bool {
         matches!(self.records(), Records::Decisions)
     }
+
+    /// Whether the event records where its change left the task in the plan, as its `after`'s
+    /// `parent` and `rank`, neither of them for a root, which is under nothing. The archive
+    /// keeps each task's newest one too.
+    #[must_use]
+    pub const fn records_place(self) -> bool {
+        matches!(self.records(), Records::Place)
+    }
 }
 
 /// What an event's `after` records whole ([`EventVerb::records`]).
@@ -189,6 +195,7 @@ enum Records {
     Status,
     Run,
     Decisions,
+    Place,
     Nothing,
 }
 
@@ -388,7 +395,7 @@ mod tests {
     /// The event archive keeps each task's newest event of each of these kinds, so a verb in the
     /// wrong one would let what a task is, or where its run stands, be archived away.
     #[test]
-    fn a_verb_records_the_status_the_run_the_decisions_or_nothing() {
+    fn a_verb_records_the_status_the_run_the_decisions_the_place_or_nothing() {
         let of = |records: fn(EventVerb) -> bool| -> Vec<&str> {
             let verbs = EventVerb::ALL.into_iter().filter(|v| records(*v));
             verbs.map(EventVerb::as_str).collect()
@@ -424,5 +431,6 @@ mod tests {
             of(EventVerb::records_decisions),
             ["decision_raised", "decision_answered"]
         );
+        assert_eq!(of(EventVerb::records_place), ["placed"]);
     }
 }

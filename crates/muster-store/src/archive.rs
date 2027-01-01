@@ -3,12 +3,14 @@
 //!
 //! The two are separate calls so the archive job writes the selected events out, compressed,
 //! encrypted and synced, before it deletes them. Both work from one cut-off,
-//! [`event_archive_cutoff`] of `musterd`'s clock, and both leave up to four of every task's
+//! [`event_archive_cutoff`] of `musterd`'s clock, and both leave up to five of every task's
 //! events in the database, whatever their age: its newest (the highest
 //! `(task_rev, task_seq)`), and its newest that records its status
-//! ([`muster_core::EventVerb::records_status`]), its procedure run (`records_run`) and its
-//! decisions (`records_decisions`), which `verify` compares the task with. The schema's
-//! `append_only` guard checks the same predicates (`superseded!`).
+//! ([`muster_core::EventVerb::records_status`]), its procedure run (`records_run`), its
+//! decisions (`records_decisions`) and its place in the plan (`records_place`), which `verify`
+//! compares the task with. The schema's `append_only` guard checks the same predicates
+//! (`superseded!`), but for the place: it lets a task's newest `placed` event go once a later
+//! event is there, and only the selection and the delete here keep it.
 //!
 //! The delete writes the cut-off to `event_archive:run`, deletes the events and removes that
 //! record again, in one transaction: the guard allows a delete only below that record's
@@ -117,6 +119,14 @@ macro_rules! decision_verbs {
     };
 }
 
+/// The verbs that record where their task is in the plan
+/// ([`muster_core::EventVerb::records_place`]).
+macro_rules! place_verbs {
+    () => {
+        "['placed']"
+    };
+}
+
 /// [`newer_event!`], counting only the later events whose verb is in `$verbs`.
 macro_rules! newer_of {
     ($verbs:expr) => {
@@ -137,15 +147,18 @@ macro_rules! superseded_among {
 }
 
 /// Whether the archive may take an old event about a task: a later event is there, and if it
-/// records the task's status, its run or its decisions, a later one that does too. A task-less
-/// event has no task to keep it, and is archived like any other once it is old.
+/// records the task's status, its run, its decisions or its place, a later one that does too.
+/// Later in the task's history, whatever their times say: `at` is taken once for a request and
+/// kept through its retries, so of two moves that overlap the later may have the older `at`. A
+/// task-less event has no task to keep it, and is archived like any other once it is old.
 macro_rules! superseded {
     () => {
         concat!(
             newer_event!(),
             superseded_among!(status_verbs!()),
             superseded_among!(run_verbs!()),
-            superseded_among!(decision_verbs!())
+            superseded_among!(decision_verbs!()),
+            superseded_among!(place_verbs!())
         )
     };
 }
@@ -176,8 +189,8 @@ const SELECT: &str = "SELECT *, record::id(id) AS key, \
      FROM $ids ORDER BY at, id";
 
 /// The first of `$ids` the archive may not delete: one no older than the cut-off, or its
-/// task's newest event, or the newest that records its status, its run or its decisions. An id
-/// no longer there isn't selected.
+/// task's newest event, or the newest that records its status, its run, its decisions or its
+/// place. An id no longer there isn't selected.
 const RETAINED: &str = concat!(
     "SELECT VALUE record::id(id) FROM $ids WHERE at >= $cutoff OR (task != NONE AND !(",
     superseded!(),
@@ -519,7 +532,8 @@ mod tests {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// The guard tests the same predicates on `$before` that the archive tests on `$parent`.
+    /// The guard tests the same predicates on `$before` that the archive tests on `$parent`, but
+    /// for the newest record of a task's place, which only the archive keeps.
     #[test]
     fn the_guard_keeps_events_by_the_archives_tests() {
         let last = crate::schema::MIGRATIONS
@@ -567,10 +581,11 @@ mod tests {
         let schema: BTreeSet<&str> = field.split('\'').skip(1).step_by(2).collect();
         let core: BTreeSet<&str> = EventVerb::ALL.iter().map(|v| v.as_str()).collect();
         assert_eq!(schema, core);
-        let lists: [(&str, Records); 3] = [
+        let lists: [(&str, Records); 4] = [
             (status_verbs!(), EventVerb::records_status),
             (run_verbs!(), EventVerb::records_run),
             (decision_verbs!(), EventVerb::records_decisions),
+            (place_verbs!(), EventVerb::records_place),
         ];
         for (listed, records) in lists {
             let listed: BTreeSet<&str> = listed.split('\'').skip(1).step_by(2).collect();

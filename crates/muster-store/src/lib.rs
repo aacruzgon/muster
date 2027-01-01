@@ -932,12 +932,11 @@ pub enum StoreError {
     #[error("idempotency key reused with a different request")]
     KeyReused,
     /// The archive's delete named an event the retention keeps: one no older than the
-    /// cut-off, or its task's newest event, or the newest that records its status, its run or
-    /// its decisions. Nothing was
-    /// deleted.
+    /// cut-off, or its task's newest event, or the newest that records its status, its run, its
+    /// decisions or its place. Nothing was deleted.
     #[error(
         "event {0} is kept by the 365-day retention, or as its task's newest event or newest \
-         record of its status, its procedure run or its decisions"
+         record of its status, its procedure run, its decisions or its place in the plan"
     )]
     Retained(EventId),
     /// The archive's delete found a marker already committed in the `event_archive` table,
@@ -1804,8 +1803,9 @@ pub trait Store: Send + Sync {
     /// retention"): at most `limit` of the oldest events older than
     /// [`event_archive_cutoff`]`(now)`, `now` being `musterd`'s clock, by `at`, then id,
     /// leaving out every task's newest event (its highest `(task_rev, task_seq)`) and its
-    /// newest that records its status ([`muster_core::EventVerb::records_status`]), whatever
-    /// their age. The SurrealDB store answers at most 1000 events, and fewer to bound its
+    /// newest that records its status ([`muster_core::EventVerb::records_status`]), its
+    /// procedure run (`records_run`), its decisions (`records_decisions`) and its place in the
+    /// plan (`records_place`), whatever their age. The SurrealDB store answers at most 1000 events, and fewer to bound its
     /// reply's size, but never none while one remains: one too large for any reply is
     /// [`StoreError::EventTooLarge`]. One read-only snapshot; it changes nothing.
     fn archivable_events(
@@ -1820,8 +1820,9 @@ pub trait Store: Send + Sync {
     ///
     /// Refuses the whole call with [`StoreError::Retained`], deleting nothing, if one of `ids`
     /// is no older than the cut-off, or is its task's newest event, or the newest that records
-    /// its status, its procedure run or its decisions. An id that is no longer there is skipped, so a delete repeated after a crash
-    /// deletes the rest and no more. Answers how many events it deleted.
+    /// its status, its procedure run, its decisions or its place in the plan. An id that is no
+    /// longer there is skipped, so a delete repeated after a crash deletes the rest and no more.
+    /// Answers how many events it deleted.
     ///
     /// A store with a database of its own also refuses with [`StoreError::ArchiveClock`] when
     /// `now` is ahead of the database's clock, or a minute or more behind it, and with
