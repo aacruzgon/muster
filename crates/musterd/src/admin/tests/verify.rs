@@ -429,8 +429,8 @@ async fn it_holds_the_admin_lock_until_it_says_what_it_found() {
     execute(&command, &rig.config, &rig.env, &mut out, &mut Vec::new())
         .await
         .unwrap();
-    assert!(!out.seen.is_empty());
-    assert!(out.seen.iter().all(|probe| *probe == Probe::Running));
+    out.seen.dedup();
+    assert_eq!(out.seen, [Probe::Running]);
     assert_eq!(admin_socket::probe(&out.socket).unwrap(), Probe::Stopped);
 }
 
