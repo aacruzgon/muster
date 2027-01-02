@@ -1158,36 +1158,37 @@ fn a_plan_that_a_pass_does_not_reach_says_it_is_old() {
 /// beside the plan on screen.
 #[test]
 fn a_plan_that_keeps_failing_does_not_hold_up_the_others() {
+    let s = unread();
+    let tab = roadmaps::wanted(&s, &of("app"));
+    others_are_read(&tab, &["arc", "lab", "ops", "web", "app"], "app");
+    // Whole plans alone go by turn when all are well again, and `app` was the last.
+    let graph = roadmaps::wanted_by_graph(&s);
+    others_are_read(&graph, &["lab", "ops", "app"], "lab");
+}
+
+/// That of `wanted`, while `app` fails and takes all the time for it, `each` is read in that order,
+/// and that `first` is the first when it is well again.
+fn others_are_read(wanted: &[Want], each: &[&str], first: &str) {
+    let mut server = Server::new();
+    server.is_slow = true;
+    let now = server.world.taken_at;
+    let mut kept = server.read(wanted, now, None).unwrap();
+    assert_eq!(server.asked()[0], "app", "the one on screen first");
     let silent: fn() -> ClientError = || ClientError::Status(503);
-    let tab = |s: &Snapshot| roadmaps::wanted(s, &of("app"));
-    let graph = |s: &Snapshot| roadmaps::wanted_by_graph(s);
-    let wanted: [(&dyn Fn(&Snapshot) -> Vec<Want>, &[&str]); 2] = [
-        (&tab, &["arc", "lab", "ops", "web", "app"]),
-        (&graph, &["lab", "ops", "app"]),
-    ];
-    for (wanted, each) in wanted {
-        let mut server = Server::new();
-        server.is_slow = true;
-        let now = server.world.taken_at;
-        let wanted = wanted(&server.world);
-        let mut kept = server.read(&wanted, now, None).unwrap();
-        assert_eq!(server.asked()[0], "app", "the one on screen first");
-        server.fails.borrow_mut().insert("app".to_owned(), silent);
-        let pass = |n: i64| now + KEPT + SignedDuration::from_secs(10 * n);
-        kept = server.read(&wanted, pass(0), Some(&kept)).unwrap();
-        assert_eq!(server.asked(), ["app"]);
-        kept = server.read(&wanted, pass(1), Some(&kept)).unwrap();
-        assert_eq!(server.asked(), each);
-        let old = kept.plans.iter().filter(|p| p.failure.is_some());
-        let old: Vec<String> = old.map(|p| p.project.to_string()).collect();
-        assert_eq!(old, ["app"]);
-        // Once it is read it is the first again.
-        server.fails.borrow_mut().clear();
-        kept = server.read(&wanted, pass(2), Some(&kept)).unwrap();
-        assert_eq!(server.asked(), ["app"]);
-        server.read(&wanted, pass(2) + KEPT, Some(&kept)).unwrap();
-        assert_eq!(server.asked()[0], "app");
-    }
+    server.fails.borrow_mut().insert("app".to_owned(), silent);
+    let pass = |n: i64| now + KEPT + SignedDuration::from_secs(10 * n);
+    kept = server.read(wanted, pass(0), Some(&kept)).unwrap();
+    assert_eq!(server.asked(), ["app"]);
+    kept = server.read(wanted, pass(1), Some(&kept)).unwrap();
+    assert_eq!(server.asked(), each);
+    let old = kept.plans.iter().filter(|p| p.failure.is_some());
+    let old: Vec<String> = old.map(|p| p.project.to_string()).collect();
+    assert_eq!(old, ["app"]);
+    server.fails.borrow_mut().clear();
+    kept = server.read(wanted, pass(2), Some(&kept)).unwrap();
+    assert_eq!(server.asked(), ["app"]);
+    server.read(wanted, pass(2) + KEPT, Some(&kept)).unwrap();
+    assert_eq!(server.asked()[0], first);
 }
 
 /// Nor does the plan of a day that keeps failing hold up the plan as it is, or the summaries.
@@ -1235,6 +1236,25 @@ fn whole_plans_that_all_fail_are_asked_for_in_turn() {
         asked.extend(server.asked());
     }
     assert_eq!(asked, ["app", "lab", "ops", "app", "lab", "ops"]);
+}
+
+/// However narrow the plan is beside what follows from it, a task's title and the heads are read.
+#[test]
+fn an_open_plan_has_its_titles_at_any_width() {
+    let s = opened();
+    for cols in 100..=171 {
+        let text = page(&s, &mut app(), cols);
+        for said in [
+            "app-3 Phase 2: every",
+            "app-21 Frame path",
+            "app-41 Move frames",
+            "app-45 Pick the radio",
+            "app-46 Drop counters",
+        ] {
+            assert!(text.contains(said), "no {said:?} at {cols}\n{text}");
+        }
+        assert!(!text.contains("in stepr"), "{cols}\n{text}");
+    }
 }
 
 /// Beside an open plan, a project's words end before what is in flight and on you, at any width.
