@@ -1,6 +1,6 @@
 # 0013. The roadmap is the project's epic tree, in an order Muster keeps
 
-- **Status:** accepted on 2026-12-30. Its contract is built, and the store and the server read and change a roadmap, and `muster roadmap` shows and changes one; the views aren't built yet ([Building it](../living-roadmap.md#building-it)). The user took all nine of the design's recommendations that day ([Decisions taken](../living-roadmap.md#decisions-taken)), and this record follows them
+- **Status:** accepted on 2026-12-30. Its contract is built, and the store and the server read and change a roadmap, and `muster roadmap` shows and changes one, and shows it as it was on a date; the views aren't built yet ([Building it](../living-roadmap.md#building-it)). The user took all nine of the design's recommendations that day ([Decisions taken](../living-roadmap.md#decisions-taken)), and this record follows them
 - **Date:** 2026-12-30
 
 ## Context
