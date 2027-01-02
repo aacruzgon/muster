@@ -7744,7 +7744,8 @@ def cmd_agy_peers_refresh(a):
 
 def claude_has_hook(event):
     """Whether the installed Claude Code knows this hook EVENT (an unknown one could make it reject
-    the worker's settings, or open a warning dialog). Cached per binary."""
+    the worker's settings, or open a warning dialog), or holds this other text of a feature's.
+    Cached per binary."""
     exe = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
     try:
         real = os.path.realpath(exe)
@@ -7781,14 +7782,19 @@ def worker_settings(audit=False):
     hidden = sorted({app, os.path.realpath(app)}) if app else []
     hook = lambda ev, **more: {"hooks": [dict(
         more, type="command", command="%s hook %s" % (shlex.quote(SELF), ev))]}
+    # Claude Code lets a call run where its hook fails: one that can't start, ends with another code
+    # than 0 or 2, or times out. From 2.1.295 `onFailure` makes it block the call instead
+    # (https://code.claude.com/docs/en/hooks, "Block the action when a hook fails"); a Claude Code
+    # that can says so in this message. For the hooks that may refuse a call.
+    blocking = {"onFailure": "block"} if claude_has_hook('onFailure is "block"') else {}
     return {"hooks": {"Stop": [hook("stop")],
                       "Notification": [hook("notify")],
                       "UserPromptSubmit": [hook("prompt", timeout=HOOK_SECONDS)],
                       # Fires once the pane is past its trust prompts: a resumed worker's
                       # held messages are handed over then (#242).
                       "SessionStart": [hook("session-start")],
-                      "PreToolUse": [dict(matcher="|".join(SHELL_TOOLS), **hook("guard")),
-                                     dict(matcher="Agent|Task|Workflow", **hook("subagent"))],
+                      "PreToolUse": [dict(matcher="|".join(SHELL_TOOLS), **hook("guard", **blocking)),
+                                     dict(matcher="Agent|Task|Workflow", **hook("subagent", **blocking))],
                       # What ends a subagent (subagent_update): the Agent call's result, the
                       # subagent's hand-back, TaskStop, or its stop. Claude Code 2.1.348 fires no
                       # SubagentStop for a web-fetch subagent or for one TaskStop stopped (#555).
@@ -7799,7 +7805,8 @@ def worker_settings(audit=False):
                       "SubagentStop": [hook("subagent-stop")],
                       # A shell command that a skill or a command runs as it loads: no
                       # PreToolUse hook sees it, and this event has the same input (2.1.332).
-                      **({"PreSkillShellCommand": [dict(matcher="|".join(SHELL_TOOLS), **hook("guard"))]}
+                      **({"PreSkillShellCommand": [dict(matcher="|".join(SHELL_TOOLS),
+                                                        **hook("guard", **blocking))]}
                          if claude_has_hook("PreSkillShellCommand") else {}),
                       **({"StopFailure": [hook("stop-failure")]} if claude_has_hook("StopFailure") else {})},
             # Messages from the orchestrator and peers go straight in, never held behind an

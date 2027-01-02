@@ -961,7 +961,8 @@ class GuardShellTest(launch.Base):
                   for data in ("", "{}", '{"tool_name": null, "toolCall": null}', '{"tool": "Bash", "command": "true"}')),
                 *((event, {"tool_name": tool, "toolCall": {"name": tool}}, None)
                   for event in ("guard", "subagent", "agy-guard", "agy-subagent") for tool in (" ", 5, ["Bash"], {"name": "Bash"})),
-                *(("guard", dict(claude, **more), None) for more in ({"tool_input": None}, {"tool_input": {"cmd": "true"}}))):
+                *(("guard", dict(claude, **more), None) for more in (
+                    {"tool_input": None}, {"tool_input": {"cmd": "true"}}, {"tool_name": "PowerShell", "tool_input": {}}))):
             code, out, err = hook(event, data, name)
             if event.startswith("agy-"):
                 said = json.loads(out)
@@ -977,6 +978,7 @@ class GuardShellTest(launch.Base):
         # What is allowed still runs, also where the record that an auditor's push needs fails.
         self.assertEqual(hook("guard", claude), (None, "", ""))
         self.assertEqual(hook("guard", claude, "audit_push_before"), (None, "", ""))
+        self.assertEqual(hook("guard", {"tool_name": "Monitor", "tool_input": {}}), (None, "", ""))  # a WebSocket
         self.assertEqual(hook("agy-guard", agy), (None, "", ""))
         # Where the run folder is gone, the session is still a worker's. No folder named is none.
         run = os.path.join(self.tmp.name, "gone")
@@ -1627,14 +1629,56 @@ class GuardShellTest(launch.Base):
         claude = os.path.join(self.tmp.name, "claude")
         with mock.patch.object(self.ra.shutil, "which", lambda name: claude):
             for text, known in (("x StopFailure x", {"StopFailure"}), ("old", set()),
-                                ("StopFailure, PreSkillShellCommand", {"StopFailure", "PreSkillShellCommand"})):
+                                ("StopFailure, PreSkillShellCommand", {"StopFailure", "PreSkillShellCommand"}),
+                                ('PreSkillShellCommand: onFailure is "block"', {"PreSkillShellCommand"}),
+                                ("a widget's onFailure", set())):
                 with open(claude, "w") as f:
                     f.write(text)
                 for _ in range(2):  # read, then from the cache, which holds both answers
                     hooks = self.ra.worker_settings()["hooks"]
                     self.assertEqual({"StopFailure", "PreSkillShellCommand"} & set(hooks), known, text)
+                    # The hooks that may refuse a call block it where they fail, if this one can.
+                    blocks = {(event, h["command"].rsplit(" ", 1)[1]) for event, groups in hooks.items()
+                              for group in groups for h in group["hooks"] if h.get("onFailure")}
+                    want = {("PreToolUse", "guard"), ("PreToolUse", "subagent")} | \
+                        ({("PreSkillShellCommand", "guard")} if "PreSkillShellCommand" in known else set())
+                    self.assertEqual(blocks, want if 'onFailure is "block"' in text else set(), text)
                 with open(os.path.join(self.ra.HOME, "claude-features.json")) as f:
-                    self.assertEqual(len(json.load(f)), 2)
+                    self.assertEqual(len(json.load(f)), 3)
+
+    def test_a_hook_that_hangs_or_crashes_is_set_to_block_its_call(self):
+        """Claude Code lets a call run where its hook fails, unless the hook says onFailure "block"; then
+        one that can't start, exits other than 0 or 2, or times out blocks it (its hooks page). This runs
+        the commands that the settings hold, with a fake in place of rex-agent, and judges them by that
+        rule. It doesn't run Claude Code."""
+        claude = os.path.join(self.tmp.name, "claude")
+        with open(claude, "w") as f:
+            f.write('PreSkillShellCommand, onFailure is "block"')
+
+        def blocked(hook):
+            try:
+                code = subprocess.run(["sh", "-c", "exec " + hook["command"]], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      timeout=1 if "hangs" in hook["command"] else 30).returncode
+            except subprocess.TimeoutExpired:
+                code = None
+            return code == 2 or code != 0 and hook.get("onFailure") == "block"
+
+        for name, body, blocks in (("crashes", "exit 1", True), ("hangs", "exec sleep 20", True), ("missing", None, True),
+                                   ("refuses", "exit 2", True), ("allows", "exit 0", False)):
+            fake = os.path.join(self.tmp.name, name)
+            if body:
+                with open(fake, "w") as f:
+                    f.write("#!/bin/sh\n%s\n" % body)
+                os.chmod(fake, 0o700)
+            with mock.patch.object(self.ra.shutil, "which", lambda _: claude), mock.patch.object(self.ra, "SELF", fake):
+                hooks = self.ra.worker_settings()["hooks"]
+            refusing = [hooks["PreToolUse"][0], hooks["PreToolUse"][1], hooks["PreSkillShellCommand"][0]]
+            for group in refusing:
+                [hook] = group["hooks"]
+                self.assertEqual(blocked(hook), blocks, (name, hook["command"]))
+                if name in ("crashes", "hangs", "missing"):  # without the setting, the call would run
+                    self.assertFalse(blocked({"command": hook["command"]}), name)
 
     def test_the_hooks_refuse_force_in_a_worker_only(self):
         """A worker is a session with the run directory that rex-agent made for it in REX_AGENT_RUN."""
