@@ -895,7 +895,7 @@ rex-agent spawn --account work [--require-quota] ...
   `updateRef`, `mergePullRequest`, `createLinkedBranch`, `revertPullRequest`, `createRepository` and
   a mutation that GitHub adds later don't. A query can be read when it is written in the command and
   begins as a GraphQL document does, also in `"$(cat <<'E' … )"`: not from a file (`-F query=@FILE`,
-  `--input`), not from a variable or another substitution (`query="$Q"`, `"$(cat q)"`), and with no
+  `--input`), not from a variable or another substitution, in whole or in part (`query="$Q"`, `"mutation $BODY"`, `"$(cat q)"`), and with no
   `$(` or backtick in its text. A mutation whose fields are in a fragment is refused too.
 - **Public text uses placeholders:** a worker's commits, pull requests and comments must not carry
   real host names, user names, addresses or home paths. The brief and the reports you relay are full

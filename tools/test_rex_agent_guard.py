@@ -651,7 +651,7 @@ class GuardShellTest(launch.Base):
                 "gh api graphql -f query='mutation{deleteBranchProtectionRule(input:{}){x}}'",
                 "gh api graphql -f query='mutation{updateRepositoryRuleset(input:{}){x}}'",
                 "gh api https://api.github.com/graphql -f query='mutation{updateRef(input:{}){x}}'",
-                "gh api graphql -F query=@q.graphql", "gh api graphql --input q.json", 'gh api graphql -f query="$Q"',
+                "gh api graphql -F query=@q.graphql", "gh api graphql -F query=@q", "gh api graphql --input q.json", 'gh api graphql -f query="$Q"',
                 'gh api graphql -f query="$(cat q)"', 'gh api graphql -f "$FIELDS"',
                 "gh api graphql -f query='mutation{createLinkedBranch(input:{}){x}}'", "gh api graphql -f query='mutation{revertPullRequest(input:{}){x}}'",
                 'gh api graphql -f query="$(cat a)$(cat b)"', 'gh api graphql -f query="$A $B"', 'gh api graphql -f query="$q}}" --jq .x',
@@ -659,6 +659,19 @@ class GuardShellTest(launch.Base):
                 """gh api graphql -f query="$(python3 -c 'print(open("q").read())')\"""",
                 """gh api graphql -f query="$(sed 's/{(a)/b/' q)\"""", 'gh api graphql -f query="query { $(cat f) }"', 'gh api graphql -f query="query { `cat f` }"',
                 'gh api graphql -f "$A$B"', 'gh api graphql -f "${K}y=$V"',
+                # The rest of the document in a variable, and a comment that a lone carriage return ends.
+                'gh api graphql -f query="mutation ${BODY}"', 'gh api graphql -f query="mutation${BODY:-x}"',
+                # Outside braces and parentheses a document holds names and `@`, and no brace closes nothing.
+                'gh api graphql -f query="query { a } *"', "gh api graphql -f query='query { a } \\\\ b'",
+                "gh api graphql -f query='query { a } } mutation { { updateRef(input:{}) { x } }'",
+                "gh api graphql -f query='query { a(x: 1)) } mutation { updateRef(input:{}) { x } ('",
+                "gh api graphql -f query='query { a } ) mutation { updateRef } ('",
+                # A heredoc's closing word inside what is taken for its text: something else runs between.
+                'gh api graphql -f query="$(cat <<E\nquery {\nE\ncat m\ncat <<E\n}\nE\n)"',
+                'gh api graphql -f query="mutation $BODY"','gh api graphql -f query="mutation M(\\$i: X!) $BODY"',
+                "gh api graphql -f query='mutation '\"$BODY\"", 'gh api graphql -f query="query { a } $REST"',
+                'gh api graphql -f query="$(cat <<E\nmutation $BODY\nE\n)"',
+                "gh api graphql -f query='query { a } # b\rmutation { updateRef(input:{}) { x } }'",
                 # A mutation that is not on the list, however it is asked for.
                 "gh api graphql -f query='mutation{createRepository(input:{}){x}}'", "gh api graphql -f query='mutation{createDeployment(input:{}){x}}'",
                 "gh api graphql -f query='mutation{a: addReaction(input:$a){x} b: updateRef(input:$b){x}}'",
@@ -680,7 +693,8 @@ class GuardShellTest(launch.Base):
                 "gh api -X GET repos/o/r/commits -f sha=main", "gh api --method=GET search/issues -f q=merges",
                 'gh api "$ROUTE"', "gh api -q .merged repos/o/r/pulls/5",
                 "gh api graphql -f query='query($n: Int!) { r { pullRequest(number: $n) { id } } }' -F n=5",
-                "gh api graphql -f query='{ viewer { login } }'",
+                "gh api graphql -f query='{ viewer { login } }'", "gh api graphql -f query='query {\r\n a # b\r\n}'",
+                'gh api graphql -f query="query(\\$n: Int!) @d(a: \\$n) { r(n: \\$n) { id } }"',
                 'gh api graphql -f query="{ r { $1(first: 50) { id } } }"',
                 "gh api graphql -f query='\n  # a note\n  query Q($n: Int!) { r(n: $n) { mutation } }'",
                 "gh api graphql -f query=\"$(cat <<'E'\nquery { repository(owner: \"o\") { id } }\nE\n)\"",

@@ -5475,17 +5475,21 @@ _GRAPHQL = re.compile(r'''"""(?:\\"""|(?!""").)*"""|"(?:\\.|[^"\\\n])*"|#[^\n]*|
 def _query_passes(query):
     """Whether QUERY, the value of a GraphQL call's `query` field, can be read and asks for no mutation but
     those of _HARMLESS_MUTATIONS. It is read only if it begins as a GraphQL document does, also in a
-    heredoc, and takes nothing from a substitution. A spread or a `$` where a mutation names what it
-    does, and braces that don't add up, are not read either."""
+    heredoc, and takes nothing from a substitution. Outside braces and parentheses it holds only names
+    and `@`: a `$` there means that a variable holds the rest. A spread or a `$` where a mutation names
+    what it does, and braces or parentheses that don't add up, are not read either."""
     wrapped = _HEREDOC_QUERY.fullmatch(query)
-    if wrapped:
+    # A line with the closing word inside the text ends the heredoc there, and what follows runs.
+    if wrapped and not re.search(r"(?m)^[ \t]*%s[ \t]*$" % wrapped[2], wrapped[3]):
         query = wrapped[3]
-    if not _DOCUMENT.match(query) or re.search(r"\$\(|`", query):
+    if not _DOCUMENT.match(query) or re.search(r"\$\(|`|\r(?!\n)", query):  # a lone \r ends a comment
         return False
     tokens = [found[1] for found in _GRAPHQL.finditer(query) if found[1]]
     braces = brackets = 0  # brackets: `(` and `[`, in which nothing is a mutation's field
     mutation = directive = False
     for token, after in zip(tokens, tokens[1:] + [""]):
+        if braces < 0 or brackets < 0:  # one closes what was not opened
+            return False
         if token in ("(", "["):
             brackets += 1
         elif token in (")", "]"):
@@ -5498,6 +5502,8 @@ def _query_passes(query):
             braces -= 1
             mutation = mutation and braces > 0
         elif braces == 0:
+            if not re.fullmatch(r"@|[_A-Za-z]\w*", token):
+                return False
             mutation = mutation or token == "mutation"
         elif braces == 1 and mutation:
             if directive:
