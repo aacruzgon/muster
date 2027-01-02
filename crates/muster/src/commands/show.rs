@@ -373,7 +373,7 @@ mod tests {
         }
         // A close's report is kept with the task as well as in a note.
         rig.run_in(
-            &["close", "uwb-1", "--report", "-"],
+            &["close", "uwb-1", "--force", "--report", "-"],
             HIDDEN,
             &Env::default(),
         )
