@@ -11,7 +11,7 @@ use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::focus::Focus;
 use muster_ui::graphic::CellSize;
 use muster_ui::model::Model;
-use muster_ui::screens::{Screen, graph, inbox};
+use muster_ui::screens::{Screen, graph, inbox, roadmap};
 use muster_ui::snapshot::{Answer, Snapshot};
 use muster_ui::theme::{Mode, Style, Theme};
 use muster_ui::{Render, render_png, render_png_with};
@@ -20,7 +20,12 @@ mod common;
 #[expect(dead_code, reason = "tests/overview.rs uses the rest")]
 mod worlds;
 
+#[expect(dead_code, reason = "tests/roadmap.rs uses the rest")]
+#[path = "worlds/roadmap.rs"]
+mod roadmaps;
+
 use common::{fixture, orchestrated_by, three_machines, with_more_agents};
+use muster_ui as ui;
 use worlds::{one, two};
 
 /// The largest difference in one channel that counts as the same pixel.
@@ -410,6 +415,102 @@ fn inbox_asks_before_all_are_marked_read() {
                 ..inbox::Options::default()
             };
             inbox::draw_with(model, canvas, r.screen, &mut options);
+        });
+    }
+}
+
+/// The list of every project's roadmap (13), wide and narrow.
+#[test]
+fn roadmaps_listed() {
+    let s = roadmaps::listed();
+    for (name, size, mode) in [
+        ("roadmap-list-2400x1600-dark", (2400, 1600), Mode::Dark),
+        ("roadmap-list-1680x1000-light", (1680, 1000), Mode::Light),
+        ("roadmap-list-narrow-760x1600-dark", (760, 1600), Mode::Dark),
+    ] {
+        check_snapshot(name, &s, &render(Screen::Roadmap, size, mode));
+    }
+}
+
+/// `app`'s roadmap as `options` have it.
+fn check_plan(name: &str, size: (u16, u16), mode: Mode, options: &roadmap::Options) {
+    let options = roadmap::Options {
+        open: Some("app".parse().unwrap()),
+        ..options.clone()
+    };
+    let mut s = roadmaps::unread();
+    let shown = options.shown(&s);
+    roadmaps::read(&mut s, &shown);
+    let r = render(Screen::Roadmap, size, mode);
+    check_drawn(name, &s, &r, |model, canvas| {
+        roadmap::draw_with(model, canvas, r.screen, &mut options.clone());
+    });
+}
+
+/// One roadmap opened (13): its phases, gates, runs and what follows from them, at three sizes.
+#[test]
+fn roadmap_opened() {
+    let whole = roadmap::Options::default();
+    check_plan("roadmap-2400x1600-dark", (2400, 1600), Mode::Dark, &whole);
+    check_plan("roadmap-2400x1600-light", (2400, 1600), Mode::Light, &whole);
+    check_plan("roadmap-1820x1400-dark", (1820, 1400), Mode::Dark, &whole);
+    check_plan(
+        "roadmap-narrow-760x1900-light",
+        (760, 1900),
+        Mode::Light,
+        &whole,
+    );
+}
+
+/// What has changed since your last look alone, and the plan as it was under its teal frame.
+#[test]
+fn roadmap_changed_and_in_the_past() {
+    let changed = roadmap::Options {
+        alone: roadmap::Alone::Changed,
+        ..roadmap::Options::default()
+    };
+    check_plan(
+        "roadmap-changed-2400x1600-light",
+        (2400, 1600),
+        Mode::Light,
+        &changed,
+    );
+    let past = roadmap::Options {
+        at: Some("2026-12-17T00:00:00Z".parse().unwrap()),
+        ..roadmap::Options::default()
+    };
+    check_plan(
+        "roadmap-past-2400x1600-dark",
+        (2400, 1600),
+        Mode::Dark,
+        &past,
+    );
+}
+
+/// The graph of one phase, its bands in the plan's order, and that phase's runs by step.
+#[test]
+fn graph_of_a_phase() {
+    let s = roadmaps::opened();
+    for (name, laid_out, mode) in [
+        (
+            "graph-phase-2400x1600-dark",
+            graph::LaidOut::Links,
+            Mode::Dark,
+        ),
+        (
+            "graph-phase-by-step-2400x1600-light",
+            graph::LaidOut::Steps,
+            Mode::Light,
+        ),
+    ] {
+        let options = graph::Options {
+            focus: Some("app-3".parse().unwrap()),
+            laid_out,
+            ..graph::Options::default()
+        };
+        let r = render(Screen::Graph, (2400, 1600), mode);
+        check_drawn(name, &s, &r, |model, canvas| {
+            graph::draw_with(model, canvas, r.screen, &options);
         });
     }
 }

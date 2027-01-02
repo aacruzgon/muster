@@ -2879,6 +2879,9 @@ fn reads(
 }
 
 #[cfg(test)]
+mod roadmap_tests;
+
+#[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
@@ -3128,7 +3131,7 @@ mod tests {
     }
 
     /// A view as the loop keeps it, with no pane: for what keys do.
-    fn still(config: Option<PathBuf>, warning: Option<&str>) -> View {
+    pub(super) fn still(config: Option<PathBuf>, warning: Option<&str>) -> View {
         View {
             screen: Screen::Overview,
             text_form: false,
@@ -5232,7 +5235,7 @@ mod tests {
     }
 
     /// Clicks the first cell of the region that does `target`, and draws what came of it.
-    fn click(view: &mut View, target: &Target) -> Step {
+    pub(super) fn click(view: &mut View, target: &Target) -> Step {
         let hot = view.hot.iter().rev().find(|(_, t)| t == target);
         let (area, _) = hot.unwrap_or_else(|| panic!("no click does {target:?}"));
         let (x, y) = (area.x + 1, area.y + 1);
@@ -5241,7 +5244,7 @@ mod tests {
         step
     }
 
-    fn press(view: &mut View, key: char) -> Step {
+    pub(super) fn press(view: &mut View, key: char) -> Step {
         let step = view.key(key);
         view.compose().expect("a frame");
         step

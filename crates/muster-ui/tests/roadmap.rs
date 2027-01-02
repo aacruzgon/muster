@@ -48,6 +48,12 @@ fn text_of(f: &Frame) -> String {
     rows.collect()
 }
 
+/// Reads what the tab wants as `options` have it.
+fn show(s: &mut Snapshot, options: &Options) {
+    let shown = options.shown(s);
+    read(s, &shown);
+}
+
 fn app() -> Options {
     Options {
         open: Some(key("app")),
@@ -118,11 +124,7 @@ fn the_list_has_an_entry_for_each_project_the_busy_first() {
         expand: true,
         ..Options::default()
     };
-    assert!(super_page(&s, &mut all).contains("▸ arc Archive"));
-}
-
-fn super_page(s: &Snapshot, options: &mut Options) -> String {
-    page(s, options, 171)
+    assert!(page(&s, &mut all, 171).contains("▸ arc Archive"));
 }
 
 #[test]
@@ -230,7 +232,7 @@ fn a_phase_opens_and_an_epic_shows_all_that_is_under_it() {
     let mut options = app();
     options.flip(&id("app-2"));
     assert!(page(&s, &mut options, 171).contains("reading its closed work"));
-    read(&mut s, &options.shown(&s));
+    show(&mut s, &options);
     let opened = page(&s, &mut options, 171);
     in_order(
         &opened,
@@ -353,7 +355,7 @@ fn the_plan_steps_back_a_day_at_a_time_and_says_which_it_is() {
     }
     assert!(page(&s, &mut options, 171).contains("the roadmap isn't read yet"));
     options.at = Some("2026-12-17T00:00:00Z".parse().unwrap());
-    read(&mut s, &options.shown(&s));
+    show(&mut s, &options);
     for cols in [171, 54] {
         let then = page(&s, &mut options, cols);
         in_order(
@@ -455,7 +457,7 @@ fn one_project_opens_straight_into_its_roadmap() {
     let mut s = unread();
     s.projects.retain(|p| p.key == key("app"));
     let mut options = Options::default();
-    read(&mut s, &options.shown(&s));
+    show(&mut s, &options);
     let page = page(&s, &mut options, 171);
     assert!(page.contains("APP the plan, in order"), "{page}");
     assert!(!page.contains("all roadmaps"), "{page}");
@@ -619,7 +621,7 @@ fn the_tab_draws_on_any_pane() {
         at: Some("2026-12-17T00:00:00Z".parse().unwrap()),
         ..app()
     };
-    read(&mut s, &past.shown(&s));
+    show(&mut s, &past);
     let alone = |alone| Options { alone, ..app() };
     for options in [
         Options::default(),
