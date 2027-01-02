@@ -1,7 +1,7 @@
 # The CI reporter (docs/ci-events.md; docs/operations.md, "The CI reporter"): a user unit beside
 # musterd.service, which it needs only as every client does. Installed on request by
-# deploy/install-pc.sh --reporter, which fills in __PROJECT__ and, if people's comments are to be
-# relayed, __COMMENTS__. `cargo xtask deploy` restarts it
+# deploy/install-pc.sh --reporter, which fills in __PROJECT__ and the options
+# for people's comments, if those are to be relayed. `cargo xtask deploy` restarts it
 # after it has replaced ~/.local/bin/muster.
 
 [Unit]

@@ -185,7 +185,8 @@ fi
 if [[ "$OS" == Darwin ]]; then installed="$PLIST"; else installed="$UNITS/$UNIT"; fi
 SINCE=""
 if [[ -f "$installed" ]]; then
-  words="$(sed -e 's|</string><string>| |g' -e 's|</*string>| |g' "$installed")"
+  # The command alone: systemd's is one line, and the plist's comments have no option in them.
+  words="$(sed -e '/^#/d' -e 's|</string><string>| |g' -e 's|</*string>| |g' "$installed")"
   SINCE="$(sed -n 's/.* --comments-since \([^ ]*\) .*/\1/p' <<<"$words" | head -n 1)"
   if ((!LOGINS_GIVEN)); then
     AGENTS_POST_AS="$(grep -o -- '--agent-login [^ ]*' <<<"$words" | sed 's/^--agent-login //')" || AGENTS_POST_AS=""

@@ -171,7 +171,7 @@ class Base(unittest.TestCase):
         said, _ = self.install(token=NEW)
         self.assertIn("not relayed", said)
         off = self.read(job)
-        self.assertNotIn("comments", options(off))
+        self.assertNotIn("--comments-since", options(off))
         self.assertNotIn("__", "".join(options(off)))
         # The time at which they were turned on, in UTC.
         before = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -387,7 +387,7 @@ echo "code: $code"
         self.install("--uninstall")
         shown, code = self.at_a_terminal(NEW.encode() + b"\n", answers=[(relay, b"\n")])
         self.assertEqual(code, 0, shown)
-        self.assertNotIn("comments", self.unit())
+        self.assertNotIn("--comments-since", self.unit())
 
     def test_comments_are_relayed_only_if_an_option_says_so_and_then_stay_so(self):
         def options(unit):
