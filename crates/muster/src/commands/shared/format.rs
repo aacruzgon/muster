@@ -6,9 +6,9 @@
 //! shown by its name, marked `(unknown)` ([`muster_api::Growing`]).
 //!
 //! Text that agents and people wrote (a title, a body, a label, a criterion, a file hint, a
-//! block's reason, a note, a report, a decision) may hold what somebody pasted into it, so the
-//! characters that a terminal acts on or that aren't seen are written out
-//! ([`muster_core::readable`]). `--json` gives the text as it was written.
+//! block's reason, a note, a report, a decision, a procedure's description) may hold what
+//! somebody pasted into it, so the characters that a terminal acts on or that aren't seen are
+//! written out ([`muster_core::readable`]). `--json` gives the text as it was written.
 //!
 //! Times are `musterd`'s, in UTC, as RFC 3339. Nothing here prints a claim token except
 //! `claimed`, which is the one place the docs have a command print it.
@@ -117,7 +117,7 @@ pub fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
             "  blocked   on {} since {}: {}",
             blocked.on,
             blocked.since,
-            readable(&blocked.reason)
+            under(&blocked.reason, "            ")
         )?;
     }
     if let Some(until) = t.defer_until {
@@ -225,6 +225,16 @@ pub(in crate::commands) fn one_line(text: &str) -> String {
     readable(&lines.collect::<Vec<_>>().join(" ")).into_owned()
 }
 
+/// `text`, [`readable`] and with each line but the first after `indent`, so that none passes for
+/// a field or a section of its own.
+fn under(text: &str, indent: &str) -> String {
+    let lines = readable(text);
+    lines
+        .lines()
+        .collect::<Vec<_>>()
+        .join(&format!("\n{indent}"))
+}
+
 /// A titled block of free text, indented; nothing for text that is blank.
 fn section(out: &mut dyn Write, title: &str, text: &str) -> io::Result<()> {
     if text.trim().is_empty() {
@@ -247,7 +257,7 @@ fn list_section(out: &mut dyn Write, title: &str, items: &[String]) -> io::Resul
     writeln!(out, "\n{title}")?;
     items
         .iter()
-        .try_for_each(|i| writeln!(out, "  - {}", readable(i)))
+        .try_for_each(|i| writeln!(out, "  - {}", under(i, "    ")))
 }
 
 fn note_block(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {
@@ -328,7 +338,7 @@ fn fields(evidence: &muster_core::Evidence) -> String {
         .iter()
         .map(|(k, v)| match v {
             muster_core::EvidenceValue::Int(n) => format!("{k}={n}"),
-            muster_core::EvidenceValue::Text(t) => format!("{k}={t}"),
+            muster_core::EvidenceValue::Text(t) => format!("{k}={}", one_line(t)),
         })
         .collect();
     pairs.join(" ")
@@ -403,7 +413,7 @@ pub(in crate::commands) fn procedure_line(
 ) -> io::Result<()> {
     let mut text = format!("{} v{}  {}", p.name, p.version, p.project);
     if !p.definition.description.is_empty() {
-        let _ = write!(text, "  {}", p.definition.description);
+        let _ = write!(text, "  {}", one_line(&p.definition.description));
     }
     writeln!(out, "{text}")
 }
@@ -426,7 +436,7 @@ pub(in crate::commands) fn procedure(
     )?;
     let d = &p.definition;
     if !d.description.is_empty() {
-        writeln!(out, "  {}", d.description)?;
+        writeln!(out, "  {}", under(&d.description, "  "))?;
     }
     if let Some(head) = &d.head {
         let back = d.on_new_head.as_deref().unwrap_or("-");
@@ -460,6 +470,7 @@ pub(in crate::commands) fn procedure(
         }
         writeln!(out, "{text}")?;
         if let Some(checks) = &step.checks {
+            let checks: Vec<String> = checks.iter().map(|c| one_line(c)).collect();
             writeln!(out, "    checks: {}", checks.join(" | "))?;
         }
     }

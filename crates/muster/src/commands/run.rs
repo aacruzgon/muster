@@ -72,6 +72,7 @@ use muster_api::{
 };
 use muster_core::{
     BlockedOn, EventVerb, ExitCode, Lease, LeasePolicy, NoteKind, Outcome, StepKind, TaskId,
+    readable,
 };
 use nix::sys::signal::{SigSet, Signal, kill};
 use nix::unistd::{Pid, getsid};
@@ -838,9 +839,9 @@ fn say(line: core::fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "{}", line_of(line));
 }
 
-/// What [`say`] prints.
+/// What [`say`] prints, with what a terminal would act on written out.
 fn line_of(line: core::fmt::Arguments<'_>) -> String {
-    format!("muster run: {line}")
+    format!("muster run: {}", readable(&line.to_string()))
 }
 
 /// 16 random lowercase hexadecimal digits.
