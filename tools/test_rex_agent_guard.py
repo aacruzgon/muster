@@ -1066,6 +1066,15 @@ class GuardShellTest(launch.Base):
                     r"""%s --raw-field=body='it'\''s $5'""" % api, query % r"""it'\''s $5, for $x""",
                     r"""env A=1 timeout 5 gh pr comment 99 -b 'it'\''s $5'""", r"""bash -c 'gh pr comment 99 -b '\''costs $5'\'''""",
                     r"""bash <<< 'gh pr comment 99 -b '\''costs $5'\'''""",
+                    "bash <<'E'\ngh pr comment 99 -b 'it'\\''s $5'\nE", "bash <<E\ngh pr comment 99 -b 'it'\\''s fine'\nE",
+                    "cat <<E\n$(gh pr comment 99 -b 'it'\\''s $5')\nE", "parallel gh pr comment 99 -b 'all fine' ::: x",
+                    """xargs gh pr comment 99 -b 'it'\\''s $5'""",
+                    r"""sudo -u x gh pr comment 99 -b 'it'\''s $5'""", r"""rex run -- gh pr comment 99 -b 'it'\''s $5'""",
+                    "x=`gh pr comment 99 -b 'it'\\''s $5'`",
+                    """gh pr comment "$N"'$x' -b '$5'""",  # each word by itself
+                    "gh pr comment 99 -b 'costs $5'\nbash <<E\necho $B\nE",
+                    "bash <<E\necho $B\nE\ngh pr comment 99 -b 'it'\\''s $5'",
+                    """bash -c 'gh pr comment 99 -b "$(cat <<'\\''E'\\''\ncosts $5\nE\n)"'""",
                     r"""gh api graphql -f query='mutation($b: String!) { updateIssue(input: {body: $b}) { x } }' -f b='it'\''s $5'"""):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
             for command in (
@@ -1076,6 +1085,20 @@ class GuardShellTest(launch.Base):
                     """gh pr comment 99 -b '$B' -b "$B\"""",  # the one that gh takes
                     """bash -c "gh pr comment 99 -b '$B'\"""", """ssh pc "gh pr comment 99 -b 'it is `date`'\"""",
                     """bash <<< "gh pr comment 99 -b '$B'\"""",
+                    # Text and then a variable, and a text in a text, of which only the outermost shell reads the `$`.
+                    """gh pr comment 99 -b 'costs $5, '"$B\"""", r"""bash -c "eval 'gh pr comment 99 -b '\\''$B'\\'''" """,
+                    # The shell around an unquoted heredoc fills it in, and backticks take one of two backslashes.
+                    "bash <<E\ngh pr comment 99 -b 'it'\\''s $B'\nE", "ssh pc <<E\ngh pr comment 99 -b 'it'\\''s $(cat f)'\nE",
+                    "bash <<E\ngh pr comment 99 -b '$B'\nE", "bash <<X\nbash <<'E'\ngh pr comment 99 -b '$B'\nE\nX",
+                    "osascript <<E\ndo shell script \"gh pr comment 99 -b '$B'\"\nE",
+                    r"""x=`gh pr comment 99 -b \\'$B\\'`""",
+                    """bash -c "gh pr comment 99 -b \\"\\$(cat <<'E'\n$B\nE\n)\\"\"""",
+                    # `parallel` and `sudo -s` give the words to a shell again, and systemd fills in a `$VAR`.
+                    r"""sudo -s gh pr comment 99 -b 'it'\''s $B'""", r"""sudo -u x -i gh pr comment 99 -b 'costs $B'""",
+                    r"""systemd-run --user gh pr comment 99 -b 'it'\''s $B'""",
+                    r"""parallel gh pr comment 99 -b 'it'\''s $B' ::: x""", """parallel -j 2 gh pr comment 99 -b '`cat f`' ::: x""",
+                    r"""parallel bash -c 'gh pr comment 99 -b '\''$B'\'' ' ::: x""",
+                    """parallel gh pr comment 99 -b "$(cat <<'E'\ncosts $5\nE\n)" ::: x""",
                     """gh api graphql -f query='query { viewer { login } }' -f query="mutation { addComment(input: {body: \\"$B\\"}) { x } }\"""", 'gh api graphql -f query="mutation { addComment(input: {body: \\"$B\\"}) { x } }"'):
                 self.assertIn("(%s)" % unread, self.ra.guard_reason(command, self.tmp.name) or "", command)
             # A value that no word of the command ends with can't be judged.

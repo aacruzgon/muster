@@ -4539,6 +4539,9 @@ _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
            "--directory"},
 }
 _WRAPPER_ARGS = {"timeout": 1, "gtimeout": 1, "flock": 1, "chrt": 1, "taskset": 1}  # theirs first
+# What gives a command's words to a shell again, or fills in a `$` of them itself: so no `$` or backtick
+# of them is surely text. "sudo -s" stands for sudo and doas with -s or -i.
+_REREADS = {"parallel", "sudo -s", "systemd-run"}
 _SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "$SHELL", "${SHELL}"}
 # bash's long options, which it takes with one dash too, before its short flags.
 _BASH_LONG = {
@@ -4633,7 +4636,8 @@ class _Command:
     The rest is for _kills_search_result. As read: `source`, the command piped into it; `end`, the
     `done` of the loop it opens; `branch`, None or (the branch around it,), which what always runs
     after it shares or is inside. _unwrap_all sets `raw`, the command as it was read, on what it
-    really runs, and `outer` on the raw commands of a text: the command that runs the text."""
+    really runs, and `outer` on the raw commands of a text: the command that runs the text. `filled`
+    is for _filled_around."""
 
     def __init__(self, words=None, subs=None, wrappers=()):
         self.words, self.subs, self.here = words or [], subs or [], []
@@ -4641,6 +4645,7 @@ class _Command:
         self.source = self.end = self.branch = self.raw = self.outer = None
         self.found = self.fed = False  # it prints, or its input is, a process search's result
         self.input = False  # it reads a file or a heredoc: `< FILE`, `<<E`
+        self.filled = False  # its text is read by the shell around it first, as an unquoted heredoc's is
 
 
 # The shell syntax that the reader passed outside quotes and heredoc bodies, with "_" for what was
@@ -4798,6 +4803,9 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
         inner = []
         # What a substitution assigns ends with it.
         end = _read_shell(text, start + skip, close, inner, data, (branch,), searches)  # text is t
+        if close == "`" and "\\\\" in text[start:end]:  # one of the two goes before the text is read
+            for found in inner:
+                found.filled = True
         out.extend(inner)
         cmd.subs.extend(inner)
         return end
@@ -4920,6 +4928,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
                                                    ends)).search(t, i)
                 body = t[i:end.start() if end else len(t)]
                 i = end.end() if end else len(t)
+                first = len(out)
                 for script in _applescript_shell(body) if scripted else ():
                     _read_shell(script, 0, None, out, branch=(branch,))
                 if fed:  # as shell too: `osascript <<EOF | sh`
@@ -4928,6 +4937,9 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
                     ahead = ([0, -1], {})  # the body's own searches
                     _read_quoted(body, 0, None, lambda text, start, skip, close:
                                  _read_shell(text, start + skip, close, out, False, (branch,), ahead))
+                if (fed or scripted) and not quoted:
+                    for found in out[first:]:
+                        found.filled = True
             heredocs, line = [], []
         elif cases and t.startswith((";;", ";&"), i):  # the next pattern follows
             bare(";")
@@ -5215,6 +5227,7 @@ def _unwrap_one(cmd, wrappers=()):
         name = os.path.basename(_as_run(word))
         if wrapped in ("sudo", "doas") and _SUDO_SHELL.match(word):
             sudo_shell = True
+            seen.add("sudo -s")
         elif wrapped in ("parallel", "orb") and word in _ONLY_ASKS:
             only_asks = True
         if as_text and not word.startswith("-"):
@@ -6359,20 +6372,28 @@ def comment_rule(command, cwd):
     return None
 
 
+def _filled_around(cmd):
+    """Whether a shell around CMD may fill in a `$` or a backtick of the text that CMD is read from: that
+    of an unquoted heredoc, or of a command (the `-c` of a shell, a here-string) with one outside '...'.
+    Also where what runs CMD reads its words again (_REREADS)."""
+    if cmd.wrappers & _REREADS:
+        return True
+    at = cmd.raw or cmd
+    while at:
+        if at.filled or at.outer and any(_EXPANDS.search(getattr(w, "marked", w))
+                                         for w in at.outer.words + at.outer.here):
+            return True
+        at = at.outer
+    return False
+
+
 def _filled_by_shell(value, cmd):
     """Whether the shell may fill in VALUE, a word of CMD or the end of one: a `$` or a backtick of it
-    isn't in '...' or $'...', or a text that CMD is read from, as the `-c` of a shell, has one that
-    the shell around it reads first."""
+    isn't in '...' or $'...', or a shell around CMD may (_filled_around)."""
     if not _EXPANDS.search(value):
         return False
     ends = [w for w in cmd.words if w.endswith(value)]
-    if not ends:
-        return True
-    outer = (cmd.raw or cmd).outer
-    while outer:
-        ends += outer.words + outer.here
-        outer = outer.outer
-    return any(_EXPANDS.search(getattr(w, "marked", w)) for w in ends)
+    return not ends or _filled_around(cmd) or any(_EXPANDS.search(getattr(w, "marked", w)) for w in ends)
 
 
 def _body_read(value, cmd):
@@ -6381,7 +6402,8 @@ def _body_read(value, cmd):
     wrapped = _HEREDOC_QUERY.fullmatch(value)
     if wrapped:
         quoted, end, text = wrapped[1], wrapped[2], wrapped[3]
-        if re.search(r"(?m)^[ \t]*%s[ \t]*$" % end, text) or not quoted and re.search(r"[$`]", text):
+        if (re.search(r"(?m)^[ \t]*%s[ \t]*$" % end, text)
+                or _EXPANDS.search(text) and (not quoted or _filled_around(cmd))):
             return None
         return text
     return None if _filled_by_shell(value, cmd) else value

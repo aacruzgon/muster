@@ -922,9 +922,9 @@ rex-agent spawn --account work [--require-quota] ...
   empty one or `{}`, the editor, `--input`) is refused too. A `$` or a backtick in `'…'` or `$'…'`
   is text, also beside an apostrophe (`'it'\''s $5'`); in double quotes or outside quotes it makes
   the body unreadable, escaped or not, and so does one that an outer shell reads first
-  (`bash -c "… '$B'"`). Refused too is a mention written into a body
-  that `gh pr edit`, `gh issue edit` or a `gh api` write changes (also GraphQL's `updateIssue` and
-  `updatePullRequest`, where a body that can't be read is refused too). Not seen: an agent under
+  (`bash -c "… '$B'"`, an unquoted heredoc into a shell) or that `parallel`, `sudo -s` (or `-i`) or
+  `systemd-run` reads again. Refused too is a mention written into a body that `gh pr edit`,
+  `gh issue edit` or a `gh api` write changes (also GraphQL's `updateIssue` and `updatePullRequest`, where a body that can't be read is refused too). Not seen: an agent under
   another login, a label that starts one, a mention in the body of a new issue or pull request or of
   an edited one that `gh pr edit` or a REST call takes from a file, a variable, a substitution or
   xargs, one in a discussion comment, a body that can't be read behind a variable that names the
