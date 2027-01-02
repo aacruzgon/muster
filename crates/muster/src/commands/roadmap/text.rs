@@ -104,7 +104,7 @@ fn left_out(out: &mut dyn Write, v: &RoadmapView) -> io::Result<()> {
     if v.truncated {
         writeln!(
             out,
-            "some of the plan was left out, so a count here may be low"
+            "some of the plan was left out, so a count here may be too low or too high"
         )?;
     }
     Ok(())
@@ -474,7 +474,7 @@ fn drift_line(v: &RoadmapView) -> String {
     parts.collect::<Vec<_>>().join(" · ")
 }
 
-/// Every drift, by kind, with what to do about it.
+/// Every drift, by kind, with what to do about it: but of a date, when that is over.
 fn drift(out: &mut dyn Write, v: &RoadmapView) -> io::Result<()> {
     if v.drift.is_empty() {
         return writeln!(out, "no drift: the plan and the work agree");
@@ -495,7 +495,8 @@ fn drift(out: &mut dyn Write, v: &RoadmapView) -> io::Result<()> {
                 || (d.kind.to_string(), "see --json"),
                 |kind| (drift_name(*kind).to_owned(), drift_cure(*kind)),
             );
-            writeln!(out, "\n{count} {name}: {cure}")?;
+            let cure = v.at.map_or_else(|| format!(": {cure}"), |_| String::new());
+            writeln!(out, "\n{count} {name}{cure}")?;
         }
         let title = titles.get(&d.task).map(|n| one_line(n.title.as_str()));
         let title = title.unwrap_or_default();

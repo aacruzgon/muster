@@ -632,7 +632,7 @@ pub struct RoadmapView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<PlanChangeView>,
     /// True when something was left out: the plan has more than 2048 open tasks, or time ran
-    /// out. A count may then be low, and an epic whose own is says so (`cut`).
+    /// out. A count may then be too low or too high, and an epic whose own is low says so (`cut`).
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub truncated: bool,
 }

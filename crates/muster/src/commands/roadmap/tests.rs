@@ -518,10 +518,10 @@ fn each_node_with_a_run_shows_its_step_and_what_is_parked_is_only_counted() {
          \n\
          next      nothing is ready\n\
          drift     4 stale: app-41, app-44, app-45 and 1 more · 1 misfiled (unknown): app-46\n\
-         some of the plan was left out, so a count here may be low\n"
+         some of the plan was left out, so a count here may be too low or too high\n"
     );
     let drift = text_of(&with_runs(), How::Drift);
-    assert!(drift.ends_with("so a count here may be low\n"), "{drift}");
+    assert!(drift.ends_with("may be too low or too high\n"), "{drift}");
     let full = text_of(&with_runs(), How::Full);
     for line in ["◌ app-47  Waits", "○ app-50  Idea", "○ app-61  Bump"] {
         assert!(full.contains(line), "{line}: {full}");
@@ -681,7 +681,9 @@ fn at_shows_the_plan_as_it_was() {
     let part = app(&rig, &["roadmap", "app-3", "--at", "2026-11-25T00:00:00Z"]);
     assert!(part.contains("app-5  Ring buffer"), "{part}");
     let drift = app(&rig, &["roadmap", "--drift", "--at", "2026-11-25"]);
-    assert!(drift.contains("1 empty"), "{drift}");
+    // What to do about it now isn't said of a plan that is over.
+    assert!(drift.contains("\n1 unplaced\n"), "{drift}");
+    assert!(drift.contains("\n1 empty\n"), "{drift}");
     // Before anything was there but the project.
     let begun = "2026-11-24T00:00:00.01Z";
     assert_eq!(
