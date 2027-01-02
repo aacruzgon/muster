@@ -529,6 +529,7 @@ bash deploy/install-pc.sh --reporter --comments --agent-login 'muster-agent[bot]
 - **Subscribe** whoever should hear of comments: `muster watch --project KEY --add --notice comment`, for the orchestrator, and for yourself if you like ([Notices](notices.md#notice-kinds)).
 - **Turn it off** with `--reporter --no-comments`. The notes that were written stay. Turned on again, it starts at that time.
 - **The token needs nothing more.** The installer asks GitHub what its own account may do, since whose word counts rests on that answer.
+- **A comment by a login that GitHub can't look up waits.** Its REST API answers 404 when asked what such an account may do, and the reporter never guesses. It logs `comment_waits` and goes on with the others, but `--once` then fails, and so does the installer's trial on a rerun, which then installs nothing. Read that comment on GitHub yourself. To get past it, turn comments off and on again, which starts at that time.
 
 ### How agents post on GitHub
 

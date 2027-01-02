@@ -192,7 +192,8 @@ usually a short one of what changed. Only auditors set `audit`; the orchestrator
    is, ask the user first).
 
 A pull request opened by anyone but the owner or Dependabot also needs the owner's explicit go-ahead
-in the conversation, and is only read, never checked out or run
+in the conversation, also if its author can write to the repository. One by anybody who can't write is
+only read, never checked out or run
 ([outside pull requests](../../../../docs/development/pull-requests.md#outside-pull-requests)).
 
 Then `gh pr merge <n> --merge` (a merge commit; never squash), or `tools/merge-pr <task>` for a task
