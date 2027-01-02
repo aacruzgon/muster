@@ -4478,10 +4478,19 @@ def _kills_search_result(commands):
 # Workers run as tabs in the orchestrator's Rex session, and Rex's SessionStart hook tells
 # every Claude session to name its session: a worker renamed the orchestrator's session on
 # 2026-11-17 and again on 2026-11-23 (a Haiku worker, despite WORKER_PROMPT saying not to).
+# rex's flags that take a value, which it takes between `session` and `rename` too.
+_REX_VALUES = {"-S", "--server", "-C", "--client", "--timeout", "--color"}
+
+
+def _rex_pairs(args):
+    """Each two words in a row of `rex`'s ARGS, as written and without its flags and their values."""
+    return [pair for words in (args, _positionals(args, _REX_VALUES)) for pair in zip(words, words[1:])]
+
+
 def renames_session(command):
     """Whether a command runs `rex ... session rename`."""
-    return any(os.path.basename(seg[0]) == "rex" and ["session", "rename"] in
-               [seg[i:i + 2] for i in range(1, len(seg))] for seg in _segments(command))
+    return any(os.path.basename(seg[0]) == "rex" and ("session", "rename") in _rex_pairs(seg[1:])
+               for seg in _segments(command))
 
 
 # A repository with this file at its root takes changes by pull request only, merged by the
@@ -4571,6 +4580,31 @@ _MOST_TEXT = 2000000
 _MOST_SECONDS = 60  # nor may reading take this long, whatever makes it slow
 _unwrapped = _text_read = 0
 _ANSI_QUOTED = re.compile(r"((?:[^'\\]|\\.)*)'", re.S)  # the rest of $'...'
+# The escapes inside one: octal, \x, \u and \U, a control character, and a backslash before any other.
+_ANSI_ESCAPE = re.compile(r"\\(?:([0-7]{1,3})|x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|"
+                          r"c(.)|(.))", re.S)
+_ANSI_LETTERS = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+                 "v": "\v"}
+
+
+def _ansi(text):
+    """What $'TEXT' stands for, as bash and zsh read it. An escape they don't know is read as its
+    character. A NUL at the end is dropped. bash ends the text at one and zsh's eval goes on, so a NUL
+    that text follows can't be read, and the guard refuses the command. Not read: bash's `\\x{41}`, and zsh's `\\C-x`
+    and `\\M-x`."""
+    def one(found):
+        octal, short, medium, wide, control, other = found.groups()
+        if control is not None:
+            return chr(ord(control) & 0x1f)
+        if other is not None:
+            return _ANSI_LETTERS.get(other, other)
+        code = int(octal, 8) & 0xff if octal else int(short or medium or wide, 16)
+        return chr(code) if code < 0xd800 or 0xdfff < code <= 0x10ffff else "?"
+
+    text, _, after = _ANSI_ESCAPE.sub(one, text).partition("\0")
+    if after:
+        raise RecursionError("a NUL in $'...'")
+    return text
 
 
 class _OutOfTime(BaseException):
@@ -4801,7 +4835,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
         elif t.startswith("$'", i) and _ANSI_QUOTED.match(t, i + 2):
             m = _ANSI_QUOTED.match(t, i + 2)
             bare("_")
-            add(re.sub(r"\\(.)", lambda e: {"n": "\n", "t": "\t"}.get(e[1], e[1]), m[1]))
+            add(_ansi(m[1]))
             i = m.end()
         elif c == "`" or t.startswith(("$(", "<(", ">("), i) or word is None and t.startswith("=(", i):
             bare(t[i:i + (1 if c == "`" else 2)])
@@ -5384,6 +5418,11 @@ def push_destination(spec):
     return dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
 
 
+# gh's command groups that the rules read: the first word of a subcommand.
+_GH_GROUPS = ("pr", "issue", "repo", "release", "skill", "skills", "agent-task", "agent-tasks", "agent",
+              "agents")
+
+
 def _gh_words(args):
     """ARGS of `gh` from its subcommand on. Before it gh takes a flag for one with a value, whatever
     it is, so `gh -X PUT api PATH` is `gh api`, and the same between `gh pr` and its subcommand."""
@@ -5391,7 +5430,7 @@ def _gh_words(args):
     while k < len(args) and args[k][:1] == "-":
         bare = "=" not in args[k] and (args[k][:2] == "--" or len(args[k]) == 2)
         k += 2 if bare else 1
-    if args[k:k + 1] in (["pr"], ["issue"], ["repo"], ["release"]):
+    if args[k:k + 1] and args[k] in _GH_GROUPS:
         return args[k:k + 1] + _gh_words(args[k + 1:]) + args[:k]
     return args[k:] + args[:k]
 
@@ -6182,49 +6221,86 @@ def _unnamed(name):
 
 
 def _subcommand_unread(words):
-    """Whether a variable or a substitution stands where the subcommand of WORDS, a guarded program's,
-    would be, so that the one after it may be it: `gh $X pr merge 5`, `gh pr $X merge 5`."""
+    """Whether a variable or a substitution stands where a word of the subcommand of WORDS, a guarded
+    program's, would be, so that the one after it may be it: `gh $X pr merge 5`, `gh pr $X merge 5`,
+    `muster decision $X answer`, `rex session $X rename`."""
     prog, args = os.path.basename(words[0]), words[1:]
+    if prog == "rex":
+        return any(a == "session" and _unnamed(b) for a, b in _rex_pairs(args))
     if prog == "gh":
         args = _gh_words(args)
-        args = args[1:] if args[:1] in (["pr"], ["issue"], ["repo"], ["release"]) else args
+        args = args[1:] if args[:1] and args[0] in _GH_GROUPS else args
+        if args[:1] == ["deploy-key"]:  # `repo deploy-key add`
+            args = _positionals(args[1:], {"-R", "--repo"})
     elif prog in ("git", "rex-agent", "muster"):
         args = _positionals(args, {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--host", "-H",
                                    "--agent", "--project"})
+        if prog == "muster" and args[:1] == ["decision"]:
+            args = args[1:]
     else:
         return False
     return bool(args and _unnamed(args[0]))
 
 
+# The words of gh's commands that _gh_write refuses, but `pr close --delete-branch`.
+_GH_PAIRS = (("pr", "update-branch|revert"), ("issue", "develop"), ("repo", "sync|edit|delete|rename|archive"),
+             ("deploy-key", "add"), ("release", "create|new|edit|delete"), ("skills?", "publish"),
+             ("agent-tasks?|agents?", "create"))
 # A flag of curl or wget that may make a request write, in a line that the guard can't read fully.
 _BODY_FLAG = r"(?-i:-[a-zA-Z#]*[XdFTK]|--(?:request|data|json|form|upload-file|post-|body-|method|config|expand-))"
 
 
 def beyond_rule(command, cwd):
-    """The backstop for where the guard can't tell which words run: a guarded command's name counts
-    anywhere in a line with a form the reader may not read (_beyond), and else anywhere in the words
-    of a command that a variable or a substitution names (_unnamed), or that has one in its
-    subcommand's place. What it names, or None."""
+    """The backstop for where the guard can't tell which words run. A guarded command's name counts
+    anywhere in a line with a form the reader may not read (_beyond), and in the words of a command
+    that a variable or a substitution names (_unnamed), or that has one in its subcommand's place.
+    What it names, or None."""
     from urllib.parse import unquote
-    searched = command if _beyond(command) else "\n".join(
-        " ".join(words) for words in _segments(command)
-        if _unnamed(words[0]) or _subcommand_unread(words))
+    named = "\n".join(" ".join(words) for words in _segments(command)
+                      if _unnamed(words[0]) or _subcommand_unread(words))
+    searched = command if _beyond(command) else named
     if not searched:
         return None
-    # As written, but for what may only dress a name up: quotes, backslashes and %XX. And once more
-    # with a `\n` or a `\t` as the blank that $'...' makes of it.
-    joined = searched.replace("\\\n", "")
-    text = unquote(re.sub(r"[\\'\"]", "", joined + "\n" + re.sub(r"\\[nrt]", " ", joined)))
 
-    def has(*words):
-        return all(re.search(r"(?<![\w-])(?:%s)(?![\w-])" % word, text, re.I) for word in words)
+    def undressed(line):
+        # As written, but for what may only dress a name up: quotes, backslashes and %XX. And once
+        # more with a `\n` or a `\t` as the blank that $'...' makes of it.
+        joined = line.replace("\\\n", "")
+        return unquote(re.sub(r"[\\'\"]", "", joined + "\n" + re.sub(r"\\[nrt]", " ", joined)))
 
-    # FIRST and then THEN, for words that ordinary commands have too: a few words apart (`near`), or
-    # anywhere up to the next pipe, `&&`, `; ` or line (`same`).
-    near, same = r"(?:[ \t]+[^\s;|&]+){0,3}?[ \t]+", r"(?:(?!\||&&|;[ \t])[^\n])*?"
+    text, by_name = undressed(searched), undressed(named)
 
-    def soon(first, then, gap=near, end=r"(?![\w-])"):
-        return re.search(r"(?<![\w-])(?:%s)(?![\w-])%s(?<![\w-])(?:%s)%s" % (first, gap, then, end), text, re.I)
+    def has(*words, within=text):
+        return all(re.search(r"(?<![\w-])(?:%s)(?![\w-])" % word, within, re.I) for word in words)
+
+    # The words that ordinary commands have too count anywhere in a command that a variable names, and
+    # in a line that can't be read only near each other: a few words apart (`soon`), or later in one
+    # command (`later`), as far as the text tells one.
+    def soon(first, then):
+        return re.search(r"(?<![\w-])(?:%s)(?![\w-])(?:[ \t]+[^\s;|&]+){0,3}?[ \t]+(?:%s)(?![\w-])"
+                         % (first, then), text, re.I)
+
+    parts = re.split(r"\||&&|;[ \t]|\n", text)
+
+    def later(first, then, end=r"(?![\w-])"):
+        # Each part is searched once for each, so a long line takes no more than its length.
+        one = re.compile(r"(?<![\w-])(?:%s)(?![\w-])" % first, re.I)
+        two = re.compile(r"(?<![\w-])(?:%s)%s" % (then, end), re.I)
+        return any(found and two.search(part, found.end()) for part, found in zip(parts, map(one.search, parts)))
+
+    def gh_write():
+        return (has("gh", within=by_name) and (any(has(*pair, within=by_name) for pair in _GH_PAIRS)
+                                               or has("pr", "close", r"-d\w*|--delete-branch", within=by_name))  # `-dR o/r` too
+                or has("gh") and (any(soon(*pair) for pair in _GH_PAIRS)
+                                  or soon("pr", "close") and later("close", "-d|--delete-branch")))
+
+    def http_write():
+        program = r"(?:https?|xhs?)(?=[ \t])"  # only a program: `https` also begins a URL
+        api, methods = r"api\.github\.com", "post|put|patch|delete|--raw"
+        return (has(api, within=by_name)
+                and (has("curl|wget", within=by_name) and re.search(r"(?<![\w-])(?:%s)" % _BODY_FLAG, by_name)
+                     or has(program, methods, within=by_name))
+                or has(api) and (later("curl|wget", _BODY_FLAG, "") or later(program, methods)))
 
     if has("pkill|killall|kill"):
         return "kill"
@@ -6237,15 +6313,7 @@ def beyond_rule(command, cwd):
     if (has("merge-pr") or has("gh", "pr", "merge")
             or has("gh", "api", "merge|merges|merge-upstream|update-branch|refs|contents|protection|rulesets|"
                    + _BRANCH_MUTATIONS)
-            or has("gh") and (
-                soon("pr", "update-branch|revert") or soon("pr", "close") and soon("close", "-d|--delete-branch", same)
-                or soon("issue", "develop") or soon("repo", "sync|edit|delete|rename|archive")
-                or soon("deploy-key", "add") or soon("release", "create|new|edit|delete")
-                or soon("skills?", "publish") or soon("agent-tasks?|agents?", "create"))
-            or has(r"api\.github\.com") and (
-                soon("curl|wget", _BODY_FLAG, same, "")
-                # Only a program: `https` also begins a URL.
-                or soon(r"(?:https?|xhs?)(?=[ \t])", "post|put|patch|delete|--raw", same))
+            or gh_write() or http_write()
             or has("git", "push", "main|master|--all|--mirror|--branches")) and worker_pr_only_repo(cwd):
         return "a merge"
     if guarded_comments() and (
@@ -6265,8 +6333,8 @@ def guard_reason(command, cwd):
     try:
         return _broken_rule(command, cwd)
     except (RecursionError, _OutOfTime):  # a hook that fails or times out lets the command run
-        return ("rex-agent blocked this command: it nests too deeply, or is too long, for the "
-                "guard to read.")
+        return ("rex-agent blocked this command: it nests too deeply, is too long, or has text after "
+                "a NUL in a $'...', for the guard to read.")
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, before)
