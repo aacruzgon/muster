@@ -657,6 +657,57 @@ mod tests {
         assert_eq!(text(|o| noted(o, note)), "noted uwb-1 (plan (unknown))\n");
     }
 
+    /// Whoever wrote a field, a terminal shows it and doesn't act on it.
+    #[test]
+    fn hidden_characters_in_any_field_of_a_task_are_written_out() {
+        let raw = |name: &str| format!("{name} \u{1b}[2Ja\u{202e}b\u{9b}c \u{26a0}\u{fe0f}");
+        let json = serde_json::json!({
+            "task": {
+                "schema": "muster.task/1", "id": "uwb-1", "title": raw("title"), "body": raw("body"),
+                "kind": "task", "priority": 2, "status": "blocked", "labels": [raw("label")],
+                "acceptance": [raw("criterion")], "files": [raw("file")], "claim_epoch": 0,
+                "rev": 1, "report": raw("report"),
+                "blocked": {"reason": raw("reason"), "on": "person",
+                            "since": "2026-11-24T00:00:00Z"},
+                "created_at": "2026-11-24T00:00:00Z", "updated_at": "2026-11-24T00:00:00Z"
+            },
+            "place": {"path": [{"id": "uwb-2", "title": raw("phase")}],
+                      "position": {"at": 1, "of": 2}, "gate": []},
+            "links": []
+        });
+        let d: TaskDetail = serde_json::from_value(json).unwrap();
+        let want =
+            |name: &str| format!("{name} \\u{{1b}}[2Ja\\u{{202e}}b\\u{{9b}}c \u{26a0}\u{fe0f}");
+        let shown = text(|o| detail(o, &d));
+        let fields = [
+            "title",
+            "body",
+            "label",
+            "criterion",
+            "file",
+            "report",
+            "reason",
+            "phase",
+        ];
+        let as_they_were: Vec<&str> = fields
+            .into_iter()
+            .filter(|name| !shown.contains(&want(name)))
+            .collect();
+        assert_eq!(as_they_were, [""; 0], "{shown:?}");
+        // The line of a task, as lists, searches and what was done to it print it.
+        let line = text(|o| task_list(o, std::slice::from_ref(&d.task)));
+        assert!(line.contains(&want("title")), "{line:?}");
+    }
+
+    #[test]
+    fn a_title_is_one_line_with_what_hides_in_it_written_out() {
+        assert_eq!(one_line("a\r\nb\rc\n\nd"), "a b c d");
+        assert_eq!(
+            one_line("\u{1b}[2J\na\u{2028}\u{202e}b"),
+            "\\u{1b}[2J a\\u{2028}\\u{202e}b"
+        );
+    }
+
     #[test]
     fn a_revived_claim_is_called_that() {
         let id: TaskId = "uwb-1".parse().unwrap();

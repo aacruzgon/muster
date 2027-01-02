@@ -398,6 +398,11 @@ mod tests {
                 "\u{26a0}\u{fe0f}\\u{fe0f}\\u{200d}",
             ),
             ("\u{1f468}\u{200d}x", "\u{1f468}\\u{200d}x"),
+            // No emoji either: the ranges of pictures hold characters that aren't assigned.
+            (
+                "\u{1f0c0}\u{fe0f} \u{1f468}\u{200d}\u{1f0c0}",
+                "\\u{1f0c0}\\u{fe0f} \u{1f468}\\u{200d}\\u{1f0c0}",
+            ),
         ] {
             assert_eq!(readable(text), want);
         }

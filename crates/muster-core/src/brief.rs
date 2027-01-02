@@ -718,6 +718,44 @@ mod tests {
         assert_eq!(text.matches(want).count(), 2, "{text}");
     }
 
+    /// The same goes for everything else that the brief takes from Muster.
+    #[test]
+    fn hidden_characters_in_the_tasks_own_text_are_written_out() {
+        let raw = |name: &str| format!("{name} \u{1b}[2Ja\u{202e}b\u{200b}c \u{26a0}\u{fe0f}");
+        let mut b = brief();
+        b.title = Title::new(raw("title")).unwrap();
+        b.body = format!("{}\n\tx\ry", raw("body"));
+        b.acceptance = vec![raw("criterion")];
+        b.files = vec![raw("file")];
+        let mut p = place();
+        p.path = vec![named("uwb-3", &raw("above"))];
+        for (beside, name) in [(&mut p.before, "before"), (&mut p.after, "after")] {
+            beside.as_mut().unwrap().task = named("uwb-4", &raw(name));
+        }
+        p.gate = vec![raw("gate")];
+        b.place = Some(p);
+        let text = b.render();
+        let names = [
+            "title",
+            "body",
+            "criterion",
+            "file",
+            "above",
+            "before",
+            "after",
+            "gate",
+        ];
+        let want =
+            |name: &str| format!("{name} \\u{{1b}}[2Ja\\u{{202e}}b\\u{{200b}}c \u{26a0}\u{fe0f}");
+        let as_they_were: Vec<&str> = names
+            .into_iter()
+            .filter(|name| !text.contains(&want(name)))
+            .collect();
+        assert_eq!(as_they_were, [""; 0], "{text:?}");
+        // A tab and a line's end stay; a return alone, which would write over its line, doesn't.
+        assert!(text.contains("\n\tx\\u{d}y\n```\n"), "{text:?}");
+    }
+
     /// Of the notes from outside, how many there are and nothing else, whatever their bodies
     /// hold; they take no other note's place, however many they are.
     #[test]

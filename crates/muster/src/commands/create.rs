@@ -310,6 +310,22 @@ mod tests {
     }
 
     #[test]
+    fn hidden_characters_in_a_similar_tasks_title_are_written_out() {
+        let json = serde_json::json!({
+            "schema": "muster.task/1", "id": "uwb-2", "title": "Relay", "body": "",
+            "kind": "task", "priority": 2, "status": "open", "labels": [],
+            "acceptance": [], "files": [], "claim_epoch": 0, "rev": 1,
+            "created_at": "2026-11-24T00:00:00Z", "updated_at": "2026-11-24T00:00:00Z",
+            "similar": [{"id": "uwb-1", "title": "Re\u{1b}[2J\u{202e}lay\nx", "status": "open"}]
+        });
+        let mut out = Vec::new();
+        super::warn_similar(&mut out, &serde_json::from_value(json).unwrap()).unwrap();
+        let said = String::from_utf8(out).unwrap();
+        let first = "warning: uwb-2 looks like uwb-1 (open): Re\\u{1b}[2J\\u{202e}lay x\n";
+        assert!(said.starts_with(first), "{said:?}");
+    }
+
+    #[test]
     fn a_refused_title_or_unknown_link_target_is_bad_input_or_not_found() {
         let rig = rig();
         for title in ["", "   "] {
