@@ -999,7 +999,7 @@ class GuardShellTest(launch.Base):
                         f.write(meta)
                 for cwd in (gone, None, ""):
                     said = self.ra.guard_reason("gh pr merge 5", cwd) or ""
-                    self.assertIn("(merging): this worker's repository", said, (meta, cwd))
+                    self.assertIn("(gh pr merge): this worker's repository", said, (meta, cwd))
                 # A folder that can be judged is judged.
                 self.assertIsNone(self.ra.guard_reason("gh pr merge 5", self.tmp.name), meta)
         with mock.patch.dict(os.environ):
