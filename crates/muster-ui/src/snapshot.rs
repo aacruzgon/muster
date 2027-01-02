@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::frontier::GraphRead;
 use crate::metrics::Scrape;
+use crate::roadmaps::Roadmaps;
 use crate::runs;
 
 /// The snapshot file's shape version.
@@ -100,6 +101,10 @@ pub struct Snapshot {
     /// ([`crate::frontier::read`]); none until the graph is opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph: Option<Answer<GraphRead>>,
+    /// Each project's roadmap, `GET /v1/projects/{key}/roadmap` ([`crate::roadmaps`]); none
+    /// until the Roadmap tab or the graph is opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmaps: Option<Answer<Roadmaps>>,
 }
 
 /// The tasks read in full for a detail screen, `GET /v1/tasks/{id}?notes=true&events=true`
@@ -455,6 +460,7 @@ impl Snapshot {
             history: None,
             dossiers: None,
             graph: None,
+            roadmaps: None,
         }
     }
 
@@ -536,6 +542,7 @@ impl Snapshot {
             history: None,
             dossiers: None,
             graph: None,
+            roadmaps: None,
         };
         snapshot.samples.push(snapshot.sample());
         Ok(snapshot)
@@ -600,6 +607,9 @@ impl Snapshot {
         }
         if next.graph.is_none() {
             next.graph.clone_from(&self.graph);
+        }
+        if next.roadmaps.is_none() {
+            next.roadmaps.clone_from(&self.roadmaps);
         }
         let mut samples = self.samples.clone();
         samples.append(&mut next.samples);

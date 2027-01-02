@@ -1,0 +1,57 @@
+ muster 2 Roadmap   ◆ 2 need you
+
+ ROADMAPS 5 projects ────────────────────────────────
+ ▸ app  Phase 2 of 3                       ◆ 2  11/20
+     mac:orchestrator           4 in flight · drift 5
+
+ ▸ ops  Phase 1 of 2                            11/14
+     build-box:orchestrator     2 in flight · drift 0
+
+ ▸ lab  Phase 3 of 3                             4/10
+     mac:orch-lab quiet 5 d          paused · drift 2
+
+ ▸ web  no roadmap
+     no orchestrator                          12 open
+
+   + 1 project with nothing open and no roadmap  e
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ↵  d  e  1  3  4  5  6  7  t  r  q      at @roadmap

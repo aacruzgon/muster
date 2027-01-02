@@ -1,4 +1,4 @@
- muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief                                                 ● live · 2 s  17:42:08
   ◆ 4 need you    8 working   ready 7   claimed 8   blocked 2 (2 on you)   deferred 4   closed today 38   health ok · 1 warn    1st responder mac:orch-ad · 1m
 
  NEEDS YOU 4 ────────────────────────────────── │ AGENTS 8 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
@@ -39,7 +39,7 @@
  │ blocked --on person:                       │ │ ▏                  reported 1m ago                             │ last export
  │ “read_password: strip every trailing       │ │ ▏   1m  report PR #214 ready for audit: CI green at 8e41d07    │ 22m ≤ 2 h
  │ newline (D3), or drop one \n and refuse    │ │ ▏   40m progress golden test for STEP_DIRECTION diagonal…      │
- │ more (D5)? The docs don't say; #59 and #61 │ │ ─────────────────────────────────────────────────────────────  │ 30 checks: 29 ok · 1 warn → 5 Health
+ │ more (D5)? The docs don't say; #59 and #61 │ │ ─────────────────────────────────────────────────────────────  │ 30 checks: 29 ok · 1 warn → 6 Health
  │ must agree.”                               │ │ ▏ ◑ debian:codex-c4-run  waiting at decisions 1        12m     │
  │ why you   blocked on a person              │ │ ▏   mus-95  C4: muster run (claim, renew, exit mapping)        │ WATCHING FOR YOU as mac:human ─────────────────────────
  │ holding   mus-63 · 1 task                  │ │ ▏                  decisions 1 for 17m                         │ answers  ● polled 2 s ago · stream later
@@ -53,5 +53,5 @@
  17:23  closed   mus-142                        │ ▏   31m progress migration 0005 written; rows checked on…      │ ✓ reachable           musterd 0.9.0, API v1
  17:22  closed   uwb-2                          │ ─────────────────────────────────────────────────────────────  │ ✓ clock skew          0 s between this host and musterd
  17:22  closed   gfs-301                        │  ready queue 7 · idle workers 0                                │ ✓ database            SurrealDB 4.0.1 answered a read …
- 17:20  claimed  mus-96 by mac:pr71-audit       │                                                                │ +26 more → 5 Health
-  1  overview    2  graph    3  agents    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                       at @overview
+ 17:20  claimed  mus-96 by mac:pr71-audit       │                                                                │ +26 more → 6 Health
+  1  overview    2  roadmap    3  graph    4  agents    5  inbox    6  health    7  debrief    t  text form    r  read now    q  quit                         at @overview

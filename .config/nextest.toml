@@ -64,7 +64,7 @@ priority = 50
 threads-required = 2
 test-group = "races"
 
-# The other tests of up to a minute or two each: early, so that none is left running alone.
+# The other tests of one to five minutes each: early, so that none is left running alone.
 [[profile.default.overrides]]
 filter = '''
   package(muster-store) & (

@@ -16,7 +16,7 @@ use super::{
     team, too_narrow, wrap,
 };
 use crate::canvas::{Canvas, Pen, Pixels, Target, fit, width};
-use crate::frontier::{Band, Frontier, HOPS, Node, RECENTLY_CLOSED, frontier};
+use crate::frontier::{Band, Frontier, HOPS, Node, RECENTLY_CLOSED, frontier_of};
 use crate::graphic::{Dot, Edge, Graphic, Tone};
 use crate::keys::{Does, On, may, must, tab};
 use crate::model::{Attention, DeferralForm, Display, Model, Strip};
@@ -42,6 +42,21 @@ pub struct Options {
     pub panel: bool,
     /// What is laid out (`g`).
     pub laid_out: LaidOut,
+    /// The phase or epic whose work alone is laid out (`f` and `g` on a roadmap); `f` lays out all
+    /// of it again.
+    pub focus: Option<TaskId>,
+}
+
+impl Options {
+    /// The view's address as it is (DESIGN.md, section 3).
+    pub fn address(&self) -> String {
+        let address = Screen::Graph.address();
+        match (&self.focus, self.laid_out) {
+            (None, _) => address.to_owned(),
+            (Some(top), LaidOut::Links) => format!("{address}?focus={top}"),
+            (Some(top), LaidOut::Steps) => format!("{address}?by=step&under={top}"),
+        }
+    }
 }
 
 /// What the graph's screen lays out.
@@ -64,6 +79,7 @@ impl Default for Options {
             pointed: None,
             panel: false,
             laid_out: LaidOut::Links,
+            focus: None,
         }
     }
 }
@@ -98,10 +114,10 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Option
         return 0;
     }
     if options.laid_out == LaidOut::Steps {
-        return steps::draw(m, c, screen, options.from);
+        return steps::draw(m, c, screen, options);
     }
     let text = screen.is_text() || c.width() < NARROW_BELOW || c.pixels() == Pixels::TextOnly;
-    let picture = frontier(m, options.hops, options.expand);
+    let picture = frontier_of(m, options.hops, options.expand, options.focus.as_ref());
     let most = if text {
         // The narrow forms' one-row header.
         c.panel(Rect::new(0, 0, c.width(), 1), Ink::Panel);
@@ -117,21 +133,34 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Option
     let [more, fewer, expand] = [Does::MoreHops, Does::FewerHops, Does::Expand].map(must);
     // Named with and without a run: the view says itself what it is for.
     let by_step = must(Does::ByStep);
+    let all_of_it = options.focus.is_some().then(|| must(Does::WholeGraph));
+    let address = options.address();
     if text {
         // The text form draws neither the path nor the panel, and what `j` and `k` do is
         // beside how many more rows there are.
-        let own = [more, fewer, expand, by_step];
-        every_view_keys(c, screen, &own, screen.address());
+        let mut own = vec![more, fewer, expand, by_step];
+        own.extend(all_of_it);
+        every_view_keys(c, screen, &own, &address);
     } else {
-        let mut own = vec![by_step, more, fewer, may(Does::Critical)];
+        let mut own = vec![by_step];
+        own.extend(all_of_it);
+        own.extend([more, fewer, may(Does::Critical)]);
         // Only where the panel isn't always there.
         if panel_toggles(c.width(), c.pixels()) {
             own.push(may(Does::Panel));
         }
         own.extend([expand, may(Does::Down), may(Does::Up)]);
-        own_row(c, On::Graph, &own, screen.address());
+        own_row(c, On::Graph, &own, &address);
     }
     most
+}
+
+/// What the graph or the runs are narrowed to, when they are: `app-3 Phase 2: every gateway`.
+pub(super) fn focus_words(m: &Model<'_>, options: &Options) -> Option<String> {
+    let top = options.focus.as_ref()?;
+    let task = m.snapshot.tasks.iter().find(|t| t.id == *top);
+    let title = task.map_or("", |t| t.title.as_str());
+    Some(format!("under {top} {title}"))
 }
 
 /// What is said of the edges when they aren't all there, each thing that is wrong, and
@@ -199,14 +228,18 @@ fn definition(m: &Model<'_>, f: &Frontier<'_>, options: &Options) -> String {
 
 /// `showing 47 of 512 tasks`, what is missing, and what the frontier is.
 fn summary(m: &Model<'_>, f: &Frontier<'_>, options: &Options) -> Vec<(String, Pen)> {
-    let mut out = vec![
+    let mut out = Vec::new();
+    if let Some(words) = focus_words(m, options) {
+        out.push((format!("{words}   "), Pen::bold(Ink::Fg)));
+    }
+    out.extend([
         ("showing ".to_owned(), Pen::new(Ink::Fg2)),
         (f.nodes.len().to_string(), Pen::bold(Ink::Fg)),
         (
             format!(" of {}   ", counted(f.total, "task")),
             Pen::new(Ink::Fg2),
         ),
-    ];
+    ]);
     if let Some((words, ink)) = links_words(m, f) {
         out.push((format!("{words}   "), Pen::new(ink)));
     }
@@ -707,7 +740,7 @@ fn draw_label(
 ) {
     let room = LABEL_W - 1;
     let (name, title) = band.epic.map_or_else(
-        || (band.project.to_string(), no_epic(f).to_owned()),
+        || (band.project.to_string(), no_epic(f, band).to_owned()),
         |e| (e.id.to_string(), e.title.as_str().to_owned()),
     );
     for row in top..top + height {
@@ -730,11 +763,13 @@ fn draw_label(
     }
 }
 
-/// What a band without an epic is called: that the epic wasn't read, when it wasn't.
-const fn no_epic(f: &Frontier<'_>) -> &'static str {
+/// What a band without an epic is called: that the epic wasn't read, when it wasn't, and in a
+/// project with a roadmap that nobody has placed its tasks.
+fn no_epic(f: &Frontier<'_>, band: &Band<'_>) -> &'static str {
     match (f.known, f.epics_known && !f.partial()) {
         (false, _) => "epic not read",
         (true, false) => "no epic read",
+        (true, true) if f.planned.contains(&band.project) => "unplaced",
         (true, true) => "no epic",
     }
 }
@@ -1339,10 +1374,14 @@ fn text_node(m: &Model<'_>, f: &Frontier<'_>, node: &Node<'_>, room: u16, out: &
 
 /// The text form's lines, everything the graph says, top to bottom.
 fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> Vec<Line> {
-    let mut out = vec![Line::of(
+    let mut out = Vec::new();
+    if let Some(words) = focus_words(m, options) {
+        out.push(Line::of(fit(&words, room), Pen::bold(Ink::Fg)));
+    }
+    out.push(Line::of(
         format!("showing {} of {}", f.nodes.len(), counted(f.total, "task")),
         Pen::new(Ink::Fg),
-    )];
+    ));
     out.push(Line::of(definition(m, f, options), Pen::new(Ink::Fg3)));
     out.push(Line::of(BY_STEP, Pen::new(Ink::Fg2)));
     if let Some((words, ink)) = links_words(m, f) {
@@ -1391,7 +1430,7 @@ fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> 
     for band in &f.bands {
         out.push(Line::blank());
         let name = band.epic.map_or_else(
-            || format!("{} · {}", band.project, no_epic(f)),
+            || format!("{} · {}", band.project, no_epic(f, band)),
             |e| format!("{} {}", e.id, e.title.as_str()),
         );
         let closed = closed_words(f, band).map_or_else(String::new, |w| format!(" · {w}"));

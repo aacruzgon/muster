@@ -1,6 +1,6 @@
 # The living roadmap
 
-**Status: accepted; the contract, the store, the server, the commands and the history are built** ([ADR 0013](decisions/0013-living-roadmap.md), [Building it](#building-it)): slices 1 to 3 and 7. `muster roadmap` shows and changes a roadmap, and shows it as it was. Picking work by it, its notices and its view aren't built yet. The user asked for it on 2026-12-30 and answered its nine questions the same day ([Decisions taken](#decisions-taken)). The screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
+**Status: accepted; the contract, the store, the server, the commands, the history and the view are built** ([ADR 0013](decisions/0013-living-roadmap.md), [Building it](#building-it)): slices 1 to 3, 7 and 8. `muster roadmap` shows and changes a roadmap, and shows it as it was, and `muster-ui` draws it ([the Roadmap tab](ui/README.md#the-roadmap)). Picking work by it and its notices aren't built yet. The user asked for it on 2026-12-30 and answered its nine questions the same day ([Decisions taken](#decisions-taken)). The screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
 
 The graph shows what waits on what, and the by-step board shows where each run is. Nothing shows the plan: where the project is, what comes next, and where a task fits. This design adds that, for people and for agents, and it lets the plan change without anyone rewriting a document.
 
@@ -475,7 +475,7 @@ Each slice is one pull request, with its docs and tests. They are in an order th
 | 5. Notices | The `plan` kind, one for each write, and `muster watch --notice plan` | 3 | server, cli |
 | 6. Our own plan | The skills' and AGENTS.md's lines, which name the commands of 3, 4 and 5; the generated block; the two tools removed. Then, by the orchestrator and with the user's approval of the dry run: `muster roadmap init "Muster" --adopt muster-10 muster-11`, Phase 4's criteria, Upkeep and Later, and the 36 open tasks placed. `muster-69` and `muster-286`, whose tasks are all closed, are closed and not adopted. No task on the server changes before this | 3, 4, 5 | docs |
 | 7. History (built) | `--at` and `--since`, from the tasks' own events, and with them the counts of what was added (`+3 since Dec 16`) | 3 | store, server, cli |
-| 8. UI | The Roadmap tab as the second, with [what that moves](#the-tab-keys-move); its list of projects and both narrow forms ([wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is)); *Changed* and stepping through time, which read `since` and `at`; the graph's bands in plan order, and its `f`; the by-step board narrowed to a phase; decisions on an epic in the needs-you queue | 3, 7 | ui |
+| 8. UI (built) | The Roadmap tab as the second, with [what that moves](#the-tab-keys-move); its list of projects and both narrow forms ([wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is)); *Changed* and stepping through time, which read `since` and `at`; the graph's bands in plan order, and its `f`; the by-step board narrowed to a phase; decisions on an epic in the needs-you queue | 3, 7 | ui |
 | 9. `GET /v1/events` | The missing endpoint, with `since` and `project`: a contract change, then the server's part, bounded as `muster-250` says. It gives the log of plan changes, and the scrubber can be built on it | 2 | contract, server |
 
 After slice 3 agents can read a plan, and after slice 6 this project's own plan is in Muster. If anything has to wait, it is 7 and 9. If 7 waits, the UI can be built without *Changed* and time stepping, which then come with 7.
@@ -546,16 +546,29 @@ Slice 7 decided these:
 - **It is read after the plan, in another quarter of a call's time:** the project's tasks that changed since the date, with a margin of 10 minutes for the two clocks; what each of those is under and has under it; and their events, the epics' first. What an event says a task was under, or which root was there before, is followed the same way, since a root that was closed before the next one was named hasn't changed since. A task whose events there is no time for is left out, and the answer is `truncated`. A count can then be too low, or too high: what was under such a task shows as unplaced. If the answer was asked for one task and that isn't in what was read, it is refused (exit 1) rather than said not to have been in the roadmap.
 - **How much history that time is enough for** depends on how many tasks have changed, not on how many there are. In a project of N4's size with every one of its 10,000 tasks changed, three events each, a dated plan took 6.8 to 9.3 s, where the plan as it is took 2.1 to 2.6 s: a debug build on **CI hardware** on 2027-01-02, with no limit on the time (`measure_dates` in `crates/muster-store/tests/roadmap.rs`). An optimised build wasn't measured. It read the plan four times as fast in slice 2, so as an estimate a server has time for 3,000 to 5,000 changed tasks in a project of that size, and an answer about more is cut.
 
+### What the view settled
+
+Slice 8 decided these:
+
+- **The plan is as the server says it.** The tab works nothing out. Its one rule of its own is which status a task has now: the poll's, so that the plan never disagrees with the other screens between two reads.
+- **Escape steps back one level at a time,** from the drift or the changes to the plan, from a past day to now, from a plan to the list. The design had it go to the list at once, which `‹ all roadmaps` does.
+- **`c` shows the changes alone,** each with its reason, beside `d` for the drift. The design had them only in the left column, where there is room for their ids.
+- **The standing phases are open** like the current one, as wireframe 13 draws Upkeep.
+- **Closed work is read when it is asked for,** by opening a passed phase or an epic, since a plan has far more of it than of open work.
+- **The time steps by day, of midnight UTC,** as `--at` takes a date. The first step back is to the start of today.
+- **The changes are since your last look,** the read position of your inbox, and with none since a day ago.
+- **A plan is read again when it may have changed:** at the next poll, so within 10 seconds, for a task of it that changes or becomes ready; for any other task (another project's work in a plan, which a summary doesn't name) at the first poll after it is a minute old, so within 70 seconds; and every 10 minutes with no change at all, since work grows stale. `r` reads it at once. One that couldn't be read says from when it is.
+
 ### The tab keys move
 
-The Roadmap tab goes between the overview and the graph, so five of today's tabs move up by one: `1` Overview, `2` Roadmap, `3` Graph, `4` Agents, `5` Inbox, `6` Health, `7` Debrief. Addresses such as `@graph` and `@roadmap` name a view and not its place, so none of them changes. Slice 8 changes together:
+The Roadmap tab went between the overview and the graph with slice 8, so the five tabs after it moved up by one: `1` Overview, `2` Roadmap, `3` Graph, `4` Agents, `5` Inbox, `6` Health, `7` Debrief. Addresses such as `@graph` and `@roadmap` name a view and not its place, so none of them changed. Slice 8 changed together:
 
 - `TABS` in [`keys.rs`](../crates/muster-ui/src/keys.rs), which the tab row and the keys come from, and its tests;
 - the tests of `crates/muster-ui` that press a number or read a tab's name (`src/live/mod.rs`, `src/live/term.rs`, `tests/live.rs`, `tests/overview.rs`, `tests/screens.rs`);
 - the golden images and their text twins, in `crates/muster-ui/tests/golden/`: every one that shows the tab row, the numbers in a narrow key row, or a line such as `+1 more → 3 Agents`;
-- the key list in [the UI's README](ui/README.md), and each number it and [DESIGN.md](ui/DESIGN.md) give for a built view. Until then both describe the UI as it is.
+- the key list in [the UI's README](ui/README.md), and each number it and [DESIGN.md](ui/DESIGN.md) give for a built view.
 
-Wireframes 01 to 12 keep the numbers they were drawn with, and DESIGN.md says so. The pull request says that the keys moved, since fingers remember them.
+Wireframes 01 to 12 keep the numbers they were drawn with, and DESIGN.md says so.
 
 ## Decisions taken
 

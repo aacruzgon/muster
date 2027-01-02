@@ -51,12 +51,14 @@ use self::pace::{ACK_WAIT, Cell, Pace};
 use self::paint::{Job, Painter};
 use self::term::{Asked, Input, Pane, PaneSize, Quit};
 use crate::attention::Subject;
-use crate::canvas::{Canvas, Frame, List, Pixels, Target};
+use crate::canvas::{Canvas, Frame, List, Pixels, Plan, Target};
 use crate::focus::Focus;
 use crate::frontier::{GraphRead, MOST_HOPS};
 use crate::graphic::CellSize;
 use crate::keys::{self, Does, On, QUIT};
 use crate::model::{DrawnAt, Model, STALE_AFTER, stale_after};
+use crate::roadmaps::{self, Board, Roadmaps, Want};
+use crate::screens::roadmap::{Alone, Row, Seek};
 use crate::screens::{self, Screen};
 use crate::snapshot::{Answer, Dossiers, ForYou, History, Snapshot};
 use crate::state::Reads;
@@ -80,6 +82,9 @@ pub enum Source {
         /// A fourth, reading as the viewer: the dependency graph's edges, on their own
         /// thread, only while the graph is open.
         graph: Box<Client>,
+        /// Another, reading as the viewer: the roadmaps, on their own thread, only while the
+        /// Roadmap tab or the graph is open.
+        roadmaps: Box<Client>,
         /// A fifth, acting as you: it moves your read position when you mark notices
         /// read, the one thing the UI writes.
         act: Box<Client>,
@@ -325,6 +330,8 @@ struct View {
     outside: Outside,
     /// The dependency graph: what is asked of it and its reader.
     graph: GraphPane,
+    /// The Roadmap tab: what is open in it, its folds, scroll and selection, and its reader.
+    roadmap: RoadmapPane,
     /// The Agents tab: its grouping, folds, scroll and selection.
     team: TeamPane,
     /// The inbox: its selection, folds and scroll, and what marks it read.
@@ -374,15 +381,7 @@ struct TeamPane {
 impl TeamPane {
     /// Moves the selection `way` rows; past either end, the lines scroll by one.
     fn select(&mut self, way: i32) -> bool {
-        let rows = self.drawn.rows.len();
-        let next = match self.options.selected {
-            _ if rows == 0 => None,
-            None if way > 0 => Some(0),
-            None => None,
-            Some(at) if way > 0 => (at + 1 < rows).then_some(at + 1),
-            Some(at) => at.checked_sub(1),
-        };
-        match next {
+        match beside(self.options.selected, self.drawn.rows.len(), way) {
             Some(next) => {
                 self.options.selected = Some(next);
                 self.options.follow = true;
@@ -397,30 +396,102 @@ impl TeamPane {
 
     /// Scrolls the lines by `lines`; whether they moved.
     fn scroll(&mut self, lines: i32) -> bool {
-        let next = i32::from(self.options.from)
-            .saturating_add(lines)
-            .clamp(0, i32::from(self.drawn.most));
-        let next = u16::try_from(next).unwrap_or(0);
-        let moved = next != self.options.from;
-        self.options.from = next;
-        moved
+        scrolled(&mut self.options.from, self.drawn.most, lines)
     }
 
     /// Scrolls the wide form's left column by `lines`; whether it moved.
     fn scroll_left(&mut self, lines: i32) -> bool {
         let most = self.drawn.left.map_or(0, |left| left.most);
-        let next = i32::from(self.options.left_from)
-            .saturating_add(lines)
-            .clamp(0, i32::from(most));
-        let next = u16::try_from(next).unwrap_or(0);
-        let moved = next != self.options.left_from;
-        self.options.left_from = next;
-        moved
+        scrolled(&mut self.options.left_from, most, lines)
     }
 
     /// The selected row's agent.
     fn selected(&self) -> Option<&AgentId> {
         self.drawn.rows.get(self.options.selected?)
+    }
+}
+
+/// The row `way` from the `selected` one of `rows`; with none selected, down goes to the first.
+/// None past either end.
+fn beside(selected: Option<usize>, rows: usize, way: i32) -> Option<usize> {
+    match selected {
+        _ if rows == 0 => None,
+        None => (way > 0).then_some(0),
+        Some(at) if way > 0 => (at + 1 < rows).then_some(at + 1),
+        Some(at) => at.checked_sub(1),
+    }
+}
+
+/// Moves `from` by `lines`, within 0 and `most`; whether it moved.
+fn scrolled(from: &mut u16, most: u16, lines: i32) -> bool {
+    let next = i32::from(*from)
+        .saturating_add(lines)
+        .clamp(0, i32::from(most));
+    let next = u16::try_from(next).unwrap_or(0);
+    next != std::mem::replace(from, next)
+}
+
+/// The Roadmap tab as the view keeps it.
+#[derive(Debug, Default)]
+struct RoadmapPane {
+    /// What is open, its folds, scroll and selection.
+    options: screens::roadmap::Options,
+    /// What the frame on screen holds: how far it scrolls and its rows.
+    drawn: screens::roadmap::Drawn,
+    /// Asks the reader for the roadmaps the screen shows.
+    ask: Option<mpsc::Sender<RoadmapAsk>>,
+    /// What the reader read.
+    read: Option<Receiver<Answer<Roadmaps>>>,
+}
+
+impl RoadmapPane {
+    fn new(
+        ask: Option<mpsc::Sender<RoadmapAsk>>,
+        read: Option<Receiver<Answer<Roadmaps>>>,
+    ) -> Self {
+        Self {
+            ask,
+            read,
+            ..Self::default()
+        }
+    }
+
+    /// Moves the selection `way` rows; past either end, the lines scroll by one.
+    fn select(&mut self, way: i32) -> bool {
+        match beside(self.options.selected, self.drawn.rows.len(), way) {
+            Some(next) => {
+                self.options.selected = Some(next);
+                self.options.follow = true;
+                true
+            }
+            None => self.scroll(way),
+        }
+    }
+
+    /// Scrolls the lines by `lines`; whether they moved.
+    fn scroll(&mut self, lines: i32) -> bool {
+        scrolled(&mut self.options.from, self.drawn.most, lines)
+    }
+
+    /// Scrolls an open plan's left column by `lines`; whether it moved.
+    fn scroll_left(&mut self, lines: i32) -> bool {
+        let most = self.drawn.left.map_or(0, |left| left.most);
+        scrolled(&mut self.options.left_from, most, lines)
+    }
+
+    /// Steps back a level: to the whole plan, to the plan as it is now, to the list. False where
+    /// there is none.
+    fn back(&mut self, several: bool) -> bool {
+        let options = &mut self.options;
+        if options.alone != Alone::Nothing {
+            options.show_alone(Alone::Nothing);
+        } else if options.at.take().is_none() {
+            if options.open.is_none() || !several {
+                return false;
+            }
+            options.leave();
+        }
+        true
     }
 }
 
@@ -518,6 +589,8 @@ struct GraphPane {
     read: Option<Receiver<Answer<GraphRead>>>,
     /// The furthest the graph on screen scrolls.
     most: u16,
+    /// A roadmap opened it, which Escape goes back to.
+    from_plan: bool,
 }
 
 impl GraphPane {
@@ -638,8 +711,7 @@ impl View {
             size = term::size()?;
         }
         let (medium, why) = medium(options.medium);
-        let now = Timestamp::now();
-        let r = readers(source, now);
+        let r = readers(source, Timestamp::now());
         let mut view = Self {
             screen: options.screen,
             text_form: false,
@@ -668,6 +740,7 @@ impl View {
             focus_read: r.focus_read,
             outside: r.outside,
             graph: GraphPane::new(r.graph_ask, r.graph_read),
+            roadmap: RoadmapPane::new(r.roadmap_ask, r.roadmap_read),
             team: TeamPane::default(),
             inbox: InboxPane::new(r.marks),
             agents_from: 0,
@@ -744,6 +817,12 @@ impl View {
                     dirty = true;
                 }
             }
+            if let Some(rx) = &self.roadmap.read {
+                while let Ok(read) = rx.try_recv() {
+                    self.snapshot.roadmaps = Some(read);
+                    dirty = true;
+                }
+            }
             if let Some(rx) = &self.focus_read {
                 while let Ok(read) = rx.try_recv() {
                     self.snapshot.dossiers = Some(read);
@@ -817,6 +896,7 @@ impl View {
             // moved are kept, so this costs nothing on a still board.
             self.ask_focus();
             self.ask_graph();
+            self.ask_roadmaps();
         }
         polled
     }
@@ -1087,7 +1167,8 @@ impl View {
     }
 
     /// Escape: a no to a question, else back one level. An opened task closes; health opened
-    /// from a notice returns to the inbox, and another screen to the overview; on the
+    /// from a notice returns to the inbox, a graph opened from a roadmap to that, and a roadmap to
+    /// the list of them; another screen goes back to the overview; on the
     /// overview, in either form, nothing happens. It never quits, so a stray Escape (after
     /// `t`, say) can't end the view: only `q` and Ctrl-C do.
     fn back(&mut self) -> Step {
@@ -1100,6 +1181,16 @@ impl View {
             Step::Redraw
         } else if let Some((_, from)) = self.inbox.check.take() {
             self.screen = from;
+            Step::Redraw
+        } else if self.screen.view() == Screen::Graph && self.graph.from_plan {
+            self.leave_plans_graph();
+            self.screen = Screen::Roadmap;
+            self.ask_roadmaps();
+            Step::Redraw
+        } else if self.screen.view() == Screen::Roadmap
+            && self.roadmap.back(self.snapshot.projects.len() > 1)
+        {
+            self.ask_roadmaps();
             Step::Redraw
         } else if self.screen == Screen::Overview {
             Step::Stay
@@ -1202,7 +1293,15 @@ impl View {
                     target.filter(|t| current || matches!(t, Target::Key(QUIT) | Target::Wheel(_)));
                 match target {
                     Some(Target::Key(k)) => self.key(k),
-                    Some(Target::Task(id)) => self.open(Focus::Task(id)),
+                    Some(Target::Task(id)) => {
+                        if self.on_roadmap() {
+                            // What a click opened is where Escape comes back to.
+                            self.roadmap.options.row = Some(Row::Task(id.clone()));
+                            self.roadmap.options.seek = Seek::Row;
+                        }
+                        self.open(Focus::Task(id))
+                    }
+                    Some(Target::Plan(plan)) => self.plan_click(plan),
                     Some(Target::Agent(agent)) => self.open(Focus::Agent(agent)),
                     Some(Target::Notice(number)) => {
                         self.inbox.options.selected = Some(number);
@@ -1260,6 +1359,17 @@ impl View {
             };
             return if moved { Step::Redraw } else { Step::Stay };
         }
+        if self.on_roadmap() {
+            let left = self.roadmap.drawn.left;
+            let over_left = left.is_some_and(|l| l.most > 0 && l.area.contains((col, row).into()));
+            let lines = way * WHEEL_LINES;
+            let moved = if over_left {
+                self.roadmap.scroll_left(lines)
+            } else {
+                self.roadmap.scroll(lines)
+            };
+            return if moved { Step::Redraw } else { Step::Stay };
+        }
         if self.on_inbox() {
             let over = self.inbox.drawn.area.contains((col, row).into());
             return if over && self.inbox.scroll(way * WHEEL_LINES) {
@@ -1292,6 +1402,13 @@ impl View {
         let Some(scroll) = top else {
             if self.screen.view() == Screen::Agents {
                 return if self.team.select(lines) {
+                    Step::Redraw
+                } else {
+                    Step::Stay
+                };
+            }
+            if self.screen.view() == Screen::Roadmap {
+                return if self.roadmap.select(lines) {
                     Step::Redraw
                 } else {
                     Step::Stay
@@ -1406,9 +1523,19 @@ impl View {
             }
             // Only the task view shows the style, so only there does a key change it.
             Does::Style => return self.toggle_style(),
-            Does::ByStep | Does::MoreHops | Does::FewerHops | Does::Critical | Does::Panel => {
-                return self.graph_key(does);
-            }
+            Does::ByStep
+            | Does::MoreHops
+            | Does::FewerHops
+            | Does::Critical
+            | Does::Panel
+            | Does::WholeGraph => return self.graph_key(does),
+            Does::InGraph
+            | Does::InSteps
+            | Does::Drift
+            | Does::Changed
+            | Does::Earlier
+            | Does::Later => return self.roadmap_key(does),
+            Does::Expand | Does::Open if on == On::Roadmap => return self.roadmap_key(does),
             Does::Expand if on == On::Graph => return self.graph_key(does),
             Does::Expand if on == On::Overview => {
                 let any = self.snapshot.tasks.iter().any(crate::runs::needs_you);
@@ -1423,7 +1550,10 @@ impl View {
             Does::Expand | Does::Open | Does::NextUnread | Does::ReadToHere | Does::ReadAll => {
                 return self.inbox_key(does);
             }
-            Does::View(screen) => self.screen = screen,
+            Does::View(screen) => {
+                self.leave_plans_graph();
+                self.screen = screen;
+            }
             Does::ReadNow => {
                 if let Some(tx) = &self.read_now {
                     // The reader is gone only when the loop is ending.
@@ -1432,6 +1562,7 @@ impl View {
                 self.ask_focus();
                 self.ask_outside();
                 self.ask_graph();
+                self.ask_for_roadmaps(true);
                 self.note = Some(("reading now".to_owned(), Instant::now() + NOTE_FOR));
                 // A terminal can drop images without a word, and only you see it.
                 self.redraw_all("key");
@@ -1443,7 +1574,9 @@ impl View {
                 return Step::Redraw;
             }
             // Labels of two keys, and the question's answers, which it takes above.
-            Does::Move | Does::Pages | Does::Ends | Does::Yes | Does::No => return Step::Stay,
+            Does::Move | Does::Pages | Does::Ends | Does::Days | Does::Yes | Does::No => {
+                return Step::Stay;
+            }
         }
         // A view's key leaves the task and the details a click opened.
         self.opened = None;
@@ -1451,6 +1584,7 @@ impl View {
         self.details.clear();
         self.inbox.check = None;
         self.ask_graph();
+        self.ask_roadmaps();
         Step::Redraw
     }
 
@@ -1608,6 +1742,14 @@ impl View {
             return Step::Stay;
         }
         let options = &mut self.graph.options;
+        if does == Does::WholeGraph {
+            // The rows are others now: from the top.
+            options.from = 0;
+            return match options.focus.take() {
+                Some(_) => Step::Redraw,
+                None => Step::Stay,
+            };
+        }
         if does == Does::ByStep {
             options.laid_out = match options.laid_out {
                 LaidOut::Links => LaidOut::Steps,
@@ -1636,6 +1778,141 @@ impl View {
             self.ask_graph();
         }
         Step::Redraw
+    }
+
+    /// Whether the Roadmap tab is what the keys act on: nothing is opened over it.
+    fn on_roadmap(&self) -> bool {
+        self.screen.view() == Screen::Roadmap && self.opened.is_none() && self.details.is_empty()
+    }
+
+    /// The graph is the whole graph again, by its links, where a roadmap had opened it on a part.
+    fn leave_plans_graph(&mut self) {
+        if std::mem::take(&mut self.graph.from_plan) {
+            self.graph.options.focus = None;
+            self.graph.options.laid_out = screens::graph::LaidOut::Links;
+            self.graph.options.from = 0;
+        }
+    }
+
+    /// What a click on a roadmap does, and `↵` on a row of it.
+    fn plan_click(&mut self, plan: Plan) -> Step {
+        let options = &mut self.roadmap.options;
+        match plan {
+            Plan::Open(project) => options.enter(project),
+            Plan::OnYou(project) => {
+                options.enter(project);
+                options.seek = Seek::OnYou;
+            }
+            Plan::Drift(project) => {
+                options.enter(project);
+                options.show_alone(Alone::Drift);
+            }
+            Plan::List => options.leave(),
+            Plan::Fold(phase) => options.flip(&phase),
+            Plan::All(epic) => options.show_all(&epic),
+        }
+        self.ask_roadmaps();
+        Step::Redraw
+    }
+
+    /// The Roadmap tab's own keys: what the selected row opens and what is folded in it, the graph
+    /// or the runs of its phase, the drift and the changes alone, and the days.
+    fn roadmap_key(&mut self, does: Does) -> Step {
+        use screens::graph::LaidOut;
+
+        let now = if self.fresh.is_some() {
+            (self.clock)()
+        } else {
+            self.snapshot.taken_at
+        };
+        let options = &mut self.roadmap.options;
+        let is_open = options.project(&self.snapshot).is_some();
+        let row = options.row.clone();
+        match does {
+            Does::Open => {
+                return match row.map(|row| row.target()) {
+                    Some(Target::Task(id)) => self.open(Focus::Task(id)),
+                    Some(Target::Plan(plan)) => self.plan_click(plan),
+                    Some(Target::Key(key)) => self.key(key),
+                    _ => Step::Stay,
+                };
+            }
+            Does::Expand => options.expand(&self.snapshot),
+            // From the list, the selected project's.
+            Does::Drift if !is_open => {
+                return match row {
+                    Some(Row::Project(project)) => self.plan_click(Plan::Drift(project)),
+                    _ => Step::Stay,
+                };
+            }
+            _ if !is_open => return Step::Stay,
+            Does::Drift => options.show_alone(Alone::Drift),
+            Does::Changed => {
+                // The changes are of the plan as it is.
+                options.at = None;
+                options.show_alone(Alone::Changed);
+            }
+            Does::Earlier | Does::Later => {
+                let way = if does == Does::Later { 1 } else { -1 };
+                match options.step(&self.snapshot, now, way) {
+                    Ok(true) => {}
+                    Ok(false) => return Step::Stay,
+                    Err(why) => {
+                        self.note = Some((why, Instant::now() + NOTE_FOR));
+                        return Step::Redraw;
+                    }
+                }
+            }
+            _ => {
+                let Some(scope) = options.scope(&self.snapshot) else {
+                    return Step::Stay;
+                };
+                if let Some(why) = scope.instead {
+                    self.note = Some((why, Instant::now() + NOTE_FOR));
+                }
+                self.graph.options.focus = Some(scope.top);
+                self.graph.options.laid_out = if does == Does::InSteps {
+                    LaidOut::Steps
+                } else {
+                    LaidOut::Links
+                };
+                self.graph.options.from = 0;
+                self.graph.from_plan = true;
+                self.screen = Screen::Graph;
+                self.ask_graph();
+            }
+        }
+        self.ask_roadmaps();
+        Step::Redraw
+    }
+
+    /// Asks the roadmaps' reader for what the screen shows of them: on the Roadmap tab the plan
+    /// that is open and a summary of each other, and on the graph the plans that order its bands.
+    /// Those whose tasks haven't changed are kept, so a still board costs nothing.
+    fn ask_roadmaps(&self) {
+        self.ask_for_roadmaps(false);
+    }
+
+    /// [`Self::ask_roadmaps`], and with `again` whatever has changed or not.
+    fn ask_for_roadmaps(&self, again: bool) {
+        let Some(tx) = &self.roadmap.ask else {
+            return;
+        };
+        let s = &self.snapshot;
+        let wanted = match self.screen.view() {
+            _ if s.answered_at.is_none() => return,
+            Screen::Roadmap => roadmaps::wanted(s, &self.roadmap.options.shown(s)),
+            Screen::Graph => roadmaps::wanted_by_graph(s),
+            _ => return,
+        };
+        if !wanted.is_empty() {
+            // The reader is gone only when the loop is ending.
+            let _ = tx.send(RoadmapAsk {
+                board: Board::of(s),
+                wanted,
+                again,
+            });
+        }
     }
 
     /// Asks the graph reader for the edges of the tasks as they are, while the graph is
@@ -1911,6 +2188,9 @@ impl View {
             let options = &mut self.graph.options;
             self.graph.most = screens::graph::draw_with(&model, &mut canvas, screen, options);
             options.from = options.from.min(self.graph.most);
+        } else if screen.view() == Screen::Roadmap {
+            let options = &mut self.roadmap.options;
+            self.roadmap.drawn = screens::roadmap::draw_with(&model, &mut canvas, screen, options);
         } else if screen.view() == Screen::Agents {
             let options = &mut self.team.options;
             self.team.drawn = screens::agents::draw_with(&model, &mut canvas, screen, options);
@@ -1932,6 +2212,10 @@ impl View {
                 (None, None) if screen.view() == Screen::Agents => {
                     self.team.options.group.address().to_owned()
                 }
+                (None, None) if screen.view() == Screen::Roadmap => {
+                    self.roadmap.options.address(&self.snapshot)
+                }
+                (None, None) if screen.view() == Screen::Graph => self.graph.options.address(),
                 (None, None) => screen.address().to_owned(),
             };
             draw_note(&mut canvas, note, &address);
@@ -2379,6 +2663,8 @@ struct Readers {
     focus_read: Option<Receiver<Dossiers>>,
     graph_ask: Option<mpsc::Sender<GraphAsk>>,
     graph_read: Option<Receiver<Answer<GraphRead>>>,
+    roadmap_ask: Option<mpsc::Sender<RoadmapAsk>>,
+    roadmap_read: Option<Receiver<Answer<Roadmaps>>>,
     marks: Marks,
     outside: Outside,
 }
@@ -2396,6 +2682,8 @@ fn readers(source: Source, now: Timestamp) -> Readers {
             focus_read: None,
             graph_ask: None,
             graph_read: None,
+            roadmap_ask: None,
+            roadmap_read: None,
             marks: Marks::default(),
             outside: Outside::default(),
         },
@@ -2405,12 +2693,14 @@ fn readers(source: Source, now: Timestamp) -> Readers {
             every,
             focus,
             graph,
+            roadmaps,
             act,
             outside,
         } => {
             let (waiting, ask_tx) = spawn_reads(*client, *you, every);
             let (focus_tx, focus_rx) = spawn_focus(*focus);
             let (graph_tx, graph_rx) = spawn_graph(*graph, Instant::now);
+            let (roadmap_tx, roadmap_rx) = spawn_roadmaps(*roadmaps);
             let every = SignedDuration::try_from(every).unwrap_or(SignedDuration::MAX);
             Readers {
                 snapshot: Snapshot::empty(now),
@@ -2421,6 +2711,8 @@ fn readers(source: Source, now: Timestamp) -> Readers {
                 focus_read: Some(focus_rx),
                 graph_ask: Some(graph_tx),
                 graph_read: Some(graph_rx),
+                roadmap_ask: Some(roadmap_tx),
+                roadmap_read: Some(roadmap_rx),
                 marks: Marks::start(*act),
                 outside: outside.map_or_else(Outside::default, |you| Outside::start(*you)),
             }
@@ -2499,6 +2791,53 @@ fn spawn_graph(
     (ask_tx, rx)
 }
 
+/// What the roadmaps' reader is asked: the tasks as the last poll had them, and what is wanted.
+struct RoadmapAsk {
+    board: Board,
+    wanted: Vec<Want>,
+    /// Asked for by hand (`r`): what was read before doesn't stand.
+    again: bool,
+}
+
+/// Starts the roadmaps' reader on its own thread: it reads, as the viewer, what the screen shows
+/// of each project's ([`crate::roadmaps::read`]).
+fn spawn_roadmaps(client: Client) -> (mpsc::Sender<RoadmapAsk>, Receiver<Answer<Roadmaps>>) {
+    let (ask_tx, ask_rx) = mpsc::channel::<RoadmapAsk>();
+    let (tx, rx) = mpsc::channel();
+    let read = move |ask: &RoadmapAsk, kept: Option<&Roadmaps>| {
+        roadmaps::read(&client, &ask.board, &ask.wanted, Timestamp::now(), kept)
+    };
+    thread::spawn(move || read_roadmaps(&ask_rx, read, |read| tx.send(read).is_ok()));
+    (ask_tx, rx)
+}
+
+/// The roadmaps' reader: reads what the newest of `asks` wants, keeping what still stands of what
+/// it read, until `send` says that no one takes it. An ask by hand that a newer one comes after
+/// is for what that one wants: nobody looks at the rest any longer.
+fn read_roadmaps(
+    asks: &Receiver<RoadmapAsk>,
+    mut read: impl FnMut(&RoadmapAsk, Option<&Roadmaps>) -> Answer<Roadmaps>,
+    mut send: impl FnMut(Answer<Roadmaps>) -> bool,
+) {
+    let mut kept: Option<Roadmaps> = None;
+    while let Ok(mut ask) = asks.recv() {
+        while let Ok(newer) = asks.try_recv() {
+            let again = ask.again || newer.again;
+            ask = RoadmapAsk { again, ..newer };
+        }
+        if let Some(kept) = kept.as_mut().filter(|_| ask.again) {
+            kept.read_again();
+        }
+        let read = read(&ask, kept.as_ref());
+        if let Answer::Answered(read) = &read {
+            kept = Some(read.clone());
+        }
+        if !send(read) {
+            return;
+        }
+    }
+}
+
 /// How long until the next poll, after `failures` polls in a row that failed: `every`
 /// after none or one, then twice as long each time, up to [`MOST_PAUSE`].
 fn pause(every: Duration, failures: u32) -> Duration {
@@ -2570,6 +2909,9 @@ fn reads(
 }
 
 #[cfg(test)]
+mod roadmap_tests;
+
+#[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
@@ -2593,7 +2935,7 @@ mod tests {
     /// Escapes a hostile task, note, check or metric could carry: OSC 52 (write the
     /// clipboard), OSC 0 (the title), a kitty graphics APC, DCS, CSI as ESC [ and as
     /// the C1 byte, a clear screen, a cursor move, BEL, CR, LF and backspace.
-    const HOSTILE: &str = "x\x1b]52;c;ZXZpbA==\x07\x1b]0;owned\x1b\\\x1b_Ga=d,d=A\x1b\\\x1bP+q\x1b\\\u{9b}2J\x1b[2J\x1b[1;1Hy\r\n\x08\u{7f}z";
+    pub(super) const HOSTILE: &str = "x\x1b]52;c;ZXZpbA==\x07\x1b]0;owned\x1b\\\x1b_Ga=d,d=A\x1b\\\x1bP+q\x1b\\\u{9b}2J\x1b[2J\x1b[1;1Hy\r\n\x08\u{7f}z";
 
     fn hostile_snapshot() -> Snapshot {
         // The debrief's world: needs-you, with notices and events, which the inbox and
@@ -2640,7 +2982,7 @@ mod tests {
 
     /// Every escape in `out` is one the writer makes itself: CSI with digits and `;`,
     /// ending in `H` (a move) or `m` (a style), or the synchronized-output pair.
-    fn only_our_escapes(out: &str) {
+    pub(super) fn only_our_escapes(out: &str) {
         for (i, _) in out.match_indices('\x1b') {
             let rest = &out[i + 1..];
             let body = rest
@@ -2819,7 +3161,7 @@ mod tests {
     }
 
     /// A view as the loop keeps it, with no pane: for what keys do.
-    fn still(config: Option<PathBuf>, warning: Option<&str>) -> View {
+    pub(super) fn still(config: Option<PathBuf>, warning: Option<&str>) -> View {
         View {
             screen: Screen::Overview,
             text_form: false,
@@ -2853,6 +3195,7 @@ mod tests {
             focus_read: None,
             outside: super::Outside::default(),
             graph: super::GraphPane::default(),
+            roadmap: super::RoadmapPane::default(),
             team: super::TeamPane::default(),
             inbox: super::InboxPane::default(),
             agents_from: 0,
@@ -3032,7 +3375,7 @@ mod tests {
         assert_eq!(view.screen, Screen::Overview);
         assert_eq!(escape(&mut view), Step::Stay);
         // Health in the text form too.
-        assert_eq!(view.key('5'), Step::Redraw);
+        assert_eq!(view.key('6'), Step::Redraw);
         assert_eq!(escape(&mut view), Step::Redraw);
         assert_eq!(view.screen, Screen::Overview);
         assert!(view.text_form);
@@ -3056,7 +3399,7 @@ mod tests {
             .expect("a snapshot");
         let (ask, asked) = std::sync::mpsc::channel();
         view.graph.ask = Some(ask);
-        view.key('2');
+        view.key('3');
         view.key('g');
         while asked.try_recv().is_ok() {}
         let procedures = |view: &super::View| {
@@ -3092,14 +3435,14 @@ mod tests {
                     view.snapshot = serde_json::from_str(world).expect("a snapshot");
                     (view.size.cols, view.size.rows) = (cols, 40);
                     view.text_form = text;
-                    view.key('2');
+                    view.key('3');
                     view.compose().expect("a frame");
                     for to in [LaidOut::Steps, LaidOut::Links] {
                         click(&mut view, &Target::Key('g'));
                         assert_eq!(view.graph.options.laid_out, to, "{cols} {text}");
                     }
                     if cols >= 47 {
-                        for key in ['1', '3', '4', '5', '6'] {
+                        for key in ['1', '2', '4', '5', '6', '7'] {
                             let there = view.hot.iter().any(|(_, t)| *t == Target::Key(key));
                             assert!(there, "{key} at {cols} {text}");
                         }
@@ -3115,7 +3458,7 @@ mod tests {
     fn g_on_the_graph_lays_the_runs_out_by_step_and_back() {
         use crate::screens::graph::LaidOut;
         let mut view = still(None, None);
-        view.key('2');
+        view.key('3');
         view.graph.options.from = 7;
         assert_eq!(view.key('g'), Step::Redraw);
         assert_eq!(view.graph.options.laid_out, LaidOut::Steps);
@@ -3130,9 +3473,9 @@ mod tests {
     }
 
     #[test]
-    fn two_shows_the_graph_whose_keys_change_what_it_draws() {
+    fn three_shows_the_graph_whose_keys_change_what_it_draws() {
         let mut view = still(None, None);
-        assert_eq!(view.key('2'), Step::Redraw);
+        assert_eq!(view.key('3'), Step::Redraw);
         assert_eq!(view.screen, Screen::Graph);
         assert_eq!(view.screen.text_form(), Screen::GraphText);
         assert_eq!(Screen::GraphText.view(), Screen::Graph);
@@ -3182,7 +3525,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         view.graph.ask = Some(tx);
         view.snapshot.answered_at = Some(view.snapshot.taken_at);
-        view.key('2');
+        view.key('3');
         let asked = |rx: &std::sync::mpsc::Receiver<super::GraphAsk>| {
             rx.try_iter()
                 .map(|(_, _, hops, _)| hops)
@@ -3214,7 +3557,7 @@ mod tests {
         assert!(!view.snapshot.ready.contains(&at_ci), "mus-93 waits at ci");
         let (ask, asked) = std::sync::mpsc::channel();
         view.graph.ask = Some(ask);
-        view.key('2');
+        view.key('3');
         let (_, roots, _, _) = asked.try_recv().expect("the graph is asked for");
         assert!(roots.contains(&at_ci), "{roots:?}");
     }
@@ -3231,7 +3574,7 @@ mod tests {
             let (ask, asked) = std::sync::mpsc::channel();
             view.graph.ask = Some(ask);
             let procedures = || asked.try_recv().expect("the graph is asked for").3;
-            view.key('2');
+            view.key('3');
             assert_eq!(procedures(), []);
             view.key('g');
             let every: Vec<_> = view
@@ -3248,11 +3591,11 @@ mod tests {
     }
 
     #[test]
-    fn four_and_six_show_the_inbox_and_the_debrief_and_t_their_text_forms() {
+    fn five_and_seven_show_the_inbox_and_the_debrief_and_t_their_text_forms() {
         let mut view = still(None, None);
         for (key, screen, text) in [
-            ('4', Screen::Inbox, Screen::InboxText),
-            ('6', Screen::Debrief, Screen::DebriefText),
+            ('5', Screen::Inbox, Screen::InboxText),
+            ('7', Screen::Debrief, Screen::DebriefText),
         ] {
             assert_eq!(view.key(key), Step::Redraw);
             assert_eq!(view.screen, screen);
@@ -3269,13 +3612,13 @@ mod tests {
     }
 
     #[test]
-    fn three_shows_the_agents_whose_keys_group_fold_select_and_open() {
+    fn four_shows_the_agents_whose_keys_group_fold_select_and_open() {
         use screens::agents::Group;
 
         let mut view = still(None, None);
         view.snapshot = serde_json::from_str(include_str!("../../tests/fixtures/agents.json"))
             .expect("the fixture");
-        assert_eq!(view.key('3'), Step::Redraw);
+        assert_eq!(view.key('4'), Step::Redraw);
         assert_eq!(view.screen, Screen::Agents);
         assert_eq!(view.screen.text_form(), Screen::AgentsText);
         assert_eq!(Screen::AgentsText.view(), Screen::Agents);
@@ -3316,7 +3659,7 @@ mod tests {
         assert!(view.team.options.from > 0);
         assert_eq!(view.team.options.left_from, 0);
         // Elsewhere the tab's keys do nothing.
-        view.key('5');
+        view.key('6');
         assert_eq!(view.key('g'), Step::Stay);
         assert_eq!(view.key('\r'), Step::Stay);
     }
@@ -3328,7 +3671,7 @@ mod tests {
             .expect("the fixture");
         view.size.cols = cols;
         view.size.rows = rows;
-        view.key('3');
+        view.key('4');
         view.compose().expect("a frame");
         view
     }
@@ -3476,7 +3819,7 @@ mod tests {
         assert_eq!(view.agents_from, list.most);
         assert_eq!(input(&mut view, super::Input::Escape), Step::Stay);
         // Health has no list; coming back finds it where it was.
-        view.key('5');
+        view.key('6');
         view.compose().expect("a frame");
         assert_eq!(view.key('j'), Step::Stay);
         view.key('1');
@@ -3573,7 +3916,7 @@ mod tests {
         };
         view.images = Images::new(Medium::TempFile, files.clone());
         view.painter = super::Painter::new(files.clone());
-        view.key('5');
+        view.key('6');
         view.pace.asked = Some(Instant::now());
         // No file is written while this is held.
         let disk = files.hold();
@@ -3681,21 +4024,28 @@ mod tests {
         let agent = Focus::Agent("mac:r4-notifier".parse().expect("an agent"));
         let task_text = include_str!("../../tests/fixtures/task-detail.json");
         let agent_text = include_str!("../../tests/fixtures/agent-detail.json");
+        let plans = serde_json::to_string(&super::roadmap_tests::world::opened()).expect("text");
         // Each with whether something on it steps with the clock.
         let cases = [
             ("overview", needs_you, '1', None, 200, true),
             ("narrow", needs_you, '1', None, 80, true),
-            ("graph", graph, '2', None, 200, true),
-            ("agents", agents, '3', None, 200, true),
-            ("inbox", left, '4', None, 200, false),
-            ("health", needs_you, '5', None, 200, true),
-            ("debrief", left, '6', None, 200, true),
+            ("roadmaps", &plans, '2', None, 200, false),
+            ("roadmap", &plans, '2', None, 200, true),
+            ("graph", graph, '3', None, 200, true),
+            ("agents", agents, '4', None, 200, true),
+            ("inbox", left, '5', None, 200, false),
+            ("health", needs_you, '6', None, 200, true),
+            ("debrief", left, '7', None, 200, true),
             ("task", task_text, '1', Some(task), 200, true),
             ("agent", agent_text, '1', Some(agent), 200, true),
         ];
         for (name, text, key, focus, cols, steps) in cases {
             let (mut view, minute) = idle(text, cols);
             view.key(key);
+            if name == "roadmap" {
+                let app = "app".parse().expect("a project");
+                view.plan_click(crate::canvas::Plan::Open(app));
+            }
             view.details.extend(focus.map(|focus| (focus, 0)));
             let at = |s| minute + SignedDuration::from_secs(s);
             // From when the fixture was taken: a lease that nears its end, or a silence
@@ -3722,7 +4072,7 @@ mod tests {
 
         let left = include_str!("../../tests/fixtures/since-you-left.json");
         let (mut view, minute) = idle(left, 200);
-        view.key('6');
+        view.key('7');
         view.snapshot.you.as_mut().expect("you").last_read = None;
         // One claim is held from before the window, with nothing in it.
         let tasks = &mut view.snapshot.tasks;
@@ -4808,7 +5158,7 @@ mod tests {
         view.snapshot = s.clone();
         for (cols, rows) in [(200, 120), (60, 200)] {
             (view.size.cols, view.size.rows) = (cols, rows);
-            for tab in ['1', '2', '3', '4', '5', '6'] {
+            for tab in ['1', '2', '3', '4', '5', '6', '7'] {
                 view.key(tab);
                 let shown = on_screen(&mut view);
                 assert!(!shown.contains("zebrafinch"), "{tab} at {cols}:\n{shown}");
@@ -4916,13 +5266,13 @@ mod tests {
                 .expect("the fixture");
         view.inbox.marks = Marks::with(write);
         (view.size.cols, view.size.rows) = (cols, rows);
-        view.key('4');
+        view.key('5');
         view.compose().expect("a frame");
         view
     }
 
     /// Clicks the first cell of the region that does `target`, and draws what came of it.
-    fn click(view: &mut View, target: &Target) -> Step {
+    pub(super) fn click(view: &mut View, target: &Target) -> Step {
         let hot = view.hot.iter().rev().find(|(_, t)| t == target);
         let (area, _) = hot.unwrap_or_else(|| panic!("no click does {target:?}"));
         let (x, y) = (area.x + 1, area.y + 1);
@@ -4931,7 +5281,7 @@ mod tests {
         step
     }
 
-    fn press(view: &mut View, key: char) -> Step {
+    pub(super) fn press(view: &mut View, key: char) -> Step {
         let step = view.key(key);
         view.compose().expect("a frame");
         step
@@ -5159,7 +5509,7 @@ mod tests {
                 }
             }
             view.compose().expect("a frame");
-            for key in ['M', 'm', 'e', 't', 'r', '1', '4', ' '] {
+            for key in ['M', 'm', 'e', 't', 'r', '1', '5', ' '] {
                 assert_eq!(press(&mut view, key), Step::Stay, "{size:?}: {key:?}");
             }
             for (_, target) in &view.hot {
@@ -5417,7 +5767,7 @@ mod tests {
                     }
                 }
             };
-            for tab in ['1', '2', '3', '4', '5', '6'] {
+            for tab in ['1', '2', '3', '4', '5', '6', '7'] {
                 for text in [false, true] {
                     view.key(tab);
                     view.text_form = text;
@@ -5432,7 +5782,7 @@ mod tests {
                     check(&mut view);
                 }
             }
-            view.key('4');
+            view.key('5');
             view.key('M');
             assert_eq!(view.on(), On::Question);
             check(&mut view);
@@ -5565,6 +5915,7 @@ mod tests {
                 every: Duration::from_secs(every),
                 focus: client(),
                 graph: client(),
+                roadmaps: client(),
                 act: client(),
                 outside: Some(client()),
             };
@@ -5582,7 +5933,7 @@ mod tests {
         for (every, vouches) in [(1, false), (10, false), (27, true), (60, true)] {
             let every = jiff::SignedDuration::from_secs(every);
             view.stale_after = crate::model::stale_after(every);
-            for tab in ['1', '4'] {
+            for tab in ['1', '5'] {
                 press(&mut view, tab);
                 let cells = view.shown.as_ref().expect("a frame");
                 let top: String = (0..cells.area.width)
@@ -5873,7 +6224,7 @@ mod tests {
                 assert_eq!(view.inbox.drawn.items.len(), folded);
                 // A view's key forgets the check: Escape from health is the overview then.
                 open(&mut view, 2011);
-                press(&mut view, '5');
+                press(&mut view, '6');
                 back_to_overview(&mut view);
             }
         }

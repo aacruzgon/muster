@@ -1,4 +1,4 @@
- muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief                                                 ● live · 2 s  17:42:08
   ◆ 1 needs you    8 working   ready 9   claimed 8   blocked 1 (1 on you)   deferred 0   closed today 1   health ok    1st responder mac:orchestrator · 1m
 
  NEEDS YOU 1 ────────────────────────────────── │ AGENTS 8 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
@@ -31,7 +31,7 @@
  BOARD ──────────────────────────────────────── │     6m  progress keep 14 dailies and 8 weeklies; dry run ok    │ last export
  app  3/10 closed                               │ ─────────────────────────────────────────────────────────────  │ 22m ≤ 2 h
       3 claimed · 4 ready                       │   ◑ mac:pr212-audit                                    13m     │
- ops  0/6 closed                                │     app-47  Audit PR #212: login limits                        │ 30 checks: 30 ok → 5 Health
+ ops  0/6 closed                                │     app-47  Audit PR #212: login limits                        │ 30 checks: 30 ok → 6 Health
       1 on you · 3 claimed · 2 ready            │                    working · 25m                               │
  uwb  0/2 closed                                │     2m  finding limiter keyed by IP only; must-fix             │ WATCHING FOR YOU as mac:human ─────────────────────────
       2 ready                                   │ ─────────────────────────────────────────────────────────────  │ answers  ● polled 2 s ago · stream later
@@ -53,5 +53,5 @@
                                                 │  ○ app-63  ready work 3                                    p2  │ ✓ drill               decrypt drill passed 3 d ago
                                                 │  ○ ops-60  ready work 0                                    p2  │ ✓ disk free           ok
                                                 │  ○ ops-61  ready work 1                                    p2  │ ✓ lingering           ok
-                                                │  +3 more · muster ready                                        │ +18 more → 5 Health
-  1  overview    2  graph    3  agents    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                       at @overview
+                                                │  +3 more · muster ready                                        │ +18 more → 6 Health
+  1  overview    2  roadmap    3  graph    4  agents    5  inbox    6  health    7  debrief    t  text form    r  read now    q  quit                         at @overview

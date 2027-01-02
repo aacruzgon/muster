@@ -20,7 +20,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use muster::client::Client;
 use muster::config::{Environment, Settings};
-use muster_api::{DoctorCheck, MAX_TASKS, Method};
+use muster_api::{DoctorCheck, MAX_TASKS, Method, RoadmapView};
 use muster_core::{AgentId, AgentKind, INBOX_PAGE};
 use muster_store::{ConnectOptions, Connection, Credentials, Password, SurrealStore, migrate};
 use muster_testkit::proxy::FaultProxy;
@@ -32,6 +32,7 @@ use muster_ui::graphic::Rung;
 use muster_ui::metrics::Scrape;
 use muster_ui::model::{Display, Model, Yours};
 use muster_ui::provenance::Provenance;
+use muster_ui::roadmaps::{self, PlanRead, Shown};
 use muster_ui::runs;
 use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::{Answer, Snapshot};
@@ -673,6 +674,60 @@ fn a_projects_graph_says_what_the_ui_works_out_and_what_the_tasks_graphs_said() 
     assert!(by_task.roots.len() > 4);
     snapshot.graph = Some(Answer::Answered(by_task));
     assert_eq!(figures(&snapshot), by_project);
+}
+
+/// The Roadmap tab's reads, from a real server: the plans a snapshot holds, the list's summaries
+/// and the plan of another time.
+#[test]
+fn the_roadmaps_are_read_whole_in_summary_and_as_they_were() {
+    let Some((server, _)) = start() else {
+        return;
+    };
+    let lead = server.client("lead");
+    graph_board(&lead);
+    let before = Timestamp::now();
+    let root = json!({ "change": "root", "title": "the plan", "adopt_all": true });
+    let body = json!({ "reason": "a first plan", "changes": [root] });
+    post(&lead, "/projects/app/roadmap", &body);
+
+    let snapshot = snapshot(&server);
+    let Some(Answer::Answered(whole)) = &snapshot.roadmaps else {
+        panic!("no roadmaps read: {:?}", snapshot.roadmaps);
+    };
+    let of = |plans: &[PlanRead], key: &str| -> RoadmapView {
+        let read = plans.iter().find(|p| p.project.as_str() == key).unwrap();
+        assert_eq!((&read.failure, &read.no_changes), (&None, &None), "{key}");
+        read.view.clone().unwrap()
+    };
+    assert!(of(&whole.plans, "web").root.is_none());
+    let app = of(&whole.plans, "app");
+    assert_eq!(app.root.as_ref().unwrap().title.as_str(), "the plan");
+    assert_eq!(app.nodes[0].id.to_string(), "app-1");
+    assert!(app.nodes.iter().any(|n| n.id.to_string() == "app-2"));
+    assert!(app.unplaced.iter().any(|n| n.id.to_string() == "app-3"));
+    assert!(app.since.is_some());
+
+    let read = |shown: &Shown| {
+        let board = roadmaps::Board::of(&snapshot);
+        let wanted = roadmaps::wanted(&snapshot, shown);
+        match roadmaps::read(&lead, &board, &wanted, snapshot.taken_at, None) {
+            Answer::Answered(read) => read,
+            other => panic!("no roadmaps read: {other:?}"),
+        }
+    };
+    let summary = of(&read(&Shown::default()).plans, "app");
+    assert!(summary.nodes.is_empty() && summary.unplaced.is_empty());
+    assert_eq!(summary.root, app.root);
+    let current = |v: &RoadmapView| v.current.as_ref().map(|c| (c.id.clone(), c.number));
+    assert_eq!(current(&summary), current(&app));
+    assert!(current(&app).is_some());
+    assert_eq!((summary.open, summary.in_flight), (app.open, app.in_flight));
+    let past = read(&Shown {
+        project: Some("app".parse().unwrap()),
+        at: Some(before),
+        ..Shown::default()
+    });
+    assert_eq!(of(&past.past, "app").at, Some(before));
 }
 
 /// Claims `task` as `client`: its token.

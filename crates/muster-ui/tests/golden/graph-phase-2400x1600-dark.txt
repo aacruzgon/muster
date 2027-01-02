@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief                                                 ● live · 2 s  17:42:08
+  ◆ 2 need you    6 working   ready 10   claimed 6   blocked 1 (1 on you)   deferred 1   closed today 5   health ok    1st responder mac:orchestrator for app   +1
+ FRONTIER ──────────────────── │ under app-3 Phase 2: every gateway   showing 15 of 28 tasks   frontier = claimed, ready, at a gate, on you, ±2 hops
+ projects all (5)              │                                 unblocks 12
+ hops     2 from frontier      │  app-21        ┃◆ app-45
+ closed   folded, last 6 h     │  Frame path    ┃Pick the radio
+ layout   layered, left→right  │  5/9 closed
+                               │                 ◑ app-41
+ CRITICAL PATH ─────────────── │                 Move frames off the… audit 2
+ to app-49                     │                ┆ serves app-41
+ app-45 ◆ → app-47 ◌ →         │                 ◑ app-70
+ app-48 ◌ → app-49 ◌           │                 Audit PR #212: Move frames …
+ est. not available yet        │
+ task lengths aren't served    │                 ◑ app-44
+                               │                 Ring buffer sizes    build 1
+ MOST LEVERAGE ─────────────── │
+ app-45     unblocks 12        │                 ○ app-46
+ app-47     unblocks 11        │                 Drop counters
+ app-48     unblocks 1         │                                                                    unblocks 11
+ app-50     unblocks 1         │  app-22                                           ┃◌ app-47                          ┃◌ app-48                              +2 waiting
+                               │  Rollout                                          ┃Swap script                       ┃Fallback path                         further off
+ LEGEND ────────────────────── │  0/5 closed
+ ○ ready                       │                                                                                       ◌ app-50
+ ◌ waiting on a task           │                                                                                       Swap drill
+ ◑ claimed (lease ring)        │
+ ◆ blocked on you              │  app-4                                                                                ◌ app-31
+ ■ blocked, other              │  Phase 3: rem…                                                                        Update server
+ ◷ deferred                    │  0/7 closed
+ ✓ closed (faded)              │                                                                                       ◌ app-32
+ ━ critical path   ─ blocks    │                                                                                       Signed images
+ ┆ serves a run's step         │
+ g  runs by procedure step     │                                                                                       ◌ app-33
+                               │                                                                                       Staged rollout
+ FOLDED ────────────────────── │
+ app closed 11 ✓               │                                                                                       ◌ app-34
+ open, further off 2           │                                                                                       Roll back an update
+                               │
+ WHOLE GRAPH ───────────────── │                                                                                       ◌ app-35
+                               │                                                                                       Update over the mesh
+                               │
+                               │                                                                                       ◌ app-36
+                               │                                                                                       Version in the heartbeat
+                               │
+                               │                                                                                       ◌ app-37
+                               │                                                                                       Update window
+                               │
+                               │
+                               │
+                               │
+                               │
+                               │
+                               │
+                               │
+                               │
+                               │
+                               │ ◀ closed work folds into its epic band · e expands
+  g  by step   f  all of it   +  more hops   -  fewer   c  critical path   e  expand   j  down   k  up   t  text form   r  read now   q  quit        at @graph?focus=app-3

@@ -218,7 +218,7 @@ fn tabs_keys_cards_and_strips_answer_a_click() {
                 .collect::<String>()
         };
         if cols >= 100 {
-            assert_eq!(text_at(&Target::Key('5')), "5 Health");
+            assert_eq!(text_at(&Target::Key('6')), "6 Health");
         }
         assert!(text_at(&Target::Key('q')).contains("quit"));
         // Each card opens its task, and each strip its agent; the cards come first.
@@ -1067,7 +1067,7 @@ fn a_tall_wide_pane_lists_the_checks_where_it_has_room() {
     for rows in 58..100 {
         let page = text(&s, Screen::Overview, 330, rows);
         assert!(page.contains("WATCHING FOR YOU"), "{rows}: {page}");
-        if page.contains("CHECKS") && !page.contains("more → 5 Health") {
+        if page.contains("CHECKS") && !page.contains("more → 6 Health") {
             for ch in &m.checks {
                 assert!(page.contains(&format!(" {}", ch.name)), "{rows}: {page}");
             }
@@ -1222,7 +1222,7 @@ fn audit_the_checks_panel_pushes_nothing_out_at_any_size() {
                 assert_eq!(lines.len(), usize::from(rows));
                 // Its views' names are in the tab row too, and go where there is no room.
                 let keys = lines.last().unwrap();
-                let named = keys.contains(" 1  overview") || cols < 116;
+                let named = keys.contains(" 1  overview") || cols < 129;
                 assert!(
                     named && keys.contains(" 1 ") && keys.contains(" q  quit"),
                     "{name} {cols}x{rows}: {page}"
@@ -1235,7 +1235,7 @@ fn audit_the_checks_panel_pushes_nothing_out_at_any_size() {
                     // in the head's column; the "more" line, if any, is the last.
                     let more = lines
                         .iter()
-                        .filter(|l| l.contains("more → 5 Health"))
+                        .filter(|l| l.contains("more → 6 Health"))
                         .count();
                     assert!(more <= 1, "{name} {cols}x{rows}: {page}");
                     assert!(head + 2 < lines.len(), "{name} {cols}x{rows}");
@@ -2082,7 +2082,7 @@ fn the_graphs_text_twin_says_what_the_picture_does() {
     let s = fixture("graph");
     let page = text(&s, Screen::GraphText, 80, 200);
     for said in [
-        "2 Graph",
+        "3 Graph",
         "showing 32 of 495 tasks",
         "claimed, ready, on you, ±2 hops",
         "CRITICAL PATH",
@@ -2247,7 +2247,7 @@ fn the_agents_text_twin_names_each_projects_agents_and_who_answers() {
     );
     let wide = text(&s, Screen::Agents, 171, 57);
     for said in [
-        "3 Agents",
+        "4 Agents",
         "1st responder build-box:orchestrator for ops   +1",
         "ORCHESTRATORS 2 · first responder per project",
         "first responder   app   web 2nd",
@@ -2612,10 +2612,14 @@ fn every_key_shown_answers_a_click() {
     use muster_ui::canvas::Target;
     let s = fixture("agent-detail");
     let model = Model::new(&s, s.taken_at, TimeZone::UTC);
-    let draws: [(&str, Draw<'_>); 13] = [
+    let draws: [(&str, Draw<'_>); 15] = [
         ("overview", &|c| screens::draw(Screen::Overview, &model, c)),
         ("overview as text", &|c| {
             screens::draw(Screen::Narrow, &model, c);
+        }),
+        ("roadmap", &|c| screens::draw(Screen::Roadmap, &model, c)),
+        ("roadmap as text", &|c| {
+            screens::draw(Screen::RoadmapText, &model, c);
         }),
         ("graph", &|c| screens::draw(Screen::Graph, &model, c)),
         ("graph as text", &|c| {
@@ -2696,20 +2700,22 @@ fn every_view_is_a_click_from_every_other() {
     let views = [
         (Screen::Overview, '1'),
         (Screen::Narrow, '1'),
-        (Screen::Graph, '2'),
-        (Screen::GraphText, '2'),
-        (Screen::Agents, '3'),
-        (Screen::AgentsText, '3'),
-        (Screen::Inbox, '4'),
-        (Screen::InboxText, '4'),
-        (Screen::Health, '5'),
-        (Screen::Debrief, '6'),
-        (Screen::DebriefText, '6'),
+        (Screen::Roadmap, '2'),
+        (Screen::RoadmapText, '2'),
+        (Screen::Graph, '3'),
+        (Screen::GraphText, '3'),
+        (Screen::Agents, '4'),
+        (Screen::AgentsText, '4'),
+        (Screen::Inbox, '5'),
+        (Screen::InboxText, '5'),
+        (Screen::Health, '6'),
+        (Screen::Debrief, '7'),
+        (Screen::DebriefText, '7'),
     ];
     for (screen, here) in views {
         for cols in [54, 60, 80, 99, 100, 105, 120, 171] {
             let f = frame(&s, screen, cols, 50);
-            for key in ['1', '2', '3', '4', '5', '6', 't', 'r', 'q'] {
+            for key in ['1', '2', '3', '4', '5', '6', '7', 't', 'r', 'q'] {
                 assert!(
                     key == here || f.hot.iter().any(|(_, t)| *t == Target::Key(key)),
                     "{screen:?} at {cols}: no click for {key}\n{}",

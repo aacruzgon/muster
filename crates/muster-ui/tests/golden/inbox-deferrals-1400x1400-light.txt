@@ -1,4 +1,4 @@
- muster 1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief     ● live · 2 s  12:42:08
+ muster  1 2 3 4 5 6 7                                                       ● live · 2 s  12:42:08
   ◆ 2 need you    interrupts this hour 0 of 4 · queued 2 · shelving: not built    push: rex
 
  SINCE YOUR LAST LOOK tiers not applied ────────────────────────    YOUR ATTENTION BUDGET default

@@ -1,4 +1,4 @@
- muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief                                                 ● live · 2 s  17:42:08
   ● ops silent    8 working   ready 9   claimed 8   blocked 0   deferred 0   closed today 2   health ok    1st responder mac:orchestrator   +1
 
  Not calm: ops silent.                          │ AGENTS 8 · calm: one line each ──────────────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
@@ -30,7 +30,7 @@
  YOU CAN LEAVE FOR ──────────────────────────── │     app-47  Audit PR #212: login limits                        │ last export
  next known  none in 3 h                        │     2m  finding limiter keyed by IP only; must-fix             │ 22m ≤ 2 h
  estimate    not available yet                  │ ─────────────────────────────────────────────────────────────  │
-                                                │   ◑ build-box:web-theme                                14m     │ 30 checks: 30 ok → 5 Health
+                                                │   ◑ build-box:web-theme                                14m     │ 30 checks: 30 ok → 6 Health
  RECORDED · LAST 2 H 10 ─────────────────────── │     web-9  Dark mode toggle                                    │
  17:31  closed   app-38                         │     3m  progress colours moved to CSS variables; both themes   │ WATCHING FOR YOU as mac:human ─────────────────────────
  17:17  claimed  app-47 by mac:pr212-audit      │                  pass                                          │ answers  ● polled 2 s ago · stream later
@@ -53,5 +53,5 @@
  ■ on you                                       │ CHECKS · CONT. 30 of 30 ok ──────────────────────────────────  │ ✓ drill               decrypt drill passed 3 d ago
                                                 │ ✓ tailscale keys      node keys expire 2027-04-04 (117 d)      │ ✓ disk free           ok
                                                 │ ✓ conflict rate       0.4% of writes over the last hour        │ ✓ lingering           ok
-                                                │ +15 more → 5 Health                                            │ ✓ clock feed          ok
-  1  overview    2  graph    3  agents    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                       at @overview
+                                                │ +15 more → 6 Health                                            │ ✓ clock feed          ok
+  1  overview    2  roadmap    3  graph    4  agents    5  inbox    6  health    7  debrief    t  text form    r  read now    q  quit                         at @overview

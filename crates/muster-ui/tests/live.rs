@@ -758,7 +758,7 @@ fn a_lost_reply_doesnt_hold_up_a_switch_of_screens() {
         // A frame whose reply is lost: the clock's, within a second or so.
         drawn(&view);
         let pressed = Instant::now();
-        for (key, address) in [(b'5', "@health"), (b'4', "@inbox")] {
+        for (key, address) in [(b'6', "@health"), (b'5', "@inbox")] {
             view.key(key);
             until("the screen didn't change", || {
                 screen(&view.out(), PANE).contains(address)
@@ -789,7 +789,7 @@ fn a_pane_slow_to_parse_isnt_sent_ever_more_frames() {
     view.taking.most_unparsed.store(0, Ordering::SeqCst);
     let began = Instant::now();
     while began.elapsed() < Duration::from_secs(4) {
-        for key in *b"54" {
+        for key in *b"65" {
             view.key(key);
             thread::sleep(Duration::from_millis(30));
         }
@@ -811,7 +811,7 @@ fn a_style_that_couldnt_be_kept_is_said_on_the_screen() {
     // Where `ui.toml` goes there is a directory, which can't be read as a file or written over.
     std::fs::create_dir(view.dir.path().join("muster").join("ui.toml")).expect("made");
     // The Agents tab, the first agent opened, its task, and the whole of it; then `c`.
-    for (keys, address) in [("3", "@agents"), ("j\r", "@agent/"), ("ob", "@task/")] {
+    for (keys, address) in [("4", "@agents"), ("j\r", "@agent/"), ("ob", "@task/")] {
         for key in keys.bytes() {
             view.key(key);
         }
@@ -839,7 +839,7 @@ fn a_signal_waits_for_the_read_positions_being_written() {
     .read();
     view.shows("● live", Duration::from_secs(30));
     // The Agents tab, the first agent selected and opened: it is read as of now.
-    view.key(b'3');
+    view.key(b'4');
     view.shows("@agents", Duration::from_secs(30));
     view.key(b'j');
     view.key(b'\r');
@@ -1115,7 +1115,7 @@ fn notices_are_marked_read_on_the_server_by_key_and_by_click() {
     server.inbox().holds_polls = true;
     let mut view = View::start(&server, PANE).read();
     view.shows("● live", within);
-    view.key(b'4');
+    view.key(b'5');
     view.shows("21 unread as 8 items", within);
     // The oldest alone.
     view.key(b'n');
@@ -1173,7 +1173,7 @@ fn a_mark_the_server_refuses_is_said_and_changes_nothing() {
     server.inbox().refuses = true;
     let mut view = View::start(&server, PANE).read();
     view.shows("● live", within);
-    view.key(b'4');
+    view.key(b'5');
     view.shows("21 unread as 8 items", within);
     view.click("✓ all read");
     view.shows("Mark 21 notices read?", within);
@@ -1192,12 +1192,13 @@ fn the_mouse_alone_goes_everywhere_and_quits() {
     let mut view = View::start(&server, PANE).read();
     view.shows("● live", within);
     for (tab, address) in [
-        ("2 Graph", "@graph"),
+        ("2 Roadmap", "@roadmap"),
+        ("3 Graph", "@graph"),
         // Without images the graph is its text form, whose key row has the other views.
-        (" 3 ", "@agents"),
-        ("5 Health", "@health"),
-        ("6 Debrief", "@debrief"),
-        ("4 Inbox", "@inbox"),
+        (" 4 ", "@agents"),
+        ("6 Health", "@health"),
+        ("7 Debrief", "@debrief"),
+        ("5 Inbox", "@inbox"),
     ] {
         view.click(tab);
         view.shows(address, within);
@@ -1213,7 +1214,7 @@ fn the_mouse_alone_goes_everywhere_and_quits() {
     view.click("esc");
     view.shows("@inbox", within);
     view.click("t  text");
-    view.shows("muster 4 Inbox", within);
+    view.shows("muster 5 Inbox", within);
     view.click("1  overview");
     view.shows("@overview", within);
     view.click(" q ");

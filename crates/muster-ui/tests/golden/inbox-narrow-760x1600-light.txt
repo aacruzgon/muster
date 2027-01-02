@@ -1,4 +1,4 @@
- muster 4 Inbox   ◆ 2 need you
+ muster 5 Inbox   ◆ 2 need you
  interrupts this hour 1 of 4 · queued 3
  shelving: not built
  YOUR INBOX 21 unread as 8 items · read to #1870 ────
@@ -54,4 +54,4 @@
 
 
 
-  1   2   3   5   6   t   r   q  quit       at @inbox
+  1   2   3   4   6   7   t   r   q  quit   at @inbox

@@ -1,4 +1,4 @@
- muster 6 Debrief   ◆ 2 need you
+ muster 7 Debrief   ◆ 2 need you
  since your last look 4h37m · 93 events · 21 notices…
 
  Since you left   13:05 → 17:42 · your last look: re…
@@ -54,4 +54,4 @@
  by time across tasks: GET /v1/events?since=
  (DESIGN.md §8, item 4)
 
-  1   2   3   4   5   t   r   q  @debrief?since=13:05
+  1  2  3  4  5  6  t  r  q   at @debrief?since=13:05

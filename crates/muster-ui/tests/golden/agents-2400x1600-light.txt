@@ -1,4 +1,4 @@
- muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief                                                 ● live · 2 s  17:42:08
   ◆ 1 needs you    8 working   idle 2   ready 9   blocked 1 (1 on you)   health ok    1st responder build-box:orchestrator for ops   +1
 
  ORCHESTRATORS 2 · first responder per project ────────── │ PROJECTS 3 · grouped by project (g: by machine, by orchestrator) ─────────────────────────────────────────────

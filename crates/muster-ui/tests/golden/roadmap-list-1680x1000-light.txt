@@ -1,0 +1,35 @@
+ muster 1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief             ● live · 2 s  17:42:08
+  ◆ 2 need you    6 working ready 10 claimed 6 blocked 1 deferred 1 closed today 5 health ok 1st mac:orchestrator +1
+
+  ROADMAPS 5 projects · one entry each, a click or ↵ opens it ────────────────────────────────────────────────────────
+    project          answers for it      current phase        its progress              in flight  on you        drift
+  ▸ app App          mac:orchestrator    Phase 2 of 3                  9 done · 9 open  ◑ 4        ◆ 2               5
+                     1st, 1m             Phase 2: every gate… next app-46 Drop counters
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ▸ ops Operations   build-box:orchestr… Phase 1 of 2                  11 done · 3 open ◑ 2                          0
+                     1st, 3m             Phase 1: backups pr… next ops-31 Restore drill
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ▸ lab Lab bench    mac:orch-lab        Phase 3 of 3                  4 done · 6 open                               2
+                     quiet 5 d           Phase 3: field trial paused · next lab-88 Cable the rig               2 stale
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ▸ web Web          no orchestrator     no roadmap
+                                         12 open tasks        muster roadmap init TITLE --adopt --project web
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    + 1 project with nothing open and no roadmap  e
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  j k  move    ↵  open    d  drift    e  expand    t  text form    r  read now    q  quit                   at @roadmap

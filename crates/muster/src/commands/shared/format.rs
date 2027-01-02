@@ -220,7 +220,7 @@ fn place_text(place: &PlaceView) -> String {
 }
 
 /// `text`, [`readable`] and with each line break a space: a title may hold one.
-pub(in crate::commands) fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     let lines = text.split(['\r', '\n']).filter(|l| !l.is_empty());
     readable(&lines.collect::<Vec<_>>().join(" ")).into_owned()
 }
@@ -281,7 +281,7 @@ fn event_line(out: &mut dyn Write, e: &HistoryView) -> io::Result<()> {
 }
 
 /// Who made a change.
-pub(in crate::commands) fn who(actor: &ActorView) -> String {
+pub fn who(actor: &ActorView) -> String {
     match actor {
         ActorView::Agent(agent) => agent.to_string(),
         ActorView::System(system) => system.to_string(),

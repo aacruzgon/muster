@@ -16,7 +16,10 @@ Run from this directory: `python3 -I make_fixtures.py`. It writes the snapshots
   and uwb-148 read in full (docs/procedures.md, "The UI");
 - agents.json: wireframe 12's world, at 2026-12-14T17:42:08Z: two orchestrators on two
   machines, three projects with workers holding, idle and finished, a paused one, other
-  sessions, people, views and an agent tied to no project (the Agents tab).
+  sessions, people, views and an agent tied to no project (the Agents tab);
+- roadmap.json: wireframe 13's world, at 2026-12-30T17:42:08Z: five projects, three with a
+  roadmap, its tasks, links and runs (the Roadmap tab). The plans aren't in it: the tests
+  work them out from it with `muster-core`, as `musterd` does (`tests/worlds/roadmap.rs`).
 
 Each also holds the agents list (`GET /v1/agents`): the orchestrator, seen a minute ago,
 and the workers, each holding its claim, so no worker is idle.
@@ -1041,6 +1044,189 @@ def agents_world():
     return snap
 
 
+# Wireframe 13's `app`: (id, title, what it is under, its kind, what more it has). The closed
+# work of each epic is added by `done`.
+PLAN = [
+    ("app-1", "App", None, "epic", {}),
+    ("app-2", "Phase 1: one gateway", "app-1", "epic",
+     {"status": "closed", "outcome": "done", "acceptance": ["one gateway ran a week with no lost frame"]}),
+    ("app-3", "Phase 2: every gateway", "app-1", "epic",
+     {"acceptance": ["no frame lost in 24 h at 40 tags", "a gateway swapped with no config change"]}),
+    ("app-4", "Phase 3: remote updates", "app-1", "epic",
+     {"acceptance": ["an update rolled back by itself", "signed images only"]}),
+    ("app-5", "Later", "app-1", "epic", {"until": "2027-03-01T00:00:00.000000000Z"}),
+    ("app-6", "Upkeep", "app-1", "epic", {}),
+    ("app-20", "Importer", "app-3", "epic", {}),
+    ("app-21", "Frame path", "app-3", "epic", {}),
+    ("app-22", "Rollout", "app-3", "epic", {}),
+    ("app-41", "Move frames off the interrupt", "app-21", "task", {"held": ("mac:app-frames", 192, 11)}),
+    ("app-44", "Ring buffer sizes", "app-21", "task", {"held": ("build-box:app-ring", 48, 9)}),
+    ("app-45", "Pick the radio", "app-21", "task", {"on_you": (212, "Which radio: the sub-GHz one, or the 2.4 GHz one?")}),
+    ("app-46", "Drop counters", "app-21", "task", {"ready": True}),
+    ("app-38", "Frame path rewrite", "app-21", "task", {"status": "closed", "outcome": "superseded"}),
+    ("app-39", "Poll the tags", "app-21", "task", {"status": "closed", "outcome": "wontfix"}),
+    ("app-47", "Swap script", "app-22", "task", {}),
+    ("app-48", "Fallback path", "app-22", "task", {"quiet": 16}),
+    ("app-49", "Roll back by hand", "app-22", "task", {}),
+    ("app-50", "Swap drill", "app-22", "task", {}),
+    ("app-51", "Runbook for a swap", "app-22", "task", {}),
+    *[(f"app-{n}", title, "app-4", "task", {}) for n, title in enumerate(
+        ["Update server", "Signed images", "Staged rollout", "Roll back an update", "Update over the mesh",
+         "Version in the heartbeat", "Update window"], 31)],
+    *[(f"app-{n}", title, "app-5", "task", {}) for n, title in enumerate(
+        ["Mesh relays", "Battery tags", "A phone app", "Tag groups", "Heat maps", "Zones", "Exports", "Webhooks",
+         "Floor plans", "Tag names", "Alarms"], 80)],
+    ("app-60", "Flaky CI test", "app-6", "task", {"held": ("mac:app-ci", 31, 13)}),
+    ("app-61", "Bump the TLS crate", "app-6", "task", {"ready": True}),
+    ("app-63", "Log line on boot", None, "task", {"ready": True}),
+    ("app-64", "Typo in the wizard", None, "task", {"ready": True, "by": "mac:human"}),
+    ("app-66", "Retry on a lost ack", None, "task", {}),
+    ("app-70", "Audit PR #212: Move frames off the interrupt", None, "task", {"held": ("mac:pr212-audit", 26, 12)}),
+    ("ops-1", "Operations", None, "epic", {}),
+    ("ops-2", "Phase 1: backups proven", "ops-1", "epic", {"acceptance": ["a restore every week for a month"]}),
+    ("ops-3", "Phase 2: alerts", "ops-1", "epic", {"acceptance": ["every alert has an owner"]}),
+    ("ops-17", "Rotate nightly backups", "ops-2", "task", {"held": ("build-box:ops-backup", 57, 12)}),
+    ("ops-19", "Renew TLS certificates", "ops-2", "task", {"held": ("build-box:ops-tls", 71, 10)}),
+    ("ops-31", "Restore drill", "ops-2", "task", {"ready": True}),
+    ("ops-32", "Who owns which alert", "ops-3", "task", {}),
+    ("lab-1", "Lab bench", None, "epic", {}),
+    ("lab-2", "Phase 1: one bench", "lab-1", "epic", {"status": "closed", "outcome": "done", "acceptance": ["it runs"]}),
+    ("lab-3", "Phase 2: two rooms", "lab-1", "epic", {"status": "closed", "outcome": "done", "acceptance": ["both run"]}),
+    ("lab-4", "Phase 3: field trial", "lab-1", "epic", {"acceptance": ["a week outdoors"]}),
+    ("lab-88", "Cable the rig", "lab-4", "task", {"ready": True, "quiet": 20}),
+    ("lab-89", "Book the field", "lab-4", "task", {"ready": True, "quiet": 20}),
+    *[(f"lab-{n}", f"Trial day {n - 89}", "lab-4", "task", {}) for n in range(90, 94)],
+    *[(f"web-{n}", f"Page {n}", None, "task", {"ready": n < 4}) for n in range(1, 13)],
+]
+# The closed work: what it is under, its first number, how much is done, and how much dropped.
+DONE = [("app-2", 101, 31, 2), ("app-3", 150, 0, 0), ("app-20", 161, 6, 0), ("app-21", 171, 3, 0), ("app-6", 181, 24, 0),
+        ("ops-2", 101, 11, 0), ("lab-2", 101, 2, 0), ("lab-3", 111, 2, 0), ("lab-4", 121, 4, 0)]
+PLAN_BLOCKS = [("app-45", "app-47"), ("app-47", "app-48"), ("app-48", "app-49"), ("app-47", "app-50"), ("app-50", "app-51"),
+               *[("app-47", f"app-{n}") for n in range(31, 38)], ("app-61", "app-66"), ("ops-31", "ops-32"),
+               *[("lab-88", f"lab-{n}") for n in range(90, 94)], *[("web-1", f"web-{n}") for n in range(4, 13)]]
+# Work found on the way, linked to the task it was found in.
+PLAN_RELATES = [("app-63", "app-41"), ("app-66", "app-44")]
+
+
+def roadmap_world():
+    global NOW
+    was, NOW = NOW, datetime(2026, 12, 30, 17, 42, 8, tzinfo=timezone.utc)
+    snap = world(on_you=False)
+    tasks, details, ready, links = [], [], [], []
+    for tid, title, parent, kind, more in PLAN:
+        extra = {k: more[k] for k in ("outcome", "acceptance") if k in more}
+        status = more.get("status", "open")
+        if "held" in more:
+            holder, claimed, left = more["held"]
+            status = "in_progress"
+            extra.update(claim=claim(holder, claimed, left))
+        if "on_you" in more:
+            since, reason = more["on_you"]
+            status = "blocked"
+            extra.update(blocked={"reason": reason, "on": "person", "since": ts(ago(minutes=since))})
+        if "until" in more:
+            extra["defer_until"] = more["until"]
+        if "by" in more:
+            extra["created_by"] = more["by"]
+        quiet = ago(days=more["quiet"]) if "quiet" in more else ago(hours=5)
+        tasks.append(task(tid, title, status, kind=kind, updated=quiet, **extra))
+        if more.get("ready"):
+            ready.append(tid)
+        if parent:
+            links.append({"kind": "parent_of", "from": parent, "to": tid})
+    for epic, first, done, dropped in DONE:
+        key = epic.split("-")[0]
+        for i in range(done + dropped):
+            tid = f"{key}-{first + i}"
+            tasks.append(task(tid, f"closed work {i + 1}", "closed", outcome="done" if i < done else "wontfix",
+                              updated=ago(days=15 + i)))
+            links.append({"kind": "parent_of", "from": epic, "to": tid})
+    links += [{"kind": "blocks", "from": a, "to": b} for a, b in PLAN_BLOCKS]
+    by_id = {t["id"]: t for t in tasks}
+
+    orch = "mac:orchestrator"
+    sha = HEADS["3f2a1c9"]
+    by_id["app-41"]["procedure"] = run(
+        "audit", {"build": 2, "ci": 2, "audit": 2}, 26,
+        [("build", "mac:app-frames", 50, {"pr": 212, "head": sha, "branch": "agent/app-frames"}),
+         ("ci", orch, 38, {"head": sha})], head="3f2a1c9", awaits="app-70")
+    by_id["app-70"].update(serves={"task": "app-41", "step": "audit", "round": 2}, labels=["audit"])
+    by_id["app-44"]["procedure"] = run("build", {"build": 1}, 48)
+    by_id["app-60"]["procedure"] = run(
+        "ci", {"build": 1, "ci": 1}, 9,
+        [("build", "mac:app-ci", 9, {"pr": 214, "head": HEADS["9b04e77"], "branch": "agent/app-ci"})], head="9b04e77")
+    by_id["ops-17"]["procedure"] = run("build", {"build": 1}, 57)
+    # A change to a phase is the user's to decide, and is asked on the phase.
+    by_id["app-3"]["decisions"] = [question(
+        1, orch, "person", 4,
+        "Move Rollout to Phase 3?\n\n- app-22 and its 5 tasks: Phase 2 to Phase 3\n- gate 2 moves with them",
+        ["apply it", "leave it"])]
+
+    for tid in ("app-3", "app-41", "app-44", "app-45", "app-60", "app-70", "ops-17", "ops-19"):
+        t = by_id[tid]
+        mine = [l for l in links if tid in (l["from"], l["to"])]
+        mine += [{"kind": "relates_to", "from": a, "to": b} for a, b in PLAN_RELATES if tid in (a, b)]
+        notes = [note(tid, t["claim"]["agent"], "progress", "on it", 6)] if "claim" in t else []
+        details.append({"task": t, "links": mine, "notes": notes})
+
+    def worker(aid, seen, tid, orchestrator, kind="claude"):
+        view = watching(agent(aid, kind, seen, claims=[tid], launcher="rex-agent"))
+        if orchestrator:
+            view["orchestrator"] = orchestrator
+        return view
+
+    there = "build-box:orchestrator"
+    views = [
+        watching(agent(orch, "claude", 1, model="opus 5.5", first_days=1), "app"),
+        watching(agent(there, "claude", 3, model="opus 5.5", first_days=3), "ops"),
+        watching(agent("mac:orch-lab", "claude", 5 * 24 * 60, model="opus 5.5", first_days=20), "lab"),
+        watching(agent("mac:human", "human", 38, first_days=40)),
+        watching(agent("mac:muster-ui", "other", 0, first_days=30)),
+        worker("mac:app-frames", 4, "app-41", orch), worker("build-box:app-ring", 6, "app-44", orch, "codex"),
+        worker("mac:app-ci", 2, "app-60", orch), worker("mac:pr212-audit", 2, "app-70", orch),
+        worker("build-box:ops-backup", 5, "ops-17", there), worker("build-box:ops-tls", 7, "ops-19", None),
+    ]
+    views.sort(key=lambda a: (a["machine"], a["name"]))
+
+    names = [("app", "App"), ("arc", "Archive"), ("lab", "Lab bench"), ("ops", "Operations"), ("web", "Web")]
+    roots = {"app", "lab", "ops"}
+    parents = {l["to"]: l["from"] for l in links if l["kind"] == "parent_of"}
+
+    def epics_above(tid):
+        while tid in parents:
+            tid = parents[tid]
+            yield tid
+
+    reads = []
+    for key, _ in names:
+        mine = [t for t in tasks if t["id"].split("-")[0] == key]
+        if not any(t["status"] != "closed" for t in mine):
+            continue
+        counts = {t["id"]: [0, 0] for t in mine if t["kind"] == "epic"}
+        for t in mine:
+            for epic in epics_above(t["id"]) if t["kind"] != "epic" else ():
+                counts[epic][0] += t["status"] == "closed"
+                counts[epic][1] += 1
+        reads.append({"project": key, "at": ts(ago(seconds=2)), "hops": 2, "revs": {t["id"]: t["rev"] for t in mine},
+                      "links": [l for l in links if l["from"].split("-")[0] == key], "epics": counts})
+    yours = you(False)
+    yours["last_read"] = {"agent": "mac:human", "number": 40, "kind": "closed", "task": "app-2",
+                          "created_at": "2026-12-16T09:00:00.000000000Z", "summary": "app-2: closed (done)"}
+    snap.update(
+        projects=[{"key": k, "name": n, "repos": [], "next_number": 400, "created_at": ts(ago(days=40)),
+                   **({"roadmap": f"{k}-1"} if k in roots else {})} for k, n in names],
+        tasks=tasks,
+        ready=ready,
+        details=details,
+        procedures=[procedure("app", "pr", 3, PR_STEPS), procedure("ops", "pr", 3, PR_STEPS)],
+        you=yours,
+        agents={"answered": {"agents": views}},
+        graph={"answered": {"at": ts(ago(seconds=2)), "projects": reads, "roots": [], "not_read": 0}},
+    )
+    NOW = was
+    return snap
+
+
 def main():
     needs = world(on_you=True)
     clear = world(on_you=False)
@@ -1053,7 +1239,7 @@ def main():
                        ("procedures", procedures_world(graph_world(needs))),
                        ("task-detail", detail_world(syl, ("task", "mus-74"))),
                        ("agent-detail", detail_world(syl, ("agent", "mac:r4-notifier"))),
-                       ("agents", agents_world())]:
+                       ("agents", agents_world()), ("roadmap", roadmap_world())]:
         with open(f"{name}.json", "w") as f:
             json.dump(snap, f, separators=(",", ":"))
             f.write("\n")
