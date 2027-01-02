@@ -497,7 +497,9 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   back with a note after two "dead" looks and on `close`, forgotten once the worker ends them. So
   tell workers to take the default lease, never `--lease 8h`. The keeper outlives the worker's own
   task: it leaves only an idle worker that holds nothing, and the next turn starts it again. A
-  worker spawned without a Muster task has none.
+  worker spawned without a Muster task has none. What a failed or killed spawn or retask claimed is
+  never kept: it is written down before the claim, and the keeper releases it once the name's lock
+  is free.
 - **Lease notices.** A pushed `lease_expiring` or `expired` notice about a task the worker
   holds, its own or claimed by hand, never wakes a live worker: `tell` renews the claim itself and
   records the notice as delivered (`events.log`), and a prompt hook leaves out a lease notice its own renewal
@@ -575,7 +577,7 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   prompt, or with the pushed notice. A task a retask took the worker off says nothing more. A task history that stays busy (exit 5, read three times) leaves who
   ended the claim unknown: nothing is recorded or told, and the next renewal asks again
   (GitHub #495).
-- **`rex-agent close NAME`** stops the keeper, releases what the worker claimed by hand, and
+- **`rex-agent close NAME`** (exit 3 while a spawn or retask of NAME runs) stops the keeper, releases what the worker claimed by hand, and
   releases the task with the last report as a `report` note (skipped if the Stop hook already left it); `--done` closes the task with that
   report instead, `--blocked REASON` blocks it on a person. To close the task yourself, do it
   before `close` (or use `--done`); close then says the claim was already over. A procedure's run
