@@ -256,7 +256,7 @@ fn note_block(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {
             return quoted(&n.body).try_for_each(|l| writeln!(out, "    {l}"));
         }
     }
-    readable(&n.body)
+    n.body
         .lines()
         .try_for_each(|l| writeln!(out, "    {l}"))
 }

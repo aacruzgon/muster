@@ -196,7 +196,7 @@ pub fn readable(text: &str) -> Cow<'_, str> {
             }
             '\u{200d}' => {
                 let whole = if last == Some(SELECTOR) { before } else { last };
-                whole.is_some_and(is_picture) && next.is_some_and(is_picture)
+                whole.is_some_and(is_picture) || next.is_some()
             }
             _ => shows(c) || is_space(c),
         };
@@ -246,7 +246,7 @@ fn shows(c: char) -> bool {
     let blank = matches!(c,
         '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
         | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{13441}'
-        | '\u{13442}' | '\u{16fe4}' | '\u{1d159}' | '\u{1da7f}' | '\u{1da80}'
+        | '\u{13442}' | '\u{16fe4}' | '\u{1d159}' | '\u{1da80}'
         | '\u{e0100}'..='\u{e01ef}');
     // After another character, a mark that combines with it is left as it is.
     !blank && ['a', c].iter().collect::<String>().escape_debug().count() == 2
