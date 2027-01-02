@@ -933,6 +933,11 @@ class GuardShellTest(launch.Base):
                     ("gh pr close 5 -c '@google-labs-jules redo'", mentions),
                     ("gh issue reopen 5 --comment '@anthropic-code-agent'", mentions),
                     ("gh pr comment 5 -b '@copilot-swe-agent[bot]'", mentions), ("gh pr comment 5 -b 'see `@cursor`'", mentions),
+                    # After any mark, and in the rendered text: in italics, and with the `@` as an entity.
+                    ("gh pr comment 5 -b '_@copilot_'", mentions), ("gh pr comment 5 -b '__@copilot fix it__'", mentions),
+                    ("gh pr comment 5 -b '.@claude go'", mentions), ("gh pr comment 5 -b 'thanks...@codex go'", mentions),
+                    ("gh pr comment 5 -b '-@copilot'", mentions), ("gh pr comment 5 -b '&#64;copilot fix it'", mentions),
+                    ("gh pr comment 5 -b '&#x40;claude'", mentions), ("gh pr comment 5 -b '&commat;codex'", mentions),
                     ('gh pr comment 5 -b "$(cat <<\'E\'\n@cursoragent\nE\n)"', mentions),
                     ("%s -f body='@copilot fix'" % api, mentions),
                     ("gh api -X PATCH repos/o/r/issues/comments/7 -f body=@copilot", mentions),
@@ -944,6 +949,15 @@ class GuardShellTest(launch.Base):
                     # The closing word inside a heredoc ends it there, and what follows runs.
                     ('gh pr comment 5 -b "$(cat <<\'E\'\nfine\nE\necho $WHO\nE\n)"', unread),
                     ("gh pr comment 5 -F note.md", unread), ("gh pr comment 5 --body-file -", unread),
+                    # The body of an issue or a pull request that is edited.
+                    ("gh pr edit 5 --body '@copilot fix'", mentions), ("gh issue edit 5 -b 'see @claude'", mentions),
+                    ("gh -R o/r pr edit 5 --body=@codex", mentions),
+                    ("gh api -X PATCH repos/o/r/issues/5 -f body='@copilot'", mentions),
+                    ("gh api repos/o/r/issues/5 -f body='@copilot'", mentions),
+                    ("gh api -X PATCH repos/o/r/pulls/5 -F body='_@cursor_'", mentions),
+                    ("gh pr comment 5 -b ''", unread), ("%s -f body={}" % api, unread), ('gh pr close 5 -c ""', unread),
+                    # Where xargs puts what it reads.
+                    ("echo x | xargs -I{} gh pr comment 5 -b {}", unread), ("echo x | xargs gh pr comment 5 -b", unread),
                     ('gh pr comment 5 -b "$BODY"', unread), ('gh pr comment 5 -b "$(cat f)"', unread),
                     ('gh pr comment 5 -b "Done: $(git log -1)"', unread), ("gh issue comment 5 --editor", unread),
                     ("gh pr review 5 -c -e", unread), ('gh pr close 5 -c "$WHY"', unread),
@@ -956,17 +970,25 @@ class GuardShellTest(launch.Base):
             for command in (
                     "gh pr comment 5 -b 'copilot did it'", "gh pr comment 5 -b 'mail someone@claude.example.com'",
                     "gh pr comment 5 -b '@alice please look'", "gh pr comment 5 -b '@copilot-fan and @claude/reviewers'",
+                    "gh pr comment 5 -b '@copilot_x and a.b+c@copilot.example.com'",
                     "gh pr comment 5 -b 'costs $5, see `x`'", 'gh pr comment 5 -b "All green."',
                     'gh pr comment 5 -b "$(cat <<\'E\'\nfixed in `abc` for $HOME\nE\n)"',
+                    "gh pr edit 5 --body 'copilot did it'", "gh pr edit 5 --body-file b.md", "gh issue edit 5 --add-label x",
+                    "gh pr edit 5 --add-reviewer @copilot", "gh pr edit 5 --title '-b @copilot'",
+                    "gh api -X PATCH repos/o/r/issues/5 -F body=@b.md", "gh api -X GET repos/o/r/issues/5 -f body=@copilot",
+                    "gh api -X PATCH repos/o/r/issues/5 -f title='for @copilot' -f body=x", "gh api -X PATCH repos/o/r/issues/5 -f body=x",
+                    "gh pr comment 5 -b 'a {} in the text'", "gh api -X PATCH repos/o/r/issues/5 -f body=",
                     "gh pr review 5 --approve", "gh pr close 5", "gh pr create -t x -b '@copilot'", "gh issue create -t x -b '@claude'",
                     "%s --jq '.[].body'" % api, "gh api -X DELETE repos/o/r/issues/comments/7",
                     """gh api graphql -f query='mutation($t: ID!) { resolveReviewThread(input: {threadId: $t}) { x } }' -f t=\"$T\"""",
                     "git commit -m '@copilot'"):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
             for command in ("{ c='gh pr comment 5 -b @copilot'; }", "$GH pr comment 5 -b '@copilot'",
-                            "{ c='gh issue close 5 -c @claude'; }"):
+                            "{ c='gh issue close 5 -c @claude'; }", "{ c='gh pr edit 5 --body @copilot'; }",
+                            "$GH issue edit 5 -b '@claude'", "{ c='gh api -X PATCH repos/o/r/issues/5 -f body=@copilot'; }"):
                 self.assertIn("(%s, in a form" % mentions, self.ra.guard_reason(command, self.tmp.name) or "", command)
-            for command in ("{ gh pr view 5; echo @copilot; }", "$GH pr comment 5 -b 'copilot'"):
+            for command in ("{ gh pr view 5; echo @copilot; }", "$GH pr comment 5 -b 'copilot'",
+                            "{ gh pr edit 5 --add-reviewer @copilot; }"):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
             self.assertIsNone(self.ra.guard_reason("gh pr comment 5 -b '@copilot'", self.tmp.name))

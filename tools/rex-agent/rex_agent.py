@@ -5627,8 +5627,10 @@ _ASSIGNS = "assigning a coding agent"
 _AGENTS = (r"copilot(?:-swe-agent)?|claude|codex|(?:anthropic|openai)-code-agent|devin-ai-integration|"
            r"google-labs-jules|cursor(?:agent)?")
 _AGENT_LOGIN = re.compile(r"(?i)(?:%s)(?:\[bot\])?|[\w-]+\[bot\]" % _AGENTS)
-# A mention of one in a comment starts it too: not in an address, nor a team's or a longer name.
-_MENTION = re.compile(r"(?i)(?<![\w@.+-])@(?:%s)(?![\w/-])" % _AGENTS)
+# A mention of one in a comment starts it too: not in an address, nor a team's or a longer name. GitHub
+# takes one after any mark (`.@x`) and in the rendered text, so in `_@x_` and with the `@` as an entity.
+_MENTION = re.compile(r"(?i)(?<![a-z0-9])(?:@|&#0*64;|&#x0*40;|&commat;)(?:%s)(?![a-z0-9/-]|_+[a-z0-9])"
+                      % _AGENTS)
 _MENTIONS, _BODY_UNREAD = "mentioning a coding agent", "a comment that can't be read"
 # The GraphQL mutations that can say who is assigned.
 _ASSIGNING_MUTATIONS = {"createIssue", "updateIssue", "updatePullRequest", "addAssigneesToAssignable",
@@ -6319,11 +6321,30 @@ def _body_read(value, command):
     return value if not re.search(r"[$`]", value) or "'%s'" % value in command else None
 
 
+def _edit_mentions(seg):
+    """Whether SEG writes a mention of a coding agent into the body of an issue or a pull request that
+    it edits. A body from a file is not read: that is how a worker writes its pull request's."""
+    if os.path.basename(seg[0]) != "gh":
+        return False
+    args = _gh_words(seg[1:])
+    if args[:1] == ["api"]:
+        path, method, flags = _gh_api(args)
+        return (method not in ("GET", "HEAD", "DELETE") and bool(re.search(r"(?:\A|/)(?:issues|pulls)/[^/]+\Z", _gh_api_route(path)))
+                and any(flag in ("-f", "-F", "--raw-field", "--field") and field.startswith("body=")
+                        and _MENTION.search(field) for flag, field in flags))
+    words, flags = _flags(args, "bFtBmR", {"--body", "--body-file", "--title", "--base", "--milestone", "--repo"})
+    return words[1:2] == ["edit"] and words[:1] in (["pr"], ["issue"]) and any(
+        flag in ("-b", "--body") and _MENTION.search(value) for flag, value in flags)
+
+
 def mention_rule(command):
     """Whether COMMAND posts a comment or a review on GitHub that mentions a coding agent, which starts
-    it (_MENTIONS), or one whose body can't be read (_BODY_UNREAD). None if neither."""
+    it, or writes one into an edited body (_MENTIONS), or posts one whose body can't be read
+    (_BODY_UNREAD). None if neither."""
     unread = False
     for cmd in _commands(command):
+        if _edit_mentions(cmd.words):
+            return _MENTIONS
         found = gh_comment(cmd.words)
         if not found:
             continue
@@ -6348,7 +6369,9 @@ def mention_rule(command):
             bodies = [(value, False, True) for flag, value in flags if flag in ("-b", "--body")]
             unread = unread or any(flag in ("-F", "--body-file", "-e", "--editor") for flag, _ in flags)
         for value, typed, body in bodies:
-            text = None if typed and value.startswith("@") else _body_read(value, command)
+            # An empty one or `{}` is where xargs puts what it reads.
+            empty = value in ("", "{}")
+            text = None if empty or typed and value.startswith("@") else _body_read(value, command)
             if _MENTION.search(value if text is None else text):
                 return _MENTIONS
             unread = unread or body and text is None
@@ -6461,7 +6484,8 @@ def beyond_rule(command, cwd):
     if agent_write() and worker_pr_only_repo(cwd):
         return _ASSIGNS
     if (has("gh", "comment|review|comments|replies|reviews|graphql|--comment")
-            or has("gh", "close|reopen", r"-[a-z]*c\w*")) and _MENTION.search(text) and worker_pr_only_repo(cwd):
+            or has("gh", "close|reopen", r"-[a-z]*c\w*") or has("gh", "edit", "-b|--body")
+            or has("gh", "api", "body")) and _MENTION.search(text) and worker_pr_only_repo(cwd):
         return _MENTIONS
     if (has("merge-pr") or has("gh", "pr", "merge")
             or has("gh", "api", "merge|merges|merge-upstream|update-branch|refs|contents|protection|rulesets|"

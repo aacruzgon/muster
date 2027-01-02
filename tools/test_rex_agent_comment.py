@@ -364,7 +364,8 @@ class PostTest(CommentBase):
 
     def test_a_text_that_mentions_a_coding_agent_is_not_posted(self):
         """The mention would start it: also in code, and in any part of a review."""
-        for text in ("@copilot fix it", "ask @Claude.", "see `@codex`", "```\n@cursor\n```", "@copilot-swe-agent[bot]"):
+        for text in ("@copilot fix it", "ask @Claude.", "see `@codex`", "```\n@cursor\n```", "@copilot-swe-agent[bot]",
+                     "_@copilot_", "done...@copilot fix it", "&#64;copilot"):
             self.write(os.path.join(self.wt, "body.md"), text)
             self.refused("coding agent", "5", "--body-file", "body.md")
         for review in ({"body": "@copilot"}, {"body": "ok", "comments": [{"path": "a", "line": 1, "body": "@claude"}]}):

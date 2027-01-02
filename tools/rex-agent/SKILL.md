@@ -889,15 +889,21 @@ rex-agent spawn --account work [--require-quota] ...
   So is **handing an issue or a pull request to a hosted coding agent**, which starts it: `gh issue`
   or `gh pr` `create` and `edit` with `--assignee` or `--add-assignee`, a `gh api` write of
   `assignees` or `agent_assignment` (in a field or the route's query), and a GraphQL
-  `agentAssignment`, `assigneeIds`, `actorIds`, `actorLogins` or `assignees: [{actorId}]`. The agents are known by login (Copilot, Claude, Codex, Devin, Jules, Cursor) and
-  any `[bot]`; a login that isn't written out (an empty one or `{}`, as xargs fills them, too), an
-  ID and an issue's `--input` body are refused, as what can't be read. A person's login passes, and
+  `agentAssignment`, `assigneeIds`, `actorIds`, `actorLogins` or `assignees: [{actorId}]`. The
+  agents are known by login (Copilot, Claude, Codex, Devin, Jules, Cursor) and any `[bot]`; a
+  login that isn't written out (an empty one or `{}`, as xargs fills them, too), an ID and an
+  issue's `--input` body are refused, as what can't be read. A person's login passes, and
   `@me`. **A mention starts an agent too**, so a comment or a review with `@copilot` or another of
   these logins is refused, in code as well (write the name without the `@`): by `gh` or `gh api` in
-  a worker, and by `rex-agent comment` for anyone. In a worker, a body that can't be read (`-F`, a
-  variable, a substitution other than a quoted heredoc, the editor, `--input`) is refused too. Not
-  seen: an agent under another login, a label that starts one, a mention in the body of a new issue
-  or pull request, and `gh issue create --recover`.
+  a worker, and by `rex-agent comment` for anyone. It counts after any mark (`.@copilot`,
+  `_@copilot_`) and with the `@` as an entity (`&#64;`), but not in an address, a team's name or a
+  longer one. In a worker, a comment whose body can't be read (`-F`, a variable, a substitution
+  other than a quoted heredoc, an empty one or `{}`, the editor, `--input`) is refused too, and so
+  is a mention written into a body that `gh pr edit`, `gh issue edit` or a `gh api` write changes.
+  Not seen: an agent under another login, a label that starts one, a mention in the body of a new
+  issue or pull request or of an edited one taken from a file, one in a discussion comment, a body
+  that can't be read behind a variable that names the command (`$GH pr comment 5 -F note.md`), and
+  `gh issue create --recover`.
   Workers push their own branch, open a PR, report its number and stop; the
   orchestrator merges. Brief workers in such a repo to do exactly that. Of `gh api`, a read passes,
   whatever the route. A REST call that writes (`-X` or `--method` other than `GET` or `HEAD`, or a
