@@ -25,7 +25,6 @@ mod helper;
 mod token_fd;
 
 use std::ffi::OsString;
-use std::io::Write as _;
 
 use muster_api::Problem;
 use muster_core::{ExitCode, readable};
