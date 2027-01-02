@@ -600,7 +600,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         let read = comments.read(&with, &watched, sweep);
         let pause = if read.is_ok() {
             comments.failures = 0;
-            comments::PACE
+            comments::PACE * 2
         } else {
             comments.failures += 1;
             pause_after(comments.failures - 1)

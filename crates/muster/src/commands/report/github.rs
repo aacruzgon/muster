@@ -559,7 +559,10 @@ impl Forge for Gh {
         let what = "what an account may do";
         let path = format!("repos/{}/collaborators/{login}/permission", self.repository);
         let answer: Permission = read(what, &self.body(what, &[&path])?)?;
-        Ok(matches!(answer.permission.as_str(), "admin" | "write"))
+        Ok(matches!(
+            answer.permission.as_str(),
+            "admin" | "write" | "read"
+        ))
     }
 
     fn is_gone(&self, pull: u64, place: Place) -> Result<bool, GithubError> {
