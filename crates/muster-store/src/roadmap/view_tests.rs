@@ -185,54 +185,59 @@ impl Writes {
     }
 }
 
+/// A plan as it was shown on a date, and what has changed in it since: two phases under a root, and
+/// under the first a closed epic that has left the plan with all that is under it, which hasn't
+/// changed.
+async fn changed_plan() -> (Writes, Timestamp, Roadmap) {
+    let store = mem_store().await;
+    let sql = "CREATE project:a SET name = 'a'";
+    let _ = raw(&store).run_text(sql).await.unwrap();
+    let mut plan = Writes { store, writes: 0 };
+    for (n, parent) in [
+        (1, None),
+        (2, Some(1)),
+        (3, Some(1)),
+        (4, Some(2)),
+        (5, Some(4)),
+    ] {
+        plan.create(n, TaskKind::Epic, parent).await;
+    }
+    for (n, parent) in [
+        (6, Some(5)),
+        (7, Some(5)),
+        (8, Some(2)),
+        (9, Some(3)),
+        (10, None),
+    ] {
+        plan.create(n, TaskKind::Task, parent).await;
+    }
+    let root = RoadmapChange::Root {
+        epic: RootEpic::Existing(id(1)),
+        adopt: Adopt::These(Vec::new()),
+    };
+    plan.change(root).await;
+    for n in [6, 7, 5, 4] {
+        plan.close(n, Outcome::Done).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let date = Timestamp::now();
+    let shown = plan.read(PlanTime::Now, SignedDuration::ZERO).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    plan.place(4, Destination::Out).await;
+    plan.place(8, Destination::Under(id(3))).await;
+    plan.close(9, Outcome::Wontfix).await;
+    plan.place(10, Destination::Under(id(2))).await;
+    plan.create(11, TaskKind::Task, Some(2)).await;
+    (plan, date, shown)
+}
+
 /// Work that hasn't changed is found by what it was under: with clocks that agree, only what has
 /// changed since the date is read beside the plan, and the answer is the same as from every task
 /// with every event.
 #[test]
 fn what_hasnt_changed_is_found_by_what_has() {
     run(|| async {
-        let store = mem_store().await;
-        let sql = "CREATE project:a SET name = 'a'";
-        let _ = raw(&store).run_text(sql).await.unwrap();
-        let mut plan = Writes { store, writes: 0 };
-        // Two phases under a root; under the first, an epic with an epic and its tasks.
-        for (n, parent) in [
-            (1, None),
-            (2, Some(1)),
-            (3, Some(1)),
-            (4, Some(2)),
-            (5, Some(4)),
-        ] {
-            plan.create(n, TaskKind::Epic, parent).await;
-        }
-        for (n, parent) in [
-            (6, Some(5)),
-            (7, Some(5)),
-            (8, Some(2)),
-            (9, Some(3)),
-            (10, None),
-        ] {
-            plan.create(n, TaskKind::Task, parent).await;
-        }
-        let root = RoadmapChange::Root {
-            epic: RootEpic::Existing(id(1)),
-            adopt: Adopt::These(Vec::new()),
-        };
-        plan.change(root).await;
-        for n in [6, 7, 5, 4] {
-            plan.close(n, Outcome::Done).await;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let date = Timestamp::now();
-        let shown = plan.read(PlanTime::Now, SignedDuration::ZERO).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // The closed epic leaves the plan with all that is under it, and nothing under it changes.
-        plan.place(4, Destination::Out).await;
-        plan.place(8, Destination::Under(id(3))).await;
-        plan.close(9, Outcome::Wontfix).await;
-        plan.place(10, Destination::Under(id(2))).await;
-        plan.create(11, TaskKind::Task, Some(2)).await;
-
+        let (plan, date, shown) = changed_plan().await;
         for time in [PlanTime::At(date), PlanTime::Since(date)] {
             let narrow = plan.read(time, SignedDuration::ZERO).await;
             let wide = plan.read(time, SignedDuration::from_hours(1)).await;
@@ -257,5 +262,44 @@ fn what_hasnt_changed_is_found_by_what_has() {
             ]
         );
         assert_eq!(since.changes[4].reason.as_deref(), Some("no more"));
+    });
+}
+
+/// With no time left the epics' events are read all the same, since without them there is no plan
+/// to show. The other tasks that have changed are named as unread, and the answer isn't whole.
+#[test]
+fn without_time_the_epics_events_are_read_and_the_rest_is_named() {
+    run(|| async {
+        let (plan, date, _) = changed_plan().await;
+        let query = RoadmapQuery {
+            project: id(1).project,
+            view: PlanView::Summary,
+            time: PlanTime::At(date),
+        };
+        let (query, now) = (&query, Timestamp::now());
+        let history = plan.store.read(|tx| async move {
+            let result = async {
+                let enough = Instant::now() + Duration::from_secs(60);
+                let (plan, roots) = facts(&tx, query, now, enough).await?;
+                plan.history(roots, (date, date), Instant::now()).await
+            }
+            .await;
+            (tx, result)
+        });
+        let history = history.await.unwrap();
+        assert_eq!(history.unread, [8, 9, 10, 11].map(id).into());
+        let told: BTreeSet<&TaskId> = history.events.iter().map(|e| &e.task).collect();
+        assert!(told.contains(&id(4)), "{told:?}");
+        assert!(told.is_disjoint(&history.unread.iter().collect()));
+        assert!(history.facts.truncated || !history.facts.cut.is_empty());
+        let view = PlanView::Plan {
+            under: None,
+            closed: true,
+        };
+        let then = muster_core::dated_roadmap(&history.facts, &history, &view, query.time, now);
+        let then = then.unwrap();
+        assert!(then.truncated);
+        let ids = then.nodes.iter().map(|n| n.id.clone());
+        assert!(ids.collect::<BTreeSet<_>>().is_disjoint(&history.unread));
     });
 }
