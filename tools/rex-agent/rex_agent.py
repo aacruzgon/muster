@@ -4589,7 +4589,9 @@ _ANSI_LETTERS = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n":
 
 def _ansi(text):
     """What $'TEXT' stands for, as bash and zsh read it. An escape they don't know is read as its
-    character, and a NUL ends the text, as it does in bash."""
+    character. A NUL at the end is dropped. bash ends the text at one and zsh's eval goes on, so a NUL
+    that text follows can't be read, and the guard refuses the command. Not read: bash's `\\x{41}`, and zsh's `\\C-x`
+    and `\\M-x`."""
     def one(found):
         octal, short, medium, wide, control, other = found.groups()
         if control is not None:
@@ -4599,7 +4601,10 @@ def _ansi(text):
         code = int(octal, 8) & 0xff if octal else int(short or medium or wide, 16)
         return chr(code) if code < 0xd800 or 0xdfff < code <= 0x10ffff else "?"
 
-    return _ANSI_ESCAPE.sub(one, text).partition("\0")[0]
+    text, _, after = _ANSI_ESCAPE.sub(one, text).partition("\0")
+    if after:
+        raise RecursionError("a NUL in $'...'")
+    return text
 
 
 class _OutOfTime(BaseException):
@@ -6285,7 +6290,7 @@ def beyond_rule(command, cwd):
 
     def gh_write():
         return (has("gh", within=by_name) and (any(has(*pair, within=by_name) for pair in _GH_PAIRS)
-                                               or has("pr", "close", "-d|--delete-branch", within=by_name))
+                                               or has("pr", "close", r"-d\w*|--delete-branch", within=by_name))  # `-dR o/r` too
                 or has("gh") and (any(soon(*pair) for pair in _GH_PAIRS)
                                   or soon("pr", "close") and later("close", "-d|--delete-branch")))
 
@@ -6328,8 +6333,8 @@ def guard_reason(command, cwd):
     try:
         return _broken_rule(command, cwd)
     except (RecursionError, _OutOfTime):  # a hook that fails or times out lets the command run
-        return ("rex-agent blocked this command: it nests too deeply, or is too long, for the "
-                "guard to read.")
+        return ("rex-agent blocked this command: it nests too deeply, is too long, or has text after "
+                "a NUL in a $'...', for the guard to read.")
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, before)

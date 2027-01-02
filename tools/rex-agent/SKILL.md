@@ -829,7 +829,8 @@ rex-agent spawn --account work [--require-quota] ...
   limit, not a bug. **The known limits**, for every rule below that reads a command: a name that
   isn't written out, built by a variable (`$K 1`), a substitution, a glob
   (`/usr/bin/pkil?`), or `$'…'` escapes in a line with a form it may not read (below; elsewhere they
-  are decoded); a command, or a part of one, kept in a variable or an array
+  are decoded, but for bash's `\x{…}` and zsh's `\C-x` and `\M-x`; one with text after a NUL is
+  refused); a command, or a part of one, kept in a variable or an array
   (`c='…'; eval "$c"`, `"${cmd[@]}"`, `muster close p-1 $F`, `git push origin HEAD:$B`); a keyword
   spelled in parts
   (`ca''se`); an alias from an earlier

@@ -747,7 +747,8 @@ class GuardShellTest(launch.Base):
                 ("gh repo edit --default-branch x", "gh repo edit"), ("gh repo edit o/r --enable-auto-merge", "gh repo edit"),
                 ("gh release create v1", "gh release create"), ("gh release new v1 --target x", "gh release new"),
                 ("gh release -R o/r create v1", "gh release create"), ("gh release -t x create v1", "gh release create"),
-                ("gh repo -t x sync", "gh repo sync"), ("gh issue -t x develop 5", "gh issue develop"), ("gh release edit v1 --tag v2", "gh release edit"),
+                ("gh repo -t x sync", "gh repo sync"), ("gh skill -t x publish", "gh skill publish"),
+                ("gh agent-task -t x create y", "gh agent-task create"), ("gh issue -t x develop 5", "gh issue develop"), ("gh release edit v1 --tag v2", "gh release edit"),
                 ("gh release delete v1 --cleanup-tag -y", "gh release delete"),
                 ("gh pr close 5 -d", "gh pr close --delete-branch"),
                 ("gh pr close -d 5", "gh pr close --delete-branch"),
@@ -790,6 +791,7 @@ class GuardShellTest(launch.Base):
                             # A quoted `;` or `|`, and more flags, where a variable names the command.
                             '$GH pr close 5 --comment "superseded; see 6" --delete-branch',
                             '$SUDO -n gh pr close 5 -c "a | b" -d', 'gh pr $X close 5 -c "a && b" -d',
+                            "$GH pr close 5 -dR o/r", "$GH pr close 5 -dc done",
                             "$GH pr --repo o/r --hostname github.com update-branch 5",
                             '$GH pr -R "$(git remote get-url origin | cut -d/ -f2)" update-branch 5',
                             # In a line with a block too.
@@ -1042,17 +1044,22 @@ class GuardShellTest(launch.Base):
 
     def test_the_escapes_of_a_dollar_quoted_string_are_read(self):
         """As bash and zsh read them, so a name can't hide in one and a newline ends a comment."""
-        self.assertEqual(self.ra._ansi(r"\a\b\e\E\f\n\r\t\v|\\|\'|\"|\101\x41\u0041\U00000041|\cJ|\q|\xg"),
-                         "\a\b\x1b\x1b\f\n\r\t\v|\\|'|\"|AAAA|\n|q|xg")
-        self.assertEqual((self.ra._ansi(r"a\0b"), self.ra._ansi(r"a\x00b"), self.ra._ansi(r"\UFFFFFFFF\ud800")),
-                         ("a", "a", "??"))
-        for command in ("$'\\x70kill' x", "p$'\\153'ill x", "$'\\u0070kill' x", "$'\\U00000070kill' x", "$'pki\\0z'll x"):
+        self.assertEqual(self.ra._ansi(r"\a\b\e\E\f\n\r\t\v|\\|\'|\"|\101\x41\u0041\U00000041|\cJ\cj|\q|\xg|\1011\501\x4A"),
+                         "\a\b\x1b\x1b\f\n\r\t\v|\\|'|\"|AAAA|\n\n|q|xg|A1AJ")
+        self.assertEqual((self.ra._ansi(r"a\0"), self.ra._ansi(r"\x00"), self.ra._ansi(r"\UFFFFFFFF\ud800")),
+                         ("a", "", "??"))
+        for command in ("$'\\x70kill' x", "p$'\\153'ill x", "$'\\u0070kill' x", "$'\\U00000070kill' x"):
             self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
         self.assertEqual(self.ra.merge_rule("gh pr $'m\\x65rge' 5"), "gh pr merge")
         for end in ("\\x0a", "\\012", "\\u000a", "\\U0000000a", "\\cJ", "\\r", "\\x0d"):
             command = "gh api graphql -f query=$'query { a } # c%smutation { updateRef(input: {}) { x } }'" % end
             self.assertEqual(self.ra.merge_rule(command), "a write through gh api", command)
-        for command in ("echo $'a\\tb\\x41'", "git commit -m $'a\\nb pkill'",
+        # bash ends the text at a NUL and zsh's eval goes on, so what follows one can't be read.
+        for command in ("eval $'true a\\0\\npkill x'", "eval $'true\\x00\\npkill x'", "$'pki\\0z'll x",
+                        "echo $'a\\c@b'", "echo $'a\\u0000b'"):
+            self.assertIn("NUL", self.ra.guard_reason(command, self.tmp.name) or "", command)
+        for command in ("while IFS= read -r -d $'\\0' f; do echo \"$f\"; done", "tr $'\\0' '\\n' < f",
+                        "grep -z $'a\\0' f", "echo $'a\\tb\\x41'", "git commit -m $'a\\nb pkill'",
                         "gh api graphql -f query=$'query {\\x0a a # updateRef\\x0a}'"):
             self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
 
