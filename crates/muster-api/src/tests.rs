@@ -1211,6 +1211,69 @@ fn a_roadmap_view_says_what_the_design_draws() {
     assert_eq!(v(&TaskView::exported(&ranked))["rank"], "i");
 }
 
+/// A plan since a date: what each epic gained, and each change with who made it.
+#[test]
+fn a_roadmap_since_a_date_says_what_has_changed() {
+    let facts = plan_facts();
+    let at: jiff::Timestamp = t0();
+    let since = at - jiff::SignedDuration::from_hours(1);
+    let event = |task: &str, before: Value, after: Value| {
+        let entry = muster_core::HistoryEntry {
+            id: "ev1".parse().unwrap(),
+            task: Some(muster_core::EventTask {
+                id: task.parse().unwrap(),
+                position: muster_core::HistoryPosition {
+                    task_rev: muster_core::Revision::FIRST,
+                    seq: 0,
+                },
+            }),
+            actor: muster_core::Actor::Agent("mac:orch".parse().unwrap()),
+            verb: muster_core::EventVerb::Placed,
+            before: Some(before),
+            after: Some(after),
+            at,
+        };
+        muster_core::PlanEvent::of(&entry).unwrap().unwrap()
+    };
+    let history = muster_core::PlanHistory {
+        events: vec![
+            event(
+                "uwb-3",
+                json!({"parent": null}),
+                json!({"parent": "uwb-2", "reason": "why"}),
+            ),
+            event("uwb-6", json!({"parent": "uwb-2"}), json!({"parent": null})),
+        ],
+        facts: facts.clone(),
+        unread: BTreeSet::new(),
+    };
+    let whole = muster_core::PlanView::Plan {
+        under: None,
+        closed: false,
+    };
+    let time = muster_core::PlanTime::Since(since);
+    let read = muster_core::dated_roadmap(&facts, &history, &whole, time, at).unwrap();
+    let view = v(&RoadmapView::try_from(&read).unwrap());
+    assert_eq!(view["since"], json!(since));
+    assert_eq!(view["current"]["progress"]["added"], 1);
+    assert_eq!(
+        view["changes"],
+        json!([
+            {"kind": "added", "id": "uwb-3", "title": "Fix the parser", "at": at,
+             "actor": {"agent": "mac:orch"}, "reason": "why",
+             "to": {"id": "uwb-2", "title": "Fix the parser"}},
+            {"kind": "moved", "id": "uwb-6", "title": "Fix the parser", "at": at,
+             "actor": {"agent": "mac:orch"},
+             "from": {"id": "uwb-2", "title": "Fix the parser"}}
+        ])
+    );
+    assert_eq!(reread::<RoadmapView>(view.clone()), Ok(view));
+    let time = muster_core::PlanTime::At(since);
+    let read = muster_core::dated_roadmap(&facts, &history, &whole, time, at).unwrap();
+    let view = v(&RoadmapView::try_from(&read).unwrap());
+    assert_eq!((&view["at"], view.get("changes")), (&json!(since), None));
+}
+
 #[test]
 fn a_changes_answer_names_what_it_did() {
     let changes = v(&roadmap_changes());
@@ -2028,7 +2091,7 @@ fn serde_variants<T: DeserializeOwned + Debug>(probe: Value) -> Vec<String> {
     reason = "every set and its places, written out"
 )]
 fn growing_places() -> BTreeSet<&'static str> {
-    let declared: [(&str, &[&str]); 17] = [
+    let declared: [(&str, &[&str]); 18] = [
         (
             "a task's status, kind and outcome",
             &[
@@ -2119,6 +2182,10 @@ fn growing_places() -> BTreeSet<&'static str> {
         (
             "a roadmap's kinds of drift",
             &["DriftCount/properties/kind", "DriftView/properties/kind"],
+        ),
+        (
+            "the kinds of change to a roadmap",
+            &["PlanChangeView/properties/kind"],
         ),
         (
             "and an export line's `record`",

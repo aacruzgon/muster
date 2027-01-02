@@ -48,8 +48,9 @@ pub use response::{
 };
 pub use roadmap::{
     CurrentPhaseView, DriftCount, DriftView, MovedView, NamedTaskView, NeighbourView, NewRootView,
-    PickOrder, PlaceView, PlanRunView, PositionView, ProgressView, RoadmapBody, RoadmapBodyError,
-    RoadmapChangeBody, RoadmapChanges, RoadmapNodeView, RoadmapParams, RoadmapView,
+    PickOrder, PlaceView, PlanChangeView, PlanRunView, PositionView, ProgressView, RoadmapBody,
+    RoadmapBodyError, RoadmapChangeBody, RoadmapChanges, RoadmapNodeView, RoadmapParams,
+    RoadmapView, UnshownRoadmap,
 };
 pub use version::{CliVersion, cli_too_old};
 pub use view::{

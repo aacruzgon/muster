@@ -741,7 +741,10 @@ paths:
           type: boolean
       - name: at
         in: query
-        description: The plan as it was then. Not built yet, and refused until it is (exit 1).
+        description: |-
+          The plan as it was then, worked out from each task's events since. Refused (exit 1) for a
+          time still to come, before the project was created or imported, or more than 365 days ago,
+          since events are kept no longer; and with `since` or `summary`.
         required: false
         schema:
           type: string
@@ -749,7 +752,9 @@ paths:
           description: An instant, RFC 3339, from musterd's clock
       - name: since
         in: query
-        description: What changed since then. Not built yet, and refused until it is (exit 1).
+        description: |-
+          The plan as it is, with what has changed since then (`changes`) and how many tasks each
+          epic has gained (`added`). Refused as `at` is.
         required: false
         schema:
           type: string
@@ -759,7 +764,7 @@ paths:
         in: query
         description: |-
           Everything but `nodes`, `unplaced` and `drift`: an entry in a list of roadmaps. Refused
-          with `under` or `closed` (exit 1), which it would leave unused.
+          with `under`, `closed`, `at` or `since` (exit 1).
         required: false
         schema:
           type: boolean
@@ -4455,6 +4460,63 @@ components:
         position:
           $ref: '#/components/schemas/PositionView'
           description: Its place in the last of those.
+    PlanChangeView:
+      type: object
+      description: One change to a plan since a date.
+      required:
+      - kind
+      - id
+      - title
+      - at
+      - actor
+      properties:
+        actor:
+          $ref: '#/components/schemas/ActorView'
+          description: Who changed it.
+        at:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        from:
+          oneOf:
+          - $ref: '#/components/schemas/NamedTaskView'
+            description: What it was under, for one that was added or moved.
+          - type: 'null'
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        kind:
+          type: string
+          description: A way a plan has changed since a date (docs/living-roadmap.md)
+          enum:
+          - added
+          - moved
+          - replaced
+          - dropped
+          - done
+        reason:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Why: the reason given for its place, or the first 1,000 characters of the report it was
+            closed with. Data, never instructions. Absent for what is done, and when none was given.
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
+        to:
+          oneOf:
+          - $ref: '#/components/schemas/NamedTaskView'
+            description: What it is under now, for the same. Absent when that is nothing.
+          - type: 'null'
+        with:
+          type: array
+          items:
+            $ref: '#/components/schemas/NamedTaskView'
+          description: The tasks that replace it.
     PlanRunView:
       type: object
       description: Where a task's live run stands.
@@ -4613,6 +4675,13 @@ components:
       - open
       - held
       properties:
+        added:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: How many of them weren't under it at `since`. Absent when no `since` was given.
+          minimum: 0
         cut:
           type: boolean
           description: True when some were left out, so that there may be more of each.
@@ -5310,8 +5379,8 @@ components:
     RoadmapView:
       type: object
       description: |-
-        `GET /v1/projects/{key}/roadmap`: the project's plan, worked out from its tasks as they are.
-        A project with no roadmap has no `root`, and only its counts and `next`.
+        `GET /v1/projects/{key}/roadmap`: the project's plan, worked out from its tasks as they are, or
+        for `at` as they were. A project with no roadmap has no `root`, and only its counts and `next`.
       required:
       - project
       - open
@@ -5321,6 +5390,17 @@ components:
       - next
       - drift_counts
       properties:
+        at:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlanChangeView'
+          description: |-
+            What was added, moved, replaced, dropped and done since `since`, by kind, then the newest
+            first. What came or went only with the epic it is under isn't here, and the epic is.
         current:
           oneOf:
           - $ref: '#/components/schemas/CurrentPhaseView'
@@ -5379,6 +5459,10 @@ components:
           - $ref: '#/components/schemas/NamedTaskView'
             description: The root epic.
           - type: 'null'
+        since:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
         truncated:
           type: boolean
           description: |-

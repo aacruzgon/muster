@@ -12,8 +12,8 @@ use utoipa::{PartialSchema, ToSchema};
 
 use muster_core::{
     AgentKind, BlockedOn, ClaimEnd, ClaimMode, DisplayStatus, DriftKind, EventVerb, LinkKind,
-    MemoryLevel, NoteKind, NoteSource, NoticeKind, Outcome, PhaseState, PlanReason, ProjectName,
-    Rank, RenewMode, Repeat, SearchField, Status, SystemActor, TaskKind,
+    MemoryLevel, NoteKind, NoteSource, NoticeKind, Outcome, PhaseState, PlanChangeKind, PlanReason,
+    ProjectName, Rank, RenewMode, Repeat, SearchField, Status, SystemActor, TaskKind,
 };
 
 /// The wire names of `values`, in order.
@@ -140,6 +140,12 @@ pub(crate) fn drift_kind() -> Object {
     one_of(
         &DriftKind::ALL,
         "A way the plan and the work disagree (docs/living-roadmap.md)",
+    )
+}
+pub(crate) fn plan_change_kind() -> Object {
+    one_of(
+        &PlanChangeKind::ALL,
+        "A way a plan has changed since a date (docs/living-roadmap.md)",
     )
 }
 pub(crate) fn pick_order_or_null() -> Object {

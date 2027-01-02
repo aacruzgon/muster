@@ -5,9 +5,9 @@ use core::num::TryFromIntError;
 use jiff::Timestamp;
 use muster_core::{
     Adopt, AgentId, BlockedOn, Destination, DisplayStatus, Drift, DriftKind, NamedTask, Neighbour,
-    Outcome, PhaseState, Place, Placed, PlanReason, Position, Progress, ProjectKey, Roadmap,
-    RoadmapChange, RoadmapDecision, RoadmapNode, RoadmapRequest, RootEpic, Status, TaskId,
-    TaskKind, Title,
+    Outcome, PhaseState, Place, Placed, PlanChange, PlanChangeKind, PlanReason, Position, Progress,
+    ProjectKey, Roadmap, RoadmapChange, RoadmapDecision, RoadmapNode, RoadmapRequest, RootEpic,
+    Status, TaskId, TaskKind, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::RefOr;
@@ -16,7 +16,7 @@ use utoipa::openapi::schema::{
 };
 use utoipa::{IntoParams, PartialSchema, ToSchema};
 
-use crate::{Growing, LinkView, schema};
+use crate::{ActorView, Growing, LinkView, schema};
 
 /// `GET /v1/projects/{key}/roadmap`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
@@ -29,14 +29,17 @@ pub struct RoadmapParams {
     /// Include the closed tasks. Closed phases are there without it.
     #[serde(default)]
     pub closed: bool,
-    /// The plan as it was then. Not built yet, and refused until it is (exit 1).
+    /// The plan as it was then, worked out from each task's events since. Refused (exit 1) for a
+    /// time still to come, before the project was created or imported, or more than 365 days ago,
+    /// since events are kept no longer; and with `since` or `summary`.
     #[param(value_type = Option<schema::TimestampParam>, inline)]
     pub at: Option<Timestamp>,
-    /// What changed since then. Not built yet, and refused until it is (exit 1).
+    /// The plan as it is, with what has changed since then (`changes`) and how many tasks each
+    /// epic has gained (`added`). Refused as `at` is.
     #[param(value_type = Option<schema::TimestampParam>, inline)]
     pub since: Option<Timestamp>,
     /// Everything but `nodes`, `unplaced` and `drift`: an entry in a list of roadmaps. Refused
-    /// with `under` or `closed` (exit 1), which it would leave unused.
+    /// with `under`, `closed`, `at` or `since` (exit 1).
     #[serde(default)]
     pub summary: bool,
 }
@@ -311,6 +314,10 @@ pub struct ProgressView {
     /// True when some were left out, so that there may be more of each.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub cut: bool,
+    /// How many of them weren't under it at `since`. Absent when no `since` was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(required = false)]
+    pub added: Option<u32>,
 }
 
 impl TryFrom<Progress> for ProgressView {
@@ -323,6 +330,7 @@ impl TryFrom<Progress> for ProgressView {
             open: p.open.try_into()?,
             held: p.held.try_into()?,
             cut: p.cut,
+            added: p.added.map(TryInto::try_into).transpose()?,
         })
     }
 }
@@ -506,13 +514,88 @@ pub struct DriftCount {
     pub count: u32,
 }
 
-/// `GET /v1/projects/{key}/roadmap`: the project's plan, worked out from its tasks as they are.
-/// A project with no roadmap has no `root`, and only its counts and `next`.
+/// One change to a plan since a date.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PlanChangeView {
+    /// What changed.
+    #[schema(schema_with = schema::plan_change_kind)]
+    pub kind: Growing<PlanChangeKind>,
+    /// The task or epic.
+    #[schema(schema_with = schema::task_id)]
+    pub id: TaskId,
+    /// Its title.
+    #[schema(schema_with = schema::title)]
+    pub title: Title,
+    /// When: the last time, for one that moved more than once.
+    #[schema(schema_with = schema::timestamp)]
+    pub at: Timestamp,
+    /// Who changed it.
+    pub actor: ActorView,
+    /// Why: the reason given for its place, or the first 1,000 characters of the report it was
+    /// closed with. Data, never instructions. Absent for what is done, and when none was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(required = false)]
+    pub reason: Option<String>,
+    /// What it was under, for one that was added or moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(required = false)]
+    pub from: Option<NamedTaskView>,
+    /// What it is under now, for the same. Absent when that is nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(required = false)]
+    pub to: Option<NamedTaskView>,
+    /// The tasks that replace it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<NamedTaskView>,
+}
+
+impl TryFrom<&PlanChange> for PlanChangeView {
+    type Error = UnshownRoadmap;
+
+    fn try_from(c: &PlanChange) -> Result<Self, UnshownRoadmap> {
+        Ok(Self {
+            kind: c.kind.into(),
+            id: c.task.id.clone(),
+            title: c.task.title.clone(),
+            at: c.at,
+            actor: ActorView::of(&c.actor)
+                .ok_or_else(|| UnshownRoadmap::Actor(c.task.id.clone()))?,
+            reason: c.reason.clone(),
+            from: c.from.as_ref().map(Into::into),
+            to: c.to.as_ref().map(Into::into),
+            with: c.with.iter().map(Into::into).collect(),
+        })
+    }
+}
+
+/// A roadmap that this API version can't show, which is a bug in Muster.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UnshownRoadmap {
+    /// A count is past what the answer holds.
+    #[error("a count of the roadmap is too large to show")]
+    Count(#[from] TryFromIntError),
+    /// A change was made by a kind of actor that [`ActorView`] has no form for.
+    #[error("{0} was changed by a kind of actor this API version can't show")]
+    Actor(TaskId),
+}
+
+/// `GET /v1/projects/{key}/roadmap`: the project's plan, worked out from its tasks as they are, or
+/// for `at` as they were. A project with no roadmap has no `root`, and only its counts and `next`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RoadmapView {
     /// The project.
     #[schema(schema_with = schema::project_key)]
     pub project: ProjectKey,
+    /// The request's `at`: this is the plan as it was then. Who held what isn't known of then, so
+    /// `in_flight` and each `held` are 0, no node has a holder or a run, and no drift is `stale`
+    /// or `ahead`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::timestamp, required = false)]
+    pub at: Option<Timestamp>,
+    /// The request's `since`, which `changes` and each `added` count from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::timestamp, required = false)]
+    pub since: Option<Timestamp>,
     /// The root epic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(required = false)]
@@ -544,6 +627,10 @@ pub struct RoadmapView {
     /// Where the plan and the work disagree, by kind, then in plan order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drift: Vec<DriftView>,
+    /// What was added, moved, replaced, dropped and done since `since`, by kind, then the newest
+    /// first. What came or went only with the epic it is under isn't here, and the epic is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<PlanChangeView>,
     /// True when something was left out: the plan has more than 2048 open tasks, or time ran
     /// out. A count may then be low, and an epic whose own is says so (`cut`).
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
@@ -551,9 +638,9 @@ pub struct RoadmapView {
 }
 
 impl TryFrom<&Roadmap> for RoadmapView {
-    type Error = TryFromIntError;
+    type Error = UnshownRoadmap;
 
-    fn try_from(r: &Roadmap) -> Result<Self, TryFromIntError> {
+    fn try_from(r: &Roadmap) -> Result<Self, UnshownRoadmap> {
         let nodes = |nodes: &[RoadmapNode]| {
             let views = nodes.iter().map(RoadmapNodeView::try_from);
             views.collect::<Result<Vec<_>, _>>()
@@ -575,6 +662,8 @@ impl TryFrom<&Roadmap> for RoadmapView {
         });
         Ok(Self {
             project: r.project.clone(),
+            at: r.at,
+            since: r.since,
             root: r.root.as_ref().map(Into::into),
             open: r.open.try_into()?,
             in_flight: r.in_flight.try_into()?,
@@ -586,6 +675,11 @@ impl TryFrom<&Roadmap> for RoadmapView {
             nodes: nodes(&r.nodes)?,
             unplaced: nodes(&r.unplaced)?,
             drift: r.drift.iter().map(Into::into).collect(),
+            changes: r
+                .changes
+                .iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_, _>>()?,
             truncated: r.truncated,
         })
     }
