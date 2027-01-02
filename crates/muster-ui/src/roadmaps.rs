@@ -179,7 +179,8 @@ impl Want {
 /// When something wanted is read, among the others: the least first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Turn {
-    /// Its own last read failed, and not only those before it.
+    /// Its last read failed, or wasn't reached for others that did. Of these a summary waits for no
+    /// whole plan.
     failed: bool,
     is_summary: bool,
     tried: Option<Timestamp>,
@@ -188,8 +189,7 @@ struct Turn {
 impl Turn {
     /// That of `want`, of which `kept` was read before.
     fn of(want: &Want, kept: Option<&PlanRead>) -> Self {
-        let why = kept.and_then(|kept| kept.failure.as_deref());
-        let failed = why.is_some_and(|why| why != NOT_REACHED);
+        let failed = kept.is_some_and(|kept| kept.failure.is_some());
         Self {
             failed,
             is_summary: !failed && want.asked == Asked::Summary,
@@ -378,10 +378,10 @@ impl PlanRead {
 /// what of `previous` still stands. What the server refuses, or can't work out in time, keeps what
 /// was read of it before, with why, and the others are read all the same; with no answer from the
 /// server no more is asked for, nor once the failed reads have taken [`FAILED_READS`] by `clock`.
-/// Whole plans come before the summaries, and of each the one asked for longest ago first; those
-/// whose own last read failed come after all of these, in the same order. So a plan that takes all
-/// that time in every pass holds up no other, and each gets its turn. What was read and isn't
-/// wanted now is kept as it is.
+/// Whole plans come before the summaries, and of each the one asked for longest ago first. Those
+/// whose last read failed, or wasn't reached, come after all of these, whole or not, and again the
+/// one asked for longest ago first. So a plan that takes all that time in every pass holds up no
+/// other, and each gets its turn. What was read and isn't wanted now is kept as it is.
 ///
 /// # Errors
 /// The read that says that the server has no such route.
@@ -420,7 +420,7 @@ pub fn read_with(
         let read = match kept {
             Some(kept) if kept.stands(want, board, now) => kept,
             kept if !answers || spent >= FAILED_READS => match kept {
-                // It may be old, so it says so. It is before those that failed in the next pass.
+                // It may be old, so it says so. Any that failed since it was asked for comes after it.
                 Some(mut kept) => {
                     kept.failure.get_or_insert_with(|| NOT_REACHED.to_owned());
                     kept

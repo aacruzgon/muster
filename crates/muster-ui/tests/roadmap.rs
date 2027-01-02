@@ -836,7 +836,10 @@ impl Server {
         let get = |project: &ProjectKey, asked: &Asked, _| {
             let name = project.to_string();
             self.asked.borrow_mut().push((name.clone(), asked.clone()));
-            match self.fails.borrow().get(&name) {
+            let then = format!("{name} then");
+            let fails = self.fails.borrow();
+            let day = fails.get(&then).filter(|_| matches!(asked, Asked::At(_)));
+            match day.or_else(|| fails.get(&name)) {
                 Some(why) => Err(why()),
                 None => Ok(plan(&self.world, project, asked)),
             }
@@ -1185,6 +1188,32 @@ fn a_plan_that_keeps_failing_does_not_hold_up_the_others() {
         server.read(&wanted, pass(2) + KEPT, Some(&kept)).unwrap();
         assert_eq!(server.asked()[0], "app");
     }
+}
+
+/// Nor does the plan of a day that keeps failing hold up the plan as it is, or the summaries.
+#[test]
+fn a_day_that_keeps_failing_does_not_hold_up_the_plan_as_it_is() {
+    let mut server = Server::new();
+    server.is_slow = true;
+    let now = server.world.taken_at;
+    let present = roadmaps::wanted(&server.world, &of("app"));
+    let mut kept = server.read(&present, now, None).unwrap();
+    server.asked();
+    let silent: fn() -> ClientError = || ClientError::Status(503);
+    server
+        .fails
+        .borrow_mut()
+        .insert("app then".to_owned(), silent);
+    let mut shown = of("app");
+    shown.at = Some(now - SignedDuration::from_hours(24));
+    let wanted = roadmaps::wanted(&server.world, &shown);
+    kept = server.read(&wanted, now + KEPT, Some(&kept)).unwrap();
+    assert_eq!(server.asked(), ["app"], "the day, which is on screen");
+    let next = now + KEPT + SignedDuration::from_secs(10);
+    kept = server.read(&wanted, next, Some(&kept)).unwrap();
+    assert_eq!(server.asked(), ["app", "arc", "lab", "ops", "web", "app"]);
+    assert!(kept.plans.iter().all(|p| p.failure.is_none()));
+    assert!(kept.past[0].failure.is_some());
 }
 
 /// Where all fail, each is asked for in turn, the whole plans too.
