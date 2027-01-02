@@ -701,7 +701,7 @@ fn the_roadmaps_are_read_whole_in_summary_and_as_they_were() {
     };
     assert!(of(&whole.plans, "web").root.is_none());
     let app = of(&whole.plans, "app");
-    assert_eq!(app.root.as_ref().unwrap().title.to_string(), "the plan");
+    assert_eq!(app.root.as_ref().unwrap().title.as_str(), "the plan");
     assert_eq!(app.nodes[0].id.to_string(), "app-1");
     assert!(app.nodes.iter().any(|n| n.id.to_string() == "app-2"));
     assert!(!app.unplaced.is_empty());
