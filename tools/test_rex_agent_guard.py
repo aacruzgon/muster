@@ -1643,6 +1643,9 @@ class GuardShellTest(launch.Base):
                     want = {("PreToolUse", "guard"), ("PreToolUse", "subagent")} | \
                         ({("PreSkillShellCommand", "guard")} if "PreSkillShellCommand" in known else set())
                     self.assertEqual(blocks, want if 'onFailure is "block"' in text else set(), text)
+                    for h in [h for groups in hooks.values() for g in groups for h in g["hooks"]]:
+                        if not h["command"].endswith(" prompt"):  # it has HOOK_SECONDS
+                            self.assertEqual("timeout" in h, "onFailure" in h, (h["command"], text))
                 with open(os.path.join(self.ra.HOME, "claude-features.json")) as f:
                     self.assertEqual(len(json.load(f)), 3)
 
