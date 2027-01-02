@@ -372,7 +372,7 @@ impl Drawing<'_, '_> {
         }
         if open {
             self.children(page, node, 1, node.outcome.is_some());
-            self.gate(page, node, &progress);
+            gate(page, node, &progress);
         } else {
             self.folded_phase(page, node, state);
         }
@@ -473,65 +473,6 @@ impl Drawing<'_, '_> {
         page.push(line);
     }
 
-    /// An open phase's gate: its criteria in words, and how many tasks are left before it. Muster
-    /// doesn't know whether a criterion holds, so no check is drawn beside one.
-    fn gate(&self, page: &mut Page<'_, '_>, node: &RoadmapNodeView, progress: &ProgressView) {
-        if node.gate.is_empty() {
-            return;
-        }
-        let w = page.w;
-        let closed = node.outcome.is_some();
-        let (bar, said) = if closed {
-            ("▬", format!("passed: the report is on {}", node.id))
-        } else {
-            (
-                "▭",
-                format!(
-                    "passes when {} is closed; its report is the evidence",
-                    node.id
-                ),
-            )
-        };
-        let mut head = Line::default().put(0, 1, bar, Pen::bold(Ink::Fg)).put(
-            INDENT,
-            4,
-            "GATE",
-            Pen::bold(Ink::Fg2),
-        );
-        let mut left = (!closed && progress.open > 0).then(|| {
-            let n = usize::try_from(progress.open).unwrap_or(usize::MAX);
-            format!("{} to go", counted(n, "task"))
-        });
-        if page.narrow {
-            let to_go = left.take().unwrap_or_default();
-            head = head.right(w, to_go, Pen::new(Ink::Fg2));
-        } else {
-            head = head.then(w, format!("  {said}"), Pen::new(Ink::Fg3));
-        }
-        let mut lines = vec![head];
-        for (i, criterion) in node.gate.iter().enumerate() {
-            let number = format!("{}", i + 1);
-            let at = INDENT + cells(&number) + 2;
-            let room = w.saturating_sub(at + if page.narrow { 0 } else { 18 });
-            for (j, text) in folded(&flat(criterion), room).into_iter().enumerate() {
-                let mut line = Line::default();
-                if j == 0 {
-                    line = line.put(INDENT, 4, number.clone(), Pen::new(Ink::Fg2));
-                }
-                line = line.put(at, room, text, Pen::new(Ink::Fg));
-                if let Some(left) = left.take() {
-                    line = line.right(w, left, Pen::new(Ink::Fg2));
-                }
-                lines.push(line);
-            }
-        }
-        for mut line in lines {
-            line.band = (!page.narrow).then_some(Ink::Panel);
-            line.target = Some(Target::Task(node.id.clone()));
-            page.push(line);
-        }
-    }
-
     /// What is under `node`, at `level` below its phase's line: with `closed`, closed work too.
     fn children(&self, page: &mut Page<'_, '_>, node: &RoadmapNodeView, level: u16, closed: bool) {
         let all = self.options.all.contains(&node.id);
@@ -626,7 +567,7 @@ impl Drawing<'_, '_> {
         } else {
             counts(p)
         };
-        if let Some(since) = self.since_then(page, node) {
+        if let Some(since) = self.since_then(node) {
             words.push(since);
         } else if is_open && !p.cut {
             let waits = self.waiting_under(page, node);
@@ -794,7 +735,7 @@ impl Drawing<'_, '_> {
         display: Display,
     ) -> (String, Ink) {
         let m = page.m;
-        if let Some(since) = self.since_then(page, node) {
+        if let Some(since) = self.since_then(node) {
             return (since, Ink::Fg3);
         }
         let words = match display {
@@ -857,7 +798,7 @@ impl Drawing<'_, '_> {
     }
 
     /// What has become of a node since the date the plan is shown as of, when something has.
-    fn since_then(&self, page: &Page<'_, '_>, node: &RoadmapNodeView) -> Option<String> {
+    fn since_then(&self, node: &RoadmapNodeView) -> Option<String> {
         self.options.at?;
         let task = self.open.tasks.get(&node.id)?;
         let closed = task.status.known() == Some(&Status::Closed);
@@ -903,7 +844,7 @@ impl Drawing<'_, '_> {
     }
 
     fn unplaced_task(&self, page: &mut Page<'_, '_>, node: &RoadmapNodeView) {
-        let (m, w) = (page.m, page.w);
+        let w = page.w;
         let display = self.display(page, node);
         let ink = ink_of(display);
         let drift = self.tree.view.drift.iter().find(|d| {
@@ -934,6 +875,65 @@ impl Drawing<'_, '_> {
             .then(to, format!(" {}", node.title.as_str()), Pen::new(ink))
             .right(w, end, Pen::new(Ink::Fg3));
         page.row(Row::Task(node.id.clone()), [line]);
+    }
+}
+
+/// An open phase's gate: its criteria in words, and how many tasks are left before it. Muster
+/// doesn't know whether a criterion holds, so no check is drawn beside one.
+fn gate(page: &mut Page<'_, '_>, node: &RoadmapNodeView, progress: &ProgressView) {
+    if node.gate.is_empty() {
+        return;
+    }
+    let w = page.w;
+    let closed = node.outcome.is_some();
+    let (bar, said) = if closed {
+        ("▬", format!("passed: the report is on {}", node.id))
+    } else {
+        (
+            "▭",
+            format!(
+                "passes when {} is closed; its report is the evidence",
+                node.id
+            ),
+        )
+    };
+    let mut head = Line::default().put(0, 1, bar, Pen::bold(Ink::Fg)).put(
+        INDENT,
+        4,
+        "GATE",
+        Pen::bold(Ink::Fg2),
+    );
+    let mut left = (!closed && progress.open > 0).then(|| {
+        let n = usize::try_from(progress.open).unwrap_or(usize::MAX);
+        format!("{} to go", counted(n, "task"))
+    });
+    if page.narrow {
+        let to_go = left.take().unwrap_or_default();
+        head = head.right(w, to_go, Pen::new(Ink::Fg2));
+    } else {
+        head = head.then(w, format!("  {said}"), Pen::new(Ink::Fg3));
+    }
+    let mut lines = vec![head];
+    for (i, criterion) in node.gate.iter().enumerate() {
+        let number = format!("{}", i + 1);
+        let at = INDENT + cells(&number) + 2;
+        let room = w.saturating_sub(at + if page.narrow { 0 } else { 18 });
+        for (j, text) in folded(&flat(criterion), room).into_iter().enumerate() {
+            let mut line = Line::default();
+            if j == 0 {
+                line = line.put(INDENT, 4, number.clone(), Pen::new(Ink::Fg2));
+            }
+            line = line.put(at, room, text, Pen::new(Ink::Fg));
+            if let Some(left) = left.take() {
+                line = line.right(w, left, Pen::new(Ink::Fg2));
+            }
+            lines.push(line);
+        }
+    }
+    for mut line in lines {
+        line.band = (!page.narrow).then_some(Ink::Panel);
+        line.target = Some(Target::Task(node.id.clone()));
+        page.push(line);
     }
 }
 

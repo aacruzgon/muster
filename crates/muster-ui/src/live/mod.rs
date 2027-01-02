@@ -58,7 +58,7 @@ use crate::graphic::CellSize;
 use crate::keys::{self, Does, On, QUIT};
 use crate::model::{DrawnAt, Model, STALE_AFTER, stale_after};
 use crate::roadmaps::{self, Roadmaps, Want};
-use crate::screens::roadmap::{Alone, Row};
+use crate::screens::roadmap::{Alone, Row, Seek};
 use crate::screens::{self, Screen};
 use crate::snapshot::{Answer, Dossiers, ForYou, History, Snapshot};
 use crate::state::Reads;
@@ -711,8 +711,7 @@ impl View {
             size = term::size()?;
         }
         let (medium, why) = medium(options.medium);
-        let now = Timestamp::now();
-        let r = readers(source, now);
+        let r = readers(source, Timestamp::now());
         let mut view = Self {
             screen: options.screen,
             text_form: false,
@@ -1298,7 +1297,7 @@ impl View {
                         if self.on_roadmap() {
                             // What a click opened is where Escape comes back to.
                             self.roadmap.options.row = Some(Row::Task(id.clone()));
-                            self.roadmap.options.find = true;
+                            self.roadmap.options.seek = Seek::Row;
                         }
                         self.open(Focus::Task(id))
                     }
@@ -1802,7 +1801,7 @@ impl View {
             Plan::Open(project) => options.enter(project),
             Plan::OnYou(project) => {
                 options.enter(project);
-                options.on_you = true;
+                options.seek = Seek::OnYou;
             }
             Plan::Drift(project) => {
                 options.enter(project);

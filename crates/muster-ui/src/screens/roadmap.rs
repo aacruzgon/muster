@@ -99,10 +99,20 @@ pub struct Options {
     /// The selected row itself, as the last frame drew it: a poll that moves it keeps it
     /// selected.
     pub row: Option<Row>,
-    /// Select [`Options::row`] wherever it is in the next frame: what was left is come back to.
-    pub find: bool,
-    /// Select the plan's first task on you, once the plan is read.
-    pub on_you: bool,
+    /// What the next frame is to select and show.
+    pub seek: Seek,
+}
+
+/// What a frame selects, where neither the keys nor the last frame said so.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Seek {
+    /// Nothing.
+    #[default]
+    Nothing,
+    /// [`Options::row`], wherever it is: what was left is come back to.
+    Row,
+    /// The plan's first task on you, once the plan is read.
+    OnYou,
 }
 
 impl Options {
@@ -137,14 +147,14 @@ impl Options {
     pub fn leave(&mut self) {
         *self = Self {
             row: self.open.take().map(Row::Project),
-            find: true,
+            seek: Seek::Row,
             expand: self.expand,
             ..Self::default()
         };
     }
 
     /// The rows are others now: none stays selected, from the top.
-    fn from_the_top(&mut self) {
+    fn to_the_top(&mut self) {
         (self.from, self.left_from) = (0, 0);
         (self.selected, self.row) = (None, None);
     }
@@ -156,7 +166,7 @@ impl Options {
         } else {
             alone
         };
-        self.from_the_top();
+        self.to_the_top();
     }
 
     /// Opens or folds the phase `id`.
@@ -402,7 +412,7 @@ impl<'a> Open<'a> {
         let Some(tree) = &self.now else {
             return;
         };
-        options.on_you = false;
+        options.seek = Seek::Nothing;
         let nodes = tree.view.nodes.iter().chain(&tree.view.unplaced);
         let Some(first) = nodes.into_iter().find(|n| self.waits_on_you(n)) else {
             return;
@@ -416,7 +426,7 @@ impl<'a> Open<'a> {
         // Past the first of a long list of the unplaced it would stay folded.
         options.expand |= tree.get(&first.id).is_none();
         options.row = Some(Row::Task(first.id.clone()));
-        options.find = true;
+        options.seek = Seek::Row;
     }
 }
 
@@ -429,7 +439,7 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &mut Op
     }
     let project = options.project(m.snapshot);
     let open = project.map(|p| Open::of(m, p, options));
-    if let Some(open) = open.as_ref().filter(|_| options.on_you) {
+    if let Some(open) = open.as_ref().filter(|_| options.seek == Seek::OnYou) {
         open.find_on_you(options);
     }
     let mut rows = Vec::new();
@@ -451,13 +461,15 @@ fn settle(options: &mut Options, rows: &[Row]) {
         let same = (0..rows.len()).filter(|i| rows[*i] == *row);
         same.min_by_key(|i| i.abs_diff(at))
     });
-    if options.find {
+    if options.seek == Seek::Row {
         options.selected = found;
         options.follow = true;
     } else if !options.follow {
         options.selected = options.selected.map(|at| found.unwrap_or(at));
     }
-    options.find = false;
+    if options.seek == Seek::Row {
+        options.seek = Seek::Nothing;
+    }
     // Fewer rows than when it was selected: the last one.
     options.selected = options
         .selected
