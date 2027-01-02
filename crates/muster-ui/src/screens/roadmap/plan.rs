@@ -20,9 +20,9 @@ use super::super::lines::{Line, cells, folded};
 use super::super::team;
 use super::{Alone, Open, Options, Page, Row, date, ink_of, unread, warnings};
 use crate::canvas::{Pen, Plan, Target};
-use crate::graphic::Graphic;
+use crate::graphic::{Graphic, Tone};
 use crate::markdown::{flat, wrap_plain};
-use crate::model::{DeferralForm, Display};
+use crate::model::{Attention, DeferralForm, Display, short};
 use crate::roadmaps::{Asked, Tree, is_epic};
 use crate::runs;
 use crate::theme::Ink;
@@ -348,7 +348,10 @@ impl Drawing<'_, '_> {
             line.then(to, title, pen)
         } else {
             let line = line.then(self.cols.step.saturating_sub(1), title, pen);
-            let room = self.cols.held.map_or(16, |held| held - self.cols.step - 1);
+            // What is parked has no bar: no more of it is done than when it was put off.
+            let held = self.cols.held.filter(|_| state != Some(PhaseState::Later));
+            let to = held.unwrap_or_else(|| w.saturating_sub(cells(&end) + 1));
+            let room = to.saturating_sub(self.cols.step + 1);
             let words = phase_words(page, node, current);
             let pen = if current {
                 Pen::new(Ink::Fg)
@@ -356,7 +359,7 @@ impl Drawing<'_, '_> {
                 Pen::new(Ink::Fg3)
             };
             let line = line.put(self.cols.step, room, words, pen);
-            match self.cols.held {
+            match held {
                 Some(held) if progress.done + progress.dropped + progress.open > 0 => {
                     line.mark(held, 17, bar(&progress))
                 }
@@ -534,7 +537,9 @@ impl Drawing<'_, '_> {
         } else {
             Ink::Fg
         };
-        let chevron = if all { "▾" } else { "▸" };
+        let listed = self.tree.under(&node.id).iter();
+        let is_open = all || listed.into_iter().any(|kid| kid.outcome.is_none());
+        let chevron = if is_open { "▾" } else { "▸" };
         let mut line = Line::default()
             .put(at, 1, chevron, Pen::new(Ink::Fg3))
             .hot(fold.clone())
@@ -639,9 +644,15 @@ impl Drawing<'_, '_> {
         let mut ring = None;
         if let Some(strip) = strip {
             let (words, ink, tone) = lease_words(m, strip);
-            (end, end_ink) = (words, ink);
             let left = strip.lease_until.duration_since(m.now);
-            ring = tone.map(|tone| m.ring(strip.lease, left, tone));
+            if strip.gate.is_some() && strip.attention == Attention::Waiting {
+                // The step says where it waits, so what is left to say is its lease.
+                (end, end_ink) = (short(left), Ink::Fg2);
+                ring = Some(m.ring(strip.lease, left, Tone::Calm));
+            } else {
+                (end, end_ink) = (words, ink);
+                ring = tone.map(|tone| m.ring(strip.lease, left, tone));
+            }
         }
         if stale {
             let days = m.now.duration_since(node.updated_at).as_hours() / 24;

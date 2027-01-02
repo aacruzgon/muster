@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use jiff::SignedDuration;
 use muster_core::{ProjectKey, TaskId};
 
-use super::tests::{click, press, still};
+use super::tests::{HOSTILE, click, only_our_escapes, press, still};
 use super::{Step, View};
 use crate as ui;
 use crate::canvas::{Plan, Target};
@@ -16,9 +16,10 @@ use crate::roadmaps::{Asked, Want};
 use crate::screens::Screen;
 use crate::screens::graph::LaidOut;
 use crate::screens::roadmap::{Alone, Row};
+use crate::snapshot::Answer;
 
 #[path = "../../tests/worlds/roadmap.rs"]
-mod world;
+pub(super) mod world;
 
 fn id(text: &str) -> TaskId {
     text.parse().expect("an id")
@@ -87,6 +88,16 @@ fn a_click_opens_an_entry_at_its_task_on_you_or_its_drift() {
         escape(&mut view);
         assert_eq!(view.roadmap.options.open, None);
     }
+    // Before its plan is read whole there is no task to go to: it waits for that.
+    let mut view = tab(171, 57);
+    view.snapshot = world::listed();
+    press(&mut view, 't');
+    press(&mut view, 't');
+    click(&mut view, &Target::Plan(Plan::OnYou(key("app"))));
+    assert_eq!(view.roadmap.options.row, None);
+    view.snapshot = world::opened();
+    view.compose().expect("a frame");
+    assert_eq!(view.roadmap.options.row, Some(Row::Task(id("app-3"))));
     // `d` on a selected entry is the same as the click.
     let mut view = tab(171, 57);
     assert_eq!(press(&mut view, 'd'), Step::Stay);
@@ -271,4 +282,48 @@ fn the_wheel_scrolls_the_column_under_it() {
     assert_eq!(view.roadmap.options.left_from, 0);
     assert_eq!(view.wheel(1, 5, 10), Step::Redraw);
     assert!(view.roadmap.options.left_from > 0);
+}
+
+/// Titles, criteria and reasons are what agents wrote, and reach the pane as text alone.
+#[test]
+fn hostile_text_in_a_plan_never_reaches_the_pane_as_an_escape() {
+    let mut view = tab(171, 120);
+    let mut json = serde_json::to_value(&view.snapshot).expect("a snapshot");
+    let Some(plans) = json["roadmaps"]["answered"]["plans"].as_array_mut() else {
+        panic!("the plans are read");
+    };
+    for plan in plans {
+        let view = &mut plan["view"];
+        view["root"]["title"] = HOSTILE.into();
+        view["current"]["title"] = HOSTILE.into();
+        for list in ["nodes", "unplaced", "next", "changes"] {
+            for entry in view[list].as_array_mut().into_iter().flatten() {
+                entry["title"] = HOSTILE.into();
+                if list == "changes" {
+                    entry["reason"] = HOSTILE.into();
+                }
+                for criterion in entry["gate"].as_array_mut().into_iter().flatten() {
+                    *criterion = HOSTILE.into();
+                }
+            }
+        }
+        plan["no_changes"] = serde_json::Value::Null;
+    }
+    view.snapshot = serde_json::from_value(json).expect("a snapshot");
+    assert!(matches!(view.snapshot.roadmaps, Some(Answer::Answered(_))));
+    for cols in [171, 54] {
+        view.size.cols = cols;
+        for open in [false, true] {
+            if open {
+                view.plan_click(Plan::Open(key("app")));
+            }
+            for key in ['t', 'd', 'd', 'c'] {
+                view.key(key);
+                view.shown = None;
+                let composed = view.compose().expect("a frame");
+                only_our_escapes(&composed.out);
+            }
+            view.plan_click(Plan::List);
+        }
+    }
 }

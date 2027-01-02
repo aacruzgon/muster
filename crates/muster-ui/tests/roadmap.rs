@@ -95,7 +95,7 @@ fn the_list_has_an_entry_for_each_project_the_busy_first() {
             "▸ app App",
             "mac:orchestrator",
             "Phase 2 of 3",
-            "9 done · 2 dropped · 9 open",
+            "9 done · 9 open",
             "◑ 4",
             "◆ 2",
             "1st, 1m",
@@ -161,7 +161,7 @@ fn an_open_plan_has_its_phases_in_order_and_the_current_one_open() {
             "✓ ▸ app-2 Phase 1: one gateway",
             "passed",
             "31 done · 2 dropped",
-            "▬ gate passed  one gateway ran a week",
+            "▬   gate passed  one gateway ran a week",
             "● ▾ app-3 Phase 2: every gateway",
             "current",
             "9 done · 2 dropped · 9 open",
@@ -192,7 +192,7 @@ fn an_open_plan_has_its_phases_in_order_and_the_current_one_open() {
             "○ ▸ app-4 Phase 3: remote updates",
             "to come",
             "7 open",
-            "▭ gate  an update rolled back by itself",
+            "▭   gate  an update rolled back by itself",
             "◷ ▸ app-5 Later",
             "look again 2027-03-01",
             "11 parked, not ready",
@@ -363,12 +363,12 @@ fn the_plan_steps_back_a_day_at_a_time_and_says_which_it_is() {
             &[
                 "as of Dec 17, from the tasks' events",
                 "app-3 Phase 2",
-                "app-31",
-                "moved since",
                 "app-38",
                 "replaced since",
                 "app-39",
                 "dropped since",
+                "app-31",
+                "moved since",
             ],
         );
         // Nobody knows who held what then, and nothing has changed since of a plan that is over.
@@ -679,7 +679,7 @@ fn the_graphs_bands_take_the_plans_order() {
     nodes.rotate_left(at);
     assert_eq!(bands(&s)[0], "app-6");
     let m = model(&s);
-    let mut c = Canvas::new(171, 80, Theme::new(Mode::Dark), Pixels::TextOnly);
+    let mut c = Canvas::new(171, 300, Theme::new(Mode::Dark), Pixels::TextOnly);
     screens::draw(Screen::GraphText, &m, &mut c);
     let text = text_of(&c.finish());
     assert!(text.contains("app · unplaced"), "{text}");
@@ -1067,4 +1067,21 @@ fn a_snapshot_file_keeps_the_roadmaps() {
     let text = serde_json::to_string(&s).unwrap();
     let back: Snapshot = serde_json::from_str(&text).unwrap();
     assert_eq!(back, s);
+}
+
+/// The list and an open plan, in every part shown alone, draw on a pane of any size.
+#[test]
+fn the_tab_draws_on_a_pane_of_any_size() {
+    let s = opened();
+    let alone = [Alone::Nothing, Alone::Drift, Alone::Changed];
+    let sizes = (0..=180).flat_map(|cols| [0, 1, 2, 3, 5, 9, 40].map(|rows| (cols, rows)));
+    for size in sizes {
+        for screen in [Screen::Roadmap, Screen::Roadmap.text_form()] {
+            draw(&s, &mut Options::default(), size, screen);
+            for alone in alone {
+                let mut options = Options { alone, ..app() };
+                draw(&s, &mut options, size, screen);
+            }
+        }
+    }
 }

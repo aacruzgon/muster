@@ -1177,7 +1177,7 @@ def roadmap_world():
 
     there = "build-box:orchestrator"
     views = [
-        watching(agent(orch, "claude", 1, model="opus 5.5", first_days=1), "app", "web"),
+        watching(agent(orch, "claude", 1, model="opus 5.5", first_days=1), "app"),
         watching(agent(there, "claude", 3, model="opus 5.5", first_days=3), "ops"),
         watching(agent("mac:orch-lab", "claude", 5 * 24 * 60, model="opus 5.5", first_days=20), "lab"),
         watching(agent("mac:human", "human", 38, first_days=40)),

@@ -21,7 +21,9 @@ use ratatui_core::layout::Rect;
 
 use super::agents::Column;
 use super::lines::{Line, Scroll, folded, paint_scrolled, paint_whole};
-use super::{NARROW_BELOW, Screen, TOO_OLD, chip, own_row, tab_row, team, too_narrow, view_keys};
+use super::{
+    NARROW_BELOW, Screen, TOO_OLD, chip, every_view_keys, own_row, tab_row, team, too_narrow,
+};
 use crate::canvas::{Canvas, Pen, Plan, Target};
 use crate::keys::{Does, On, Want, may, must, tab};
 use crate::model::{Display, Model};
@@ -602,7 +604,7 @@ fn key_row(m: &Model<'_>, c: &mut Canvas, options: &Options, text: bool) {
     }
     if text {
         // `j` and `k` are for the keyboard: a click goes straight to its row.
-        view_keys(c, Screen::Roadmap, &own, &address);
+        every_view_keys(c, Screen::Roadmap, &own, &address);
     } else {
         own.insert(0, may(Does::Move));
         own_row(c, On::Roadmap, &own, &address);

@@ -237,7 +237,12 @@ fn next(page: &mut Page<'_, '_>, open: &Open<'_>, options: &Options) {
         return;
     };
     page.blank();
-    page.section("NEXT", "ready, in plan order");
+    let when = if options.at.is_some() {
+        "ready then, in plan order"
+    } else {
+        "ready, in plan order"
+    };
+    page.section("NEXT", when);
     let all = &tree.view.next;
     if all.is_empty() {
         page.text(0, "nothing is ready", Pen::new(Ink::Fg3));

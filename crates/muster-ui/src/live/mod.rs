@@ -2905,7 +2905,7 @@ mod tests {
     /// Escapes a hostile task, note, check or metric could carry: OSC 52 (write the
     /// clipboard), OSC 0 (the title), a kitty graphics APC, DCS, CSI as ESC [ and as
     /// the C1 byte, a clear screen, a cursor move, BEL, CR, LF and backspace.
-    const HOSTILE: &str = "x\x1b]52;c;ZXZpbA==\x07\x1b]0;owned\x1b\\\x1b_Ga=d,d=A\x1b\\\x1bP+q\x1b\\\u{9b}2J\x1b[2J\x1b[1;1Hy\r\n\x08\u{7f}z";
+    pub(super) const HOSTILE: &str = "x\x1b]52;c;ZXZpbA==\x07\x1b]0;owned\x1b\\\x1b_Ga=d,d=A\x1b\\\x1bP+q\x1b\\\u{9b}2J\x1b[2J\x1b[1;1Hy\r\n\x08\u{7f}z";
 
     fn hostile_snapshot() -> Snapshot {
         // The debrief's world: needs-you, with notices and events, which the inbox and
@@ -2952,7 +2952,7 @@ mod tests {
 
     /// Every escape in `out` is one the writer makes itself: CSI with digits and `;`,
     /// ending in `H` (a move) or `m` (a style), or the synchronized-output pair.
-    fn only_our_escapes(out: &str) {
+    pub(super) fn only_our_escapes(out: &str) {
         for (i, _) in out.match_indices('\x1b') {
             let rest = &out[i + 1..];
             let body = rest
@@ -3994,10 +3994,13 @@ mod tests {
         let agent = Focus::Agent("mac:r4-notifier".parse().expect("an agent"));
         let task_text = include_str!("../../tests/fixtures/task-detail.json");
         let agent_text = include_str!("../../tests/fixtures/agent-detail.json");
+        let plans = serde_json::to_string(&super::roadmap_tests::world::opened()).expect("text");
         // Each with whether something on it steps with the clock.
         let cases = [
             ("overview", needs_you, '1', None, 200, true),
             ("narrow", needs_you, '1', None, 80, true),
+            ("roadmaps", &plans, '2', None, 200, false),
+            ("roadmap", &plans, '2', None, 200, true),
             ("graph", graph, '3', None, 200, true),
             ("agents", agents, '4', None, 200, true),
             ("inbox", left, '5', None, 200, false),
@@ -4009,6 +4012,10 @@ mod tests {
         for (name, text, key, focus, cols, steps) in cases {
             let (mut view, minute) = idle(text, cols);
             view.key(key);
+            if name == "roadmap" {
+                let app = "app".parse().expect("a project");
+                view.plan_click(crate::canvas::Plan::Open(app));
+            }
             view.details.extend(focus.map(|focus| (focus, 0)));
             let at = |s| minute + SignedDuration::from_secs(s);
             // From when the fixture was taken: a lease that nears its end, or a silence

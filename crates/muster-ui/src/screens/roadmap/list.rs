@@ -2,7 +2,7 @@
 //! roadmap"): where it is, who answers for it, and how true its plan still is. The projects with
 //! somebody working or answering come first, then the paused ones, then those with no roadmap.
 
-use muster_api::RoadmapView;
+use muster_api::{ProgressView, RoadmapView};
 
 use super::super::lines::{Line, cells};
 use super::plan::{bar, kind_name, standing};
@@ -10,11 +10,9 @@ use super::{Options, Page, Row, unread};
 use crate::canvas::{Pen, Plan, Target};
 use crate::model::Model;
 use crate::roadmaps::{Entry, entries};
+use crate::snapshot::Answer;
 use crate::theme::Ink;
 use crate::words::counted;
-
-/// The pane's columns that the wireframe's are placed in, which others scale.
-const DRAWN: u16 = 167;
 
 /// Where the wide form's columns begin.
 #[derive(Debug, Clone, Copy)]
@@ -22,24 +20,53 @@ struct Columns {
     answers: u16,
     phase: u16,
     progress: u16,
+    /// How wide the bar there is, before its words.
+    bar: u16,
     flight: u16,
     on_you: u16,
 }
 
 impl Columns {
+    /// As the wireframe has them on its 167 columns: on a narrower pane the two counts are closer,
+    /// and the rest share what is left.
     fn new(w: u16) -> Self {
-        let at = |column: u16| {
-            let scaled = u32::from(column) * u32::from(w) / u32::from(DRAWN);
-            u16::try_from(scaled).unwrap_or(column)
-        };
+        let wide = w >= 150;
+        let (flight, on_you) = if wide { (41, 29) } else { (30, 19) };
+        let flight = w.saturating_sub(flight);
+        let progress = flight.saturating_sub((w * 38 / 167).max(26));
         Self {
-            answers: at(28),
-            phase: at(58),
-            progress: at(88),
-            flight: at(126),
-            on_you: at(138),
+            answers: progress * 28 / 88,
+            phase: progress * 58 / 88,
+            progress,
+            bar: if wide { 15 } else { 8 },
+            flight,
+            on_you: w.saturating_sub(on_you),
         }
     }
+}
+
+/// A phase's counts in words, in the longest of these that fits `room`: `9 done · 2 dropped ·
+/// 9 open`, `9 done · 9 open`, whose bar has the dropped, and `11/20`.
+fn progress_words(p: &ProgressView, room: u16) -> String {
+    let words = |parts: &[(u32, &str)]| {
+        let parts = parts.iter().filter(|(n, _)| *n > 0);
+        let parts: Vec<String> = parts.map(|(n, what)| format!("{n} {what}")).collect();
+        parts.join(" · ")
+    };
+    let (done, open) = ((p.done, "done"), (p.open, "open"));
+    [
+        words(&[done, (p.dropped, "dropped"), open]),
+        words(&[done, open]),
+    ]
+    .into_iter()
+    .find(|words| cells(words) <= room)
+    .unwrap_or_else(|| fraction(p))
+}
+
+/// How many of a phase's tasks are closed, of how many: `11/20`.
+fn fraction(p: &ProgressView) -> String {
+    let closed = p.done + p.dropped;
+    format!("{closed}/{}", closed + p.open)
 }
 
 /// The list's lines.
@@ -54,7 +81,10 @@ pub(super) fn lines(page: &mut Page<'_, '_>, options: &Options) {
     page.section("ROADMAPS", &how);
     if let Some((why, ink)) = unread(m.snapshot) {
         page.wrapped(0, &why, Pen::new(ink));
-        return;
+        // What the poll knows of each project is there all the same, but for a server with none.
+        if m.snapshot.roadmaps == Some(Answer::TooOld) {
+            return;
+        }
     }
     if m.snapshot.projects.is_empty() {
         page.text(0, "no projects", Pen::new(Ink::Fg3));
@@ -216,19 +246,11 @@ fn wide(m: &Model<'_>, entry: &Entry<'_>, w: u16) -> Vec<Line> {
     two = two.put(cols.phase, room, under, Pen::new(Ink::Fg2));
     if let Some(current) = current {
         let p = &current.progress;
-        let words = [(p.done, "done"), (p.dropped, "dropped"), (p.open, "open")];
-        let words: Vec<String> = words
-            .into_iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, what)| format!("{n} {what}"))
-            .collect();
-        let at = cols.progress + 16;
-        one = one.mark(cols.progress, 15, bar(p)).put(
-            at,
-            between(at, cols.flight),
-            words.join(" · "),
-            Pen::new(Ink::Fg2),
-        );
+        let at = cols.progress + cols.bar + 1;
+        let room = between(at, cols.flight);
+        let words = progress_words(p, room);
+        one = one.mark(cols.progress, cols.bar, bar(p));
+        one = one.put(at, room, words, Pen::new(Ink::Fg2));
     }
     let (said, said_ink) = second(entry, entry.view());
     let mut kinds = String::new();
@@ -258,6 +280,10 @@ fn wide(m: &Model<'_>, entry: &Entry<'_>, w: u16) -> Vec<Line> {
         }
         kinds = by_kind;
     }
+    // What comes next goes before the kinds of drift, whose count is above them.
+    if w < cols.progress + cells(&said).min(40) + cells(&kinds) + 1 {
+        kinds.clear();
+    }
     let to = w.saturating_sub(cells(&kinds) + 1);
     two = two.put(
         cols.progress,
@@ -265,7 +291,7 @@ fn wide(m: &Model<'_>, entry: &Entry<'_>, w: u16) -> Vec<Line> {
         said,
         Pen::new(said_ink),
     );
-    if !kinds.is_empty() && cols.progress + 20 < to {
+    if !kinds.is_empty() {
         two = two
             .put(to + 1, cells(&kinds), kinds, Pen::new(Ink::Fg3))
             .hot(Target::Plan(Plan::Drift(key.clone())));
@@ -288,11 +314,7 @@ fn narrow(m: &Model<'_>, entry: &Entry<'_>, w: u16) -> Vec<Line> {
         .put(2, 12, key.to_string(), Pen::bold(ink))
         .then(w, format!("  {words}"), Pen::new(ink));
     let current = view.and_then(|v| v.current.as_ref());
-    let count = current.map_or_else(String::new, |c| {
-        let p = &c.progress;
-        let closed = p.done + p.dropped;
-        format!("{closed}/{}", closed + p.open)
-    });
+    let count = current.map_or_else(String::new, |c| fraction(&c.progress));
     one = one.right(w, count.clone(), Pen::new(Ink::Fg2));
     if let Some(view) = view.filter(|v| v.on_person > 0) {
         let asks = format!("◆ {}", view.on_person);

@@ -22,6 +22,7 @@ fn every_screen_draws_on_a_pane_of_any_size() {
     for (name, text) in [
         ("agents", include_str!("fixtures/agents.json")),
         ("needs-you", include_str!("fixtures/needs-you.json")),
+        ("roadmap", include_str!("fixtures/roadmap.json")),
         (
             "since-you-left",
             include_str!("fixtures/since-you-left.json"),
@@ -32,6 +33,7 @@ fn every_screen_draws_on_a_pane_of_any_size() {
     let screens = [
         Screen::Overview,
         Screen::Narrow,
+        Screen::Roadmap,
         Screen::Graph,
         Screen::Agents,
         Screen::Inbox,
