@@ -4497,11 +4497,13 @@ _WRAPPERS = {  # commands, and shell words, that run the command after them
     "sudo", "doas", "env", "command", "exec", "nohup", "time", "nice", "xargs", "parallel",
     "builtin", "timeout", "setsid", "stdbuf", "ionice", "chrt", "taskset", "flock", "caffeinate",
     "gtimeout", "taskpolicy", "arch", "systemd-run", "orb", "orbctl", "sshpass",
+    "noglob", "nocorrect", "always",  # zsh's; its `-` is skipped as a flag is, and see `repeat`
+    "{}",  # an empty block to zsh, as in `if {} pkill x`
     "!", "{", "if", "then", "elif", "else", "while", "until", "do", "coproc"}
 _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
     "sudo": {"-u", "--user", "-g", "--group", "-C", "-D", "-h", "-p", "-r", "-t"},
     "doas": {"-u", "-C"},
-    "env": {"-u", "--unset", "-C", "--chdir", "-a", "--argv0"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-a", "--argv0", "-P"},  # -P is macOS's
     "exec": {"-a"},
     "time": {"-o", "--output", "-f", "--format"},
     "nice": {"-n", "--adjustment"},
@@ -4557,8 +4559,10 @@ _PLAIN = re.compile(r"[^\\'\"$`<> \t\r\n(;&|)]+")  # characters that are only pa
 _TEST_END = re.compile(r"\s\]\](?![^\s;&|()<>])")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*(\[\w*\])?\+?=")
 _REDIRECT = re.compile(r"<<<|<<-|<<|<>|<&|<|&>>|&>|>>|>&|>\||>")
-# A heredoc's closing word: 'any text', "any text" or a plain name, maybe after a backslash.
-_HEREDOC_WORD = re.compile(r"[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|(\\?)([A-Za-z_][\w.-]*))")
+# A heredoc's closing word is a whole shell word, each part of it maybe quoted or escaped: that of
+# <<'E'OF is EOF. One part, and the word.
+_HEREDOC_PART = r"""\$?'[^'\n]*'|\$?"(?:\\.|[^"\\\n])*"|\\\n|\\.|[^\s;&|()<>'"\\`]"""
+_HEREDOC_WORD = re.compile(r"[ \t]*((?:%s)+)" % _HEREDOC_PART)
 # Each level of `eval "$(eval "$(...)")"` doubles what is read, and a hook that times out lets
 # the command run, so past this many commands, or characters of text that another command runs,
 # the guard refuses it.
@@ -4589,6 +4593,33 @@ class _Command:
         self.found = self.fed = False  # it prints, or its input is, a process search's result
 
 
+# The shell syntax that the reader passed outside quotes and heredoc bodies, with "_" for what was
+# quoted: filled by _read_shell, emptied by each _commands of a whole command line.
+_bare = []
+# Of braces: a parameter's, a reflog's, `{}`, gh's placeholders, a range of numbers and a list inside a word
+# open no block.
+_NO_BLOCK = re.compile(r"\$\{[^{}()\s|]*\}|@\{[^{}\s]*\}|\{\}|(?<=/)\{(?:owner|repo|branch)\}|\{\d+\.\.\d+\}"
+                       r"|(?<=[^\s;|&()<>{}])\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}")
+# What the reader may not read as zsh does: a block or a test, the words of its other forms, a `(`
+# that touches a word (a glob qualifier, a function's), zsh's redirections that end in a `!` or a `|`,
+# a backtick in a heredoc's word, and `(#`, which _read_shell writes for a `#` that may begin no comment.
+_BEYOND = re.compile(r"[{}]|\[\[|\]\]"
+                     r"|(?<![\w-])(?:always|function|repeat|foreach|emulate|zargs|autoload|alias|hash)(?![\w-])"
+                     r"|(?<![\w-])(?:functions|aliases|galiases|commands)\["
+                     r"|[^\s;|&()=<>$]\(|\)\(|<\d*-\d*>\(|\(#|>!|>>\||>&[!|]|&>>?\||<<-?[ \t]*[^\s;|&()<>]*`")
+# The same in the text as written: a parameter's flags, as in `"${(e)x}"`, a double quote inside a
+# `${...}`, as in `"${x%'"'}"`, where shells differ on what it ends, a quoted `case`, which is no
+# keyword, and a line that goes on between a `$` or a `<` and what follows it.
+_BEYOND_RAW = re.compile(r"""\$\{\(|\$\{(?:[^{}"]|\$\{[^{}"]*\})*"|\\case\b|(['"])case\1|[$<]\\\n""")
+
+
+def _beyond(command):
+    """Whether COMMAND holds syntax that the reader may not read as the shell does (_BEYOND,
+    _BEYOND_RAW)."""
+    _commands(command)
+    return bool(_BEYOND_RAW.search(command) or _BEYOND.search(_NO_BLOCK.sub("_", "".join(_bare))))
+
+
 def _read_quoted(t, i, close, substitute):
     """The text from t[i] up to `close` (None: the end) read as inside double quotes, where only
     $( ) and backticks run, and the index after `close`."""
@@ -4614,6 +4645,24 @@ def _test_ends(t, i, searched):
         found = _TEST_END.search(t, i)
         searched[:] = i, found.start() if found else len(t)
     return searched[1] < len(t)
+
+
+def _heredoc_delimiter(word):
+    """(the closing line of a heredoc whose word is WORD, whether any of it was quoted); None where
+    it can't be one, as the `n` of `1<<2` can't: its text is then read as commands."""
+    out, quoted = [], False
+    for part in re.findall(_HEREDOC_PART, word):
+        if part.startswith("\\"):
+            if part != "\\\n":  # a continuation adds nothing
+                out.append(part[1])
+                quoted = True
+        elif len(part) > 1:  # '...' or "...", maybe after a `$`
+            body, quoted = part[part.index(part[-1]) + 1:-1], True
+            out.append(re.sub(r'\\([$`"\\])', r"\1", body) if part[-1] == '"' else body)
+        else:
+            out.append(part)
+    delimiter = "".join(out)
+    return (delimiter, quoted) if quoted or re.match(r"[A-Za-z_]", delimiter) else (None, False)
 
 
 def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
@@ -4704,6 +4753,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
         nonlocal word
         word = (word or "") + text
 
+    bare = _bare.append
     while i < len(t):
         c = t[i]
         # End the word first, then ask about the state it leaves: `esac` ends a case and `]]` a
@@ -4726,33 +4776,54 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
                 continue
         if c == "\\":
             if t[i + 1:i + 2] != "\n":  # a continuation joins the lines
+                # An escaped backtick in backticks opens more of them, which are not read here.
+                bare("{" if closer == "`" and t[i + 1:i + 2] == "`" else "_")
                 add(t[i + 1:i + 2])
             i += 2
         elif c == "'":
             j = t.find("'", i + 1)
+            bare("_")
             add(t[i + 1:j] if j > 0 else c)
             i = j + 1 if j > 0 else i + 1
         elif c == '"':
+            bare("_")
             text, i = _read_quoted(t, i + 1, '"', substitute)
             add(text)
+        elif t.startswith("$$", i):  # the shell's pid: the second `$` opens no $'...'
+            bare("$$")
+            add("$$")
+            i += 2
+        elif t.startswith('$"', i):  # bash's translated text, which is the text
+            i += 1
         elif t.startswith("$'", i) and _ANSI_QUOTED.match(t, i + 2):
             m = _ANSI_QUOTED.match(t, i + 2)
+            bare("_")
             add(re.sub(r"\\(.)", lambda e: {"n": "\n", "t": "\t"}.get(e[1], e[1]), m[1]))
             i = m.end()
-        elif c == "`" or t.startswith(("$(", "<(", ">("), i):
+        elif c == "`" or t.startswith(("$(", "<(", ">("), i) or word is None and t.startswith("=(", i):
+            bare(t[i:i + (1 if c == "`" else 2)])
             j = substitute(t, i, 1 if c == "`" else 2, "`" if c == "`" else ")")
+            bare("`" if c == "`" else ")")
             add(t[i:j])
             i = j
         elif c in " \t\r" or (test and c == "\n"):
+            bare(" ")
             i += 1
         elif test and c in ";&|()<>":
+            bare(c)
             add(c)
             i += 1
-        elif c == "#" and word is None:  # a comment, up to the end of its line
+        elif c == "#" and word is None and t[i - 1:i] != "\r":  # a comment, up to the end of its line
+            # Or zsh's `$((#x))`, `$[#x]` or `(#i)glob`, where what follows on the line runs.
+            begun = t[t.rfind("\n", 0, i) + 1:i]
+            if begun.count("(") > begun.count(")") or begun.rfind("$[") > begun.rfind("]"):
+                bare("(#")
             end = re.compile(r"\n|`" if closer == "`" else r"\n").search(t, i)
             i = end.start() if end else len(t)
-        elif c == "(" and word and word.endswith("="):  # NAME=( ... )
-            j = substitute(t, i, 1, ")", data=True)
+        elif c == "(" and word and word.endswith("="):  # NAME=( ... ), or zsh's NAME==(COMMAND)
+            runs = word.endswith("==") and _ASSIGNMENT.fullmatch(word[:-1])
+            bare(c)
+            j = substitute(t, i, 1, ")", data=not runs)
             add(t[i:j])
             i = j
         elif c in "<>" or t.startswith("&>", i):
@@ -4760,9 +4831,12 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
             if word is not None and word.isdigit():
                 word = None  # the descriptor in 2>
             end_word()
+            bare(op)
             i += len(op)
             m = _HEREDOC_WORD.match(t, i) if op in ("<<", "<<-") else None
-            delim = m and (m[1] or m[2] or m[4])
+            delim, quoted = _heredoc_delimiter(m[1]) if m else (None, False)
+            if delim is None:
+                m = None
             key = closer, delim  # a line ending in a) won't close a heredoc outside $( )
             at = closing.get(key, -1)
             if m and at is not None and at < m.end():  # one search serves every `<<` before it
@@ -4770,11 +4844,13 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
                 at = closing[key] = found.start() if found else None
             # Only with its closing line: `$((1<<n))` isn't a heredoc.
             if m and at is not None:
-                heredocs.append((delim, not m[4] or bool(m[3]), op == "<<-"))
+                heredocs.append((delim, quoted, op == "<<-"))
+                bare(m[0])
                 i = m.end()
             else:
                 redirect = op
         elif c == "\n":
+            bare(c)
             if end_command():  # else the list goes on, after a && or a |
                 branch, either = base, False
             i += 1
@@ -4797,10 +4873,12 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
                                  _read_shell(text, start + skip, close, out, False, (branch,), ahead))
             heredocs, line = [], []
         elif cases and t.startswith((";;", ";&"), i):  # the next pattern follows
+            bare(";")
             end_command()
             pattern = True
             i += 3 if t.startswith(";;&", i) else 2
         elif c in ";&|()":
+            bare(c)
             closes = c == ")" and depth
             end_command()
             if c == "(":
@@ -4821,6 +4899,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
             i += 2 if t.startswith(("&&", "||", "|&"), i) else 1
         else:  # a run of plain characters at once: a word built one by one is copied each time
             plain = _PLAIN.match(t, i)
+            bare(plain[0] if plain else c)
             add(plain[0] if plain else c)
             i += len(plain[0]) if plain else 1
     end_command()
@@ -4858,8 +4937,8 @@ def _reads_stdin_as_script(cmd):
         return True
     if prog in (".", "source"):
         return cmd.words[1:2] in [[x] for x in stdin]
-    if prog not in _SHELL_PROGRAMS:
-        return False
+    if prog not in _SHELL_PROGRAMS:  # `$SSH <<EOF` and `$SUDO -n bash <<EOF` may run it
+        return _unnamed(cmd.words[0])
     return any(_shell_reads_stdin(kind, cmd.words, stdin) for kind in _shell_kinds(prog))
 
 
@@ -5009,7 +5088,56 @@ def _takes_next(word, flags):
                              and not any("-" + x in flags for x in word[1:-1]))
 
 
+def _as_run(word):
+    """WORD, the name of a command, as it may be run: zsh runs `=name` as `name`, and the Mac's disk
+    takes a name in any case (`PKILL`, `GH`)."""
+    head, slash, name = (word[1:] if word.startswith("=") else word).rpartition("/")
+    if "$" in name:
+        return word  # `${SHELL}`, say
+    return head + slash + name.lower()
+
+
+# A command's first word that is all one expansion, which may be empty, and the text it gives instead.
+_EXPANSION = re.compile(r"\$(?:\w+|[@*])|\$\{\w+(?::?[-=+]([^{}]*))?\}|\$\(.*\)|`.*`", re.S)
+_BRACE_LIST = re.compile(r"([^{}]*)\{([^{}]*,[^{}]*)\}([^{}]*)")
+
+
+# The words that a command with a block or a test in it can begin with: its parts are read by themselves.
+_BLOCKS = _KEYWORDS | {"}", "[[", "]]", "for", "foreach", "select", "function", "repeat", "always"}
+
+
+def _block_parts(words):
+    """What stands between the `{`, `}` and `]]` among WORDS, as commands of their own; [] where
+    there is nothing to part. zsh's short forms put a command after one of these with nothing
+    between them (`[[ -n x ]] pkill y`, `if { true } pkill y`, `{ a } always { b }`), and zsh takes
+    a `{` and a `}` that touch a word, as in `f() {pkill x}`. Quotes are gone here, so an argument
+    that looks like one parts a command too: _unwrap reads the whole as well."""
+    if not words or not (words[0] in _BLOCKS or words[0][:1] == "{"
+                         or words[-1][-1:] == "}" and "{" not in words[-1]):  # the end of a { a; b }
+        return []
+    parts = [[]]
+    for word in words:
+        if re.match(r"\{[^\s}'\"]", word):  # not an awk program's `{ print }`, nor `{}`
+            parts.append([])
+            word = word[1:]
+        closes = word[-1:] == "}" and "{" not in word
+        if word in ("{", "]]") or closes:
+            word = word[:-1] if closes else ""
+            parts[-1] += [word] if word else []
+            parts.append([])
+        else:
+            parts[-1].append(word)
+    parts = [part for part in parts if part]
+    return [] if parts == [words] else parts
+
+
 def _unwrap(cmd, wrappers=()):
+    """The commands one simple command really runs: each of its _block_parts, and it as one."""
+    return [c for part in _block_parts(cmd.words)
+            for c in _unwrap(_Command(part, cmd.subs), wrappers)] + _unwrap_one(cmd, wrappers)
+
+
+def _unwrap_one(cmd, wrappers=()):
     """The commands one simple command really runs: without the wrappers (sudo, env, timeout, ...)
     and their arguments, `uv run`, `function NAME` and VAR=value assignments, and, for the text a
     shell, eval, ssh and the like run, the commands in that text."""
@@ -5022,8 +5150,12 @@ def _unwrap(cmd, wrappers=()):
     as_text = False  # after `orb -s`: a shell there reads the words that follow its flags
     sudo_shell = only_asks = False
     while i < len(words):
+        listed = _BRACE_LIST.fullmatch(words[i])  # `pkill{,} x` is `pkill pkill x`
+        if listed:
+            words[i:i + 1] = [listed[1] + x + listed[3] for x in listed[2].split(",") if listed[1] + x + listed[3]]
+            continue
         word, after = words[i], words[i + 1:i + 2]
-        name = os.path.basename(word)
+        name = os.path.basename(_as_run(word))
         if wrapped in ("sudo", "doas") and _SUDO_SHELL.match(word):
             sudo_shell = True
         elif wrapped in ("parallel", "orb") and word in _ONLY_ASKS:
@@ -5039,13 +5171,18 @@ def _unwrap(cmd, wrappers=()):
                 words[i] = "-" + more
             else:
                 i += 1
+        elif name == "repeat":  # zsh: `repeat COUNT [do] COMMAND`, the count any arithmetic
+            wrapped, own, i = name, 0, i + 2
+            seen.add(name)
         elif name in _WRAPPERS:
             wrapped, own, i = name, _WRAPPER_ARGS.get(name, 0), i + 1
             seen.add(name)
-        elif word == "uv" and after == ["run"]:
+        elif name == "uv" and after == ["run"]:
             wrapped, own, i = "uv", 0, i + 2
-        elif word == "function":
+        elif name == "function":
             i += 2
+        elif name in ("for", "select") and words[i + 2:i + 3] == ["do"]:  # `for x do COMMAND`
+            i += 3
         elif wrapped == "env" and re.match(r"--split-string|-[iv0]*S", word):
             text = word.partition("=" if word.startswith("--") else "S")[2]
             rest = words[i + 1:]
@@ -5078,6 +5215,15 @@ def _unwrap(cmd, wrappers=()):
                 or wrapped == "systemd-run" and {"-S", "--shell"} & set(cmd.words)):
             out += _unwrap(_Command(["sh"], cmd.subs), seen)
         return out
+    given = _EXPANSION.fullmatch(seg[0])
+    also = []
+    if given and _program(seg[0]) != "$SHELL":
+        # `$SUDO pkill x` runs `pkill x` where SUDO is empty or a wrapper, `${K:-pkill} x` where K is
+        # empty. Not before a flag: `$RG -n pkill` has a program there.
+        text = (given[1] or "").split()
+        if text or seg[1:] and not seg[1].startswith("-"):
+            also = _unwrap(_Command(text + seg[1:], cmd.subs), seen)
+    seg = [_as_run(seg[0])] + seg[1:]
     prog, scripted = _program(seg[0]), []
     if prog in _SHELL_PROGRAMS:
         kinds = _shell_kinds(prog)
@@ -5101,6 +5247,10 @@ def _unwrap(cmd, wrappers=()):
                 return _commands(word[glued.end():], seen)
     elif prog == "eval":
         return _commands(" ".join(seg[1:]), seen)
+    elif prog == "emulate":  # zsh: `emulate zsh -c TEXT`
+        for k, word in enumerate(seg):
+            if re.fullmatch(r"-[A-Za-z]*c", word):
+                return _commands(" ".join(seg[k + 1:k + 2]), seen)
     elif prog == "trap":
         pos = _positionals(seg[1:])
         return _commands(pos[0], seen) if len(pos) > 1 else []
@@ -5112,7 +5262,7 @@ def _unwrap(cmd, wrappers=()):
             k += 2 if seg[k] in ("-n", "--interval", "-q", "--equexit") else 1
         return _commands(" ".join(seg[k:]), seen)
     me = _Command(seg, cmd.subs, seen)
-    out = scripted + [me]
+    out = also + scripted + [me]
     if prog == "ssh":
         out += _commands(" ".join(_ssh_command(seg)), seen)
     elif prog == "find":
@@ -5131,7 +5281,7 @@ def _unwrap(cmd, wrappers=()):
         out += _unwrap(_Command(seg[seg.index("--") + 1:], cmd.subs), seen)
     elif _PYTHON.fullmatch(prog):  # the script it runs is a command too (`python3 rex-agent`)
         script = _python_script(seg)
-        out += [_Command(script, cmd.subs, seen)] if script else []
+        out += [_Command([_as_run(script[0])] + script[1:], cmd.subs, seen)] if script else []
     elif prog == "osascript":
         for text in _applescript_shell("\n".join(seg[1:])):
             out += _commands(text, seen)
@@ -5170,6 +5320,7 @@ def _commands(command, wrappers=None):
     branch = None
     if wrappers is None:
         _unwrapped, _text_read, wrappers = 0, 0, ()
+        del _bare[:]
     else:
         branch = [None]  # what another shell (`sh -c`, ssh) assigns ends with it
         _text_read += len(command or "")
@@ -5177,6 +5328,22 @@ def _commands(command, wrappers=None):
             raise RecursionError("too much text to read")
     out = []
     _read_shell(command or "", 0, None, out, branch=branch)
+    # bash 5.3 runs `${ cmd; }`, also inside quotes: what follows is read as commands too.
+    for found in re.finditer(r"\$\{[ \t\n|]", command or ""):
+        _text_read += len(command) - found.end()
+        if _text_read > _MOST_TEXT:
+            raise RecursionError("too much text to read")
+        _read_shell(command, found.end(), None, out, branch=(branch,))
+    # An unquoted closing word that is no name, as in `<<!`, `<< -` and `<<123`, may be a number that `((`
+    # shifts by, so its text is read as commands. A quote in it must not hide what comes after.
+    # A `-` that follows `<<` is the operator's, so the word is never read as one that begins there.
+    for found in re.finditer(r"(?<!<)<<(?:-|(?!-))[ \t]*((?![A-Za-z_])[^\s<;&|()>'\"\\`][^\s;&|()<>]*)", command or ""):
+        end = re.compile(r"(?m)^\t*%s$" % re.escape(found[1])).search(command, found.end())
+        if end:
+            _text_read += len(command) - found.end()
+            if _text_read > _MOST_TEXT:
+                raise RecursionError("too much text to read")
+            _read_shell(command, end.end(), None, out, branch=(branch,))
     return _unwrap_all(out, wrappers)
 
 
@@ -5213,20 +5380,36 @@ def push_destination(spec):
     return dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
 
 
+def _gh_words(args):
+    """ARGS of `gh` from its subcommand on. Before it gh takes a flag for one with a value, whatever
+    it is, so `gh -X PUT api PATH` is `gh api`, and the same between `gh pr` and its subcommand."""
+    k = 0
+    while k < len(args) and args[k][:1] == "-":
+        bare = "=" not in args[k] and (args[k][:2] == "--" or len(args[k]) == 2)
+        k += 2 if bare else 1
+    if args[k:k + 1] in (["pr"], ["issue"]):
+        return args[k:k + 1] + _gh_words(args[k + 1:]) + args[:k]
+    return args[k:] + args[:k]
+
+
 def merge_rule(command):
     """What a command does that a pull-request-only repository forbids a worker, or None."""
+    from urllib.parse import unquote
     for seg in _segments(command):
         prog = os.path.basename(seg[0])
         args = seg[1:]
         if prog == "merge-pr":  # Muster's tools/merge-pr, which runs `gh pr merge`
             return "merge-pr"
         if prog == "gh":
+            args = _gh_words(args)
             pos = _positionals(args, {"-R", "--repo", "-H", "--hostname"})
             if pos[:2] == ["pr", "merge"]:
                 return "gh pr merge"
+            # Also as the server may take a path: decoded, and with its `.` and `..` worked out.
             if pos[:1] == ["api"] and any(
                     re.search(r"/pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|"
-                              r"enablePullRequestAutoMerge|mergeBranch", a) for a in args):
+                              r"enablePullRequestAutoMerge|mergeBranch", x)
+                    for a in args for x in (a, os.path.normpath(unquote(re.split(r"[?#]", a)[0])))):
                 return "a merge through gh api"
         specs = push_specs(seg)
         if specs is None:
@@ -5549,7 +5732,8 @@ def _flags(args, shorts, longs):
         elif x.startswith("-") and len(x) > 1:
             for k, letter in enumerate(x[1:], 2):
                 if letter in shorts:
-                    value = x[k + 1:] if x[k:k + 1] == "=" else x[k:]
+                    # pflag takes a lone `=` for the value, as in `-b=`.
+                    value = x[k + 1:] if x[k:k + 1] == "=" and len(x) > k + 1 else x[k:]
                     if not value and i < len(args):
                         value, i = args[i], i + 1
                     flags.append(("-" + letter, value))
@@ -5571,6 +5755,7 @@ def gh_comment(seg):
     does nothing to one."""
     if os.path.basename(seg[0]) != "gh":
         return None
+    seg = seg[:1] + _gh_words(seg[1:])
     words, _ = _flags(seg[1:], "RbFc", {"--repo", "--body", "--body-file", "--comment"})
     if words[:1] == ["api"]:
         words, flags = _flags(seg[1:], "HXfFqtp", {
@@ -5588,8 +5773,13 @@ def gh_comment(seg):
             return None
         route = re.sub(r"\Ahttps?://[^/]*", "", path).lstrip("/")
         route = re.sub(r":(owner|repo)\b", r"{\1}", route)  # gh's older spelling, which it still fills in
-        if not re.search(r"(?:\A|/)(?:comments|replies|reviews)(?:[/?]|\Z)", route):
+        from urllib.parse import unquote
+        plain = unquote(re.split(r"[?#]", route)[0])
+        if not re.search(r"(?:\A|/)(?:comments|replies|reviews)(?:/|\Z)", plain):
             return None
+        # A `.` or `..` part, or one still encoded, may lead to another repository than it names.
+        if any(part in (".", "..") or "%" in part for part in plain.split("/")):
+            return "gh api", None
         if route.startswith("repos/{owner}/{repo}/"):
             return "gh api", []  # gh fills it in, as for a command that names none
         if route.startswith("repos/"):
@@ -5740,6 +5930,65 @@ def comment_rule(command, cwd):
     return None
 
 
+def _unnamed(name):
+    """Whether a command's NAME is a variable or a substitution, or ends in one, so that the program it
+    runs can't be told: `$SUDO` and `$(which x)`, not `$HOME/bin/tool`."""
+    return bool(re.search(r"[$`]", name) and re.search(r"[$`]|[)}]$", os.path.basename(name)))
+
+
+def _subcommand_unread(words):
+    """Whether a variable or a substitution stands where the subcommand of WORDS, a guarded program's,
+    would be, so that the one after it may be it: `gh $X pr merge 5`, `gh pr $X merge 5`."""
+    prog, args = os.path.basename(words[0]), words[1:]
+    if prog == "gh":
+        args = _gh_words(args)
+        args = args[1:] if args[:1] in (["pr"], ["issue"]) else args
+    elif prog in ("git", "rex-agent", "muster"):
+        args = _positionals(args, {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--host", "-H",
+                                   "--agent", "--project"})
+    else:
+        return False
+    return bool(args and _unnamed(args[0]))
+
+
+def beyond_rule(command, cwd):
+    """The backstop for where the guard can't tell which words run: a guarded command's name counts
+    anywhere in a line with a form the reader may not read (_beyond), and else anywhere in the words
+    of a command that a variable or a substitution names (_unnamed), or that has one in its
+    subcommand's place. What it names, or None."""
+    from urllib.parse import unquote
+    searched = command if _beyond(command) else "\n".join(
+        " ".join(words) for words in _segments(command)
+        if _unnamed(words[0]) or _subcommand_unread(words))
+    if not searched:
+        return None
+    # As written, but for what may only dress a name up: quotes, backslashes and %XX. And once more
+    # with a `\n` or a `\t` as the blank that $'...' makes of it.
+    joined = searched.replace("\\\n", "")
+    text = unquote(re.sub(r"[\\'\"]", "", joined + "\n" + re.sub(r"\\[nrt]", " ", joined)))
+
+    def has(*words):
+        return all(re.search(r"(?<![\w-])(?:%s)(?![\w-])" % word, text, re.I) for word in words)
+
+    if has("pkill|killall|kill"):
+        return "kill"
+    if has("rex-agent", "spawn|fanout|fanout-run"):
+        return "rex-agent spawn"
+    if has("rex", "session", "rename"):
+        return "rex session rename"
+    if has("muster", "--force|--outside") or has("muster", "decision", "answer"):
+        return "muster"
+    if (has("merge-pr") or has("gh", "pr", "merge")
+            or has("gh", "api", "merge|merges|mergePullRequest|enablePullRequestAutoMerge|mergeBranch")
+            or has("git", "push", "main|master|--all|--mirror|--branches")) and worker_pr_only_repo(cwd):
+        return "a merge"
+    if guarded_comments() and (
+            has("gh", r"comment|review|comments|replies|reviews|--comment|graphql")
+            or has("gh", "close|reopen", r"-[a-z]*c\w*") or has("rex-agent", "comment")):
+        return "a comment on GitHub"
+    return None
+
+
 def guard_reason(command, cwd):
     """Reason a worker shell command is blocked, or None."""
     def out_of_time(*_):
@@ -5758,12 +6007,12 @@ def guard_reason(command, cwd):
 
 
 def _broken_rule(command, cwd):
-    if any(os.path.basename(seg[0]) == "rex-agent" and "spawn" in _positionals(seg[1:], {"--host"})[:1]
+    if any(os.path.basename(seg[0]) == "rex-agent" and "spawn" in _positionals(seg[1:], {"--host", "-H"})[:1]
            for seg in _segments(command)):
         return ("rex-agent blocked this command: workers don't start other workers; only the "
                 "orchestrator does. Use one subagent if you need help, or say what you need in "
                 "your report.")
-    if any(os.path.basename(seg[0]) == "rex-agent" and _positionals(seg[1:], {"--host"})[:1]
+    if any(os.path.basename(seg[0]) == "rex-agent" and _positionals(seg[1:], {"--host", "-H"})[:1]
            in (["fanout"], ["fanout-run"]) for seg in _segments(command)):
         return ("rex-agent blocked this command: fanout starts workers, and only the orchestrator "
                 "does that.")
@@ -5808,6 +6057,13 @@ def _broken_rule(command, cwd):
                 "pattern. A pattern kill on 2026-11-14 killed every worker at once. Stop a process "
                 "only with `kill <pid>`, using a pid you recorded when you started it ($! or the "
                 "pid a tool printed); check it first with `ps -p <pid> -o command=`." % what)
+    what = beyond_rule(command, cwd)
+    if what:
+        return ("rex-agent blocked this command (%s, in a form it can't read fully): it has a `{ }` "
+                "block, `[[ ]]`, a zsh short form, a glob qualifier or the like, or a command that a "
+                "variable or a substitution names, where the guard can't tell which words run, and it "
+                "names something that workers are refused. Write it as plain commands without those, "
+                "with the program's name written out, and pass text in a file." % what)
     return None
 
 
