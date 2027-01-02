@@ -498,9 +498,9 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   tell workers to take the default lease, never `--lease 8h`. The keeper outlives the worker's own
   task: it leaves only an idle worker that holds nothing, and the next turn starts it again. A
   worker spawned without a Muster task has none.
-- **Lease notices.** A pushed `lease_expiring` or `expired` notice about the
-  worker's own task never wakes a live worker: `tell` renews the claim itself and records the
-  notice as delivered (`events.log`), and a prompt hook leaves out a lease notice its own renewal
+- **Lease notices.** A pushed `lease_expiring` or `expired` notice about a task the worker
+  holds, its own or claimed by hand, never wakes a live worker: `tell` renews the claim itself and
+  records the notice as delivered (`events.log`), and a prompt hook leaves out a lease notice its own renewal
   answered. A dead worker's notice is delivered as before and nothing renews it. A pushed `step`
   notice that says that a step of the worker's own task passed (`uwb-17 pr: ci → audit`) doesn't
   wake it either: it stays in its Muster inbox for its next prompt. A step that failed or was reset
