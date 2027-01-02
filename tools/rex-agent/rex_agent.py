@@ -5651,8 +5651,11 @@ def _mentioned(text):
     with each escape decoded, with each as a blank, with the backslashes gone, and with the `\\u` ones
     decoded and the others as blanks, each of these also with its entities decoded. A mention in any
     reading counts: a needless refusal costs a rewording, and a missed mention starts an agent."""
-    for reading in (text, _ESCAPE.sub(_decoded, text), _ESCAPE.sub(" ", text), text.replace("\\", ""),
-                    _ESCAPE.sub(lambda found: " " if found[3] else _decoded(found), text)):
+    readings = [text]
+    if "\\" in text:  # else each of the others is the text again, and a long one takes time
+        readings += [_ESCAPE.sub(_decoded, text), _ESCAPE.sub(" ", text), text.replace("\\", ""),
+                     _ESCAPE.sub(lambda found: " " if found[3] else _decoded(found), text)]
+    for reading in readings:
         found = _MENTION.search(reading) or _MENTION.search(html.unescape(reading))
         if found:
             return found[0]

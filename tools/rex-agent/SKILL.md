@@ -825,9 +825,11 @@ rex-agent spawn --account work [--require-quota] ...
 - **A hook that fails refuses.** A hook that fails lets its call run, so `rex-agent hook guard`,
   `subagent`, `agy-guard` and `agy-subagent` refuse the call where they fail themselves, in any rule
   or while reading the call, and name the error. If ordinary calls are refused like that, it is a
-  bug in `rex-agent`: the worker stops and quotes the message in its report. Not covered: a
-  `rex_agent.py` that is there but can't be imported, and a hook that its host stops at its time
-  limit.
+  bug in `rex-agent`: the worker stops and quotes the message in its report. The launcher refuses in
+  the same way where `rex_agent.py` is missing, can't be imported or fails before the hook answers.
+  Not covered: a launcher or a `python3` that doesn't run at all, and a hook that its host stops at
+  its time limit, which lets the call run. The guard refuses a command that it can't read in 60 s,
+  before agy's limit (set to 90 s) and Claude Code's default for a command hook (600 s).
 - **What the guard is for: mistakes, not an adversary.** It stops a mistake, and the ways around a
   refusal that a well-meaning agent plausibly tries: another spelling of the name, a wrapper, a
   path, another order of the flags, a variable in front. It is no boundary against an agent set on

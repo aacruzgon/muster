@@ -21,13 +21,13 @@ if _LIB is None:
     if os.path.isfile(os.path.join(_fallback, "rex_agent.py")):
         _SELF, _LIB = os.path.realpath(__file__), _fallback
 
-if _LIB is None:
-    _msg = (
-        "rex-agent: rex_agent.py not found beside %s, in ../lib/rex-agent, or in "
-        "~/.local/lib/rex-agent (re-run tools/rex-agent/install.sh)" % os.path.realpath(__file__)
-    )
-    _ev = sys.argv[2] if len(sys.argv) >= 3 and sys.argv[1] == "hook" else None
-    if _ev in ("guard", "subagent", "agy-guard", "agy-subagent"):
+_ev = sys.argv[2] if len(sys.argv) >= 3 and sys.argv[1] == "hook" else None
+_BLOCKING = _ev in ("guard", "subagent", "agy-guard", "agy-subagent")  # the hooks that may refuse
+
+
+def _refuse(msg):
+    """Says MSG and ends: a hook that may refuse a call does, any other command fails."""
+    if _BLOCKING:
         # Drain the host's hook payload (bounded in size and time) before exiting so a large
         # input doesn't hit EPIPE while we fail closed, and an endless or never-closed stream
         # can't hang the hook until its host's timeout (after which Claude Code and agy both
@@ -47,20 +47,42 @@ if _LIB is None:
                     _left -= len(_chunk)
         except (OSError, ValueError):
             pass
-    sys.stderr.write(_msg + "\n")
+    sys.stderr.write(msg + "\n")
     if _ev in ("agy-guard", "agy-subagent"):
         # agy blocks only on exit 0 with this JSON: any other exit code lets the call run.
         import json
-        sys.stdout.write(json.dumps({"decision": "deny", "reason": _msg}) + "\n")
+        sys.stdout.write(json.dumps({"decision": "deny", "reason": msg}) + "\n")
         sys.exit(0)
     sys.exit(2 if _ev in ("guard", "subagent") else 1)  # Claude Code blocks on exit 2
 
+
+def _failed(how, error):
+    """What to say where the module is there and HOW it failed, with ERROR."""
+    return ("rex-agent: %s %s (%s: %s), so this call is refused. rex-agent is broken: stop, and quote "
+            "this message in your report; tools/rex-agent/install.sh installs it again."
+            % (os.path.join(_LIB, "rex_agent.py"), how, type(error).__name__, str(error)[:200]))
+
+
+if _LIB is None:
+    _refuse("rex-agent: rex_agent.py not found beside %s, in ../lib/rex-agent, or in "
+            "~/.local/lib/rex-agent (re-run tools/rex-agent/install.sh)" % os.path.realpath(__file__))
+
 sys.path.insert(0, _LIB)
-import rex_agent  # noqa: E402
+try:
+    import rex_agent  # noqa: E402
+except BaseException as e:  # a hook that fails lets its call run
+    if not _BLOCKING:
+        raise
+    _refuse(_failed("can't be imported", e))
 if sys.path and sys.path[0] == _LIB:
     sys.path.pop(0)
 
 rex_agent.SELF = _SELF
 
 if __name__ == "__main__":
-    rex_agent.main()
+    try:
+        rex_agent.main()
+    except BaseException as e:  # the refusal itself is exit 2 of Claude Code's hooks
+        if not _BLOCKING or isinstance(e, SystemExit) and e.code == 2 and not _ev.startswith("agy-"):
+            raise
+        _refuse(_failed("failed", e))
