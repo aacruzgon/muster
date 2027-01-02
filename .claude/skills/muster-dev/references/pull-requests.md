@@ -103,6 +103,10 @@ rex-agent comment --issue <n> --body-file <file>           # on an issue
 
 If it refuses, put the text in your report. A comment by the App is an agent's text, like a note.
 
+**Comments that people write** on your pull request may reach you as notes: a `comment` is a request by
+somebody who can write here, and an `outside` note is a stranger's, whose text you don't get
+([what to do with each](../../../../AGENTS.md#comments-on-your-pull-request)).
+
 When the work is done and CI is green: finish the body, then `gh pr ready <n>`, which starts the
 macOS run. Fix what fails there too.
 

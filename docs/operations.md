@@ -497,6 +497,8 @@ Both run [`deploy/watchdog/install-watchdog.sh`](../deploy/watchdog/install-watc
    bash deploy/install-pc.sh --reporter
    ```
 
+   It also asks whether to relay [what people write on the pull requests](#peoples-comments), which can be turned on later too.
+
    It installs `muster-report-github.service`, enables it and starts it. It is for the project `muster`, or for the installed job's on a rerun, unless `--project KEY` names another. Run again, it changes only what is missing or old.
 3. **Name it in `musterd.toml`**, as [Configuration](#configuration) shows, and restart `musterd`. From then on `muster doctor` warns when runs wait and the reporter is away.
 
@@ -511,6 +513,22 @@ Both run [`deploy/watchdog/install-watchdog.sh`](../deploy/watchdog/install-watc
 - **While it is away** runs wait at `ci`, and the orchestrator can report by hand, as before ([Pull requests](development/pull-requests.md#who-does-what)). [When it goes wrong](ci-events.md#when-it-goes-wrong) lists each failure and where it shows.
 - **Its memory** is bounded by the unit's `MemoryMax=192M`: `gh event listen` holds about 27 MiB for each of at most four pull requests. That comes on top of the 1,904 MiB that [N9](requirements.md#non-functional) gives SurrealDB and `musterd`.
 - **On a Mac that runs `musterd`** it is a LaunchAgent, installed by `install-local-mac.sh --reporter` with the same options ([Quick start on macOS](quickstart-macos.md#ci-results-from-github)).
+
+#### People's comments
+
+The reporter can also relay what people write on a pull request to its task ([the design](ci-events.md#phase-1b-comments-from-people)). It is off until you turn it on, and comes last: after [the agents post under a name of their own](#how-agents-post-on-github) on every machine, and after a `musterd` and a CLI that know it are deployed. **Until then, what agents post from your account would be taken for your word.**
+
+```sh
+bash deploy/install-pc.sh --reporter --comments --agent-login 'muster-agent[bot]' --dry-run
+bash deploy/install-pc.sh --reporter --comments --agent-login 'muster-agent[bot]'
+```
+
+- **The login** is the one that `rex-agent comment --check` prints. Name each account that agents post from with an `--agent-login` of its own. In a terminal, the installer asks for all this if you give neither `--comments` nor `--no-comments` and comments are off.
+- **Only what is written or edited from then on** is relayed. The installer writes the time into the unit, and a rerun keeps it, with the logins, unless you name others.
+- **Look first** at how each comment would be sorted: the reporter's `--dry-run`, as in the table above, with `--comments-since` and a time of yesterday, and the `--agent-login`.
+- **Subscribe** whoever should hear of comments: `muster watch --project KEY --add --notice comment`, for the orchestrator, and for yourself if you like ([Notices](notices.md#notice-kinds)).
+- **Turn it off** with `--reporter --no-comments`. The notes that were written stay. Turned on again, it starts at that time.
+- **The token needs nothing more.** The installer asks GitHub what its own account may do, since whose word counts rests on that answer.
 
 ### How agents post on GitHub
 
