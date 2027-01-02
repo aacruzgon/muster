@@ -203,7 +203,7 @@ pub fn since_what(s: &Snapshot, project: &ProjectView, at: Timestamp) -> Option<
         Some(look) if look == at => Some("your last look"),
         _ if project.created_at == at => Some("when the project was created or imported"),
         Some(look) if look < at => Some("30 days back: your last look was before that"),
-        Some(_) => Some("your last look"),
+        Some(_) => None,
         None => Some("a day back: nothing here says when you last looked"),
     }
 }
@@ -386,7 +386,7 @@ pub fn read_with(
             kept if !answers || spent >= FAILED_READS => match kept {
                 // It may be old, so it says so, and it is asked for at the next pass.
                 Some(mut kept) => {
-                    kept.failure = kept.failure.filter(|why| why != NOT_REACHED);
+                    kept.failure.get_or_insert_with(|| NOT_REACHED.to_owned());
                     kept
                 }
                 None => continue,

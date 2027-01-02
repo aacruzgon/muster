@@ -231,25 +231,20 @@ impl Options {
                 let change = view.changes.iter().find(|c| c.id == *id)?;
                 tree.epic(&change.to.as_ref()?.id)
             };
-            then.or_else(|| tree.epic(id))
-                .or_else(|| to().filter(|_| self.expand))
+            then.or_else(|| tree.epic(id)).or_else(to)
         });
         if let Some(epic) = chosen {
             let top = epic.id.clone();
             // On a past day the row may have been in none, and is in one now.
             let was = row.zip(then.as_ref());
-            let was = was.filter(|(id, then)| then.epic(id).is_none() && id.number.get() == 0);
+            let was = was.filter(|(id, then)| then.epic(id).is_none());
             let instead = was.map(|(id, _)| {
                 format!("{id} was in no phase then: this is {top}, the epic it is in now")
             });
             return Some(Scope { top, instead });
         }
         let current = view.current.as_ref().map(|c| (&c.id, "the current phase"));
-        let root = view
-            .root
-            .as_ref()
-            .map(|r| (&r.id, "the whole plan"))
-            .filter(|_| self.expand);
+        let root = view.root.as_ref().map(|r| (&r.id, "the whole plan"));
         let (top, what) = current.or(root)?;
         let instead = row.map(|id| {
             let unplaced = view.unplaced.iter().any(|n| n.id == *id);
