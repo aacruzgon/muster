@@ -22,7 +22,7 @@ import test_rex_agent_codex_launch as launch
 WRAPPED = (
     # zsh's precommand modifiers, `repeat`, its short forms and `=(...)`; bash 5.3's `${ ...; }`.
     "noglob {}", "nocorrect {}", "- {}", "builtin noglob {}", "repeat 1 {}", "repeat n=1 {}",
-    "repeat 2 do {}; done", "repeat 1 noglob {}", "repeat $n {}", "repeat $((1+1)) {}", "if [[ -n x ]] {}", "while [[ 1 ]] {}",
+    "repeat 2 do {}; done", "repeat 1 noglob {}", "repeat $n {}", "repeat n {}", "repeat $((1+1)) {}", "if [[ -n x ]] {}", "while [[ 1 ]] {}",
     "[[ -n x ]] && [[ y ]] {}", "if [[ a = ']]' ]] {}", "if [[ a ]] {{ {} }}", "if {{ true }} {}", "{{ {} }}",
     "{{ true }} always {{ {} }}", "{{ :; }} always {{ {}; }}", "cat =({})", "echo ${{ {}; }}",
     # A brace that touches its command, and a block after one that runs a shell, or nothing it names.
@@ -32,7 +32,13 @@ WRAPPED = (
     "{{ alias a=b }} always {{ {} }}", "if [[ -z a ]] {{ command -v ls }} else {{ {} }}", "if [[ a ]] {{ {} }} else {{ ls }}",
     "{{ ls; {} }}", "{{ls; {}}}", "{{ {} }} always {{ ls }}", "emulate zsh -c '{}'", "emulate -LR sh -c '{}'", "x==({})", "{{fd}}>/dev/null {}",
     "cat <<!\nit's\n!\n{}; echo 'a'", "cat <<123\nit's\n123\n{}; echo 'a'", "cat <<-!\nit's\n\t!\n{}; echo 'a'",
+    # A variable or a substitution in front may be empty, and the shell then runs what comes after it.
+    "$SUDO {}", "${{SUDO}} {}", "${{SUDO:-}} {}", "$(true) {}", "$DRY $SUDO env {}", "${{SUDO:-sudo}} {}",
+    "for i do {}; done", "if true; then for i do {}; done; fi", "if {{}} {}", "env -P /usr/bin {}",
+    # `$$` is a word's part, and takes no quote after it for a $'...'.
+    "echo $$'\\'; {}; echo 'a'",
     # A heredoc's closing word in parts: the shell takes all of them, and EOF ends it.
+    "cat <<\u00c9OF\nit's\n\u00c9OF\n{}; echo 'a'", "cat << -\nit's\n-\n{}; echo 'a'", "cat <<- -\nit's\n-\n{}; echo 'a'",
     "cat <<'E'OF\nbody\nEOF\n{}", "cat <<E\"O\"F\nEOF\n{}", "cat <<E\\OF\nEOF\n{}", "cat <<E\\\nOF\nEOF\n{}",
     "{}", "cd /tmp && {}", "true; {}", "true || {}", "echo x | {}", "sleep 1 & {}", "({})",
     "sh -c '{}'", 'bash -lc "{}"', "zsh -c 'cd /tmp && {}'", "bash -cl '{}'", "bash -c -- '{}'",
@@ -581,7 +587,8 @@ class GuardShellTest(launch.Base):
 
     def test_a_command_is_known_however_its_name_is_written(self):
         """zsh runs `=name` as `name`, and the Mac's disk takes a name in any case."""
-        for command in ("=pkill x", "PKILL x", "/usr/bin/Pkill x", "SUDO =killall x", "=env KillAll x", "x=1 =pkill y", "$HOME/bin/PKILL x"):
+        for command in ('$"pkill" x', "${K:-pkill} x", '"${K:=pkill}" x', "${K-pkill} x", "pkill{,} x", "/usr/bin/{pkill,} x", "pk{ill,} x", "echo a\r#b; pkill x",
+                        "=pkill x", "PKILL x", "/usr/bin/Pkill x", "SUDO =killall x", "=env KillAll x", "x=1 =pkill y", "$HOME/bin/PKILL x"):
             self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
         self.assertEqual(self.ra.merge_rule("=gh pr merge 5"), "gh pr merge")
         self.assertEqual(self.ra.merge_rule("GH pr merge 5"), "gh pr merge")
@@ -597,7 +604,8 @@ class GuardShellTest(launch.Base):
         # gh takes the word after any flag before its subcommand for that flag's value.
         for flag in ("-X PUT", "--method PUT", "--method=PUT", "-XPUT"):
             self.assertEqual(self.ra.merge_rule("gh %s api repos/o/r/pulls/5/merge" % flag), "a merge through gh api", flag)
-        self.assertEqual(self.ra.merge_rule("gh -t title pr merge 5"), "gh pr merge")
+        for command in ("gh -t title pr merge 5", "gh pr -t title merge 5", "gh pr --subject title merge 5"):
+            self.assertEqual(self.ra.merge_rule(command), "gh pr merge", command)
 
     def test_the_kill_rule_takes_no_mention_in_a_block_for_a_command(self):
         """The rule's own reading; the backstop refuses such a line all the same."""
@@ -614,7 +622,15 @@ class GuardShellTest(launch.Base):
                 "autoload -Uz zargs; zargs -- a -- pkill", "(\\case x in; pkill x)", "('case' x in; pkill x)",
                 "cat <<E`O`F\nit's\nE`O`F\npkill x; echo 'a'", "x='pkill x'; if [[ a ]] { eval $x }",
                 "{ c='/usr/bin/PKILL x'; }", "f() { c='=killall x'; }", "repeat 1 echo 'p''kill'",
-                "if [[ -n $p ]]; then kill \"$p\"; fi", "always 'pk\\\nill x'"):
+                "if [[ -n $p ]]; then kill \"$p\"; fi", "always 'pk\\\nill x'",
+                # A `#` that begins no comment, a quote inside "${...}", zsh's redirections, glob groups.
+                "echo $((#v)); pkill x", "if (( 1 + #v )); then pkill x; fi", "echo $[ #v ]; pkill x", "ls (#i)readme; pkill x",
+                "v=\"${v%'\"'}\"; pkill x; echo 'a'", "echo \"${v:-\"it's\"}\"; pkill x; echo 'a'",
+                ">>| out pkill x", ">&| out pkill x", "&>| out pkill x", "&>>| out pkill x", ">&! out pkill x", ">>&! out pkill x", ">>&| out pkill x",
+                "ls $(echo a)(e:'pkill x':)", "ls (a|b)(e:'pkill x':)", "ls <->(e:'pkill x':)", "echo `echo \\`pkill x\\``",
+                "cat <\\\n<EOF\nit's\nEOF\npkill x; echo 'a'", "echo \"$\\\n(pkill x)\"", "hash g=/usr/bin/pkill; g x",
+                # A `\n` before a name is no part of it.
+                "v=$'true\\npkill x'; f() { eval \"$v\"; }; f"):
             self.assertIn("form it can't read fully", self.ra.guard_reason(command, self.tmp.name) or "", command)
         for command, what in (("{ c='rex-agent spawn x'; }", "rex-agent spawn"),
                               ("{ c='muster close p-1 --force'; }", "muster"),
@@ -629,7 +645,9 @@ class GuardShellTest(launch.Base):
         merges = ("{ c='gh pr merge 5'; }", "{ c='git push origin HEAD:main'; }", "{ c='git push --mirror'; }",
                   "{ c='gh api repos/o/r/pulls/5/merg%65'; }", "{ c='tools/merge-pr 5'; }")
         for command in merges:
-            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+            # Not by the worker that runs these tests, whose own repository may be such a one.
+            with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
+                self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
             with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
                 self.assertIn("(a merge, in a form", self.ra.guard_reason(command, self.tmp.name) or "", command)
 
@@ -639,6 +657,9 @@ class GuardShellTest(launch.Base):
                 "git commit -m 'kill { } [[ ]] repeat >!'", "cat > f <<'EOF'\n{ pkill x }\nEOF",
                 "echo ${x} pkill", "echo \"${x:-pkill}\" {}", "git stash show stash@{0} pkill", "ls src/{a,b}.rs pkill",
                 "find . -name x -exec grep -l pkill {} \\;", "echo $((1+2)) $(date) pkill", "x=(pkill kill); echo pkill",
+                "ls # it's pkill", "echo $((1+2)) # pkill", "(\n  # pkill\n  ls\n)", "echo \"${x:-a}\" \"pkill\"", "ls > a; echo pkill", "for i in {1..50}; do kill -0 \"$p\" || break; sleep 5; done", "ls >| a pkill",
+                "$RG -n pkill docs", "$X", "echo $X pkill", "echo `date` pkill", "ls src/{a,b} pkill",
+                "cat <<-EOF\n-EOF\npkill x\nEOF",  # `<<-` is the operator: the closing word is EOF
                 "case $a in b) echo pkill;; esac", "gh api repos/{owner}/{repo}/pulls pkill",
                 # Such a form, with nothing guarded in it.
                 "if [[ -n $x ]] { echo hi }", "ls *(.)", "f() { echo skills; }; f", "{ echo killed --kill-after; }"):

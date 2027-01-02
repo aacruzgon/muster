@@ -971,7 +971,8 @@ class GuardTest(CommentBase):
                 "gh pr comment 5 -b= -R acme/widgets",  # pflag takes the `=`, and then reads the -R
                 "=gh pr comment 5 -b hi", "GH pr comment 5 -b hi", "noglob gh pr comment 5 -b hi",
                 "repeat 1 gh pr comment 5 -b hi -R acme/widgets",
-                "gh -X POST api repos/acme/widgets/issues/5/comments",
+                "gh -X POST api repos/acme/widgets/issues/5/comments", "gh pr --zz x comment 5 -b hi -R acme/widgets",
+                "$X gh pr comment 5 -b hi -R acme/widgets",
                 "gh api repos/acme/other/../widgets/issues/5/comments -f body=x",
                 "gh api repos/acme/other/%2e%2e/widgets/issues/5/comments -f body=x",
                 "gh api 'repos/{owner}/{repo}/../widgets/issues/5/comments' -f body=x",
@@ -1092,6 +1093,7 @@ class GuardTest(CommentBase):
             self.assertIsNotNone(self.blocked(command, self.other), command)
         # Where the reader can't tell which words run, a named unlisted repository doesn't help.
         for command in ("ls *(e:'gh pr comment 5 -b hi':)", "{ c='gh pr close 5 -dc bye'; }",
+                        "alias g=gh\ng pr comment 5 -b hi -R acme/widgets",
                         "{ c='gh api repos/acme/other/issues/5/comments -f body=x'; }",
                         "{ c='rex-agent comment 5 --body-file x'; }"):
             self.assertIn("(a comment on GitHub, in a form", self.blocked(command, self.other) or "", command)

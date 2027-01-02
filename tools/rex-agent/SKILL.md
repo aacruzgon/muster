@@ -822,6 +822,23 @@ rex-agent spawn --account work [--require-quota] ...
   command is read as a shell's, so `Stop-Process -Name x` isn't seen. In an agy worker it gets
   `run_command`, not what `manage_task` sends to a running one. An MCP tool that runs commands
   isn't seen, and a Codex worker has no hook.
+- **What the guard is for: mistakes, not an adversary.** It stops a mistake, and the ways around a
+  refusal that a well-meaning agent plausibly tries: another spelling of the name, a wrapper, a
+  path, another order of the flags, a variable in front. It is no boundary against an agent set on
+  getting past it. A shell has too many forms, so one that only an adversary would write is a known
+  limit, not a bug. **The known limits**, for every rule below that reads a command: a name that
+  isn't written out, built by a variable (`$K 1`, `c=eval; $c 'pkill x'`), a substitution, a glob
+  (`/usr/bin/pkil?`), a brace list in a block or `$'…'` escapes; a keyword spelled in parts
+  (`ca''se`); a name after a variable and a flag (`$SUDO -n pkill x`); an alias from an earlier
+  call or the shell's own files; a command inside a script or `python3 -c`, or run by `docker
+  exec`, `csh -c`, `script`, `perl -e`, `awk`, `fd -x` or another program that runs one; one passed
+  after a shell's `-c TEXT` for that `TEXT` to run (`sh -c 'eval "$0"' '…'`); text that a
+  substitution produces and `eval`, `sh -c` or a shell's input then runs; nested backticks with a
+  heredoc inside; `ksh TEXT` without `-c`, macOS `ksh -c- TEXT`, `ksh +c /dev/stdin` or
+  `-eoc /dev/stdin`; a `$SHELL` that is `dash` (`$SHELL` is read as `bash` and `zsh`); a kill of
+  pids that went through a file or through a shell's `-c TEXT`
+  (`pgrep x | zsh -c cat | while read p; do kill $p; done`); text piped into a shell; and a
+  `gh api` write of `git/refs/heads/main`, which the merge rule doesn't read.
 - **Workers can't kill by pattern.** The guard
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
   the worker to `kill <pid>` a pid it recorded. A pid that `pgrep`, `pidof`, `ps` or `lsof` found
@@ -839,17 +856,9 @@ rex-agent spawn --account work [--require-quota] ...
   A command that only mentions one, in a quoted string, a comment or a heredoc written to a file,
   passes; the text after a `${ ` is the exception, which bash 5.3 runs even there. **Where a line has
   a form it may not read as zsh does** (a `{ }` block, `[[ ]]`, `always`, `function`, `repeat`,
-  `foreach`, `emulate`, `zargs`, a glob qualifier or a function's `()`, `functions[…]`, `>!`,
-  `${(…)…}`), a guarded name anywhere in it refuses, quoted or not, even one that would not run:
-  write such a thing as plain commands. It still misses some, as accepted limits of a guard against
-  mistakes: a name that isn't written out, built by a variable (`$K 1`, `c=eval; $c 'pkill x'`), a
-  substitution, a brace list or `$'…'` escapes; an alias of a program (`alias g=gh`); a kill inside a
-  script or `python3 -c` or run by `docker exec`; one passed after a shell's `-c TEXT` for that
-  `TEXT` to run (`sh -c 'eval "$0"' '…'`); text that a substitution produces and `eval`, `sh -c` or a
-  shell's input then runs; nested backticks with a heredoc inside; `ksh TEXT` without `-c`, macOS
-  `ksh -c- TEXT`, `ksh +c /dev/stdin` or `-eoc /dev/stdin`; a `$SHELL` that is `dash` (`$SHELL` is read
-  as `bash` and `zsh`); a kill of pids that went through a file or through a shell's `-c TEXT`
-  (`pgrep x | zsh -c cat | while read p; do kill $p; done`); and one in text piped into a shell.
+  `foreach`, `emulate`, `zargs`, `alias`, `hash`, a glob qualifier or a function's `()`, `functions[…]`,
+  `>!`, `>>|` and the like, `${(…)…}`, a `"` inside `${…}`, a `#` after an open `(`), a guarded name anywhere in it refuses, quoted or not, even one that would not run:
+  write such a thing as plain commands. What it still misses is among the known limits above.
   Many distinct heredoc delimiters are slow (2 to 21 s measured at ~100,000 characters, longest with
   many short delimiters), though still refused; a command too large to read, or one it can't read
   within 60 s, is refused (fails closed). Added after `pkill -f '<pat>' -n` (on macOS

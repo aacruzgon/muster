@@ -4497,11 +4497,12 @@ _WRAPPERS = {  # commands, and shell words, that run the command after them
     "builtin", "timeout", "setsid", "stdbuf", "ionice", "chrt", "taskset", "flock", "caffeinate",
     "gtimeout", "taskpolicy", "arch", "systemd-run", "orb", "orbctl", "sshpass",
     "noglob", "nocorrect", "always",  # zsh's; its `-` is skipped as a flag is, and see `repeat`
+    "{}",  # an empty block to zsh, as in `if {} pkill x`
     "!", "{", "if", "then", "elif", "else", "while", "until", "do", "coproc"}
 _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
     "sudo": {"-u", "--user", "-g", "--group", "-C", "-D", "-h", "-p", "-r", "-t"},
     "doas": {"-u", "-C"},
-    "env": {"-u", "--unset", "-C", "--chdir", "-a", "--argv0"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-a", "--argv0", "-P"},  # -P is macOS's
     "exec": {"-a"},
     "time": {"-o", "--output", "-f", "--format"},
     "nice": {"-n", "--adjustment"},
@@ -4594,23 +4595,28 @@ class _Command:
 # The shell syntax that the reader passed outside quotes and heredoc bodies, with "_" for what was
 # quoted: filled by _read_shell, emptied by each _commands of a whole command line.
 _bare = []
-# Of braces: a parameter's, a reflog's, `{}`, gh's placeholders and a list inside a word open no block.
-_NO_BLOCK = re.compile(r"\$\{[^{}()\s|]*\}|@\{[^{}\s]*\}|\{\}|(?<=/)\{(?:owner|repo|branch)\}"
+# Of braces: a parameter's, a reflog's, `{}`, gh's placeholders, a range of numbers and a list inside a word
+# open no block.
+_NO_BLOCK = re.compile(r"\$\{[^{}()\s|]*\}|@\{[^{}\s]*\}|\{\}|(?<=/)\{(?:owner|repo|branch)\}|\{\d+\.\.\d+\}"
                        r"|(?<=[^\s;|&()<>{}])\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}")
 # What the reader may not read as zsh does: a block or a test, the words of its other forms, a `(`
-# that touches a word (a glob qualifier, a function's), `>!`, and a backtick in a heredoc's word.
+# that touches a word (a glob qualifier, a function's), zsh's redirections that end in a `!` or a `|`,
+# a backtick in a heredoc's word, and `(#`, which _read_shell writes for a `#` that may begin no comment.
 _BEYOND = re.compile(r"[{}]|\[\[|\]\]"
-                     r"|(?<![\w-])(?:always|function|repeat|foreach|emulate|zargs|autoload)(?![\w-])"
+                     r"|(?<![\w-])(?:always|function|repeat|foreach|emulate|zargs|autoload|alias|hash)(?![\w-])"
                      r"|(?<![\w-])(?:functions|aliases|galiases|commands)\["
-                     r"|[^\s;|&()=<>$]\(|>!|<<-?[ \t]*[^\s;|&()<>]*`")
+                     r"|[^\s;|&()=<>$]\(|\)\(|<\d*-\d*>\(|\(#|>!|>>\||>&[!|]|&>>?\||<<-?[ \t]*[^\s;|&()<>]*`")
+# The same in the text as written: a parameter's flags, as in `"${(e)x}"`, a double quote inside a
+# `${...}`, as in `"${x%'"'}"`, where shells differ on what it ends, a quoted `case`, which is no
+# keyword, and a line that goes on between a `$` or a `<` and what follows it.
+_BEYOND_RAW = re.compile(r"""\$\{\(|\$\{(?:[^{}"]|\$\{[^{}"]*\})*"|\\case\b|(['"])case\1|[$<]\\\n""")
 
 
 def _beyond(command):
-    """Whether COMMAND holds syntax that the reader may not read as the shell does (_BEYOND), or,
-    as written, a parameter's flags, as in `"${(e)x}"`, or a quoted `case`, which is no keyword."""
+    """Whether COMMAND holds syntax that the reader may not read as the shell does (_BEYOND,
+    _BEYOND_RAW)."""
     _commands(command)
-    return bool(re.search(r"""\$\{\(|\\case\b|(['"])case\1""", command)
-                or _BEYOND.search(_NO_BLOCK.sub("_", "".join(_bare))))
+    return bool(_BEYOND_RAW.search(command) or _BEYOND.search(_NO_BLOCK.sub("_", "".join(_bare))))
 
 
 def _read_quoted(t, i, close, substitute):
@@ -4769,7 +4775,8 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
                 continue
         if c == "\\":
             if t[i + 1:i + 2] != "\n":  # a continuation joins the lines
-                bare("_")
+                # An escaped backtick in backticks opens more of them, which are not read here.
+                bare("{" if closer == "`" and t[i + 1:i + 2] == "`" else "_")
                 add(t[i + 1:i + 2])
             i += 2
         elif c == "'":
@@ -4781,6 +4788,12 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
             bare("_")
             text, i = _read_quoted(t, i + 1, '"', substitute)
             add(text)
+        elif t.startswith("$$", i):  # the shell's pid: the second `$` opens no $'...'
+            bare("$$")
+            add("$$")
+            i += 2
+        elif t.startswith('$"', i):  # bash's translated text, which is the text
+            i += 1
         elif t.startswith("$'", i) and _ANSI_QUOTED.match(t, i + 2):
             m = _ANSI_QUOTED.match(t, i + 2)
             bare("_")
@@ -4799,7 +4812,11 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
             bare(c)
             add(c)
             i += 1
-        elif c == "#" and word is None:  # a comment, up to the end of its line
+        elif c == "#" and word is None and t[i - 1:i] != "\r":  # a comment, up to the end of its line
+            # Or zsh's `$((#x))`, `$[#x]` or `(#i)glob`, where what follows on the line runs.
+            begun = t[t.rfind("\n", 0, i) + 1:i]
+            if begun.count("(") > begun.count(")") or begun.rfind("$[") > begun.rfind("]"):
+                bare("(#")
             end = re.compile(r"\n|`" if closer == "`" else r"\n").search(t, i)
             i = end.start() if end else len(t)
         elif c == "(" and word and word.endswith("="):  # NAME=( ... ), or zsh's NAME==(COMMAND)
@@ -5079,6 +5096,11 @@ def _as_run(word):
     return head + slash + name.lower()
 
 
+# A command's first word that is all one expansion, which may be empty, and the text it gives instead.
+_EXPANSION = re.compile(r"\$(?:\w+|[@*])|\$\{\w+(?::?[-=+]([^{}]*))?\}|\$\(.*\)|`.*`", re.S)
+_BRACE_LIST = re.compile(r"([^{}]*)\{([^{}]*,[^{}]*)\}([^{}]*)")
+
+
 # The words that a command with a block or a test in it can begin with: its parts are read by themselves.
 _BLOCKS = _KEYWORDS | {"}", "[[", "]]", "for", "foreach", "select", "function", "repeat", "always"}
 
@@ -5127,6 +5149,10 @@ def _unwrap_one(cmd, wrappers=()):
     as_text = False  # after `orb -s`: a shell there reads the words that follow its flags
     sudo_shell = only_asks = False
     while i < len(words):
+        listed = _BRACE_LIST.fullmatch(words[i])  # `pkill{,} x` is `pkill pkill x`
+        if listed:
+            words[i:i + 1] = [listed[1] + x + listed[3] for x in listed[2].split(",") if listed[1] + x + listed[3]]
+            continue
         word, after = words[i], words[i + 1:i + 2]
         name = os.path.basename(_as_run(word))
         if wrapped in ("sudo", "doas") and _SUDO_SHELL.match(word):
@@ -5154,6 +5180,8 @@ def _unwrap_one(cmd, wrappers=()):
             wrapped, own, i = "uv", 0, i + 2
         elif name == "function":
             i += 2
+        elif name in ("for", "select") and words[i + 2:i + 3] == ["do"]:  # `for x do COMMAND`
+            i += 3
         elif wrapped == "env" and re.match(r"--split-string|-[iv0]*S", word):
             text = word.partition("=" if word.startswith("--") else "S")[2]
             rest = words[i + 1:]
@@ -5186,6 +5214,14 @@ def _unwrap_one(cmd, wrappers=()):
                 or wrapped == "systemd-run" and {"-S", "--shell"} & set(cmd.words)):
             out += _unwrap(_Command(["sh"], cmd.subs), seen)
         return out
+    given = _EXPANSION.fullmatch(seg[0])
+    also = []
+    if given and _program(seg[0]) != "$SHELL":
+        # `$SUDO pkill x` runs `pkill x` where SUDO is empty or a wrapper, `${K:-pkill} x` where K is
+        # empty. Not before a flag: `$RG -n pkill` has a program there.
+        text = (given[1] or "").split()
+        if text or seg[1:] and not seg[1].startswith("-"):
+            also = _unwrap(_Command(text + seg[1:], cmd.subs), seen)
     seg = [_as_run(seg[0])] + seg[1:]
     prog, scripted = _program(seg[0]), []
     if prog in _SHELL_PROGRAMS:
@@ -5225,7 +5261,7 @@ def _unwrap_one(cmd, wrappers=()):
             k += 2 if seg[k] in ("-n", "--interval", "-q", "--equexit") else 1
         return _commands(" ".join(seg[k:]), seen)
     me = _Command(seg, cmd.subs, seen)
-    out = scripted + [me]
+    out = also + scripted + [me]
     if prog == "ssh":
         out += _commands(" ".join(_ssh_command(seg)), seen)
     elif prog == "find":
@@ -5297,9 +5333,10 @@ def _commands(command, wrappers=None):
         if _text_read > _MOST_TEXT:
             raise RecursionError("too much text to read")
         _read_shell(command, found.end(), None, out, branch=(branch,))
-    # An unquoted closing word that is no name, as in `<<!` and `<<123`, may be a number that `((`
+    # An unquoted closing word that is no name, as in `<<!`, `<< -` and `<<123`, may be a number that `((`
     # shifts by, so its text is read as commands. A quote in it must not hide what comes after.
-    for found in re.finditer(r"(?<!<)<<-?[ \t]*([^\s\w<;&|()>'\"\\`-][^\s;&|()<>]*|\d[^\s;&|()<>]*)", command or ""):
+    # A `-` that follows `<<` is the operator's, so the word is never read as one that begins there.
+    for found in re.finditer(r"(?<!<)<<(?:-|(?!-))[ \t]*((?![A-Za-z_])[^\s<;&|()>'\"\\`][^\s;&|()<>]*)", command or ""):
         end = re.compile(r"(?m)^\t*%s$" % re.escape(found[1])).search(command, found.end())
         if end:
             _text_read += len(command) - found.end()
@@ -5344,11 +5381,13 @@ def push_destination(spec):
 
 def _gh_words(args):
     """ARGS of `gh` from its subcommand on. Before it gh takes a flag for one with a value, whatever
-    it is, so `gh -X PUT api PATH` is `gh api`."""
+    it is, so `gh -X PUT api PATH` is `gh api`, and the same between `gh pr` and its subcommand."""
     k = 0
     while k < len(args) and args[k][:1] == "-":
         bare = "=" not in args[k] and (args[k][:2] == "--" or len(args[k]) == 2)
         k += 2 if bare else 1
+    if args[k:k + 1] in (["pr"], ["issue"]):
+        return args[k:k + 1] + _gh_words(args[k + 1:]) + args[:k]
     return args[k:] + args[:k]
 
 
@@ -5896,8 +5935,10 @@ def beyond_rule(command, cwd):
     from urllib.parse import unquote
     if not _beyond(command):
         return None
-    # As written, but for what may only dress a name up: quotes, backslashes and %XX.
-    text = unquote(re.sub(r"[\\'\"]", "", command.replace("\\\n", "")))
+    # As written, but for what may only dress a name up: quotes, backslashes and %XX. And once more
+    # with a `\n` or a `\t` as the blank that $'...' makes of it.
+    joined = command.replace("\\\n", "")
+    text = unquote(re.sub(r"[\\'\"]", "", joined + "\n" + re.sub(r"\\[nrt]", " ", joined)))
 
     def has(*words):
         return all(re.search(r"(?<![\w-])(?:%s)(?![\w-])" % word, text, re.I) for word in words)
