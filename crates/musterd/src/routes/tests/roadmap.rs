@@ -2,6 +2,7 @@
 //! refused and never quietly left undone.
 
 use axum::http::StatusCode;
+use jiff::SignedDuration;
 use muster_api::Method;
 use muster_core::{Adopt, ExitCode, PlanReason, RoadmapChange, RoadmapRequest, RootEpic, Title};
 use muster_store::{RoadmapWrite, Store, WriteContext};
@@ -28,14 +29,6 @@ async fn a_parameter_of_a_later_slice_is_bad_input() {
         (
             write("/claims", json!({"project": "uwb", "by": "roadmap"})),
             "slice 4",
-        ),
-        (
-            Req::get("/projects/uwb/roadmap?at=2026-12-01T00:00:00Z"),
-            "slice 7",
-        ),
-        (
-            Req::get("/projects/uwb/roadmap?since=2026-12-01T00:00:00Z"),
-            "slice 7",
         ),
         (
             Req::get("/projects/uwb/roadmap?summary=true&closed=true"),
@@ -162,6 +155,93 @@ async fn a_roadmap_is_started_changed_and_read() {
     assert_eq!((summary.get("nodes"), &summary["gates"]), (None, &json!(1)));
     let shown = app.get(&format!("/tasks/{task}")).await.json();
     assert_eq!(shown["place"]["path"][0]["id"], json!(phase));
+}
+
+/// `at` shows the plan as it was and `since` what has changed, each for a date that the project's
+/// events reach back to.
+#[tokio::test]
+async fn a_roadmap_is_read_as_it_was_and_with_what_has_changed() {
+    let app = App::new();
+    app.project().await;
+    let begun = app.get("/projects").await.json()["projects"][0]["created_at"].clone();
+    let begun = begun.as_str().unwrap();
+    let path = "/projects/uwb/roadmap";
+    let phase = create(&app, "Phase 1", "epic", None).await;
+    let task = create(&app, "Ranging", "task", Some(&phase)).await;
+    let init = json!([{"change": "root", "title": "UWB", "adopt_all": true}]);
+    app.send(changing(&app, false, &init))
+        .await
+        .expect(StatusCode::OK);
+    let date = app.clock.now();
+    app.advance(SignedDuration::from_hours(1));
+    let new = create(&app, "Filter", "task", Some(&phase)).await;
+    let out = json!([{"change": "place", "task": task, "out": true}]);
+    app.send(changing(&app, false, &out))
+        .await
+        .expect(StatusCode::OK);
+
+    let ids = |plan: &Value| -> Vec<String> {
+        let nodes = plan["nodes"].as_array().unwrap().iter();
+        nodes
+            .map(|n| n["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let then = app.get(&format!("{path}?at={date}")).await.json();
+    assert_eq!(
+        (&then["at"], ids(&then)),
+        (&json!(date), vec![phase.clone(), task.clone()])
+    );
+    let is = app.get(&format!("{path}?since={date}")).await.json();
+    assert_eq!(
+        (&is["since"], ids(&is)),
+        (&json!(date), vec![phase.clone(), new.clone()])
+    );
+    assert_eq!(is["current"]["progress"]["added"], 1);
+    let changes = is["changes"].as_array().unwrap();
+    let kinds: Vec<(&Value, &Value)> = changes.iter().map(|c| (&c["kind"], &c["id"])).collect();
+    assert_eq!(
+        kinds,
+        [
+            (&json!("added"), &json!(new)),
+            (&json!("moved"), &json!(task))
+        ]
+    );
+    assert_eq!(changes[1]["from"]["id"], json!(phase));
+    assert_eq!(
+        (changes[1].get("to"), &changes[1]["reason"]),
+        (None, &json!("why"))
+    );
+    assert!(changes[1]["actor"]["agent"].is_string());
+    assert_eq!(
+        app.get(&format!("{path}?at={begun}"))
+            .await
+            .json()
+            .get("root"),
+        None
+    );
+
+    let earlier = app.clock.now() - SignedDuration::from_hours(24);
+    let to_come = app.clock.now() + SignedDuration::from_hours(1);
+    for (query, told) in [
+        (format!("at={to_come}"), "still to come"),
+        (format!("at={earlier}"), "created or imported at"),
+        (format!("since={earlier}"), "created or imported at"),
+        (format!("at={date}&since={date}"), "give one of them"),
+        (format!("at={date}&summary=true"), "summary"),
+        (format!("since={date}&summary=true"), "summary"),
+        ("at=yesterday".to_owned(), "at"),
+    ] {
+        let req = Req::get(&format!("{path}?{query}"));
+        let detail = refused(&app, req, ExitCode::BadInput).await;
+        assert!(detail.contains(told), "{query}: {detail}");
+    }
+    // Once the events of a date may have been archived, what is left of them isn't shown for it.
+    app.advance(SignedDuration::from_hours(366 * 24));
+    let req = Req::get(&format!("{path}?at={date}"));
+    let detail = refused(&app, req, ExitCode::BadInput).await;
+    assert!(detail.contains("365 days"), "{detail}");
+    let nobodys = Req::get(&format!("/projects/nope/roadmap?at={}", app.clock.now()));
+    refused(&app, nobodys, ExitCode::NotFound).await;
 }
 
 /// Each refusal has the exit code the rest of `/v1` gives it, and writes nothing.

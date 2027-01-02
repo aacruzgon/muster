@@ -12,10 +12,15 @@
 //! **It is bounded** as the project's graph is: at most [`PROJECT_GRAPH_MAX_TASKS`] open tasks,
 //! [`MOST_TASKS`] in all, and half of the call's time for reading more. An epic some of whose
 //! tasks were left out is among [`PlanFacts::cut`], so its counts say that they aren't whole.
+//!
+//! A plan on a date, and what changed since one, is worked out from the same and from what
+//! [`history`] reads after it, in another quarter of the call's time.
+
+mod history;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     Link, LinkKind, PROJECT_GRAPH_MAX_TASKS, Place, PlanFacts, PlanTask, PlanView, ProjectKey,
     Roadmap, Status, TaskId, TaskKind,
@@ -89,13 +94,32 @@ pub(crate) async fn roadmap(
     query: &RoadmapQuery,
     now: Timestamp,
 ) -> StoreResult<Roadmap> {
-    let until = Instant::now() + store.transaction_timeout() / 2;
+    read(store, query, now, history::CLOCKS).await
+}
+
+/// [`roadmap`], for clocks that are at most `clocks` apart.
+async fn read(
+    store: &SurrealStore,
+    query: &RoadmapQuery,
+    now: Timestamp,
+    clocks: SignedDuration,
+) -> StoreResult<Roadmap> {
+    let time = store.transaction_timeout();
+    let until = Instant::now() + time / 2;
     store
         .read(|tx| async move {
             let result = async {
-                let facts = facts(&tx, query, now, until).await?;
-                let plan = muster_core::roadmap(&facts, &query.view, now);
-                Ok(plan.map_err(StoreError::from)?)
+                let (plan, roots) = facts(&tx, query, now, until).await?;
+                let found = if let Some(date) = query.time.date() {
+                    let present = plan.clone().finish(roots.clone());
+                    let from = date.checked_sub(clocks).unwrap_or(Timestamp::MIN);
+                    let history = plan.history(roots, (from, date), until + time / 4);
+                    let history = Box::pin(history).await?;
+                    muster_core::dated_roadmap(&present, &history, &query.view, query.time, now)
+                } else {
+                    muster_core::roadmap(&plan.finish(roots), &query.view, now)
+                };
+                Ok(found.map_err(StoreError::from)?)
             }
             .await;
             (tx, result)
@@ -103,12 +127,12 @@ pub(crate) async fn roadmap(
         .await
 }
 
-async fn facts(
-    tx: &Tx,
-    query: &RoadmapQuery,
+async fn facts<'a>(
+    tx: &'a Tx,
+    query: &'a RoadmapQuery,
     now: Timestamp,
     until: Instant,
-) -> Result<PlanFacts, Fail> {
+) -> Result<(Plan<'a>, Roots), Fail> {
     let roots = rows::roots(tx, &query.project).await?;
     let mut plan = Plan::new(tx, &query.project, now, until);
     plan.open_work().await?;
@@ -139,12 +163,17 @@ async fn facts(
         {
             plan.beside(id).await?;
         }
-        plan.gates(root).await?;
+        // Their criteria are the gates of the phases, the epics directly under the root.
+        let phases = plan.tasks.values();
+        let phases = phases.filter(|t| t.kind == TaskKind::Epic && t.parent.as_ref() == Some(root));
+        let phases = phases.map(|t| t.id.clone()).collect();
+        plan.gates(&phases).await?;
     }
-    Ok(plan.finish(roots))
+    Ok((plan, roots))
 }
 
 /// A plan's facts as they are read.
+#[derive(Clone)]
 struct Plan<'a> {
     tx: &'a Tx,
     project: &'a ProjectKey,
@@ -161,6 +190,8 @@ struct Plan<'a> {
     climbed: BTreeSet<TaskId>,
     cut: BTreeSet<TaskId>,
     truncated: bool,
+    /// Whether it works out the display status of the open tasks that it adds, as they are now.
+    judges: bool,
 }
 
 impl<'a> Plan<'a> {
@@ -177,6 +208,7 @@ impl<'a> Plan<'a> {
             climbed: BTreeSet::new(),
             cut: BTreeSet::new(),
             truncated: false,
+            judges: true,
         }
     }
 
@@ -243,7 +275,7 @@ impl<'a> Plan<'a> {
         let new: BTreeSet<TaskId> = new.cloned().collect();
         let mut open = Vec::new();
         for (task, _) in rows::tasks(self.tx, &new).await? {
-            if task.outcome.is_some() {
+            if task.outcome.is_some() || !self.judges {
                 self.insert(task);
             } else {
                 open.push(task.id);
@@ -454,12 +486,9 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// Reads the criteria of the phases, the epics directly under `root`.
-    async fn gates(&mut self, root: &TaskId) -> Result<(), Fail> {
-        let phases = self.tasks.values();
-        let phases = phases.filter(|t| t.kind == TaskKind::Epic && t.parent.as_ref() == Some(root));
-        let phases: BTreeSet<TaskId> = phases.map(|t| t.id.clone()).collect();
-        let (gates, cut) = gates(self.tx, &phases).await?;
+    /// Reads the criteria of `epics`.
+    async fn gates(&mut self, epics: &BTreeSet<TaskId>) -> Result<(), Fail> {
+        let (gates, cut) = gates(self.tx, epics).await?;
         self.truncated |= cut;
         for (id, gate) in gates {
             if let Some(task) = self.tasks.get_mut(&id) {

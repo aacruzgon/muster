@@ -63,12 +63,12 @@ use muster_core::{
     ClaimToken, Closure, Credential, EventId, EventTask, EventVerb, ExpiryDecision, HistoryEntry,
     HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, Lease,
     LeaseLost, LeasePolicy, Link, LinkKind, Machine, MachineReading, MachineSample, NewNotice,
-    Note, NoteKind, NoteSource, Notice, NoticeKind, NoticeNumber, Outcome, ParentChange, Project,
-    ProjectKey, ProjectName, PushTarget, Readiness, ReadinessFacts, RenewDecision, RenewMode,
-    Repeat, RepoMatch, Revision, SearchField, SearchText, Status, Subscription, SystemActor, Task,
-    TaskId, TaskKind, TaskParts, TaskRecord, TaskState, Versionstamp, assess, decide_claim,
-    decide_edit, decide_expire_all, decide_expiry, decide_holder_action, decide_renewal,
-    granted_lease, transition,
+    Note, NoteKind, NoteSource, Notice, NoticeKind, NoticeNumber, Outcome, ParentChange, PlanEvent,
+    PlanHistory, Project, ProjectKey, ProjectName, PushTarget, Readiness, ReadinessFacts,
+    RenewDecision, RenewMode, Repeat, RepoMatch, Revision, SearchField, SearchText, Status,
+    Subscription, SystemActor, Task, TaskId, TaskKind, TaskParts, TaskRecord, TaskState,
+    Versionstamp, assess, decide_claim, decide_edit, decide_expire_all, decide_expiry,
+    decide_holder_action, decide_renewal, granted_lease, transition,
 };
 use muster_store::{
     AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
@@ -1740,8 +1740,19 @@ impl Store for MemStore {
         query: &muster_store::RoadmapQuery,
         now: Timestamp,
     ) -> StoreResult<muster_core::Roadmap> {
-        let facts = self.lock().plan_facts(&query.project, now)?;
-        Ok(muster_core::roadmap(&facts, &query.view, now)?)
+        let st = self.lock();
+        let present = st.plan_facts(&query.project, now)?;
+        let events = st.events.iter().map(|e| PlanEvent::of(&e.entry));
+        let events = events
+            .filter_map(Result::transpose)
+            .collect::<Result<_, _>>();
+        let history = PlanHistory {
+            facts: present.clone(),
+            events: events.map_err(|e| StoreError::Unavailable(Box::new(e)))?,
+            unread: BTreeSet::new(),
+        };
+        let found = muster_core::dated_roadmap(&present, &history, &query.view, query.time, now);
+        Ok(found?)
     }
 
     async fn change_roadmap(

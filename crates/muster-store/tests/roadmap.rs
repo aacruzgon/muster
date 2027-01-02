@@ -14,8 +14,8 @@ use std::time::Instant;
 use jiff::Timestamp;
 use muster_core::{
     Adopt, Destination, DisplayStatus, DriftKind, ExitCode, Link, LinkKind, Outcome, PlanReason,
-    PlanView, Roadmap, RoadmapChange, RoadmapError, RoadmapRequest, RootEpic, RunEnd, Status,
-    TaskId, TaskKind, Title, Versionstamp,
+    PlanTime, PlanView, Roadmap, RoadmapChange, RoadmapError, RoadmapRequest, RootEpic, RunEnd,
+    Status, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::telemetry::{StoreEvent, with_observer};
 use muster_store::{
@@ -89,6 +89,7 @@ async fn read(store: &SurrealStore) -> Roadmap {
             under: None,
             closed: true,
         },
+        time: PlanTime::Now,
     };
     store.roadmap(&query, t0()).await.unwrap()
 }
@@ -529,6 +530,7 @@ fn measure_a_plan_at_n4s_scale() {
             let query = RoadmapQuery {
                 project: "uwb".parse().unwrap(),
                 view,
+                time: PlanTime::Now,
             };
             for _ in 0..3 {
                 let begun = Instant::now();

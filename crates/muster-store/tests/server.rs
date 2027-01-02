@@ -754,6 +754,7 @@ fn the_roadmap_migration_adds_two_fields_widens_three_sets_and_keeps_every_row()
         let query = RoadmapQuery {
             project: app,
             view: muster_core::PlanView::Summary,
+            time: muster_core::PlanTime::Now,
         };
         let read = store.roadmap(&query, "2026-12-30T00:00:00Z".parse().unwrap());
         let plan = read.await.unwrap();

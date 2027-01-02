@@ -1,12 +1,22 @@
-//! That a plan's one read of a whole project's history is a range of an index.
+//! That a plan's one read of a whole project's history is a range of an index, that the events since
+//! a date are sought by theirs, and that the tasks which have changed since lead to the rest.
 
+use core::time::Duration;
+
+use muster_core::{
+    Adopt, Credential, Destination, IdempotencyKey, Outcome, PlanChangeKind, PlanReason, PlanTime,
+    Priority, RoadmapChange, RoadmapRequest, RootEpic, Title,
+};
 use muster_testkit::surreal::{ScratchServer, Storage};
 
 use super::*;
 use crate::migrate;
 use crate::surreal::Connection;
-use crate::surreal::tests::{as_user, raw_conn};
+use crate::surreal::tests::{as_user, ctx, mem_store, raw, raw_conn};
 use crate::test_runtime::run;
+use crate::{
+    CloseRequest, NewTask, RoadmapWrite, Store as _, StoredResponse, WriteContext, Written,
+};
 
 /// Two projects of 30 tasks, each third one made for the one before it.
 const SEED: &str = "
@@ -50,5 +60,198 @@ fn what_runs_made_is_read_from_its_index_and_of_one_project() {
         let id = |n: u32| -> TaskId { format!("a-{n}").parse().unwrap() };
         let made = (1..=10).map(|n| (id(3 * n), id(3 * n - 1)));
         assert_eq!(found, made.collect());
+    });
+}
+
+/// Neither read of the past goes through a table: the events are sought by their tasks, as many as
+/// one statement seeks, and the tasks by their project.
+#[test]
+fn what_has_changed_is_read_from_indexes() {
+    run(|| async {
+        let conn = raw(&mem_store().await);
+        let project: ProjectKey = "a".parse().unwrap();
+        let tasks = |n: u32| -> Vec<RecordId> {
+            let id = |n: u32| format!("a-{n}").parse().unwrap();
+            (1..=n).map(|n| task_record(&id(n))).collect()
+        };
+        let most = u32::try_from(crate::archive::SOUGHT).unwrap();
+        let since = Timestamp::now();
+        let changed = history::changed_in(project_record(&project), since).unwrap();
+        for (index, stmt) in [
+            ("task_status", changed),
+            ("event_task", history::events_of(tasks(1), since).unwrap()),
+            (
+                "event_task",
+                history::events_of(tasks(most), since).unwrap(),
+            ),
+        ] {
+            let plan = conn.explain(stmt).await;
+            assert!(plan.contains(&format!("index: {index}")), "{plan}");
+            assert!(!plan.contains("TableScan"), "{plan}");
+        }
+    });
+}
+
+/// A plan that a test writes to, each write with a key of its own.
+struct Writes {
+    store: SurrealStore,
+    writes: u32,
+}
+
+fn response<T>(_: &T) -> StoredResponse {
+    StoredResponse {
+        status: 200,
+        content_type: "application/json".to_owned(),
+        body: Vec::new(),
+    }
+}
+
+fn id(n: u32) -> TaskId {
+    format!("a-{n}").parse().unwrap()
+}
+
+impl Writes {
+    fn ctx(&mut self) -> WriteContext {
+        self.writes += 1;
+        let key = format!("w-{}", self.writes);
+        ctx("mac:orch", &key, 7, Timestamp::now())
+    }
+
+    async fn create(&mut self, n: u32, kind: TaskKind, parent: Option<u32>) {
+        let new = NewTask {
+            project: id(1).project,
+            title: Title::new(format!("Task {n}")).unwrap(),
+            body: String::new(),
+            kind,
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::new(),
+            acceptance: vec!["it holds".to_owned()],
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: parent.map(id),
+        };
+        let ctx = self.ctx();
+        let made = self.store.create_task(&ctx, new, &response).await.unwrap();
+        assert!(matches!(made, Written::Fresh(task) if task.id == id(n)));
+    }
+
+    async fn close(&mut self, n: u32, outcome: Outcome) {
+        let close = CloseRequest {
+            task: id(n),
+            credential: Credential::Force,
+            outcome,
+            duplicate_of: None,
+            report: Some("no more".to_owned()),
+        };
+        let ctx = self.ctx();
+        let _ = self.store.close(&ctx, close, &response).await.unwrap();
+    }
+
+    async fn change(&mut self, change: RoadmapChange) {
+        let write = RoadmapWrite {
+            project: id(1).project,
+            request: RoadmapRequest {
+                reason: PlanReason::new("why").unwrap(),
+                changes: vec![change],
+            },
+            dry_run: false,
+            launcher: None,
+        };
+        let ctx = self.ctx();
+        let changed = self.store.change_roadmap(&ctx, &write, &response).await;
+        let _ = changed.unwrap();
+    }
+
+    async fn place(&mut self, n: u32, to: Destination) {
+        self.change(RoadmapChange::Place { task: id(n), to }).await;
+    }
+
+    async fn read(&self, time: PlanTime, clocks: SignedDuration) -> Roadmap {
+        let query = RoadmapQuery {
+            project: id(1).project,
+            view: PlanView::Plan {
+                under: None,
+                closed: true,
+            },
+            time,
+        };
+        read(&self.store, &query, Timestamp::now(), clocks)
+            .await
+            .unwrap()
+    }
+}
+
+/// Work that hasn't changed is found by what it was under: with clocks that agree, only what has
+/// changed since the date is read beside the plan, and the answer is the same as from every task
+/// with every event.
+#[test]
+fn what_hasnt_changed_is_found_by_what_has() {
+    run(|| async {
+        let store = mem_store().await;
+        let sql = "CREATE project:a SET name = 'a'";
+        let _ = raw(&store).run_text(sql).await.unwrap();
+        let mut plan = Writes { store, writes: 0 };
+        // Two phases under a root; under the first, an epic with an epic and its tasks.
+        for (n, parent) in [
+            (1, None),
+            (2, Some(1)),
+            (3, Some(1)),
+            (4, Some(2)),
+            (5, Some(4)),
+        ] {
+            plan.create(n, TaskKind::Epic, parent).await;
+        }
+        for (n, parent) in [
+            (6, Some(5)),
+            (7, Some(5)),
+            (8, Some(2)),
+            (9, Some(3)),
+            (10, None),
+        ] {
+            plan.create(n, TaskKind::Task, parent).await;
+        }
+        let root = RoadmapChange::Root {
+            epic: RootEpic::Existing(id(1)),
+            adopt: Adopt::These(Vec::new()),
+        };
+        plan.change(root).await;
+        for n in [6, 7, 5, 4] {
+            plan.close(n, Outcome::Done).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let date = Timestamp::now();
+        let shown = plan.read(PlanTime::Now, SignedDuration::ZERO).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The closed epic leaves the plan with all that is under it, and nothing under it changes.
+        plan.place(4, Destination::Out).await;
+        plan.place(8, Destination::Under(id(3))).await;
+        plan.close(9, Outcome::Wontfix).await;
+        plan.place(10, Destination::Under(id(2))).await;
+        plan.create(11, TaskKind::Task, Some(2)).await;
+
+        for time in [PlanTime::At(date), PlanTime::Since(date)] {
+            let narrow = plan.read(time, SignedDuration::ZERO).await;
+            let wide = plan.read(time, SignedDuration::from_hours(1)).await;
+            assert_eq!(narrow, wide, "{time:?}");
+        }
+        let then = plan.read(PlanTime::At(date), SignedDuration::ZERO).await;
+        let ids =
+            |plan: &Roadmap| -> Vec<u32> { plan.nodes.iter().map(|n| n.id.number.get()).collect() };
+        assert_eq!(ids(&then), ids(&shown));
+        assert_eq!(ids(&then), [2, 4, 5, 6, 7, 8, 3, 9]);
+        let since = plan.read(PlanTime::Since(date), SignedDuration::ZERO).await;
+        let changes = since.changes.iter();
+        let changes: Vec<_> = changes.map(|c| (c.kind, c.task.id.number.get())).collect();
+        assert_eq!(
+            changes,
+            [
+                (PlanChangeKind::Added, 11),
+                (PlanChangeKind::Added, 10),
+                (PlanChangeKind::Moved, 8),
+                (PlanChangeKind::Moved, 4),
+                (PlanChangeKind::Dropped, 9),
+            ]
+        );
+        assert_eq!(since.changes[4].reason.as_deref(), Some("no more"));
     });
 }

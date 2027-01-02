@@ -5,15 +5,18 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
+use jiff::Timestamp;
 use muster_api::{RoadmapBody, RoadmapChanges, RoadmapParams, RoadmapView};
-use muster_core::{PlanView, RoadmapRequest};
-use muster_store::{RoadmapChanged, RoadmapQuery, RoadmapWrite, Store, Written};
+use muster_core::{PlanTime, PlanView, ProjectKey, RoadmapRequest};
+use muster_store::{
+    RoadmapChanged, RoadmapQuery, RoadmapWrite, Store, Written, event_archive_cutoff,
+};
 
 use super::support::{Launcher, ProjectPath, Query, Seen, Write, bad_input, json, reply, stored};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 
-fn params(mut q: Query) -> ApiResult<RoadmapParams> {
+fn params(mut q: Query) -> ApiResult<(RoadmapParams, PlanTime)> {
     let params = RoadmapParams {
         under: q.one("under")?,
         closed: q.flag("closed")?,
@@ -22,17 +25,49 @@ fn params(mut q: Query) -> ApiResult<RoadmapParams> {
         summary: q.flag("summary")?,
     };
     q.finish()?;
-    if params.at.is_some() || params.since.is_some() {
+    let time = match (params.at, params.since) {
+        (None, None) => PlanTime::Now,
+        (Some(at), None) => PlanTime::At(at),
+        (None, Some(since)) => PlanTime::Since(since),
+        (Some(_), Some(_)) => {
+            return Err(bad_input(
+                "at shows the plan as it was and since the plan as it is: give one of them",
+            ));
+        }
+    };
+    if params.summary && (params.under.is_some() || params.closed || time != PlanTime::Now) {
         return Err(bad_input(
-            "at and since aren't built yet (living roadmap, slice 7)",
+            "summary leaves the tasks out, so it takes no under, closed, at or since",
         ));
     }
-    if params.summary && (params.under.is_some() || params.closed) {
-        return Err(bad_input(
-            "summary leaves the tasks out, so it takes no under or closed",
-        ));
+    Ok((params, time))
+}
+
+/// Refuses a date that the project's events don't reach back to, since what they don't say would
+/// pass for how it was.
+async fn is_told_of<S: Store + 'static>(
+    state: &AppState<S>,
+    project: &ProjectKey,
+    date: Timestamp,
+) -> ApiResult<()> {
+    let now = state.now();
+    if date > now {
+        return Err(bad_input(format!("{date} is still to come: it is {now}")));
     }
-    Ok(params)
+    let kept = event_archive_cutoff(now);
+    if date < kept {
+        return Err(bad_input(format!(
+            "events are kept for 365 days, so nothing is known of {date}: give {kept} or later"
+        )));
+    }
+    let begun = state.store().project(project).await?.created_at;
+    if date < begun {
+        return Err(bad_input(format!(
+            "{project} was created or imported at {begun}, and nothing is known of it before: \
+             give that time or a later one"
+        )));
+    }
+    Ok(())
 }
 
 /// `GET /v1/projects/{key}/roadmap`. It takes a turn of the page gate's, as the project's graph
@@ -43,7 +78,10 @@ pub(super) async fn read<S: Store + 'static>(
     ProjectPath(project): ProjectPath,
     query: Query,
 ) -> ApiResult<Response> {
-    let params = params(query)?;
+    let (params, time) = params(query)?;
+    if let Some(date) = time.date() {
+        is_told_of(&state, &project, date).await?;
+    }
     let query = RoadmapQuery {
         project,
         view: if params.summary {
@@ -54,6 +92,7 @@ pub(super) async fn read<S: Store + 'static>(
                 closed: params.closed,
             }
         },
+        time,
     };
     let _turn = state.pages().graph().await?;
     let roadmap = state.store().roadmap(&query, state.now()).await?;

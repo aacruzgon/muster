@@ -7,7 +7,11 @@
 //! run against both, most of them changes to the plan, among the writes that move a task too and
 //! those that change what a plan shows. Every answer is the same, a refusal by its words and a
 //! change by its whole decision, and after each write so is the plan. At the end of a
-//! case so are the plan's other views, each task's place, rank and revision, and its history.
+//! case so are the plan's other views, the plans of some of the moments before and what has changed
+//! since them, each task's place, rank and revision, and its history.
+//!
+//! Another test, of one project in `MemStore` alone, asks for the plan of every moment of a case,
+//! and compares it with the one that was shown then.
 //!
 //! `MemStore` gives the core every task and link there is, and the SurrealDB store only what it
 //! reads for the request, so this also holds that to be enough. The core's own tests hold it for
@@ -23,10 +27,10 @@ use std::collections::{BTreeSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    Adopt, BlockedOn, Credential, Destination, EventVerb, HistoryEntry, IdempotencyKey, Lease,
-    Link, LinkKind, Outcome, PlanReason, PlanView, Priority, Project, ProjectKey, ProjectName,
-    Rank, Roadmap, RoadmapChange, RoadmapRequest, RootEpic, Status, Task, TaskId, TaskKind,
-    TaskNumber, Title,
+    Adopt, BlockedOn, Credential, Destination, DriftKind, EventVerb, HistoryEntry, IdempotencyKey,
+    Lease, Link, LinkKind, Outcome, PlanReason, PlanTime, PlanView, Priority, Project, ProjectKey,
+    ProjectName, Rank, Roadmap, RoadmapChange, RoadmapRequest, RootEpic, Status, Task, TaskId,
+    TaskKind, TaskNumber, Title,
 };
 use muster_store::{
     BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions, Connection, Credentials,
@@ -204,11 +208,16 @@ fn file<'a>(
 }
 
 /// A random board, as a file to import.
-fn board(rng: &mut fastrand::Rng, case: u32, now: Timestamp) -> (Board, ImportFile) {
+fn board(
+    rng: &mut fastrand::Rng,
+    case: u32,
+    counts: [u32; 2],
+    now: Timestamp,
+) -> (Board, ImportFile) {
     let projects = ["a", "b"].map(|p| format!("{p}{case}").parse::<ProjectKey>().unwrap());
     let mut tasks: Vec<(TaskId, Value)> = Vec::new();
     let mut links = BTreeSet::new();
-    for (project, count) in projects.iter().zip(TASKS) {
+    for (project, count) in projects.iter().zip(counts) {
         for number in 1..=count {
             let id: TaskId = format!("{project}-{number}").parse().unwrap();
             let earlier: Vec<TaskId> = tasks.iter().map(|(id, _)| id.clone()).collect();
@@ -241,11 +250,11 @@ fn board(rng: &mut fastrand::Rng, case: u32, now: Timestamp) -> (Board, ImportFi
         }
     }
     let ids: Vec<TaskId> = tasks.iter().map(|(id, _)| id.clone()).collect();
-    let mut file = file(projects.iter().zip(TASKS), tasks, links, now);
+    let mut file = file(projects.iter().zip(counts), tasks, links, now);
     // The first has a roadmap in three cases of four, the second in half.
     for (n, (_, project)) in (0..).zip(&mut file.projects) {
         let root = format!("{}-1", project.key).parse().unwrap();
-        project.roadmap = (rng.u8(..4) > n).then_some(root);
+        project.roadmap = (rng.u8(..4) > n && counts[usize::from(n)] > 0).then_some(root);
     }
     let board = Board {
         projects,
@@ -494,9 +503,49 @@ async fn view(
     let query = RoadmapQuery {
         project: project.clone(),
         view,
+        time: PlanTime::Now,
     };
     let found = store.roadmap(&query, now).await;
     found.map(timeless).map_err(|e| e.to_string())
+}
+
+/// The whole plan of `time`.
+async fn dated(
+    store: &impl Store,
+    project: &ProjectKey,
+    time: PlanTime,
+    now: Timestamp,
+) -> Roadmap {
+    let query = RoadmapQuery {
+        project: project.clone(),
+        view: whole(),
+        time,
+    };
+    timeless(store.roadmap(&query, now).await.unwrap())
+}
+
+/// `shown`, the plan of `at` as it was shown then, without what isn't known of it afterwards.
+fn remembered(mut shown: Roadmap, at: Timestamp) -> Roadmap {
+    shown.at = Some(at);
+    shown.in_flight = 0;
+    let is_known = |kind: DriftKind| !matches!(kind, DriftKind::Stale | DriftKind::Ahead);
+    shown.drift_counts.retain(|kind, _| is_known(*kind));
+    shown.drift.retain(|d| is_known(d.kind));
+    for drift in &mut shown.drift {
+        if drift.kind == DriftKind::Unplaced {
+            (drift.about, drift.epic) = (None, None);
+        }
+    }
+    for node in shown.nodes.iter_mut().chain(&mut shown.unplaced) {
+        node.holder = None;
+        if let Some(progress) = &mut node.progress {
+            progress.held = 0;
+        }
+    }
+    if let Some(current) = &mut shown.current {
+        current.progress.held = 0;
+    }
+    shown
 }
 
 fn whole() -> PlanView {
@@ -532,6 +581,8 @@ struct Seen {
     placed: usize,
     compared: usize,
     drift: BTreeSet<String>,
+    /// The kinds of change since a date.
+    since: BTreeSet<String>,
 }
 
 /// The two stores, empty, and `MemStore`'s clock; `None` to skip.
@@ -570,6 +621,60 @@ fn a_roadmap_is_read_and_changed_as_memstores_is() {
         assert!(seen.replaced >= 5 && seen.roots >= 3 && seen.carried >= 5);
         assert!(seen.placed >= 60 && seen.drift.len() == 7, "{seen:?}");
         assert!(seen.compared >= 40, "{seen:?}");
+        assert_eq!(seen.since.len(), 5, "{seen:?}");
+    });
+}
+
+/// The write's context, a second after the last.
+fn next_write(clock: &MemClock, name: &str) -> WriteContext {
+    clock.advance(SignedDuration::from_secs(1)).unwrap();
+    WriteContext {
+        agent: "mac:orch".parse().unwrap(),
+        idempotency: IdempotencyKey::new(name).unwrap(),
+        request_hash: RequestHash([7; 32]),
+        now: clock.now(),
+    }
+}
+
+/// The plan of a date is the one that was shown on it, at every step of a random history.
+#[test]
+fn the_plan_of_a_date_is_the_one_that_was_shown() {
+    run(|| async {
+        let clock = MemClock::new(Timestamp::now());
+        let (mut compared, mut differed) = (0, 0);
+        for case in 0..4 * CASES {
+            let mem = MemStore::new(clock.clone());
+            let mut rng = fastrand::Rng::with_seed(0x6461_7465 + u64::from(case));
+            let ctx = next_write(&clock, "import");
+            let (mut board, file) = board(&mut rng, case, [TASKS[0], 0], ctx.now);
+            // Every write is about the first: where a task of another was isn't always known.
+            board.projects[1] = board.projects[0].clone();
+            let _ = fresh(mem.import(&ctx, &file, &response).await.unwrap());
+            let mut shown = Vec::new();
+            let mut opening = opening(&board, case);
+            for n in 0..opening.len() + 2 * STEPS {
+                board.look(&mem).await;
+                let ctx = next_write(&clock, &format!("k-{n}"));
+                let step = opening.pop_front();
+                let step = step.unwrap_or_else(|| step_of(&mut rng, &board, ctx.now));
+                let _ = make(&mem, &ctx, step).await;
+                let plan = dated(&mem, &board.projects[0], PlanTime::Now, ctx.now).await;
+                shown.push((ctx.now, plan));
+            }
+            let now = clock.now();
+            let latest = shown.last().unwrap().1.clone();
+            for (at, mut plan) in shown {
+                let time = PlanTime::At(at);
+                let mut found = dated(&mem, &board.projects[0], time, now).await;
+                differed += u32::from(plan.nodes != latest.nodes);
+                // Which decisions were open then isn't known.
+                (plan.on_person, found.on_person) = (0, 0);
+                assert_eq!(found, remembered(plan, at), "case {case}, at {at}");
+                compared += 1;
+            }
+        }
+        eprintln!("{compared} plans, {differed} of them unlike the last");
+        assert!(compared >= 2_000 && differed >= 1_000);
     });
 }
 
@@ -593,7 +698,7 @@ async fn one_case(
         }
     };
     let ctx = context();
-    let (mut board, file) = board(&mut rng, case, ctx.now);
+    let (mut board, file) = board(&mut rng, case, TASKS, ctx.now);
     for (name, imported) in [
         ("mem", mem.import(&ctx, &file, &response).await),
         ("surreal", store.import(&ctx, &file, &response).await),
@@ -602,6 +707,7 @@ async fn one_case(
     }
     let mut opening = opening(&board, case);
     let certain = opening.len();
+    let mut dates = Vec::new();
     for n in 0..certain + STEPS {
         board.look(mem).await;
         let ctx = context();
@@ -620,6 +726,9 @@ async fn one_case(
             n >= certain || want.is_ok(),
             "case {case}, step {n}: {want:?}"
         );
+        if n % 6 == 0 {
+            dates.push(ctx.now);
+        }
         match (&step, &want) {
             (Step::Change(write), Ok(_)) if write.dry_run => seen.dry += 1,
             (Step::Change(_), Ok(_)) => seen.changed += 1,
@@ -639,6 +748,18 @@ async fn one_case(
             if !board.tasks.contains(&id) {
                 board.tasks.push(id);
             }
+        }
+    }
+    for (date, project) in dates
+        .iter()
+        .flat_map(|d| board.projects.iter().map(move |p| (d, p)))
+    {
+        for time in [PlanTime::At(*date), PlanTime::Since(*date)] {
+            let want = dated(mem, project, time, clock.now()).await;
+            let got = dated(store, project, time, clock.now()).await;
+            assert_eq!(got, want, "case {case}, {project} of {time:?}");
+            let kinds = want.changes.iter().map(|c| format!("{:?}", c.kind));
+            seen.since.extend(kinds);
         }
     }
     Box::pin(the_rest(store, mem, clock.now(), &board, seen)).await;
