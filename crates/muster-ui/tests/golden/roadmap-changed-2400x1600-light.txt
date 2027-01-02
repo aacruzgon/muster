@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief                                                 ● live · 2 s  17:42:08
+  ◆ 2 need you    6 working   ready 10   claimed 6   blocked 1 (1 on you)   deferred 1   closed today 5   health ok    1st responder mac:orchestrator for app   +1
+
+ ‹ all roadmaps  esc, or a click                │ APP what has changed in the plan
+ app  Phase 2 of 3             ◆ 2  4 in flight │ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ops  Phase 1 of 2                  2 in flight │ since Dec 16, your last look
+ lab  Phase 3 of 3                       paused │
+ arc  no roadmap                         0 open │ 3 added ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ web  no roadmap                        12 open │   app-47 Swap script, to app-22 Rollout
+                                                │     Dec 21 mac:orchestrator: created under app-22
+ FOCUS where its workers are ────────────────── │   app-48 Fallback path, to app-22 Rollout
+ mac:orchestrator                               │     Dec 21 mac:orchestrator: created under app-22
+   Frame path               3 workers · Phase 2 │   app-46 Drop counters, to app-21 Frame path
+   Upkeep                              1 worker │     Dec 20 mac:orchestrator: the gate needs the numbers
+                                                │
+ NEXT ready, in plan order ──────────────────── │ 2 moved ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ○ app-46 Drop counters                 Phase 2 │   app-31 Update server, from app-3 Phase 2: every gateway to app-4 Phase 3: remote updates
+ ○ app-61 Bump the TLS crate             Upkeep │     Dec 22 mac:orchestrator: nothing to update before Phase 3
+ ○ app-63 Log line on boot             unplaced │   app-80 Mesh relays, from app-3 Phase 2: every gateway to app-5 Later
+ ○ app-64 Typo in the wizard           unplaced │     Dec 18 mac:orchestrator: the radio isn't chosen yet
+                                                │
+ DRIFT plan and work disagree ───────────────── │ 1 replaced ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ 3 unplaced                app-63 app-64 app-66 │   app-38 Frame path rewrite, by app-41 Move frames off the interrupt and app-44 Ring buffer sizes
+ 1 all closed but open                   app-20 │     Dec 18 mac:orchestrator: one rewrite is two jobs
+ 1 stale                                 app-48 │
+ none of the other kinds                        │ 1 dropped ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                │   app-39 Poll the tags
+ CHANGED since Dec 16 ───────────────────────── │     Dec 22 mac:orchestrator: the tags push now
+ 3 added                   app-47 app-48 app-46 │
+ 2 moved                          app-31 app-80 │ 1 done ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ 1 replaced                              app-38 │   app-173 closed work 3
+ 1 dropped                               app-39 │     Dec 19 mac:orchestrator
+ 1 done                                 app-173 │
+                                                │
+ LEGEND ─────────────────────────────────────── │
+ ✓ closed               ◌ waits on a task       │
+ ◑ claimed              ◷ later, or deferred    │
+ ○ ready                ◆ on you                │
+           done  dropped  held  open            │
+           the steps of its run                 │
+ ▬ ▭       a gate passed, or not                │
+ [ ]  the plan of another day, Dec 30 now       │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+  j k  move  esc  the plan  ↵  open  e  expand  f  graph  g  by step  d  drift  c  changed  [ ]  time  t  text form  r  read now  q  quit          at @roadmap/app.changed

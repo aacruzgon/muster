@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief                                                 ● live · 2 s  17:42:08
+  ◆ 2 need you    6 working   ready 10   claimed 6   blocked 1 (1 on you)   deferred 1   closed today 5   health ok    1st responder mac:orchestrator for app   +1
+
+ ‹ all roadmaps  esc, or a click                │  as of Dec 17, from the tasks' events   [ a day back   ] a day on
+ app  Phase 2 of 3             ◆ 2  4 in flight │ APP the plan, in order                                 step                held by                                 state
+ ops  Phase 1 of 2                  2 in flight │ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ lab  Phase 3 of 3                       paused │ ✓ ▸ app-2 Phase 1: one gateway                         passed                                        31 done · 2 dropped
+ arc  no roadmap                         0 open │ ▬   gate passed  one gateway ran a week with no lost frame
+ web  no roadmap                        12 open │ │
+                                                │ ● ▾ app-3 Phase 2: every gateway                       current                                          8 done · 11 open
+ NEXT ready then, in plan order ─────────────── │ │     ▸ app-20 Importer                                                                  6 done · all closed, still open
+ ○ app-38 Frame path rewrite            Phase 2 │ │     ▾ app-21 Frame path                                                                                2 done · 6 open
+ ○ app-39 Poll the tags                 Phase 2 │ │       ○ app-38 Frame path rewrite                                                                       replaced since
+ ○ app-173 closed work 3                Phase 2 │ │       ○ app-39 Poll the tags                                                                             dropped since
+ ○ app-49 Roll back by hand             Phase 2 │ │       ◑ app-41 Move frames off the interrupt                                                                   claimed
+ ○ app-50 Swap drill                    Phase 2 │ │       ◑ app-44 Ring buffer sizes                                                                               claimed
+   + 11 more  e                                 │ │       ◆ app-45 Pick the radio                                                                                   on you
+                                                │ │       ○ app-173 closed work 3                                                                               done since
+ DRIFT plan and work disagree ───────────────── │ │     ▾ app-22 Rollout                                                                                            3 open
+ 3 unplaced                app-63 app-64 app-66 │ │       ○ app-49 Roll back by hand                                                                                 ready
+ 1 all closed but open                   app-20 │ │       ○ app-50 Swap drill                                                                                        ready
+ none of the other kinds                        │ │       ◌ app-51 Runbook for a swap                                                                              waiting
+                                                │ │     ○ app-31 Update server                                                                                 moved since
+ LEGEND ─────────────────────────────────────── │ │     ○ app-80 Mesh relays                                                                                   moved since
+ ✓ closed               ◌ waits on a task       │ ▭   GATE  passes when app-3 is closed; its report is the evidence
+ ◑ claimed              ◷ later, or deferred    │ │   1  no frame lost in 24 h at 40 tags                                                                   11 tasks to go
+ ○ ready                ◆ on you                │ │   2  a gateway swapped with no config change
+           done  dropped  held  open            │ │
+           the steps of its run                 │ ○ ▸ app-4 Phase 3: remote updates                      to come                                                    6 open
+ ▬ ▭       a gate passed, or not                │ ▭   gate  an update rolled back by itself · signed images only
+ [ ]  the plan of another day, Dec 30 now       │ ┆
+                                                │ ◷ ▸ app-5 Later                                        look again 2027-03-01                        10 parked, not ready
+                                                │ ┆   Battery tags · A phone app · Tag groups · + 7
+                                                │ ┆
+                                                │ ∞ ▾ app-6 Upkeep                                       standing, no gate                                24 done · 2 open
+                                                │ ┆     ◑ app-60 Flaky CI test                                                                                     claimed
+                                                │ ┆     ○ app-61 Bump the TLS crate                                                                                  ready
+                                                │ ┆
+                                                │
+                                                │ UNPLACED 3 open tasks nobody has put in the plan ───────────────────────────────────────────────────────────────────────
+                                                │   ○ app-63 Log line on boot
+                                                │   ○ app-64 Typo in the wizard                                                                               by mac:human
+                                                │   ◌ app-66 Retry on a lost ack
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+  j k  move  esc  now  ↵  open  e  expand  f  graph  g  by step  d  drift  c  changed  [ ]  time  t  text form  r  read now  q  quit         at @roadmap/app?at=2026-12-17

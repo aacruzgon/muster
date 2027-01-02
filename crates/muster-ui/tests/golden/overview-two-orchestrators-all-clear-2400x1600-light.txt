@@ -1,4 +1,4 @@
- muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief                                                 ● live · 2 s  17:42:08
   ✓ nothing needs you    8 working   ready 9   claimed 8   blocked 0   deferred 0   closed today 2   health ok    1st responder mac:orchestrator   +1
 
  Nothing needs you.                             │ AGENTS 8 · calm: one line each ──────────────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
@@ -30,7 +30,7 @@
                                                 │     app-47  Audit PR #212: login limits                        │ last export
  RECORDED · LAST 2 H 10 ─────────────────────── │     2m  finding limiter keyed by IP only; must-fix             │ 22m ≤ 2 h
  17:31  closed   app-38                         │ ─────────────────────────────────────────────────────────────  │
- 17:17  claimed  app-47 by mac:pr212-audit      │   ◑ build-box:web-theme                                14m     │ 30 checks: 30 ok → 5 Health
+ 17:17  claimed  app-47 by mac:pr212-audit      │   ◑ build-box:web-theme                                14m     │ 30 checks: 30 ok → 6 Health
  17:12  closed   ops-15                         │     web-9  Dark mode toggle                                    │
  17:09  claimed  web-12 by mac:web-forms        │     3m  progress colours moved to CSS variables; both themes   │ WATCHING FOR YOU as mac:human ─────────────────────────
  17:02  claimed  web-9 by build-box:web-theme   │                  pass                                          │ answers  ● polled 2 s ago · stream later
@@ -53,5 +53,5 @@
  ■ closed  ■ claimed  ■ ready  ■ waiting        │ CHECKS · CONT. 30 of 30 ok ──────────────────────────────────  │ ✓ external copy       last verified copy 15.6 h old
  ■ on you                                       │ ✓ clock feed          ok                                       │ ✓ drill               decrypt drill passed 3 d ago
                                                 │ ✓ tailscale keys      node keys expire 2027-04-04 (117 d)      │ ✓ disk free           ok
-                                                │ +16 more → 5 Health                                            │ ✓ lingering           ok
-  1  overview    2  graph    3  agents    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                       at @overview
+                                                │ +16 more → 6 Health                                            │ ✓ lingering           ok
+  1  overview    2  roadmap    3  graph    4  agents    5  inbox    6  health    7  debrief    t  text form    r  read now    q  quit                         at @overview

@@ -1,4 +1,4 @@
- muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                    ● live · 2 s  17:42:08
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief        ● live · 2 s  17:42:08
   ◆ 2 need you    16 working ready 5 claimed 16 blocked 2 deferred 2 closed today 33 health ok · 1 warn 1st mac:orch-ad · 1m
 
  NEEDS YOU 2 ────────────────────────────── │ AGENTS 16 · sorted by who needs attention ─────────────────────────────────────────
@@ -46,5 +46,5 @@
  ■ closed  ■ claimed  ■ ready  ■ waiting    │ memory                                    last export
  ■ on you                                   │ 48 % of N9                                22m ≤ 2 h
                                             │
-                                            │ 30 checks: 29 ok · 1 warn → 5 Health
-  1  overview   2  graph   3  agents   4  inbox   5  health   6  debrief   t  text form   r  read now   q  quit      at @overview
+                                            │ 30 checks: 29 ok · 1 warn → 6 Health
+  1  overview  2  roadmap  3  graph  4  agents  5  inbox  6  health  7  debrief  t  text form  r  read now  q  quit  at @overview

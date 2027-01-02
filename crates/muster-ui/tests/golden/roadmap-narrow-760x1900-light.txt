@@ -1,0 +1,67 @@
+ muster 2 Roadmap   ◆ 2 need you
+
+ app · Phase 2 of 3 · 4 in flight · 2 on you · 3
+ unplaced
+
+ ✓ ▸ app-2 Phase 1: one gateway                passed
+ │
+ ● ▾ app-3 Phase 2: every gateway               11/20
+ │   +3 since Dec 16
+ │     ▸ app-20 Importer             6/6 · still open
+ │     ▾ app-21 Frame path                        5/9
+ │       ◑ app-41 Move frames off the in… audit 2 11m
+ │       ◑ app-44 Ring buffer sizes          build 9m
+ │       ◆ app-45 Pick the radio               on you
+ │       ○ app-46 Drop counters                  next
+ │     ▾ app-22 Rollout                           0/5
+ │       ◌ app-47 Swap script                 waiting
+ │      ▌◌ app-48 Fallback path  waiting · stale 16 d
+ │       ◌ app-49 Roll back by hand           waiting
+ │       + 2 waiting  e
+ ▭   GATE                               9 tasks to go
+ │   1  no frame lost in 24 h at 40 tags
+ │   2  a gateway swapped with no config change
+ │
+ ○ ▸ app-4 Phase 3: remote updates        0/7 to come
+ ┆   +1 since Dec 16
+ ┆
+ ◷ ▸ app-5 Later                      11 · 2027-03-01
+ ┆   +1 since Dec 16
+ ┆   Mesh relays · Battery tags · A phone app · + 8
+ ┆
+ ∞ ▾ app-6 Upkeep                               24/26
+ ┆     ◑ app-60 Flaky CI test                  ci 13m
+ ┆     ○ app-61 Bump the TLS crate              ready
+ ┆
+
+ UNPLACED 3 open tasks nobody has put in the plan ───
+   ○ app-63 Log line on boot         fits Frame path?
+   ○ app-64 Typo in the wizard
+   ◌ app-66 Retry on a lost ack      fits Frame path?
+
+ NEXT ready, in plan order ──────────────────────────
+ ○ app-46 Drop counters                       Phase 2
+ ○ app-61 Bump the TLS crate                   Upkeep
+ ○ app-63 Log line on boot                   unplaced
+ ○ app-64 Typo in the wizard                 unplaced
+
+ DRIFT plan and work disagree ───────────────────────
+ 3 unplaced                      app-63 app-64 app-66
+ 1 all closed but open                         app-20
+ 1 stale                                       app-48
+ none of the other kinds
+
+ CHANGED since Dec 16 ───────────────────────────────
+ 3 added                         app-47 app-48 app-46
+ 2 moved                                app-31 app-80
+ 1 replaced                                    app-38
+ 1 dropped                                     app-39
+ 1 done                                       app-173
+
+ FOCUS where its workers are ────────────────────────
+ mac:orchestrator
+   Frame path                     3 workers · Phase 2
+   Upkeep                                    1 worker
+
+ ‹ all 5 roadmaps  esc, or a click
+  esc  ↵  e  f  g  [ ]  1  3  4  5  6  7  t  r  q  @…

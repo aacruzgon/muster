@@ -1,4 +1,4 @@
- muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief                                                 ● live · 2 s  17:42:08
   ◆ 2 need you    health ok · 1 warn    musterd 0.9.0 · api v1 · schema 3 · SurrealDB 4.0.1 · last doctor read 17:42:06
 
  DOCTOR CHECKS 30 · gray = ok · ▲ warn · ✕ fail ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -54,4 +54,4 @@
 
 
 
-  1  overview    2  graph    3  agents    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                         at @health
+  1  overview    2  roadmap    3  graph    4  agents    5  inbox    6  health    7  debrief    t  text form    r  read now    q  quit                           at @health

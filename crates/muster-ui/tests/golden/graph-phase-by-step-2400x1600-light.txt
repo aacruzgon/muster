@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief                                                 ● live · 2 s  17:42:08
+  ◆ 2 need you    6 working   ready 10   claimed 6   blocked 1 (1 on you)   deferred 1   closed today 5   health ok    1st responder mac:orchestrator for app   +1
+ 2 live runs by step under app-3 Phase 2: every gateway
+
+ app · pr v3  2 runs ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ build  1 run                ci  none                    audit  1 run                decisions  none             merge  none                 issue  none
+  ◑ app-44             48m                                ◑ app-41   round 2 · 26m
+  Ring buffer sizes                                       Move frames off the int…
+  with build-box:app-ring                                 waits on app-70 · mac:p…
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  g  graph    f  all of it    j  down    k  up    t  text form    r  read now    q  quit                                                     at @graph?by=step&under=app-3

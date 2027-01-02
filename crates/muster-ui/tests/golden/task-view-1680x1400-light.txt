@@ -1,4 +1,4 @@
- muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief          ● live · 2 s  17:42:08
+ muster 1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief             ● live · 2 s  17:42:08
   ◆ 2 need you    7 working ready 5 blocked 2 health ok · 1 warn 1st mac:orch-ad · 1m
 
  mus-88 $ muster show mus-88 --notes ──────────────────────────────────────────────────────────────── lines 1–45 of 51

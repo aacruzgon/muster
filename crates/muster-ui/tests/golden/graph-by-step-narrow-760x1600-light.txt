@@ -1,4 +1,4 @@
- muster 2 Graph   ◆ 4 need you
+ muster 3 Graph   ◆ 4 need you
 
  7 live runs by step · the longest there first
 
@@ -54,4 +54,4 @@
 
 
 
-  g  graph  1   3   4   5   6   t   r   q   at @graph
+  g   1   2   4   5   6   7   t   r   q     at @graph

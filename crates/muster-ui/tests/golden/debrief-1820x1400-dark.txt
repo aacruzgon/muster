@@ -1,4 +1,4 @@
- muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                    ● live · 2 s  17:42:08
+ muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief        ● live · 2 s  17:42:08
   ◆ 2 need you    since your last look 4h37m · 93 events · 21 notices to you
 
  Since you left   13:05 → 17:42 · your last look: read to #1870
@@ -47,4 +47,4 @@
  mus                                                         66 → 74 of 140  │
  uwb                                                       159 → 168 of 210  │
                                                                              │
-  1  overview   2  graph   3  agents   4  inbox   5  health   t  text form   r  read now   q  quit        at @debrief?since=13:05
+  1  overview  2  roadmap  3  graph  4  agents  5  inbox  6  health  t  text form  r  read now  q  quit   at @debrief?since=13:05
