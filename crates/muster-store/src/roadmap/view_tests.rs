@@ -266,11 +266,17 @@ fn what_hasnt_changed_is_found_by_what_has() {
 }
 
 /// With no time left the epics' events are read all the same, since without them there is no plan
-/// to show. The other tasks that have changed are named as unread, and the answer isn't whole.
+/// to show. The other tasks that have changed, but for those read with the epics, are named as
+/// unread, and the answer isn't whole.
 #[test]
 fn without_time_the_epics_events_are_read_and_the_rest_is_named() {
     run(|| async {
-        let (plan, date, _) = changed_plan().await;
+        let (mut plan, date, _) = changed_plan().await;
+        // More than are read at once.
+        let last = 11 + u32::try_from(crate::archive::SOUGHT).unwrap();
+        for n in 12..=last {
+            plan.create(n, TaskKind::Task, Some(2)).await;
+        }
         let query = RoadmapQuery {
             project: id(1).project,
             view: PlanView::Summary,
@@ -287,7 +293,9 @@ fn without_time_the_epics_events_are_read_and_the_rest_is_named() {
             (tx, result)
         });
         let history = history.await.unwrap();
-        assert_eq!(history.unread, [8, 9, 10, 11].map(id).into());
+        assert!(history.unread.contains(&id(last)), "{:?}", history.unread);
+        let epics = (1..=5).map(id).collect();
+        assert!(history.unread.is_disjoint(&epics), "{:?}", history.unread);
         let told: BTreeSet<&TaskId> = history.events.iter().map(|e| &e.task).collect();
         assert!(told.contains(&id(4)), "{told:?}");
         assert!(told.is_disjoint(&history.unread.iter().collect()));
