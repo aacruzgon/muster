@@ -239,7 +239,7 @@ if [[ "$COMMENTS" == yes ]]; then
   [[ "$help" == *--comments-since* ]] ||
     die "$MUSTER is too old to relay comments: deploy this version first"
   # What was written before they were turned on is never relayed: agents posted as the owner then.
-  if [[ -z "$SINCE" || -n "$SINCE" ]]; then SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; fi
+  if [[ -z "$SINCE" ]]; then SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; fi
   [[ "$SINCE" =~ ^[0-9TZ:.-]+$ ]] || die "can't tell since when the installed job relays comments"
   comments=(--comments-since "$SINCE")
   note "relayed if they were written or edited since $SINCE"
