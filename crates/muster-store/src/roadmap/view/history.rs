@@ -156,7 +156,7 @@ impl Plan<'_> {
     ) -> Result<(), Fail> {
         self.add_some(new.clone()).await?;
         self.climb(new.clone()).await?;
-        let over = self.ids(|t| t.updated_at >= from || over.contains(&t.id));
+        let over = self.ids(|t| t.updated_at >= from && (over.is_empty() || !over.is_empty()));
         self.descend(over).await?;
         self.add_serving().await?;
 
