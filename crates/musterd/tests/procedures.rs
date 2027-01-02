@@ -1,7 +1,8 @@
 //! The procedure and decision operations through `musterd`'s routes on the real store, against a
 //! throwaway SurrealDB 4.0.1 (docs/procedures.md). Each answer is validated against the schema
 //! `openapi.yaml` gives its operation: `tests/contract.rs` can't, since it runs over `MemStore`,
-//! which keeps no runs. Skipped without a `surreal` binary unless `MUSTER_REQUIRE_SURREAL=1`.
+//! which keeps no runs. And what `GET /v1/stream` gives of a note from outside, whose event only
+//! the real store writes as production does. Skipped without a `surreal` binary unless `MUSTER_REQUIRE_SURREAL=1`.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -187,6 +188,37 @@ impl Rig {
         let got = response.status().as_u16();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (got, bytes.to_vec())
+    }
+
+    /// What `GET /v1/stream` sends `who` from the feed's start, up to the end of the event that
+    /// holds `last`.
+    async fn stream_until(&self, who: &str, last: &str) -> String {
+        let mut request = Request::builder()
+            .uri("/v1/stream")
+            .header(header::AUTHORIZATION, "Bearer mac-token")
+            .header("muster-agent", who)
+            .header("last-event-id", "0.0")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 40000))));
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let mut body = response.into_body();
+        let mut text = String::new();
+        let read = async {
+            while !(text.contains(last) && text.ends_with("\n\n")) {
+                let frame = body.frame().await.expect("the stream goes on").unwrap();
+                if let Ok(data) = frame.into_data() {
+                    text.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), read)
+            .await
+            .unwrap_or_else(|_| panic!("no {last} in the stream"));
+        text
     }
 
     /// Checks `answer` against the schema of `operation`'s answer with this status.
@@ -1303,6 +1335,36 @@ async fn a_webhook_for_urgent_notices_gets_decisions_and_breaches() {
     .await;
     assert_eq!(phone.refused.load(Ordering::SeqCst), 0, "refused once");
     assert_eq!(rig.inbox(PERSON).await.len(), 4);
+}
+
+/// `GET /v1/stream` tells that a note from outside was written and by whom, and gives none of its
+/// text, not to a person either: of the ways out of `musterd` it is the one that goes round the
+/// notes' own answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stream_gives_nothing_of_what_strangers_wrote() {
+    const WORD: &str = "zebrafinch";
+    let Some(rig) = rig().await else { return };
+    let task = json!({"project": "uwb", "title": "Work"});
+    rig.call(ORCH, "createTask", "/tasks", Some(task), 201)
+        .await;
+    for (kind, body) in [("outside", WORD), ("comment", "keep the flag")] {
+        let note = json!({"kind": kind, "body": body, "source": format!("{kind}-{WORD}")});
+        let path = "/tasks/uwb-1/notes";
+        rig.call(ORCH, "addNote", path, Some(note), 201).await;
+    }
+    for who in [WORKER, PERSON] {
+        let text = rig.stream_until(who, "\"kind\":\"comment\"").await;
+        assert!(!text.contains(WORD), "{who}: {text}");
+        let told: Vec<Value> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["entry"].take())
+            .filter(|entry| entry["verb"] == "note_added")
+            .map(|entry| entry["after"].clone())
+            .collect();
+        let after = |kind: &str| json!({"kind": kind, "author": ORCH});
+        assert_eq!(told, [after("outside"), after("comment")], "{text}");
+    }
 }
 
 /// The largest definition `define` takes comes back from its own export: with the longest names,

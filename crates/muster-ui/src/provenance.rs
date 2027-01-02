@@ -729,9 +729,10 @@ fn rungs(
 ) -> [Rung; 7] {
     let claimed = task.claim_epoch.get() > 0 || !claims.is_empty();
     let first_claim = claims.first().map(|c| c.from);
+    // A stranger's comment says nothing of the work.
     let worked = notes
         .iter()
-        .any(|n| first_claim.is_some_and(|at| n.created_at >= at))
+        .any(|n| !focus::is_outside(n) && first_claim.is_some_and(|at| n.created_at >= at))
         || task.outcome == Some(Growing::Known(Outcome::Done));
     let done = |yes: bool| if yes { Rung::Done } else { Rung::Todo };
     let mut rungs = [

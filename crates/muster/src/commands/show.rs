@@ -341,6 +341,63 @@ mod tests {
         );
     }
 
+    /// What a terminal would act on, or wouldn't show.
+    const HIDDEN: &str = "a\u{1b}[2Jb\rc\u{9b}1m\n\td\u{202e}e\u{200b}\u{13441}f";
+    /// It, as `muster show` prints it in a block.
+    const WRITTEN_OUT: &str =
+        "    a\\u{1b}[2Jb\\u{d}c\\u{9b}1m\n    \td\\u{202e}e\\u{200b}\\u{13441}f\n";
+
+    #[test]
+    fn hidden_characters_in_a_note_of_any_kind_are_written_out() {
+        let rig = rig_with_task();
+        let own = NoteKind::ALL
+            .into_iter()
+            .filter(|k| *k != NoteKind::Outside);
+        for kind in own {
+            relay(&rig, kind, HIDDEN, &format!("{kind:?}"));
+            let shown = rig.run(&["show", "uwb-1", "--notes"]);
+            let blocks = shown.out().matches(WRITTEN_OUT).count();
+            let notes: TaskDetail = rig.run(&["--json", "show", "uwb-1", "--notes"]).json();
+            assert_eq!(
+                blocks,
+                notes.notes.unwrap().len(),
+                "{kind:?}: {}",
+                shown.out()
+            );
+        }
+        let brief = rig.run(&["show", "uwb-1", "--brief"]);
+        for text in [rig.run(&["show", "uwb-1", "--notes"]).out(), brief.out()] {
+            let acts = |c: char| c.is_control() && c != '\n' && c != '\t';
+            assert!(!text.contains(acts), "{text:?}");
+            assert!(!text.contains(['\u{202e}', '\u{200b}', '\u{13441}']));
+        }
+        // A close's report is kept with the task as well as in a note.
+        rig.run_in(
+            &["close", "uwb-1", "--force", "--report", "-"],
+            HIDDEN,
+            &Env::default(),
+        )
+        .out();
+        let closed = rig.run(&["show", "uwb-1"]);
+        let report = format!("\nreport\n{}", WRITTEN_OUT.replace("    ", "  "));
+        assert!(closed.out().contains(&report), "{}", closed.out());
+    }
+
+    /// `--json` is for a program, which gets each text as it was written, one from outside too.
+    #[test]
+    fn json_gives_a_notes_text_as_it_was_written() {
+        let rig = rig_with_task();
+        relay(&rig, NoteKind::Comment, HIDDEN, "c");
+        relay(&rig, NoteKind::Outside, HIDDEN, "o");
+        let asked = rig.run(&["--json", "show", "uwb-1", "--notes", "--outside"]);
+        // JSON escapes the C0 controls itself, and leaves the rest as they are.
+        for raw in ["\u{9b}", "\u{202e}", "\\u001b[2J"] {
+            assert_eq!(asked.out().matches(raw).count(), 2, "{raw:?}");
+        }
+        let notes = asked.json::<TaskDetail>().notes.unwrap();
+        assert!(notes.iter().all(|n| n.body == HIDDEN), "{notes:?}");
+    }
+
     #[test]
     fn what_strangers_wrote_is_refused_to_agents_and_in_a_workers_environment() {
         let rig = rig_with_task();
