@@ -27,10 +27,11 @@ mod token_fd;
 use std::ffi::OsString;
 
 use muster_api::Problem;
-use muster_core::{ExitCode, readable};
+use muster_core::ExitCode;
 
 use crate::cli::{Cli, parse_error_exit};
 use crate::commands::Output;
+use crate::commands::shared::format::under;
 use crate::config::Environment;
 
 /// Runs `muster` with `args` (the program's name first) in `env`, prints what the
@@ -88,7 +89,8 @@ fn refusal(text: &str) -> String {
 }
 
 /// Prints a problem on stderr: the object on one line, or `muster: <detail>` with what a
-/// terminal would act on written out, since a detail may repeat what somebody wrote.
+/// terminal would act on written out and its later lines indented, since a detail may repeat what
+/// somebody wrote.
 fn print_problem(problem: &Problem, output: Output) {
     // Nothing to do if stderr itself is gone.
     let _ = write_problem(&mut std::io::stderr().lock(), problem, output);
@@ -104,7 +106,7 @@ fn write_problem(
             serde_json::to_writer(&mut *out, problem)?;
             writeln!(out)
         }
-        Output::Human => writeln!(out, "muster: {}", readable(problem.detail())),
+        Output::Human => writeln!(out, "muster: {}", under(problem.detail(), "        ")),
     }
 }
 

@@ -227,7 +227,7 @@ pub(in crate::commands) fn one_line(text: &str) -> String {
 
 /// `text`, [`readable`] and with each line but the first after `indent`, so that none passes for
 /// a field or a section of its own.
-fn under(text: &str, indent: &str) -> String {
+pub(crate) fn under(text: &str, indent: &str) -> String {
     let lines = readable(text);
     lines
         .lines()
@@ -440,7 +440,8 @@ pub(in crate::commands) fn procedure(
     )?;
     let d = &p.definition;
     if !d.description.is_empty() {
-        writeln!(out, "  {}", under(&d.description, "  "))?;
+        // Deeper than a step and its checks, so that no line passes for one.
+        writeln!(out, "  {}", under(&d.description, "      "))?;
     }
     if let Some(head) = &d.head {
         let back = d.on_new_head.as_deref().unwrap_or("-");
