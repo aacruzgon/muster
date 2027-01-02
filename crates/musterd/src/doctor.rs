@@ -138,7 +138,7 @@ pub(crate) async fn checks<S: Store>(
         timeout(READ_TIMEOUT, Box::pin(store.live_schema_drift())),
         timeout(
             READ_TIMEOUT,
-            Box::pin(store.stale_claims(now - state.config().leases.lease))
+            Box::pin(store.stale_claims(now, state.config().leases.lease))
         ),
         timeout(READ_TIMEOUT, store.push_backlog(now - GAVE_UP_WINDOW)),
         timeout(READ_TIMEOUT, crate::reaper::read_clock_apart(state)),

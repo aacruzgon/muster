@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::SystemTime;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     ClaimToken, ClockCheck, EventId, HistoryEntry, InvariantViolation, Lease, Link, Note, NoteKind,
     NoteSource, Project, ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, Task,
@@ -2056,8 +2056,13 @@ impl Store for SurrealStore {
             .map(Some)
     }
 
-    async fn stale_claims(&self, unseen_since: Timestamp) -> StoreResult<Option<Vec<TaskId>>> {
-        crate::telemetry::observe("stale_claims", claim::stale_claims(self, unseen_since))
+    async fn stale_claims(
+        &self,
+        now: Timestamp,
+        default_lease: SignedDuration,
+    ) -> StoreResult<Option<Vec<TaskId>>> {
+        let read = claim::stale_claims(self, now, default_lease);
+        crate::telemetry::observe("stale_claims", read)
             .await
             .map(Some)
     }

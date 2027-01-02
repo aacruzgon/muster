@@ -670,8 +670,8 @@ pub enum DoctorCheck {
     /// schema version expects, repeating the startup check (docs/operations.md, "Health
     /// and observability").
     SchemaDefinitions,
-    /// Claims held by agents retired or unseen for longer than a lease
-    /// (docs/operations.md, "Health and observability").
+    /// Claims held by agents that are retired, were never seen, or are unseen for longer than
+    /// the claim's own lease (docs/operations.md, "Health and observability").
     StaleClaims,
     /// Age of the newest hourly export, from its manifest (docs/operations.md, "Health
     /// and observability").
