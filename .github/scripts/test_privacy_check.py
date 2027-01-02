@@ -96,6 +96,15 @@ class PrivateList(unittest.TestCase):
         self.assertEqual(self.names("host.x", names=["host.x"]), ["name"])
         self.assertEqual(self.names("hostax", names=["host.x"]), [])
 
+    def test_a_backslash_that_markdown_hides_hides_no_name(self):
+        for text in (r"zed\_probe", r"\[zed\_probe\]", r"**zed\_probe-5e**", "zed_probe"):
+            self.assertEqual(self.names(text, names=["zed_probe"]), ["name"], text)
+        self.assertEqual(self.names(r"_\zed", names=["_zed"]), [])  # no escape: both are shown
+        self.assertEqual(self.names(SESSION.replace("-", r"\_b-"), names=[]), ["agent-name"])
+        checker = privacy_check.Checker(["zed_probe"])
+        checker.line("a.rs", 1, r"zed\_probe", prose=False, path="a.rs")  # code means its backslash
+        self.assertEqual(checker.findings, [])
+
     def test_the_repositorys_own_name_on_github_is_public(self):
         for text in (f"https://github.com/{SLUG}/issues/1", f"git@github.com:{SLUG}.git", f"repos/{SLUG.title()}"):
             self.assertEqual(self.names(text), [], text)

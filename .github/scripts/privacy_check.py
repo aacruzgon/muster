@@ -87,6 +87,9 @@ NOT_A_DOMAIN = {
     "service", "socket", "timer", "slice", "scope", "target", "mount", "path", "png", "jpg", "svg", "webp",
 }
 
+# A character that Markdown shows without the backslash before it.
+ESCAPED = re.compile(r"\\([!-/:-@\[-`{-~])")
+
 MIN_NAME = 3
 
 # Every setting of the user's git that would change what `git diff` prints is overridden here.
@@ -143,16 +146,18 @@ class Checker:
         self.findings = []
 
     def line(self, where, number, text, prose, path=None):
+        """Reads prose as it is written and as Markdown shows it: `host\\_a` names host_a."""
         kinds = []
-        for kind, match in matches(text, prose):
-            if (kind, path, match) in self.allowed:
-                continue
-            # The allow file's own entries name what they allow.
-            if path == ALLOW_FILE and any(match == entry[2] for entry in self.allowed):
-                continue
-            kinds.append(kind)
-        if self.names and self.names.search(self.slug.sub(" ", text) if self.slug else text):
-            kinds.append("name")
+        for text in dict.fromkeys([text, ESCAPED.sub(r"\1", text)] if prose else [text]):
+            for kind, match in matches(text, prose):
+                if (kind, path, match) in self.allowed:
+                    continue
+                # The allow file's own entries name what they allow.
+                if path == ALLOW_FILE and any(match == entry[2] for entry in self.allowed):
+                    continue
+                kinds.append(kind)
+            if self.names and self.names.search(self.slug.sub(" ", text) if self.slug else text):
+                kinds.append("name")
         self.findings += [(where, number, kind) for kind in dict.fromkeys(kinds)]
 
     def redact(self, path):
