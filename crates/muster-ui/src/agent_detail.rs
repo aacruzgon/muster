@@ -181,7 +181,7 @@ impl AgentDetail {
         let task = claims.first().map(|t| (*t).clone());
         let full_of = |t: &TaskView| s.dossiers.as_ref().and_then(|d| d.task(&t.id));
         let full = task.as_ref().and_then(full_of);
-        let notes: Vec<NoteView> = full.map_or_else(
+        let mut notes: Vec<NoteView> = full.map_or_else(
             || {
                 task.as_ref()
                     .and_then(|t| s.details.iter().find(|d| d.task.id == t.id))
@@ -190,6 +190,8 @@ impl AgentDetail {
             },
             |d| d.notes.clone().unwrap_or_default(),
         );
+        // A stranger's comment is the task's, and its screen has it: nothing of the agent.
+        notes.retain(|n| !focus::is_outside(n));
         let events = full.and_then(|d| d.events.clone()).unwrap_or_default();
         let id = task.as_ref().map(|t| &t.id);
         let notes_read = full.is_some()

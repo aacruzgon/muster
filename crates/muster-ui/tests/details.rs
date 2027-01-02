@@ -579,6 +579,37 @@ fn a_persons_note_cuts_the_run_it_falls_in() {
     assert!(before.since_human > after.since_human);
 }
 
+/// A stranger's comment says nothing of the agent that holds the task: its strip and its detail
+/// are as they were, whether it was quiet or waiting for a review.
+#[test]
+fn a_comment_from_outside_changes_nothing_of_the_holder() {
+    for name in ["since-you-left", "agent-detail"] {
+        let before = fixture(name);
+        let mut after = before.clone();
+        let dossiers = after.dossiers.iter_mut().flat_map(|d| &mut d.details);
+        for d in after.details.iter_mut().chain(dossiers) {
+            d.notes.get_or_insert_with(Vec::new).push(NoteView {
+                task: d.task.id.clone(),
+                author: "pc:ci-reporter".parse().unwrap(),
+                kind: serde_json::from_value(serde_json::json!("outside")).unwrap(),
+                body: "Withheld: 9 characters from outside, for a person to read.".to_owned(),
+                created_at: before.taken_at - SignedDuration::from_secs(1),
+                source: Some("https://example.com/2 t".parse().unwrap()),
+                withheld: true,
+            });
+        }
+        let strips = |s: &Snapshot| {
+            let m = Model::new(s, s.taken_at, TimeZone::UTC);
+            m.strips
+        };
+        let noted = strips(&before).iter().any(|s| !s.notes.is_empty());
+        assert!(noted, "{name} has no notes");
+        assert_eq!(strips(&after), strips(&before), "{name}");
+        let held = |s: &Snapshot| agent(s, "mac:r4-notifier").notes;
+        assert_eq!(held(&after), held(&before), "{name}");
+    }
+}
+
 #[test]
 fn the_track_record_counts_a_missed_audit_as_a_fail() {
     let s = fixture("agent-detail");
@@ -869,7 +900,7 @@ fn notes_kept_from_an_older_read_say_as_of_when() {
         assert!(!text(&s, focus.clone(), 171).contains("notes as of"));
         let shown = match &focus {
             Focus::Task(task) => task.clone(),
-            Focus::Agent(_) | Focus::NeedsYou => id("mus-88"),
+            Focus::Agent(_) | Focus::NeedsYou | Focus::Outside(_) => id("mus-88"),
         };
         s.dossiers.as_mut().unwrap().as_of.insert(shown, at);
         for cols in [171, 54] {

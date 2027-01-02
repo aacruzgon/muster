@@ -437,6 +437,21 @@ class GuardShellTest(launch.Base):
         for command in NOT_FORCES:
             self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
 
+    def test_what_strangers_wrote_is_refused_wherever_it_is_asked_for(self):
+        shows = ("muster show p-1 --notes --outside", "muster --json show p-1 --outside --notes",
+                 "env -u MUSTER_TASK -u MUSTER_TOKEN MUSTER_AGENT=human muster show p-1 --notes --outside",
+                 "muster --agent human show p-1 --notes --outside | cat", "some-wrapper muster show p-1 --notes --outside",
+                 "cargo run -q -p muster -- show p-1 --notes --outside")
+        for command in shows:
+            self.assertIn("(muster show --outside)", self.ra.guard_reason(command, self.tmp.name) or "", command)
+        for _, command in cases()({"": shows[:1]}):
+            self.assertTrue(self.ra.muster_outside(command), command)
+        for command in ("muster show p-1 --notes", "muster note p-1 --body --outside",
+                        "muster note p-1 --body 'muster show p-1 --notes --outside'",
+                        "muster search -- --outside", "rg -n 'muster show .*--outside' docs",
+                        "git commit -m 'docs: muster show --outside is refused'"):
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+
     def test_what_muster_run_runs_is_read(self):
         self.assertEqual(self.ra.kill_rule("muster run --task p-1 -- pkill x"), "pkill/killall")
         self.assertIsNone(self.ra.kill_rule("muster run --task p-1 -- echo pkill x"))
@@ -733,6 +748,7 @@ class GuardShellTest(launch.Base):
             "fanout starts workers": ("rex-agent fanout --project p",),
             "only the user answers": ("muster decision answer p-1 1 --answer yes",),
             "ask the orchestrator": ("muster close p-1 --force",),
+            "untrusted text": ("muster show p-1 --notes --outside",),
             "Don't rename": ("rex session rename x",),
             "nests too deeply": ("eval " * 3000 + "ls",),
         }

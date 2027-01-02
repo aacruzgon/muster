@@ -1586,21 +1586,21 @@ mod tests {
         run(|| async {
             let conn = conn().await;
             let mut future = schema::MIGRATIONS.to_vec();
-            future.push(Migration::new(SchemaVersion(23), "0023_future", ""));
+            future.push(Migration::new(SchemaVersion(24), "0024_future", ""));
             let _ = migrate_with(&conn, &future, quick()).await.unwrap();
             let e = migrate(&conn).await.unwrap_err();
             assert!(
                 matches!(
                     e,
                     MigrateError::DatabaseNewer {
-                        database: SchemaVersion(23),
-                        binary: SchemaVersion(22),
+                        database: SchemaVersion(24),
+                        binary: SchemaVersion(23),
                     }
                 ),
                 "{e:?}"
             );
             // Nothing was applied or recorded on the way.
-            assert_eq!(applied(&conn).await.unwrap().len(), 23);
+            assert_eq!(applied(&conn).await.unwrap().len(), 24);
         });
     }
 
@@ -2394,6 +2394,30 @@ mod tests {
                 MigrateError::NameMismatch { .. }
             ))
         ));
+    }
+
+    /// The build that brought `0022_note_source` shows the text of `outside` notes, and carries
+    /// nothing later: its startup check refuses a database that has had `0023_outside_withheld`,
+    /// though that one changes no definition.
+    #[test]
+    fn the_build_that_shows_outside_text_refuses_a_database_that_withheld_it() {
+        run(|| async {
+            let conn = conn().await;
+            let (shows, withholds) = (&schema::MIGRATIONS[..22], &schema::MIGRATIONS[..23]);
+            let _ = migrate_with(&conn, shows, quick()).await.unwrap();
+            let before = applied(&conn).await.unwrap();
+            assert!(version_verdict(&before, shows).is_ok());
+            let _ = migrate_with(&conn, withholds, quick()).await.unwrap();
+            let after = applied(&conn).await.unwrap();
+            assert_eq!(after.last().unwrap().name, "0023_outside_withheld");
+            assert!(matches!(
+                version_verdict(&after, shows),
+                Err(WrongSchemaVersion::Newer {
+                    database: SchemaVersion(23),
+                    binary: SchemaVersion(22)
+                })
+            ));
+        });
     }
 
     /// The golden of the definitions the binary expects is what its migrations define, read

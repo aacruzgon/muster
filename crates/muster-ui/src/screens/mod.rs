@@ -12,6 +12,7 @@ pub mod health;
 pub mod inbox;
 mod machines;
 mod narrow;
+pub mod outside;
 mod overview;
 pub mod queue;
 mod sheet;
