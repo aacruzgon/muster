@@ -611,7 +611,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             Ok(pulls) => self.look_sooner(&pulls, steady),
             Err(error) => {
                 let waits = matches!(error, TurnError::Github(GithubError::Limited(_)));
-                if waits || matches!(error, TurnError::Muster(_) | TurnError::Github(_)) {
+                if waits || matches!(error, TurnError::Muster(_)) {
                     self.failed(&error);
                 } else {
                     self.log.say(json!({
