@@ -920,6 +920,37 @@ class GuardShellTest(launch.Base):
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
             self.assertIsNone(self.ra.guard_reason("gh issue edit 5 --add-assignee @copilot", self.tmp.name))
 
+    def test_a_mention_counts_however_its_backslashes_and_entities_are_read(self):
+        """GitHub, GraphQL, JSON, Markdown and a shell each read them their own way."""
+        mentions = "(mentioning a coding agent"
+        comment = "gh pr comment 5 -b '%s'"
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+            for body in (r"x\@copilot",  # only as written
+                         r"\u0040copilot", r"\u{40}claude", r"x\u000A\u0040copilot",  # only decoded
+                         r"x\a@copilot", r"x\u0061@copilot", r"@copilot\_x",  # only as a blank
+                         r"x\n\u0040copilot",  # a blank for the `\n`, its character for the other
+                         r"@curso\r", r"@devi\n-ai-integration",  # only without backslashes
+                         "@&#99;opilot", r"@\u0026#99;opilot", r"x\a&#64;copilot",  # with entities decoded
+                         "@copilot&#45;x",  # only before they are
+                         r"a\\n@copilot", r"a\\\\n@copilot", r"a \\u0040copilot",  # a run counts as one
+                         r"Done.\n@copilot"):
+                self.assertIn(mentions, self.ra.guard_reason(comment % body, self.tmp.name) or "", body)
+            for body in (r"\nsomeone@copilot.example.com", r"\tsomeone@claude.example.com", r"see \@alice", r"C:\new\build @copilot-fan",
+                         r"\u0040claude/reviewers", "costs $5 &amp; a &lt;tag&gt;", r"ask copilot\nclaude"):
+                self.assertIsNone(self.ra.guard_reason(comment % body, self.tmp.name), body)
+            # Wherever a body is checked, and behind a variable that names the command.
+            for command in (
+                    r"gh pr close 5 -c '\u0040copilot'", r"gh api repos/o/r/issues/5/comments -f body='\u0040copilot'",
+                    r"gh pr edit 5 --body '\u0040copilot'", r"gh api -X PATCH repos/o/r/pulls/5 -f body='\u0040copilot'",
+                    r"""gh api graphql -f query='mutation($b: String!) { updateIssue(input: {body: $b}) { x } }' -f b='\u0040copilot'""",
+                    r"""gh api graphql -f query='mutation($b: String!) { addComment(input: {body: $b}) { x } }' -f b='\u0040copilot'""",
+                    'gh api graphql -f query="$(cat <<E\nmutation { addComment(input: {body: \\"x\\\\n@copilot\\"}) { x } }\nE\n)"',
+                    r"$GH pr comment 5 -b '\u0040copilot'",
+                    r"""$GH api graphql -f query='mutation { addComment(input: {body: "x\u000A@copilot"}) { x } }'""",
+                    r"""{ gh api graphql -f query='mutation { addComment(input: {body: "\u0040copilot"}) { x } }'; }""",
+                    "$GH pr comment 5 -b '@co''pilot'", """{ c='gh pr comment 5 -b @co""pilot'; }"""):
+                self.assertIn(mentions, self.ra.guard_reason(command, self.tmp.name) or "", command)
+
     def test_a_comment_mentions_no_coding_agent(self):
         """A mention starts one, and a body that can't be read may hold one."""
         mentions, unread = "mentioning a coding agent", "a comment that can't be read"
@@ -969,6 +1000,12 @@ class GuardShellTest(launch.Base):
                     (r"""gh api graphql -f query='mutation { addComment(input: {body: "Done.\u000A@copilot"}) { x } }'""", mentions),
                     (r"""gh api graphql -f query='mutation { addComment(input: {body: "Done.\u{a}@copilot"}) { x } }'""", mentions),
                     (r"""gh api graphql -f query='mutation { addComment(input: {body: "\u{40}copilot"}) { x } }'""", mentions),
+                    (r"""gh api graphql -f query='mutation { addComment(input: {body: "Done\n@copilot fix"}) { x } }'""", mentions),
+                    # In a block string a backslash is text, which Markdown takes away before a mark.
+                    (r'''gh api graphql -f query='mutation { addComment(input: {body: """\@copilot fix"""}) { x } }' ''', mentions),
+                    (r'''gh api graphql -f query='mutation { addPullRequestReview(input: {body: """see \&#64;claude"""}) { x } }' ''', mentions),
+                    (r'gh api graphql -f query="mutation { addComment(input: {body: \"\"\"$B\"\"\"}) { x } }"', unread),
+                    (r'''gh api graphql -f query='mutation { addComment(input: {body: """@copilot\u0061"""}) { x } }' ''', mentions),
                     # The same in a shell string that makes a real newline, by `gh` and by REST.
                     (r"gh pr comment 5 -b $'Done.\n@copilot fix'", mentions),
                     (r"gh api repos/o/r/issues/5/comments -f body=$'Done.\n@copilot fix'", mentions),
@@ -1013,9 +1050,6 @@ class GuardShellTest(launch.Base):
                     r'gh api graphql -f query="mutation { updateIssue(input: {id: \"$ID\", body: \"done\"}) { issue { body } } }"',
                     r'gh api graphql -f query="mutation(\$b: String!) { updateIssue(input: {body: \$b}) { x } }" -f b=done',
                     """gh api graphql -f query='mutation { addComment(input: {body: "costs $5"}) { x } }'""",
-                    # Backslashes that stay text: GitHub shows `\n@x` as written, no mention.
-                    r"""gh api graphql -f query='mutation { addComment(input: {body: "a\\n@copilot"}) { x } }'""",
-                    r"gh api repos/o/r/issues/5/comments -f body='Done.\n@copilot'", r"gh pr comment 5 -b 'Done.\n@copilot'",
                     edit + " -f b=done", whole + " -f 'in[title]=t'",
                     """gh api graphql -f query='mutation { createIssue(input: {title: "t", body: "@copilot"}) { x } }'""",
                     "gh api graphql -f query='mutation($id: ID!) { updatePullRequest(input: {pullRequestId: $id}) { x } }' -f id=\"$ID\"",

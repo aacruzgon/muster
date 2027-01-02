@@ -40,6 +40,7 @@ to get around usage limits).
 import argparse
 import contextlib
 import errno
+import html
 import io
 import json
 import os
@@ -5632,6 +5633,30 @@ _AGENT_LOGIN = re.compile(r"(?i)(?:%s)(?:\[bot\])?|[\w-]+\[bot\]" % _AGENTS)
 _MENTION = re.compile(r"(?i)(?<![a-z0-9])(?:@|&#0*64;|&#x0*40;|&commat;)(?:%s)(?![a-z0-9/-]|_+[a-z0-9])"
                       % _AGENTS)
 _MENTIONS, _BODY_UNREAD = "mentioning a coding agent", "a comment that can't be read"
+# A run of backslashes and what it escapes. A run counts as one, since a shell may take a layer away.
+_ESCAPE = re.compile(r"\\+(?:u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|(.))", re.S)
+
+
+def _decoded(found):
+    """What an _ESCAPE that FOUND found stands for, as far as a mention depends on it."""
+    code = found[1] or found[2]
+    if code:
+        return chr(min(int(code, 16), 0x10FFFF))
+    return " " if found[3] in "bfnrt" else found[3]
+
+
+def _mentioned(text):
+    """The mention of a coding agent in TEXT, a body or a line with one, or None. GitHub, GraphQL, JSON,
+    Markdown and a shell each read backslashes their own way, so TEXT is read every way: as written,
+    with each escape decoded, with each as a blank, and with the backslashes gone, each of these also
+    with its entities decoded. A mention in any reading counts: a needless refusal costs a rewording,
+    and a missed mention starts an agent."""
+    for reading in (text, _ESCAPE.sub(_decoded, text), _ESCAPE.sub(" ", text), text.replace("\\", "")):
+        found = _MENTION.search(reading) or _MENTION.search(html.unescape(reading))
+        if found:
+            return found[0]
+    return None
+
 # The GraphQL mutations that can say who is assigned.
 _ASSIGNING_MUTATIONS = {"createIssue", "updateIssue", "updatePullRequest", "addAssigneesToAssignable",
                         "replaceActorsForAssignable", "addProjectV2DraftIssue", "updateProjectV2DraftIssue"}
@@ -6330,20 +6355,11 @@ def _body_text(value, typed, command):
     return _body_read(value, command)
 
 
-def _unescaped(text):
-    """TEXT with the escapes of a GraphQL string read as far as a mention depends on it: `\\uXXXX` or
-    `\\u{X}` as its character, and any other, `\\n` among them, as a blank."""
-    def read(found):
-        code = found[1] or found[2]
-        return chr(min(int(code, 16), 0x10FFFF)) if code else " "
-    return re.sub(r"\\(?:u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|.)", read, text, flags=re.S)
-
-
 def _query_mentions(query, named, command):
     """What QUERY, the GraphQL document of COMMAND, writes into a body itself: _MENTIONS for a mention of
     a coding agent, _BODY_UNREAD for a body that the shell fills in (`body: "$B"` in double quotes), else
     None. NAMED are the fields that the call gives for its variables."""
-    if _MENTION.search(_unescaped(query)):  # `"Done.\n@x"`: the n is no letter before the @
+    if _mentioned(query):
         return _MENTIONS
     if _body_read(query, command) is not None:
         return None
@@ -6371,7 +6387,7 @@ def _edit_mentions(seg, command):
             if not re.search(r"\bupdate(?:Issue|PullRequest)\b", query):
                 return None
             written = _query_mentions(query, {name for _, name, _ in fields}, command)
-            if written == _MENTIONS or any(_MENTION.search(value) for _, _, value in fields):
+            if any(_mentioned(value) for _, _, value in fields):  # the query too
                 return _MENTIONS
             held = set(re.findall(r"\bbody\s*:\s*\$(\w+)", query))  # the variables that hold a body
             unread = any(("body" in name or name in held)
@@ -6379,10 +6395,10 @@ def _edit_mentions(seg, command):
                          for flag, name, value in fields if name != "query")
             return _BODY_UNREAD if unread or written else None
         edits = method not in ("GET", "HEAD", "DELETE") and re.search(r"(?:\A|/)(?:issues|pulls)/[^/]+\Z", route)
-        written = any(name == "body" and _MENTION.search(value) for _, name, value in fields)
+        written = any(name == "body" and _mentioned(value) for _, name, value in fields)
         return _MENTIONS if edits and written else None
     words, flags = _flags(args, "bFtBmR", {"--body", "--body-file", "--title", "--base", "--milestone", "--repo"})
-    written = any(flag in ("-b", "--body") and _MENTION.search(value) for flag, value in flags)
+    written = any(flag in ("-b", "--body") and _mentioned(value) for flag, value in flags)
     return _MENTIONS if written and words[1:2] == ["edit"] and words[:1] in (["pr"], ["issue"]) else None
 
 
@@ -6423,7 +6439,7 @@ def mention_rule(command):
             unread = unread or any(flag in ("-F", "--body-file", "-e", "--editor") for flag, _ in flags)
         for value, typed, body in bodies:
             text = _body_text(value, typed, command)
-            if _MENTION.search(value if text is None else text):
+            if _mentioned(value if text is None else text):
                 return _MENTIONS
             unread = unread or body and text is None
     return _BODY_UNREAD if unread else None
@@ -6534,9 +6550,10 @@ def beyond_rule(command, cwd):
 
     if agent_write() and worker_pr_only_repo(cwd):
         return _ASSIGNS
-    if (has("gh", "comment|review|comments|replies|reviews|graphql|--comment")
+    if ((has("gh", "comment|review|comments|replies|reviews|graphql|--comment")
             or has("gh", "close|reopen", r"-[a-z]*c\w*") or has("gh", "edit", "-b|--body")
-            or has("gh", "api", "(?:-f)?body(?==)")) and _MENTION.search(text) and worker_pr_only_repo(cwd):
+            or has("gh", "api", "(?:-f)?body(?==)")) and (_mentioned(searched) or _mentioned(text))
+            and worker_pr_only_repo(cwd)):
         return _MENTIONS
     if (has("merge-pr") or has("gh", "pr", "merge")
             or has("gh", "api", "merge|merges|merge-upstream|update-branch|refs|contents|protection|rulesets|"
@@ -12649,10 +12666,10 @@ def strings_in(value, where):
 
 def check_mentions(where, text):
     """Refuses a text with a mention of a coding agent, which would start it."""
-    found = _MENTION.search(text)
+    found = _mentioned(text)
     if found:
         raise CommentError("%s mentions %s, which starts a coding agent, and agents start none: write the "
-                           "name without the `@`, in code too" % (where, found[0]))
+                           "name without the `@`, in code too" % (where, found))
 
 
 def read_review(text, path):
