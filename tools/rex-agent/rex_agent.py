@@ -5627,17 +5627,21 @@ _ASSIGNS = "assigning a coding agent"
 _AGENTS = (r"copilot(?:-swe-agent)?|claude|codex|(?:anthropic|openai)-code-agent|devin-ai-integration|"
            r"google-labs-jules|cursor(?:agent)?")
 _AGENT_LOGIN = re.compile(r"(?i)(?:%s)(?:\[bot\])?|[\w-]+\[bot\]" % _AGENTS)
+# A mention of one in a comment starts it too: not in an address, nor a team's or a longer name.
+_MENTION = re.compile(r"(?i)(?<![\w@.+-])@(?:%s)(?![\w/-])" % _AGENTS)
+_MENTIONS, _BODY_UNREAD = "mentioning a coding agent", "a comment that can't be read"
 # The GraphQL mutations that can say who is assigned.
 _ASSIGNING_MUTATIONS = {"createIssue", "updateIssue", "updatePullRequest", "addAssigneesToAssignable",
-                        "replaceActorsForAssignable"}
+                        "replaceActorsForAssignable", "addProjectV2DraftIssue", "updateProjectV2DraftIssue"}
 # The routes of `gh api` whose body may name assignees: an issue, its assignees, and the list of them.
 _ASSIGN_ROUTE = re.compile(r"(?:\A|/)issues(?:/[^/]+(?:/assignees)?)?\Z")
 
 
 def _agent_named(value, typed=False):
     """Whether VALUE, who a command assigns, may be a coding agent: it names one, or it can't be read,
-    since a variable or a substitution is in it, or gh reads it from a file (TYPED, as of `-F k=@FILE`)."""
-    if re.search(r"[$`]", value) or typed and value.startswith("@"):
+    since a variable, a substitution or xargs' `{}` is in it, or gh reads it from a file (TYPED, as of
+    `-F k=@FILE`)."""
+    if re.search(r"[$`]|\{\}", value) or typed and value.startswith("@"):
         return True
     return any(_AGENT_LOGIN.fullmatch(login) for login in re.findall(r"[\w-]+(?:\[bot\])?", value))
 
@@ -5653,7 +5657,9 @@ def _gh_assigns(args):
         "--add-label", "--remove-label", "--milestone", "--project", "--add-project", "--remove-project",
         "--template", "--repo", "--base", "--head", "--reviewer", "--add-reviewer", "--remove-reviewer",
         "--recover", "--type", "--parent", "--blocked-by", "--blocking", "--attach"})[1]
-    return any(_agent_named(value) for flag, value in flags if flag in ("-a", "--assignee", "--add-assignee"))
+    # An empty one is where xargs puts what it reads.
+    return any(not value or _agent_named(value) for flag, value in flags
+               if flag in ("-a", "--assignee", "--add-assignee"))
 
 
 def _graphql_assigns(fields):
@@ -5665,14 +5671,14 @@ def _graphql_assigns(fields):
         return False
     # A variable may hold the whole input, and its fields then name what it holds.
     used = names | {part for _, name, _ in fields for part in re.findall(r"\w+", name)}
-    if used & {"agentAssignment", "assigneeIds", "actorIds"}:
+    if used & {"agentAssignment", "assigneeIds", "actorIds", "actorId"}:  # `assignees: [{actorId: ID}]` too
         return True
     if any("actorLogins" in name and _agent_named(value, flag in ("-F", "--field"))
            for flag, name, value in fields):
         return True
     for query in queries:
         for found in re.finditer(r"\bactorLogins\s*:\s*", query):
-            written = re.compile(r'\[(?:\s|,|"[\w\[\]-]*")*\]|"[\w\[\]-]*"').match(query, found.end())
+            written = re.compile(r'\[(?:\s|,|"[\w\[\]-]*"(?!"))*\]|"[\w\[\]-]*"(?!")').match(query, found.end())
             if not written or _agent_named(written[0]):
                 return True
     return False
@@ -5688,10 +5694,14 @@ def _gh_api_assigns(args):
         return _graphql_assigns(fields)
     if method in ("GET", "HEAD", "DELETE"):  # a DELETE only takes assignees away
         return False
+    from urllib.parse import parse_qsl
+    asked = parse_qsl(path.partition("?")[2].partition("#")[0], keep_blank_values=True)
+    fields += [("-f", name, value) for name, value in asked]
     issue = bool(_ASSIGN_ROUTE.search(route))
     if issue and any(flag == "--input" for flag, _ in flags):
         return True
-    return any(name.startswith("agent_assignment") or issue and "$" in name
+    # A field's name that can't be told, or that xargs fills in, may be `assignees[]`.
+    return any(name.startswith("agent_assignment") or issue and (not name or "$" in name or "{}" in name)
                or re.match(r"assignees?(?![\w-])", name) and _agent_named(value, flag in ("-F", "--field"))
                for flag, name, value in fields)
 
@@ -6296,6 +6306,55 @@ def comment_rule(command, cwd):
     return None
 
 
+def _body_read(value, command):
+    """The text of a comment's body that the words of COMMAND give as VALUE, or None where it can't be
+    read: where a variable or a substitution makes it, but for one in single quotes, or a heredoc that
+    cat gives."""
+    wrapped = _HEREDOC_QUERY.fullmatch(value)
+    if wrapped:
+        quoted, end, text = wrapped[1], wrapped[2], wrapped[3]
+        if re.search(r"(?m)^[ \t]*%s[ \t]*$" % end, text) or not quoted and re.search(r"[$`]", text):
+            return None
+        return text
+    return value if not re.search(r"[$`]", value) or "'%s'" % value in command else None
+
+
+def mention_rule(command):
+    """Whether COMMAND posts a comment or a review on GitHub that mentions a coding agent, which starts
+    it (_MENTIONS), or one whose body can't be read (_BODY_UNREAD). None if neither."""
+    unread = False
+    for cmd in _commands(command):
+        found = gh_comment(cmd.words)
+        if not found:
+            continue
+        seg = cmd.words[:1] + _gh_words(cmd.words[1:])
+        bodies = []  # (the value, whether gh reads `@FILE` there, whether it is a body)
+        if found[0] in ("gh api", "a GraphQL mutation"):
+            flags = _gh_api(seg[1:])[2]
+            fields = [(flag, *field.partition("=")[::2]) for flag, field in flags
+                      if flag in ("-f", "-F", "--raw-field", "--field")]
+            unread = unread or any(flag == "--input" for flag, _ in flags)
+            query = " ".join(value for _, name, value in fields if name == "query")
+            if _MENTION.search(query):
+                return _MENTIONS
+            held = set(re.findall(r"\bbody\s*:\s*\$(\w+)", query))  # the variables that hold a body
+            bodies = [(value, flag in ("-F", "--field"), "body" in name.lower() or name in held)
+                      for flag, name, value in fields if name != "query"]
+        elif found[0].endswith("--comment"):  # of `close` and `reopen`
+            flags = _flags(seg[1:], "Rcr", {"--repo", "--comment", "--reason", "--duplicate-of"})[1]
+            bodies = [(value, False, True) for flag, value in flags if flag in ("-c", "--comment")]
+        else:
+            flags = _flags(seg[1:], "RbF", {"--repo", "--body", "--body-file"})[1]
+            bodies = [(value, False, True) for flag, value in flags if flag in ("-b", "--body")]
+            unread = unread or any(flag in ("-F", "--body-file", "-e", "--editor") for flag, _ in flags)
+        for value, typed, body in bodies:
+            text = None if typed and value.startswith("@") else _body_read(value, command)
+            if _MENTION.search(value if text is None else text):
+                return _MENTIONS
+            unread = unread or body and text is None
+    return _BODY_UNREAD if unread else None
+
+
 def _unnamed(name):
     """Whether a command's NAME is a variable or a substitution, or ends in one, so that the program it
     runs can't be told: `$SUDO` and `$(which x)`, not `$HOME/bin/tool`."""
@@ -6394,13 +6453,16 @@ def beyond_rule(command, cwd):
         return "muster"
     def agent_write():
         # A login after --assignee or `assignees[]=`, and the GraphQL names that assign.
-        given = (r"(?<![\w-])(?:--(?:add-)?assignee|-a|assignees?(?:\[\])?=|actorLogins)[ \t=:\[]{0,8}"
+        given = (r"(?<![\w-])(?:--(?:add-)?assignee|(?:create|new)[ \t][^;|&\n]{0,400}?(?<![\w-])-a|assignees?(?:\[\])?=|actorLogins)[ \t=:\[]{0,8}"
                  r"(?:[^\s;|&]{0,80}?(?<![\w-]))?@?(?:(?:%s)(?![\w-])|[\w-]{1,60}\[bot\])" % _AGENTS)
         return has("gh") and (re.search(given, text, re.I)
-                              or has("agentAssignment|agent_assignment|assigneeIds|actorIds"))
+                              or has("agentAssignment|agent_assignment|assigneeIds|actorIds?"))
 
     if agent_write() and worker_pr_only_repo(cwd):
         return _ASSIGNS
+    if (has("gh", "comment|review|comments|replies|reviews|graphql|--comment")
+            or has("gh", "close|reopen", r"-[a-z]*c\w*")) and _MENTION.search(text) and worker_pr_only_repo(cwd):
+        return _MENTIONS
     if (has("merge-pr") or has("gh", "pr", "merge")
             or has("gh", "api", "merge|merges|merge-upstream|update-branch|refs|contents|protection|rulesets|"
                    + _BRANCH_MUTATIONS)
@@ -6470,6 +6532,12 @@ def _broken_rule(command, cwd):
     what = comment_rule(command, cwd)
     if what:
         return what
+    what = mention_rule(command)
+    if what and worker_pr_only_repo(cwd):
+        return ("rex-agent blocked this command (%s): a mention such as @copilot starts a coding agent, "
+                "and workers start none. %s" % (what, "Write the name without the `@`, in code too."
+                if what == _MENTIONS else "A file, a variable or the editor may hold one: post with "
+                "`rex-agent comment`, or write the body in the command."))
     what = persons_decision(command)
     if what:
         return ("rex-agent blocked this command (decision %s): only the user answers a decision "
@@ -12503,6 +12571,14 @@ def strings_in(value, where):
             yield from strings_in(x, "%s in %s" % (k, where))
 
 
+def check_mentions(where, text):
+    """Refuses a text with a mention of a coding agent, which would start it."""
+    found = _MENTION.search(text)
+    if found:
+        raise CommentError("%s mentions %s, which starts a coding agent, and agents start none: write the "
+                           "name without the `@`, in code too" % (where, found[0]))
+
+
 def read_review(text, path):
     """The review in a --review file, as GitHub takes it: {"body", "commit_id", "comments": [{"path",
     "line", "side", "start_line", "start_side", "body"}]}, the body required. Always a COMMENT."""
@@ -12792,11 +12868,13 @@ def comment(a):
         text = read_comment_file(path, folders)
         tokens = muster_tokens()
         check_secrets(path, text, tokens)
+        check_mentions(path, text)
         payload = {"body": text}
         if a.review is not None:
             payload = read_review(text, path)
             for where, part in strings_in(payload, path):  # JSON can spell a secret with escapes
                 check_secrets(where, part, tokens)
+                check_mentions(where, part)
     app = read_app(folder)
     repository = None if a.check else comment_repository(a.repo, app, checkout, meta)
     jwt = app_jwt(app, check_app_key(folder))

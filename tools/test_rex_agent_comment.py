@@ -362,6 +362,18 @@ class PostTest(CommentBase):
             self.assertEqual(len(self.gh_calls()) - before, tries)
             self.assertEqual([c[2] for c in self.hub.made("DELETE")], self.hub.tokens)
 
+    def test_a_text_that_mentions_a_coding_agent_is_not_posted(self):
+        """The mention would start it: also in code, and in any part of a review."""
+        for text in ("@copilot fix it", "ask @Claude.", "see `@codex`", "```\n@cursor\n```", "@copilot-swe-agent[bot]"):
+            self.write(os.path.join(self.wt, "body.md"), text)
+            self.refused("coding agent", "5", "--body-file", "body.md")
+        for review in ({"body": "@copilot"}, {"body": "ok", "comments": [{"path": "a", "line": 1, "body": "@claude"}]}):
+            self.write(os.path.join(self.wt, "review.json"), json.dumps(review).replace("@c", "\\u0040c"))
+            self.refused("coding agent", "5", "--review", "review.json")
+        self.write(os.path.join(self.wt, "body.md"), "copilot said so; mail someone@claude.example.com, @claude/reviewers and @copilot-fan.\n")
+        code, _, err = self.comment("5", "--body-file", "body.md")
+        self.assertEqual(code, 0, err)
+
     def test_an_issue_an_answer_and_a_review(self):
         review = {"body": "Two findings.", "commit_id": "a" * 40,
                   "comments": [{"path": "src/a.rs", "line": 3, "side": "RIGHT", "body": "This one."}]}

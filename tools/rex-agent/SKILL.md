@@ -888,11 +888,16 @@ rex-agent spawn --account work [--require-quota] ...
   and `agent-task create`, and a write to GitHub's API by another program (below).
   So is **handing an issue or a pull request to a hosted coding agent**, which starts it: `gh issue`
   or `gh pr` `create` and `edit` with `--assignee` or `--add-assignee`, a `gh api` write of
-  `assignees` or `agent_assignment`, and a GraphQL `agentAssignment`, `assigneeIds`, `actorIds` or
-  `actorLogins`. The agents are known by login (Copilot, Claude, Codex, Devin, Jules, Cursor) and
-  any `[bot]`; a login that isn't written out, an ID and an issue's `--input` body are refused, as
-  what can't be read. A person's login passes, and `@me`. Not seen: an agent under another login, a
-  label or a mention in a comment that starts one, and `gh issue create --recover`.
+  `assignees` or `agent_assignment` (in a field or the route's query), and a GraphQL
+  `agentAssignment`, `assigneeIds`, `actorIds`, `actorLogins` or `assignees: [{actorId}]`. The agents are known by login (Copilot, Claude, Codex, Devin, Jules, Cursor) and
+  any `[bot]`; a login that isn't written out (an empty one or `{}`, as xargs fills them, too), an
+  ID and an issue's `--input` body are refused, as what can't be read. A person's login passes, and
+  `@me`. **A mention starts an agent too**, so a comment or a review with `@copilot` or another of
+  these logins is refused, in code as well (write the name without the `@`): by `gh` or `gh api` in
+  a worker, and by `rex-agent comment` for anyone. In a worker, a body that can't be read (`-F`, a
+  variable, a substitution other than a quoted heredoc, the editor, `--input`) is refused too. Not
+  seen: an agent under another login, a label that starts one, a mention in the body of a new issue
+  or pull request, and `gh issue create --recover`.
   Workers push their own branch, open a PR, report its number and stop; the
   orchestrator merges. Brief workers in such a repo to do exactly that. Of `gh api`, a read passes,
   whatever the route. A REST call that writes (`-X` or `--method` other than `GET` or `HEAD`, or a

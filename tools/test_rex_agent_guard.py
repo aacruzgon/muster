@@ -853,6 +853,23 @@ class GuardShellTest(launch.Base):
                 graphql('createIssue(input: {repositoryId: "r", title: "t", agentAssignment: {baseRef: "main"}})'),
                 graphql('createIssue(input: {repositoryId: "r", title: "t", assigneeIds: ["B"]})'),
                 graphql('updatePullRequest(input: {pullRequestId: "p", assigneeIds: ["B"]})'),
+                graphql('addProjectV2DraftIssue(input: {projectId: "p", title: "t", assigneeIds: ["B"]})'),
+                graphql('updateProjectV2DraftIssue(input: {draftIssueId: "d", assigneeIds: ["B"]})'),
+                "gh issue edit 5 --add-assignee=", "echo x | xargs -I{} gh api repos/o/r/issues/5/assignees -f {}",
+                "echo x | xargs gh api repos/o/r/issues/5/assignees -f", "gh api -X POST 'repos/o/r/issues/5?$Q'",
+                # The login comes from a pipe, or stands in the query of a write.
+                "echo copilot | xargs gh issue edit 5 --add-assignee",
+                "echo copilot | xargs -I{} gh issue edit 5 --add-assignee {}",
+                "echo copilot | xargs -I{} gh api repos/o/r/issues/5/assignees -f assignees[]={}",
+                "gh api -X POST 'repos/o/r/issues/5/assignees?assignees[]=Copilot'",
+                "gh api -X PATCH 'repos/o/r/issues/5?assignees%5B%5D=copilot-swe-agent%5Bbot%5D'",
+                "gh api -X POST 'repos/o/r/issues?title=x&assignee=claude'",
+                graphql('updateIssue(input: {id: "x", assignees: [{actorId: "B"}]})'),
+                graphql('addAssigneesToAssignable(input: {assignableId: "x", assignees: [{actorId: "B"}]})'),
+                graphql('replaceActorsForAssignable(input: {assignableId: "x", assignees: [{actorId: "B"}]})'),
+                graphql('updateIssue(input: {id: "x", assignees: $a})', "($a: [AssigneeUpdateInput!])") + " -f 'a[][actorId]=B'",
+                graphql("updateIssue(input: $in)", "($in: UpdateIssueInput!)") + " -f 'in[assignees][][actorId]=B'",
+                graphql('replaceActorsForAssignable(input: {assignableId: "x", actorLogins: """copilot-swe-agent"""})'),
                 graphql("updateIssue(input: $in)", "($in: UpdateIssueInput!)") + " -f 'in[assigneeIds][]=x'",
                 graphql("updateIssue(input: $in)", "($in: UpdateIssueInput!)") + " -F 'in[agentAssignment][baseRef]=main'",
                 graphql("replaceActorsForAssignable(input: $in)", "($in: X!)") + " -f 'in[actorLogins][]=copilot-swe-agent'",
@@ -870,11 +887,14 @@ class GuardShellTest(launch.Base):
                 "gh api repos/o/r/issues/5/assignees -f 'assignees[]=alice'",
                 "gh api -X DELETE repos/o/r/issues/5/assignees -f 'assignees[]=copilot'",
                 "gh api -X GET repos/o/r/issues -f assignee=copilot", "gh api 'repos/o/r/issues?assignee=copilot'",
+                "gh api -X PATCH repos/o/r/issues/5 -f 'assignees[]='", "gh api -X POST 'repos/o/r/issues?assignee=alice'",
+                "gh api -X DELETE 'repos/o/r/issues/5/assignees?assignees[]=copilot'",
                 "gh api repos/o/r/issues/5/comments --input body.json", "gh api repos/o/r/issues/comments/5 --input b.json",
                 "gh api repos/o/r/issues/5/labels --input l.json", "gh api repos/o/r/issues -f title=x -f body=copilot",
                 graphql('replaceActorsForAssignable(input: {assignableId: "x", actorLogins: ["alice", "bob"]})'),
                 graphql("replaceActorsForAssignable(input: $in)", "($in: X!)") + " -f 'in[actorLogins][]=alice'",
                 graphql('addComment(input: {subjectId: "x", body: "assigneeIds agentAssignment actorIds"})'),
+                "gh api graphql -f query='mutation { updateIssue(input: {id: \"x\", title: \"t\"}) { issue { assignees(first: 5) { nodes { login } } } } }'",
                 graphql('removeAssigneesFromAssignable(input: {assignableId: "x", assigneeIds: ["y"]})'),
                 "gh api graphql -f query='query { repository { issue(number: 1) { assignees { nodes { login } } } } }'"):
             self.assertIsNone(self.ra.merge_rule(command), command)
@@ -889,13 +909,67 @@ class GuardShellTest(launch.Base):
                     "{ c='gh api repos/o/r/issues -f assignee=some-agent[bot]'; }",
                     "{ c='gh api graphql -f query=mutation{createIssue(input:{agentAssignment:{}}){x}}'; }",
                     """{ c='gh api graphql -f query=mutation{replaceActorsForAssignable(input:{actorLogins:["copilot-swe-agent"]}){x}}'; }""",
+                    "{ c='gh api graphql -f query=mutation{updateIssue(input:{assignees:[{actorId:B}]}){x}}'; }",
                     "$GH issue edit 5 --add-assignee @copilot", "gh issue $X 5 --add-assignee claude"):
                 self.assertIn("(%s, in a form" % what, self.ra.guard_reason(command, self.tmp.name) or "", command)
             for command in ("{ gh issue edit 5 --add-assignee @me; }", "{ rex-agent tell claude hi; ls -a; gh pr view 5; }",
-                            "{ gh issue list; echo ask copilot; }", "$GH issue view 5", "{ ls -a claude; }"):
+                            "{ gh issue list; echo ask copilot; }", "$GH issue view 5", "{ ls -a claude; }",
+                            "{ ls -a ~/.claude; gh pr view 5; }", "{ cp -a tools/claude x; gh pr checks 5; }",
+                            "{ gh issue list -a claude; }", "{ ./tool --add-assignee claude; }"):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
             self.assertIsNone(self.ra.guard_reason("gh issue edit 5 --add-assignee @copilot", self.tmp.name))
+
+    def test_a_comment_mentions_no_coding_agent(self):
+        """A mention starts one, and a body that can't be read may hold one."""
+        mentions, unread = "mentioning a coding agent", "a comment that can't be read"
+        api = "gh api repos/o/r/issues/5/comments"
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+            for command, what in (
+                    ("gh pr comment 5 --body '@copilot fix it'", mentions), ("gh pr comment 5 -b 'please, @Copilot.'", mentions),
+                    ("gh issue comment 5 --body='@claude go'", mentions), ("gh pr -R o/r comment 5 -b '@codex'", mentions),
+                    ("gh pr review 5 --comment -b 'ask @openai-code-agent'", mentions),
+                    ("gh pr review 5 -r --body=@devin-ai-integration", mentions),
+                    ("gh pr close 5 -c '@google-labs-jules redo'", mentions),
+                    ("gh issue reopen 5 --comment '@anthropic-code-agent'", mentions),
+                    ("gh pr comment 5 -b '@copilot-swe-agent[bot]'", mentions), ("gh pr comment 5 -b 'see `@cursor`'", mentions),
+                    ('gh pr comment 5 -b "$(cat <<\'E\'\n@cursoragent\nE\n)"', mentions),
+                    ("%s -f body='@copilot fix'" % api, mentions),
+                    ("gh api -X PATCH repos/o/r/issues/comments/7 -f body=@copilot", mentions),
+                    ("gh api repos/o/r/pulls/5/reviews -f event=COMMENT -f 'comments[][body]=@copilot'", mentions),
+                    ("""gh api graphql -f query='mutation { addComment(input: {subjectId: "x", body: "@copilot"}) { x } }'""", mentions),
+                    ("gh api graphql -f query='mutation($b: String!) { addComment(input: {body: $b}) { x } }' -f b='@claude'", mentions),
+                    # A mention is told even where the rest can't be read.
+                    ('gh pr comment 5 -b "@copilot: $(date)"', mentions),
+                    # The closing word inside a heredoc ends it there, and what follows runs.
+                    ('gh pr comment 5 -b "$(cat <<\'E\'\nfine\nE\necho $WHO\nE\n)"', unread),
+                    ("gh pr comment 5 -F note.md", unread), ("gh pr comment 5 --body-file -", unread),
+                    ('gh pr comment 5 -b "$BODY"', unread), ('gh pr comment 5 -b "$(cat f)"', unread),
+                    ('gh pr comment 5 -b "Done: $(git log -1)"', unread), ("gh issue comment 5 --editor", unread),
+                    ("gh pr review 5 -c -e", unread), ('gh pr close 5 -c "$WHY"', unread),
+                    ('gh pr comment 5 -b "$(cat <<E\n$WHO\nE\n)"', unread),
+                    ("%s --input b.json" % api, unread), ("%s -F body=@f" % api, unread), ('%s -f body="$B"' % api, unread),
+                    ("gh api graphql -f query='mutation($t: String!) { addComment(input: {body: $t}) { x } }' -F t=@f", unread),
+                    ("gh api graphql -f query='mutation($body: String!) { addComment(input: {body: $body}) { x } }' -f body=\"$B\"", unread)):
+                said = self.ra.guard_reason(command, self.tmp.name) or ""
+                self.assertIn("(%s)" % what, said, command)
+            for command in (
+                    "gh pr comment 5 -b 'copilot did it'", "gh pr comment 5 -b 'mail someone@claude.example.com'",
+                    "gh pr comment 5 -b '@alice please look'", "gh pr comment 5 -b '@copilot-fan and @claude/reviewers'",
+                    "gh pr comment 5 -b 'costs $5, see `x`'", 'gh pr comment 5 -b "All green."',
+                    'gh pr comment 5 -b "$(cat <<\'E\'\nfixed in `abc` for $HOME\nE\n)"',
+                    "gh pr review 5 --approve", "gh pr close 5", "gh pr create -t x -b '@copilot'", "gh issue create -t x -b '@claude'",
+                    "%s --jq '.[].body'" % api, "gh api -X DELETE repos/o/r/issues/comments/7",
+                    """gh api graphql -f query='mutation($t: ID!) { resolveReviewThread(input: {threadId: $t}) { x } }' -f t=\"$T\"""",
+                    "git commit -m '@copilot'"):
+                self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+            for command in ("{ c='gh pr comment 5 -b @copilot'; }", "$GH pr comment 5 -b '@copilot'",
+                            "{ c='gh issue close 5 -c @claude'; }"):
+                self.assertIn("(%s, in a form" % mentions, self.ra.guard_reason(command, self.tmp.name) or "", command)
+            for command in ("{ gh pr view 5; echo @copilot; }", "$GH pr comment 5 -b 'copilot'"):
+                self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
+            self.assertIsNone(self.ra.guard_reason("gh pr comment 5 -b '@copilot'", self.tmp.name))
 
     def test_an_http_client_writes_nothing_to_githubs_api(self):
         url = "https://api.github.com/repos/o/r/merges"
