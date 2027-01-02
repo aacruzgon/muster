@@ -101,7 +101,7 @@ fn head(page: &mut Page<'_, '_>, open: &Open<'_>, options: &Options) {
     let (m, w) = (page.m, page.w);
     if let Some(at) = options.at {
         // The days are UTC's, as `--at` takes them, and the other dates here are yours.
-        let mut said = format!(" as of {}", date(m, at));
+        let mut said = format!(" as of {} 00:00 UTC", date(m, at));
         if !page.narrow {
             said.push_str(", from the tasks' events");
         }
@@ -830,7 +830,7 @@ impl Drawing<'_, '_> {
         let moved = match now.get(&node.id) {
             Some(here) => here.parent != node.parent,
             // One that was cut short says nothing of what it leaves out.
-            None => !closed,
+            None => !closed && !now.view.truncated,
         };
         moved.then(|| "moved since".to_owned())
     }

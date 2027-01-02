@@ -251,7 +251,7 @@ impl Options {
         });
         Some(Scope {
             top: top.clone(),
-            instead: instead.filter(String::is_empty),
+            instead,
         })
     }
 
@@ -645,7 +645,7 @@ fn key_row(m: &Model<'_>, c: &mut Canvas, options: &Options, top: Option<u16>) {
         // `j` and `k` are for the keyboard: a click goes straight to its row.
         let beside = every_view_keys(c, Screen::Roadmap, &own, &address);
         let start = c.width().saturating_sub(cells(&address) + 1);
-        if !beside && start > top && start == 0 {
+        if !beside && start > top {
             every_view_keys(c, Screen::Roadmap, &own, "");
             c.text(start, 0, &address, Pen::new(Ink::Agent));
         }

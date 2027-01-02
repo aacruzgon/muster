@@ -2822,7 +2822,7 @@ fn read_roadmaps(
     let mut kept: Option<Roadmaps> = None;
     while let Ok(mut ask) = asks.recv() {
         while let Ok(newer) = asks.try_recv() {
-            let again = newer.again;
+            let again = ask.again || newer.again;
             ask = RoadmapAsk { again, ..newer };
         }
         if let Some(kept) = kept.as_mut().filter(|_| ask.again) {

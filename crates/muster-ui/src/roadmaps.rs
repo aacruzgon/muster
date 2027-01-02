@@ -54,7 +54,7 @@ impl Roadmaps {
     /// It is kept until then, and shown.
     pub fn read_again(&mut self) {
         for read in self.plans.iter_mut().chain(&mut self.past) {
-            read.again = false;
+            read.again = true;
         }
     }
 }
@@ -198,10 +198,10 @@ pub fn since_what(s: &Snapshot, project: &ProjectView, at: Timestamp) -> Option<
     let look = s.you.as_ref().and_then(crate::snapshot::ForYou::last_look);
     match look {
         Some(look) if look == at => Some("your last look"),
-        _ if project.created_at == at => Some("your last look"),
-        Some(look) if look < at => Some("your last look"),
+        _ if project.created_at == at => Some("when the project was created or imported"),
+        Some(look) if look < at => Some("30 days back: your last look was before that"),
         Some(_) => None,
-        None => Some("your last look"),
+        None => Some("a day back: nothing here says when you last looked"),
     }
 }
 
@@ -320,15 +320,15 @@ impl PlanRead {
         let age = now.duration_since(at);
         if matches!(self.asked, Asked::At(_)) {
             // One that was cut may be whole when it is read again.
-            return true;
+            return age < KEPT || !self.view.as_ref().is_some_and(|v| v.truncated);
         }
         let kept_for = if self.mark == board.mark {
             KEPT
         } else {
-            KEPT
+            SETTLED
         };
         let (revs, ready) = watched(&self.project, self.view.as_ref(), board);
-        age < kept_for && revs == self.revs && (ready == self.ready || KEPT > SETTLED)
+        age < kept_for && revs == self.revs && ready == self.ready
     }
 
     /// Whether it holds the plan's nodes, not its summary alone.
