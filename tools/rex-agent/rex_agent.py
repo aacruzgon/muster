@@ -4573,9 +4573,9 @@ _REDIRECT = re.compile(r"<<<|<<-|<<|<>|<&|<|&>>|&>|>>|>&|>\||>")
 # <<'E'OF is EOF. One part, and the word.
 _HEREDOC_PART = r"""\$?'[^'\n]*'|\$?"(?:\\.|[^"\\\n])*"|\\\n|\\.|[^\s;&|()<>'"\\`]"""
 _HEREDOC_WORD = re.compile(r"[ \t]*((?:%s)+)" % _HEREDOC_PART)
-# Each level of `eval "$(eval "$(...)")"` doubles what is read, and a hook that times out lets
-# the command run, so past this many commands, or characters of text that another command runs,
-# the guard refuses it.
+# Each level of `eval "$(eval "$(...)")"` doubles what is read, and a hook that times out may let
+# the command run (agy's, and Claude Code's without `onFailure`), so past this many commands, or
+# characters of text that another command runs, the guard refuses it.
 _MOST_COMMANDS = 20000
 _MOST_TEXT = 2000000
 _MOST_SECONDS = 60  # nor may reading take this long, whatever makes it slow
@@ -6577,7 +6577,8 @@ def beyond_rule(command, cwd):
 
 
 def _guard_failed(error):
-    """The refusal where a hook that refuses calls fails itself: a hook that fails lets its call run."""
+    """The refusal where a hook that refuses calls fails itself. Where it ends otherwise, agy, and a
+    Claude Code without `onFailure`, let the call run."""
     what = ("%s: %s" % (type(error).__name__, error)).encode("ascii", "backslashreplace").decode()[:200]
     return ("rex-agent blocked this: its guard failed on it (%s), so it can't tell whether it is "
             "allowed. Try it another way, as a shorter command with long text in a file. If ordinary "
@@ -6594,7 +6595,7 @@ def guard_reason(command, cwd):
     signal.setitimer(signal.ITIMER_REAL, _MOST_SECONDS, 1)  # again, should one be lost
     try:
         return _broken_rule(command, cwd)
-    except (RecursionError, _OutOfTime):  # a hook that fails or times out lets the command run
+    except (RecursionError, _OutOfTime):  # a hook that fails or times out may let the command run
         return ("rex-agent blocked this command: it nests too deeply, is too long, or has text after "
                 "a NUL in a $'...', for the guard to read.")
     except BaseException as e:  # whatever fails in one rule must not switch off the others
@@ -7972,8 +7973,9 @@ def subagent_update(d, event, data):
 def refusing_hook(event, d):
     """The hooks that may refuse a call: `guard` and `subagent` of Claude Code, which blocks on exit 2,
     and `agy-guard` and `agy-subagent` of Antigravity, which blocks on a deny on exit 0. A hook that
-    fails lets its call run, so they refuse one that they can't judge: whatever they raise, a call that
-    is empty or names no tool, and every call where D, the worker's run folder, is gone."""
+    fails may let its call run (agy's, and Claude Code's without `onFailure`), so they refuse a call
+    that they can't judge: whatever they raise, a call that is empty or names no tool, and every
+    call where D, the worker's run folder, is gone."""
     try:
         text = sys.stdin.read()
         if not os.path.isdir(d):

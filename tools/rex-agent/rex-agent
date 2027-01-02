@@ -50,8 +50,9 @@ def _refuse(msg):
     if not _BLOCKING:
         sys.stderr.write(msg + "\n")
         sys.exit(1)
-    # A hook that may refuse must end as a refusal whatever can't be written: Claude Code blocks on
-    # exit 2 alone, and Python ends with another code where a stream can't be written or flushed.
+    # A hook that may refuse must end as a refusal whatever can't be written: without `onFailure`,
+    # Claude Code blocks on exit 2 alone, and Python ends with another code where a stream can't be
+    # written or flushed.
     try:
         sys.stderr.write(msg + "\n")
         sys.stderr.flush()
@@ -87,7 +88,7 @@ if _LIB is None:
 sys.path.insert(0, _LIB)
 try:
     import rex_agent  # noqa: E402
-except BaseException as e:  # a hook that fails lets its call run
+except BaseException as e:  # a hook that fails may let its call run
     if not _BLOCKING:
         raise
     _refuse(_failed("can't be imported", e))
