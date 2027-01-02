@@ -5392,9 +5392,156 @@ def _gh_words(args):
     return args[k:] + args[:k]
 
 
+def _gh_api(args):
+    """(the endpoint, the method in capitals, the flags) of `gh api`, ARGS being its words from `api` on,
+    as gh reads them: the method is the last -X or --method, else POST where a field or a body is given,
+    else GET."""
+    words, flags = _flags(args, "HXfFqtp", {
+        "--header", "--method", "--field", "--raw-field", "--input", "--jq", "--template",
+        "--preview", "--cache", "--hostname"})
+    method = [v.upper() for f, v in flags if f in ("-X", "--method")]
+    fields = {"-f", "-F", "--field", "--raw-field", "--input"} & {f for f, _ in flags}
+    return (words[1:2] or [""])[0], method[-1] if method else "POST" if fields else "GET", flags
+
+
+# A variable or a substitution in a word; one inside another is taken first.
+_EXPANDED = re.compile(r"\$\([^()]*\)|`[^`]*`|\$\{[^{}]*\}|\$(?:\w+|[@*#?$!-])")
+
+
+def _collapsed(word):
+    """WORD with each variable and substitution written as a lone `$`."""
+    found = 1
+    while found:
+        word, found = _EXPANDED.subn("\0", word)
+    return word.replace("\0", "$")
+
+
+# The GraphQL mutations that move or make a ref, merge, or change what protects a branch: the backstop
+# looks for these names where it can't read a line, and a query that it can read takes _HARMLESS_MUTATIONS.
+_BRANCH_MUTATIONS = (r"createRef|updateRefs?|deleteRef|createCommitOnBranch|mergeBranch|mergePullRequest|"
+                     r"enablePullRequestAutoMerge|enqueuePullRequest|updatePullRequestBranch|"
+                     r"createLinkedBranch|revertPullRequest|"
+                     r"(?:create|update|delete)(?:BranchProtectionRule|RepositoryRuleset)")
+# The routes that `gh api` may write to in a pull-request-only repository: none moves a branch or a tag,
+# merges, or changes what protects one. The words must be written as here, an encoded one isn't; a part
+# that is a name may not be `.` or `..`, nor hold an encoded `/`. A `$` is a variable or a substitution,
+# which may hold OWNER/NAME, but then `contents`, `git` or `branches` after it is taken for a route, or
+# the whole of `repos/OWNER/NAME`.
+_PART = r"(?!(?:\.|(?i:%2e)){1,2}(?:/|\Z))(?:(?!(?i:%2f))[^/])+"
+_NUMBER = r"(?:\d+|\$)"
+_API_WRITES = re.compile((
+    r"(?:gists|notifications)(?:/PART)*|markdown(?:/raw)?|"
+    r"(?:repos/(?:\$/\$|\$/(?!(?:contents|git|branches)(?:/|\Z))PART|(?!\$/)PART/PART|\$)|\$)/(?:"
+    r"issues(?:/N(?:/(?:comments|assignees|lock|reactions(?:/N)?|labels(?:/PART)?))?)?|"
+    r"(?:issues/comments|pulls/comments|comments)/N(?:/reactions(?:/N)?)?|"
+    r"pulls(?:/N(?:/(?:requested_reviewers|comments(?:/N/replies)?|"
+    r"reviews(?:/N(?:/(?:events|comments|dismissals))?)?))?)?|"
+    r"commits/PART/comments|statuses/PART|labels(?:/PART)?|"
+    r"actions/(?:runs/N/(?:rerun|rerun-failed-jobs|cancel)|jobs/N/rerun))"
+).replace("PART", _PART).replace("N", _NUMBER))
+
+
+# The GraphQL mutations that pass: none moves a branch or a tag, merges, or changes what protects one
+# (GitHub's published schema). They are on comments, reviews, reactions, labels, the fields of issues,
+# pull requests and discussions, and projects' items. Any other is refused, a new one too.
+_HARMLESS_MUTATIONS = frozenset("""
+    addAssigneesToAssignable addBlockedBy addCloseIssueReferences addComment addDiscussionComment
+    addDiscussionPollVote addLabelsToLabelable addProjectV2DraftIssue addProjectV2ItemById addPullRequestReview
+    addPullRequestReviewComment addPullRequestReviewThread addPullRequestReviewThreadReply addReaction
+    addRelatesTo addSubIssue addUpvote archiveProjectV2Item clearLabelsFromLabelable clearProjectV2ItemFieldValue
+    closeDiscussion closeIssue closePullRequest convertProjectV2DraftIssueItemToIssue convertPullRequestToDraft
+    createDiscussion createIssue createIssueFieldValue createLabel createPullRequest deleteDiscussionComment
+    deleteIssueComment deleteIssueFieldValue deleteLabel deleteProjectV2Item deletePullRequestReview
+    deletePullRequestReviewComment dequeuePullRequest disablePullRequestAutoMerge dismissPullRequestReview
+    lockLockable markDiscussionCommentAsAnswer markFileAsViewed markPullRequestReadyForReview minimizeComment
+    pinIssue pinIssueComment removeAssigneesFromAssignable removeBlockedBy removeCloseIssueReferences
+    removeLabelsFromLabelable removeReaction removeRelatesTo removeSubIssue removeUpvote reopenDiscussion
+    reopenIssue reopenPullRequest replaceActorsForAssignable reprioritizeSubIssue requestCopilotCodeReview
+    requestReviews requestReviewsByLogin rerequestCheckSuite rerequestReviews resolveReviewThread
+    setIssueFieldValue submitPullRequestReview unarchiveProjectV2Item unlockLockable
+    unmarkDiscussionCommentAsAnswer unmarkFileAsViewed unmarkIssueAsDuplicate unminimizeComment unpinIssue
+    unpinIssueComment unresolveReviewThread updateDiscussion updateDiscussionComment updateIssue
+    updateIssueComment updateIssueFieldValue updateIssueIssueType updateLabel updateProjectV2DraftIssue
+    updateProjectV2ItemFieldValue updateProjectV2ItemPosition updatePullRequest updatePullRequestReview
+    updatePullRequestReviewComment updateSubscription""".split())
+# A query in a heredoc, as in `"$(cat <<'E' ... )"`: its third group is the text.
+_HEREDOC_QUERY = re.compile(r"""\s*\$\(\s*cat\s*<<-?[ \t]*\\?(['"]?)(\w+)\1[ \t]*\n(.*?)\n[ \t]*\2[ \t]*\n?\s*\)\s*""", re.S)
+# How a GraphQL document begins.
+_DOCUMENT = re.compile(r"(?:[\s,]|#[^\n]*\n)*(?:\{|(?:query|mutation|subscription|fragment)\b)")
+# A GraphQL document's strings and comments, which are skipped, and (the group) its names and marks.
+_GRAPHQL = re.compile(r'''"""(?:\\"""|(?!""").)*"""|"(?:\\.|[^"\\\n])*"|#[^\n]*|([_A-Za-z]\w*|\.\.\.|[^\s,])''', re.S)
+
+
+def _query_passes(query):
+    """Whether QUERY, the value of a GraphQL call's `query` field, can be read and asks for no mutation but
+    those of _HARMLESS_MUTATIONS. It is read only if it begins as a GraphQL document does, also in a
+    heredoc, and takes nothing from a substitution. Outside braces and parentheses it holds only names
+    and `@`: a `$` there means that a variable holds the rest. A spread or a `$` where a mutation names
+    what it does, and braces or parentheses that don't add up, are not read either."""
+    wrapped = _HEREDOC_QUERY.fullmatch(query)
+    # A line with the closing word inside the text ends the heredoc there, and what follows runs.
+    if wrapped and not re.search(r"(?m)^[ \t]*%s[ \t]*$" % wrapped[2], wrapped[3]):
+        query = wrapped[3]
+    if not _DOCUMENT.match(query) or re.search(r"\$\(|`|\r(?!\n)", query):  # a lone \r ends a comment
+        return False
+    tokens = [found[1] for found in _GRAPHQL.finditer(query) if found[1]]
+    braces = brackets = 0  # brackets: `(` and `[`, in which nothing is a mutation's field
+    mutation = directive = False
+    for token, after in zip(tokens, tokens[1:] + [""]):
+        if braces < 0 or brackets < 0:  # one closes what was not opened
+            return False
+        if token in ("(", "["):
+            brackets += 1
+        elif token in (")", "]"):
+            brackets -= 1
+        elif brackets:
+            continue
+        elif token == "{":
+            braces += 1
+        elif token == "}":
+            braces -= 1
+            mutation = mutation and braces > 0
+        elif braces == 0:
+            if not re.fullmatch(r"@|[_A-Za-z]\w*", token):
+                return False
+            mutation = mutation or token == "mutation"
+        elif braces == 1 and mutation:
+            if directive:
+                directive = False
+            elif token == "@":
+                directive = True
+            elif token == ":" or after == ":":  # an alias
+                continue
+            elif token not in _HARMLESS_MUTATIONS:
+                return False
+    return braces == 0 and brackets == 0
+
+
+def _gh_api_writes_a_branch(args):
+    """Whether `gh api`, ARGS being its words from `api` on, may move a branch or a tag, merge, or change
+    what protects one. A REST call that reads passes, and one that writes only on a route of _API_WRITES.
+    A GraphQL call passes only with a query that can be read and asks for no other mutation than
+    _HARMLESS_MUTATIONS (_query_passes)."""
+    path, method, flags = _gh_api(args)
+    route = re.split(r"[?#]", re.sub(r"\Ahttps?://[^/]*", "", _collapsed(path)))[0].strip("/")
+    if route == "graphql":
+        for flag, field in flags:
+            if flag == "--input":
+                return True
+            if flag not in ("-f", "-F", "--raw-field", "--field"):
+                continue
+            key = _collapsed(field).partition("=")[0]
+            # A name from a variable may be `query`; `-F query=@FILE` takes the query from a file.
+            if "$" in key or key == "query" and not _query_passes(field.partition("=")[2]):
+                return True
+        return False
+    if method in ("GET", "HEAD"):
+        return False
+    return not _API_WRITES.fullmatch(route)
+
+
 def merge_rule(command):
     """What a command does that a pull-request-only repository forbids a worker, or None."""
-    from urllib.parse import unquote
     for seg in _segments(command):
         prog = os.path.basename(seg[0])
         args = seg[1:]
@@ -5405,12 +5552,8 @@ def merge_rule(command):
             pos = _positionals(args, {"-R", "--repo", "-H", "--hostname"})
             if pos[:2] == ["pr", "merge"]:
                 return "gh pr merge"
-            # Also as the server may take a path: decoded, and with its `.` and `..` worked out.
-            if pos[:1] == ["api"] and any(
-                    re.search(r"/pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|"
-                              r"enablePullRequestAutoMerge|mergeBranch", x)
-                    for a in args for x in (a, os.path.normpath(unquote(re.split(r"[?#]", a)[0])))):
-                return "a merge through gh api"
+            if pos[:1] == ["api"] and _gh_api_writes_a_branch(args):
+                return "a write through gh api"
         specs = push_specs(seg)
         if specs is None:
             continue
@@ -5758,18 +5901,13 @@ def gh_comment(seg):
     seg = seg[:1] + _gh_words(seg[1:])
     words, _ = _flags(seg[1:], "RbFc", {"--repo", "--body", "--body-file", "--comment"})
     if words[:1] == ["api"]:
-        words, flags = _flags(seg[1:], "HXfFqtp", {
-            "--header", "--method", "--field", "--raw-field", "--input", "--jq", "--template",
-            "--preview", "--cache", "--hostname"})
+        path, method, flags = _gh_api(seg[1:])
         host = [v for f, v in flags if f == "--hostname"]
         if host and github_repository("https://%s/o/r" % host[-1]) == "":
             return None
-        path = (words[1:2] or [""])[0]
         if path.strip("/").split("/")[-1] == "graphql":
             return ("a GraphQL mutation", None) if any(map(_COMMENT_MUTATION.search, seg)) else None
-        method = [v.upper() for f, v in flags if f in ("-X", "--method")]
-        fields = {"-f", "-F", "--field", "--raw-field", "--input"} & {f for f, _ in flags}
-        if (method[-1] if method else "POST" if fields else "GET") in ("GET", "HEAD"):
+        if method in ("GET", "HEAD"):
             return None
         route = re.sub(r"\Ahttps?://[^/]*", "", path).lstrip("/")
         route = re.sub(r":(owner|repo)\b", r"{\1}", route)  # gh's older spelling, which it still fills in
@@ -5979,7 +6117,8 @@ def beyond_rule(command, cwd):
     if has("muster", "--force|--outside") or has("muster", "decision", "answer"):
         return "muster"
     if (has("merge-pr") or has("gh", "pr", "merge")
-            or has("gh", "api", "merge|merges|mergePullRequest|enablePullRequestAutoMerge|mergeBranch")
+            or has("gh", "api", "merge|merges|merge-upstream|update-branch|refs|contents|protection|rulesets|"
+                   + _BRANCH_MUTATIONS)
             or has("git", "push", "main|master|--all|--mirror|--branches")) and worker_pr_only_repo(cwd):
         return "a merge"
     if guarded_comments() and (
@@ -6020,11 +6159,16 @@ def _broken_rule(command, cwd):
     if what:
         root = worker_pr_only_repo(cwd)
         if root:
+            allowed = ("" if what != "a write through gh api" else " `gh api` may read anything, and "
+                       "write only to issues, pull requests (not their merge), comments, statuses, "
+                       "labels and reruns, by a route written out. A GraphQL query is written in the "
+                       "command, with no mutation but those on comments, reviews, reactions, labels, "
+                       "issues and pull requests.")
             return ("rex-agent blocked this command (%s): %s takes changes by pull request only, "
                     "and the orchestrator merges them. Push your own branch, open a pull request "
                     "with `gh pr create`, report its number and stop (%s, docs/development/"
                     "pull-requests.md). If the command only mentions a merge in text, pass the text "
-                    "with -F/--body-file." % (what, root, PR_ONLY_FILE))
+                    "with -F/--body-file.%s" % (what, root, PR_ONLY_FILE, allowed))
     what = comment_rule(command, cwd)
     if what:
         return what
