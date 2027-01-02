@@ -557,7 +557,7 @@ Slice 8 decided these:
 - **Closed work is read when it is asked for,** by opening a passed phase or an epic, since a plan has far more of it than of open work.
 - **The time steps by day, of midnight UTC,** as `--at` takes a date. The first step back is to the start of today.
 - **The changes are since your last look,** the read position of your inbox, and with none since a day ago.
-- **Another project's plan is at most 10 minutes old** while none of its tasks change, since work grows stale and deferrals end without a change to any.
+- **A plan is read again when it may have changed:** at once for a task of it that changes or becomes ready, within a minute for any other task (another project's work in a plan, which a summary doesn't name), and every 10 minutes with no change at all, since work grows stale. `r` reads it at once.
 
 ### The tab keys move
 

@@ -544,13 +544,16 @@ fn view_keys(c: &mut Canvas, screen: Screen, own: &[Want], address: &str) {
 }
 
 /// [`view_keys`] for a form with so many keys of its own that another view's would find no
-/// room beside the address: they all must be there, and the address is cut.
-fn every_view_keys(c: &mut Canvas, screen: Screen, own: &[Want], address: &str) {
+/// room beside the address: they all must be there, and the address is cut. Returns whether it
+/// wasn't.
+fn every_view_keys(c: &mut Canvas, screen: Screen, own: &[Want], address: &str) -> bool {
     let wanted: Vec<Want> = view_row(screen, own)
         .into_iter()
         .map(Want::required)
         .collect();
-    fitted_keys(c, &keys::row(On::view(screen), &wanted), address);
+    let hints = keys::row(On::view(screen), &wanted);
+    fitted_keys(c, &hints, address);
+    bare(&hints) <= beside(c, address)
 }
 
 /// The keys of such a row: `own`, the other views' and the common ones.
@@ -576,14 +579,24 @@ fn own_row(c: &mut Canvas, on: On, own: &[Want], address: &str) {
     fitted_keys(c, &keys::row(on, &wanted), address);
 }
 
+/// The cells that the keys of `hints` take alone, each with a space around and no gap between two.
+fn bare(hints: &[Hint]) -> u16 {
+    let cells = |h: &Hint| u16::try_from(width(h.key)).unwrap_or(u16::MAX);
+    hints.iter().map(|h| cells(h).saturating_add(2)).sum()
+}
+
+/// The room a key row has beside `address`.
+fn beside(c: &Canvas, address: &str) -> u16 {
+    let address = u16::try_from(width(address)).unwrap_or(u16::MAX);
+    c.width().saturating_sub(address.saturating_add(3))
+}
+
 /// A key row of what of `hints` the pane has room for beside `address`.
 fn fitted_keys(c: &mut Canvas, hints: &[Hint], address: &str) {
-    let cells = |s: &str| u16::try_from(width(s)).unwrap_or(u16::MAX);
-    let room = c.width().saturating_sub(cells(address).saturating_add(3));
+    let room = beside(c, address);
     // Where the keys all fit beside the address only with no gap between two, they have none.
-    let bare: u16 = hints.iter().map(|h| cells(h.key).saturating_add(2)).sum();
     let gaps = u16::try_from(hints.len().saturating_sub(1)).unwrap_or(u16::MAX);
-    if bare <= room && bare.saturating_add(gaps) > room {
+    if bare(hints) <= room && bare(hints).saturating_add(gaps) > room {
         let keys: Vec<(&str, &str)> = hints.iter().map(|h| (h.key, "")).collect();
         keys_spaced(c, &keys, address, 0);
         return;

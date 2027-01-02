@@ -14,7 +14,7 @@ use muster_ui as ui;
 use muster_ui::canvas::{Canvas, Frame, Pixels, Plan, Target};
 use muster_ui::frontier::{frontier, frontier_of};
 use muster_ui::model::Model;
-use muster_ui::roadmaps::{self, Asked, KEPT, PlanRead, Roadmaps, Want};
+use muster_ui::roadmaps::{self, Asked, KEPT, PlanRead, Roadmaps, SETTLED, Want};
 use muster_ui::screens::roadmap::{Alone, Drawn, Options, Row, Seek, draw_with};
 use muster_ui::screens::{self, Screen, graph, queue};
 use muster_ui::snapshot::{Answer, Snapshot};
@@ -361,7 +361,7 @@ fn the_plan_steps_back_a_day_at_a_time_and_says_which_it_is() {
         in_order(
             &then,
             &[
-                "as of Dec 17, from the tasks' events",
+                "as of Dec 17 00:00 UTC",
                 "app-3 Phase 2",
                 "app-38",
                 "replaced since",
@@ -839,8 +839,8 @@ impl Server {
                 None => Ok(plan(&self.world, project, asked)),
             }
         };
-        let tasks = roadmaps::revisions(&self.world);
-        roadmaps::read_with(get, &tasks, wanted, now, kept, Instant::now)
+        let board = roadmaps::Board::of(&self.world);
+        roadmaps::read_with(get, &board, wanted, now, kept, Instant::now)
     }
 
     /// The projects asked for since the last time.
@@ -916,6 +916,115 @@ fn another_projects_task_in_a_plan_has_it_read_again() {
     assert_eq!(asked, ["app", "web"]);
 }
 
+/// The one task of the world that `name` is.
+fn task<'a>(s: &'a mut Snapshot, name: &str) -> &'a mut muster_api::TaskView {
+    s.tasks.iter_mut().find(|t| t.id == id(name)).unwrap()
+}
+
+/// A summary counts another project's tasks without naming them, so a change to any task has it
+/// read again, once it is a minute old.
+#[test]
+fn a_change_that_a_plan_cannot_name_has_it_read_again_in_a_minute() {
+    let mut server = Server::new();
+    let now = server.world.taken_at;
+    let list = roadmaps::wanted(&server.world, &roadmaps::Shown::default());
+    let first = server.read(&list, now, None).unwrap();
+    server.asked();
+    server.read(&list, now + SETTLED, Some(&first)).unwrap();
+    assert_eq!(server.asked(), Vec::<String>::new(), "nothing changed");
+    let changed = task(&mut server.world, "web-1");
+    changed.rev = changed.rev.next().unwrap();
+    let second = server.read(&list, now, Some(&first)).unwrap();
+    assert_eq!(server.asked(), ["web"]);
+    let third = server.read(&list, now + SETTLED, Some(&second)).unwrap();
+    let mut asked = server.asked();
+    asked.sort();
+    assert_eq!(asked, ["app", "arc", "lab", "ops"]);
+    server.read(&list, now + SETTLED, Some(&third)).unwrap();
+    assert_eq!(server.asked(), Vec::<String>::new());
+}
+
+/// A blocker that closes in another project makes a task ready without a change to it, and the
+/// plan's next work is then another.
+#[test]
+fn a_task_that_becomes_ready_has_its_plan_read_again() {
+    let mut server = Server::new();
+    let now = server.world.taken_at;
+    let wanted = roadmaps::wanted(&server.world, &of("app"));
+    let first = server.read(&wanted, now, None).unwrap();
+    server.asked();
+    assert!(!server.world.ready.contains(&id("app-47")));
+    server.world.ready.push(id("app-47"));
+    let second = server.read(&wanted, now, Some(&first)).unwrap();
+    assert_eq!(server.asked(), ["app"]);
+    server.world.ready.reverse();
+    server.read(&wanted, now, Some(&second)).unwrap();
+    assert_eq!(server.asked(), Vec::<String>::new(), "the same ones");
+}
+
+/// Asked for by hand, nothing read before stands, until it is read.
+#[test]
+fn what_is_to_be_read_again_is_whatever_has_changed() {
+    let server = Server::new();
+    let now = server.world.taken_at;
+    let mut shown = of("app");
+    shown.at = Some(now - SignedDuration::from_hours(24));
+    let wanted = roadmaps::wanted(&server.world, &shown);
+    let mut kept = server.read(&wanted, now, None).unwrap();
+    server.asked();
+    kept.read_again();
+    let busy: fn() -> ClientError = || refused(ExitCode::Busy, "no turn");
+    server.fails.borrow_mut().insert("ops".to_owned(), busy);
+    let second = server.read(&wanted, now, Some(&kept)).unwrap();
+    // The plan of a day, the plan as it is, and four summaries.
+    assert_eq!(server.asked().len(), 6);
+    server.fails.borrow_mut().clear();
+    let third = server.read(&wanted, now, Some(&second)).unwrap();
+    assert_eq!(server.asked(), ["ops"], "the one that failed");
+    server.read(&wanted, now, Some(&third)).unwrap();
+    assert_eq!(server.asked(), Vec::<String>::new());
+}
+
+/// A plan as it is that was cut doesn't say where a task it leaves out is.
+#[test]
+fn a_task_that_a_cut_plan_leaves_out_is_not_said_to_have_moved() {
+    let mut s = opened();
+    let mut options = app();
+    options.at = Some("2026-12-17T00:00:00Z".parse().unwrap());
+    show(&mut s, &options);
+    let Some(Answer::Answered(read)) = &mut s.roadmaps else {
+        panic!("the roadmaps are read");
+    };
+    let plan = read.plans.iter_mut().find(|p| p.project == key("app"));
+    let view = plan.unwrap().view.as_mut().unwrap();
+    view.nodes.retain(|n| n.id != id("app-41"));
+    let row = |s: &Snapshot| {
+        let text = page(s, &mut options.clone(), 171);
+        text.lines()
+            .find(|l| l.contains("app-41"))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(row(&s).contains("moved since"), "{}", row(&s));
+    let Some(Answer::Answered(read)) = &mut s.roadmaps else {
+        panic!("the roadmaps are read");
+    };
+    let plan = read.plans.iter_mut().find(|p| p.project == key("app"));
+    plan.unwrap().view.as_mut().unwrap().truncated = true;
+    assert!(!row(&s).contains("moved since"), "{}", row(&s));
+}
+
+/// On a pane too narrow for the address beside the keys it is at the top.
+#[test]
+fn a_narrow_plan_has_its_address_whole() {
+    let s = opened();
+    let text = page(&s, &mut app(), 54);
+    let first = text.lines().next().unwrap();
+    assert!(first.ends_with(" @roadmap/app"), "{first}");
+    let list = page(&s, &mut Options::default(), 54);
+    assert!(list.trim_end().ends_with("@roadmap"), "{list}");
+}
+
 /// A project the server refuses keeps what was read of it, and the others are read all the same.
 #[test]
 fn a_refused_read_keeps_the_last_one_and_hides_no_other() {
@@ -978,8 +1087,8 @@ fn a_silent_server_is_asked_once_and_each_project_gets_its_turn() {
                 .push((project.to_string(), Asked::Summary));
             Err(silent())
         };
-        let tasks = roadmaps::revisions(&server.world);
-        roadmaps::read_with(get, &tasks, &list, now, kept, clock()).unwrap()
+        let board = roadmaps::Board::of(&server.world);
+        roadmaps::read_with(get, &board, &list, now, kept, clock()).unwrap()
     };
     let first = pass(None, now);
     assert_eq!(server.asked(), ["app", "arc"]);
@@ -1009,8 +1118,8 @@ fn an_old_server_is_told_from_one_that_refuses_a_date() {
         }
         Ok(plan(&server.world, project, what))
     };
-    let tasks = roadmaps::revisions(&server.world);
-    let read = roadmaps::read_with(get, &tasks, &wanted[..1], now, None, Instant::now).unwrap();
+    let board = roadmaps::Board::of(&server.world);
+    let read = roadmaps::read_with(get, &board, &wanted[..1], now, None, Instant::now).unwrap();
     assert_eq!(asked.take(), [true, false]);
     assert_eq!(
         read.plans[0].no_changes.as_deref(),
@@ -1037,6 +1146,13 @@ fn a_date_is_read_once() {
         .read(&[at(1)], now + KEPT + KEPT, Some(&kept))
         .unwrap();
     assert_eq!(server.asked(), ["app"]);
+    // But one that was cut is asked for again after a while.
+    let mut cut = kept.clone();
+    cut.past[0].view.as_mut().unwrap().truncated = true;
+    server.read(&[at(1)], now, Some(&cut)).unwrap();
+    assert_eq!(server.asked(), Vec::<String>::new());
+    server.read(&[at(1)], now + KEPT, Some(&cut)).unwrap();
+    assert_eq!(server.asked(), ["app"]);
     for n in 2..=20 {
         kept = server.read(&[at(n)], now, Some(&kept)).unwrap();
     }
@@ -1058,6 +1174,43 @@ fn the_changes_are_since_your_last_look() {
     assert_eq!(first, "2026-12-29T17:00:00Z".parse().unwrap());
     s.taken_at += SignedDuration::from_secs(10);
     assert_eq!(since(&s), first);
+}
+
+/// How far back the changes go isn't called your last look where it isn't one.
+#[test]
+fn only_a_look_of_yours_is_called_one() {
+    let changed = |s: &mut Snapshot| {
+        s.roadmaps = None;
+        read(s, &of("app"));
+        let mut options = Options {
+            alone: Alone::Changed,
+            ..app()
+        };
+        page(s, &mut options, 171)
+    };
+    let mut s = unread();
+    s.projects[0].created_at = Timestamp::UNIX_EPOCH;
+    assert!(changed(&mut s).contains(", your last look"));
+    // Long ago, which the changes don't go back to.
+    let look = s.you.as_mut().unwrap().last_read.as_mut().unwrap();
+    look.created_at = s.taken_at - SignedDuration::from_hours(24 * 45);
+    let text = changed(&mut s);
+    assert!(
+        text.contains(", 30 days back: your last look was before that"),
+        "{text}"
+    );
+    s.you = None;
+    let text = changed(&mut s);
+    assert!(
+        text.contains(", a day back: nothing here says when you last looked"),
+        "{text}"
+    );
+    s.projects[0].created_at = s.taken_at - SignedDuration::from_hours(2);
+    let text = changed(&mut s);
+    assert!(
+        text.contains(", when the project was created or imported"),
+        "{text}"
+    );
 }
 
 /// A snapshot file holds the roadmaps as they were read.

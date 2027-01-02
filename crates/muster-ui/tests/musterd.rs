@@ -708,9 +708,9 @@ fn the_roadmaps_are_read_whole_in_summary_and_as_they_were() {
     assert!(app.since.is_some());
 
     let read = |shown: &Shown| {
-        let tasks = roadmaps::revisions(&snapshot);
+        let board = roadmaps::Board::of(&snapshot);
         let wanted = roadmaps::wanted(&snapshot, shown);
-        match roadmaps::read(&lead, &tasks, &wanted, snapshot.taken_at, None) {
+        match roadmaps::read(&lead, &board, &wanted, snapshot.taken_at, None) {
             Answer::Answered(read) => read,
             other => panic!("no roadmaps read: {other:?}"),
         }

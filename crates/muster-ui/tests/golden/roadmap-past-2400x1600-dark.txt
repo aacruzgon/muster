@@ -1,7 +1,7 @@
  muster  all projects  1 Overview   2 Roadmap   3 Graph   4 Agents   5 Inbox   6 Health   7 Debrief                                                 ● live · 2 s  17:42:08
   ◆ 2 need you    6 working   ready 10   claimed 6   blocked 1 (1 on you)   deferred 1   closed today 5   health ok    1st responder mac:orchestrator for app   +1
 
- ‹ all roadmaps  esc, or a click                │  as of Dec 17, from the tasks' events   [ a day back   ] a day on
+ ‹ all roadmaps  esc, or a click                │  as of Dec 17 00:00 UTC, from the tasks' events   [ a day back   ] a day on
  app  Phase 2 of 3             ◆ 2  4 in flight │ APP the plan, in order                                 step                held by                                 state
  ops  Phase 1 of 2                  2 in flight │ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  lab  Phase 3 of 3                       paused │ ✓ ▸ app-2 Phase 1: one gateway                         passed                                        31 done · 2 dropped

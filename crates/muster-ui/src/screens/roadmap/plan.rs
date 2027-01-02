@@ -23,7 +23,7 @@ use crate::canvas::{Pen, Plan, Target};
 use crate::graphic::{Graphic, Tone};
 use crate::markdown::{flat, wrap_plain};
 use crate::model::{Attention, DeferralForm, Display, short};
-use crate::roadmaps::{Asked, Tree, is_epic};
+use crate::roadmaps::{Asked, Tree, is_epic, since_what};
 use crate::runs;
 use crate::theme::Ink;
 use crate::words::counted;
@@ -100,7 +100,11 @@ pub(super) fn lines(page: &mut Page<'_, '_>, open: &Open<'_>, options: &Options)
 fn head(page: &mut Page<'_, '_>, open: &Open<'_>, options: &Options) {
     let (m, w) = (page.m, page.w);
     if let Some(at) = options.at {
-        let said = format!(" as of {}, from the tasks' events", date(m, at));
+        // The days are UTC's, as `--at` takes them, and the other dates here are yours.
+        let mut said = format!(" as of {}", date(m, at));
+        if !page.narrow {
+            said.push_str(", from the tasks' events");
+        }
         let mut line = Line::default().put(0, w, said, Pen::bold(Ink::Agent));
         for (words, key) in [("[ a day back", '['), ("] a day on", ']')] {
             line = line.then(w, "   ", Pen::new(Ink::Agent));
@@ -165,7 +169,7 @@ fn of_kind(view: &muster_api::RoadmapView, kind: DriftKind) -> u32 {
 fn no_roadmap(page: &mut Page<'_, '_>, open: &Open<'_>, options: &Options) {
     let key = &open.project.key;
     if let Some(at) = options.at {
-        let said = format!("{key} had no roadmap on {}", date(page.m, at));
+        let said = format!("{key} had no roadmap at 00:00 UTC on {}", date(page.m, at));
         page.wrapped(0, &said, Pen::new(Ink::Fg2));
         return;
     }
@@ -825,6 +829,7 @@ impl Drawing<'_, '_> {
         // A closed one that the plan now leaves out may be where it was.
         let moved = match now.get(&node.id) {
             Some(here) => here.parent != node.parent,
+            // One that was cut short says nothing of what it leaves out.
             None => !closed,
         };
         moved.then(|| "moved since".to_owned())
@@ -1023,7 +1028,7 @@ fn drift_row(page: &mut Page<'_, '_>, tree: &Tree<'_>, d: &DriftView) {
     page.row(Row::Task(d.task.clone()), [line]);
 }
 
-/// What has changed in the plan since your last look, by kind, each with when, who and why.
+/// What has changed in the plan, by kind, each with when, who and why.
 fn changed(page: &mut Page<'_, '_>, open: &Open<'_>, tree: &Tree<'_>) {
     let m = page.m;
     if let Some(why) = open.read.and_then(|r| r.no_changes.as_ref()) {
@@ -1031,18 +1036,17 @@ fn changed(page: &mut Page<'_, '_>, open: &Open<'_>, tree: &Tree<'_>) {
         page.wrapped(0, &said, Pen::new(Ink::Warn));
         return;
     }
-    let since = tree.view.since;
-    let since = since.map_or_else(String::new, |at| team::when(m, at));
+    let since = tree.view.since.map_or_else(String::new, |at| {
+        let what = since_what(m.snapshot, open.project, at);
+        let what = what.map_or_else(String::new, |what| format!(", {what}"));
+        format!("{}{what}", team::when(m, at))
+    });
     if tree.view.changes.is_empty() {
-        let said = format!("nothing has changed since {since}, your last look");
+        let said = format!("nothing has changed since {since}");
         page.wrapped(0, &said, Pen::new(Ink::Fg2));
         return;
     }
-    page.text(
-        0,
-        format!("since {since}, your last look"),
-        Pen::new(Ink::Fg2),
-    );
+    page.wrapped(0, &format!("since {since}"), Pen::new(Ink::Fg2));
     let mut last = None;
     for c in &tree.view.changes {
         if last != Some(&c.kind) {

@@ -345,7 +345,7 @@ fn changed(page: &mut Page<'_, '_>, open: &Open<'_>) {
         page.row(Row::Changed, [line]);
     }
     if changes.is_empty() {
-        page.text(0, "nothing since your last look", Pen::new(Ink::Fg3));
+        page.text(0, "nothing since then", Pen::new(Ink::Fg3));
     }
 }
 

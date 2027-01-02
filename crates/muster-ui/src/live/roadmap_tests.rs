@@ -8,12 +8,12 @@ use muster_core::{ProjectKey, TaskId};
 use serde_json::Value;
 
 use super::tests::{HOSTILE, click, only_our_escapes, press, still};
-use super::{Step, View};
+use super::{RoadmapAsk, Step, View, read_roadmaps};
 use crate as ui;
 use crate::canvas::{Plan, Target};
 use crate::focus::Focus;
 use crate::live::term::Input;
-use crate::roadmaps::{Asked, Want};
+use crate::roadmaps::{self, Asked, Board, Roadmaps, Shown, Want};
 use crate::screens::Screen;
 use crate::screens::graph::LaidOut;
 use crate::screens::roadmap::{Alone, Row};
@@ -237,8 +237,9 @@ fn the_reader_is_asked_for_what_is_on_the_screen() {
     let (ask, asked) = mpsc::channel();
     view.roadmap.ask = Some(ask);
     let wanted = || -> Vec<Want> {
-        let (_, wanted) = asked.try_iter().last().expect("something is asked");
-        wanted
+        let ask = asked.try_iter().last().expect("something is asked");
+        assert!(!ask.again);
+        ask.wanted
     };
     let is_summary = |w: &Want| w.asked == Asked::Summary;
     press(&mut view, '1');
@@ -261,6 +262,10 @@ fn the_reader_is_asked_for_what_is_on_the_screen() {
         wanted()[0].asked,
         Asked::Whole { closed: true, .. }
     ));
+    // By hand, whatever has changed.
+    press(&mut view, 'r');
+    let by_hand = asked.try_iter().last().expect("something is asked");
+    assert!(by_hand.again && !by_hand.wanted.is_empty());
     // The graph wants the plans that order its bands: of the projects that have one.
     press(&mut view, '3');
     let graph = wanted();
@@ -269,6 +274,79 @@ fn the_reader_is_asked_for_what_is_on_the_screen() {
     assert!(!graph.iter().any(is_summary));
     press(&mut view, '4');
     assert!(asked.try_recv().is_err());
+}
+
+/// A reading by hand isn't lost when another ask comes before the reader takes it.
+#[test]
+fn a_reading_by_hand_outlives_a_newer_ask() {
+    let s = world::unread();
+    let (tx, asks) = mpsc::channel();
+    let wanted = roadmaps::wanted(&s, &Shown::default());
+    let ask = |again| {
+        let ask = RoadmapAsk {
+            board: Board::of(&s),
+            wanted: wanted.clone(),
+            again,
+        };
+        tx.send(ask).expect("the reader is there");
+    };
+    ask(false);
+    let mut asked = Vec::new();
+    let read = |ask: &RoadmapAsk, kept: Option<&Roadmaps>| {
+        let mut n = 0;
+        let get = |project: &ProjectKey, asked: &Asked, _| {
+            n += 1;
+            Ok(world::plan(&s, project, asked))
+        };
+        let now = s.taken_at;
+        let clock = std::time::Instant::now;
+        let read = roadmaps::read_with(get, &ask.board, &ask.wanted, now, kept, clock);
+        asked.push(n);
+        Answer::Answered(read.expect("read"))
+    };
+    let mut sent = 0;
+    read_roadmaps(&asks, read, |_| {
+        sent += 1;
+        match sent {
+            1 => ask(false),
+            2 => [true, false].into_iter().for_each(ask),
+            _ => return false,
+        }
+        true
+    });
+    assert_eq!(asked, [5, 0, 5]);
+}
+
+/// `f` and `g` on a row that is in no phase say what they open instead.
+#[test]
+fn the_graph_of_a_row_in_no_phase_says_which_it_is() {
+    let said = |view: &View| view.note.as_ref().map(|(note, _)| note.clone());
+    for k in ['f', 'g'] {
+        let mut view = tab(171, 57);
+        click(&mut view, &Target::Plan(Plan::Open(key("app"))));
+        view.roadmap.options.row = Some(Row::Task(id("app-63")));
+        press(&mut view, k);
+        assert_eq!(view.graph.options.focus, Some(id("app-3")));
+        let note = said(&view).expect("a note");
+        assert_eq!(note, "app-63 is unplaced: this is app-3, the current phase");
+        // One that closed, and whose epic nothing here says.
+        escape(&mut view);
+        view.roadmap.options.row = Some(Row::Task(id("app-173")));
+        press(&mut view, k);
+        let note = said(&view).expect("a note");
+        assert!(note.starts_with("app-173 is in no phase of the plan as read: this is app-3"));
+        // The plan of a day has it, in the epic it was in.
+        escape(&mut view);
+        view.note = None;
+        let day = "2026-12-17T00:00:00Z".parse().expect("a time");
+        view.roadmap.options.at = Some(day);
+        let shown = view.roadmap.options.shown(&view.snapshot);
+        world::read(&mut view.snapshot, &shown);
+        view.roadmap.options.row = Some(Row::Task(id("app-173")));
+        press(&mut view, k);
+        assert_eq!(view.graph.options.focus, Some(id("app-21")));
+        assert_eq!(said(&view), None);
+    }
 }
 
 /// The wheel scrolls the column under it, as far as the frame drawn allows.

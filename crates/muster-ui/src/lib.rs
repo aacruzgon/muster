@@ -249,8 +249,8 @@ fn read_once(focus: Option<&Focus>, also: &Also) -> anyhow::Result<Snapshot> {
         }
     };
     if *also != Also::Nothing {
-        let tasks = roadmaps::revisions(&snapshot);
-        snapshot.roadmaps = Some(roadmaps::read(&client, &tasks, &wanted, now, None));
+        let board = roadmaps::Board::of(&snapshot);
+        snapshot.roadmaps = Some(roadmaps::read(&client, &board, &wanted, now, None));
     }
     if matches!(also, Also::Graph | Also::Everything) {
         let procedures_of = if *also == Also::Everything {

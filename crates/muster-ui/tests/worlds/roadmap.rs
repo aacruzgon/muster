@@ -55,10 +55,10 @@ pub(crate) fn read(s: &mut Snapshot, shown: &Shown) {
         _ => None,
     };
     let get = |project: &ProjectKey, asked: &Asked, _| Ok(plan(s, project, asked));
-    let tasks = roadmaps::revisions(s);
+    let board = roadmaps::Board::of(s);
     let read = roadmaps::read_with(
         get,
-        &tasks,
+        &board,
         &wanted,
         s.taken_at,
         kept.as_ref(),

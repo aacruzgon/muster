@@ -3,12 +3,16 @@
 //! other's for the list. `musterd` works a plan out, so nothing about one is decided here: this
 //! reads it, keeps it while it stands, and finds in it what the screens ask.
 //!
-//! A plan stands until a task of its project changes, or one of another project's that it has: a
-//! lease's renewal does too, as it does for the graph ([`crate::frontier`]). What changes with
-//! the time alone, such as work that grows stale or a deferral that ends, is at most
-//! [`KEPT`] old. The plan of a date doesn't change, so it is read once. GET requests only.
+//! A plan stands until something that it is worked out from changes, as far as the poll tells
+//! ([`Board`]): a task of its project, one of another project's that it has, or which of those are
+//! ready. A lease's renewal is such a change, as it is for the graph ([`crate::frontier`]). When
+//! any other task changes, which a summary may count without naming it, a plan is at most
+//! [`SETTLED`] old. What changes with the time alone, such as work that grows stale, is at most
+//! [`KEPT`] old. The plan of a date doesn't change, so it is read once, unless it was cut. GET
+//! requests only.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
@@ -23,6 +27,9 @@ use crate::snapshot::{Answer, History, Snapshot, no_route};
 
 /// How long a plan is kept while none of its tasks change.
 pub const KEPT: SignedDuration = SignedDuration::from_mins(10);
+
+/// How long one is kept while tasks change that it doesn't name.
+pub const SETTLED: SignedDuration = SignedDuration::from_mins(1);
 
 /// How many plans of a date are kept, the last asked for last.
 const PAST: usize = 16;
@@ -40,6 +47,41 @@ pub struct Roadmaps {
     /// The plans of dates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub past: Vec<PlanRead>,
+}
+
+impl Roadmaps {
+    /// Nothing that was read stands any longer: what is wanted next is read, whatever has changed.
+    /// It is kept until then, and shown.
+    pub fn read_again(&mut self) {
+        for read in self.plans.iter_mut().chain(&mut self.past) {
+            read.again = false;
+        }
+    }
+}
+
+/// What the poll tells of the tasks, by which a plan that was read still stands or not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Board {
+    tasks: Vec<(TaskId, Revision)>,
+    /// What the server lists as ready. A blocker that closes makes a task ready without a change
+    /// to it.
+    ready: BTreeSet<TaskId>,
+    /// A mark of all the tasks' revisions, another when any task has another.
+    mark: u64,
+}
+
+impl Board {
+    /// As of the poll that gave `s`.
+    pub fn of(s: &Snapshot) -> Self {
+        let tasks: Vec<_> = s.tasks.iter().map(|t| (t.id.clone(), t.rev)).collect();
+        let mut mark = DefaultHasher::new();
+        tasks.hash(&mut mark);
+        Self {
+            tasks,
+            ready: s.ready.iter().cloned().collect(),
+            mark: mark.finish(),
+        }
+    }
 }
 
 /// What a project's roadmap is asked for.
@@ -98,6 +140,15 @@ pub struct PlanRead {
     /// The revision of each task it was worked out from, as far as the list of tasks tells.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revs: BTreeMap<TaskId, Revision>,
+    /// Those of them that were ready.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ready: BTreeSet<TaskId>,
+    /// The mark of the whole board it was read from.
+    #[serde(default)]
+    pub mark: u64,
+    /// It is to be read again whatever has changed ([`Roadmaps::read_again`]).
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub again: bool,
     /// Why the last read failed, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
@@ -139,6 +190,19 @@ pub fn since(s: &Snapshot, project: &ProjectView) -> Timestamp {
         Timestamp::from_second(from.as_second() - past).unwrap_or(from)
     };
     from.max(project.created_at)
+}
+
+/// What the time `at`, from which the changes of `project`'s plan are listed ([`since`]), is: your
+/// last look only when it is that. Nothing where you have looked since that plan was read.
+pub fn since_what(s: &Snapshot, project: &ProjectView, at: Timestamp) -> Option<&'static str> {
+    let look = s.you.as_ref().and_then(crate::snapshot::ForYou::last_look);
+    match look {
+        Some(look) if look == at => Some("your last look"),
+        _ if project.created_at == at => Some("your last look"),
+        Some(look) if look < at => Some("your last look"),
+        Some(_) => None,
+        None => Some("your last look"),
+    }
 }
 
 /// What the Roadmap tab wants read: the plan it shows, and of each other project a summary.
@@ -225,39 +289,46 @@ pub fn ask(
     }
 }
 
-/// The revisions of the tasks that `view` is worked out from: its project's, and those of others
-/// that it has.
-fn revs(
+/// The tasks that `view` is worked out from, its project's and those of others that it has: their
+/// revisions, and which are ready.
+fn watched(
     project: &ProjectKey,
     view: Option<&RoadmapView>,
-    tasks: &[(TaskId, Revision)],
-) -> BTreeMap<TaskId, Revision> {
+    board: &Board,
+) -> (BTreeMap<TaskId, Revision>, BTreeSet<TaskId>) {
     let nodes = view.map_or(&[][..], |v| v.nodes.as_slice());
     let foreign: BTreeSet<&TaskId> = nodes
         .iter()
         .map(|n| &n.id)
         .filter(|id| id.project != *project)
         .collect();
-    tasks
-        .iter()
-        .filter(|(id, _)| id.project == *project || foreign.contains(id))
-        .cloned()
-        .collect()
+    let has = |id: &TaskId| id.project == *project || foreign.contains(id);
+    let revs = board.tasks.iter().filter(|(id, _)| has(id));
+    let ready = board.ready.iter().filter(|id| has(id));
+    (revs.cloned().collect(), ready.cloned().collect())
 }
 
 impl PlanRead {
     /// Whether it is still what the server would answer to `want`.
-    fn stands(&self, want: &Want, tasks: &[(TaskId, Revision)], now: Timestamp) -> bool {
-        let Some(at) = self.at.filter(|_| self.failure.is_none()) else {
+    fn stands(&self, want: &Want, board: &Board, now: Timestamp) -> bool {
+        let Some(at) = self.at.filter(|_| self.failure.is_none() && !self.again) else {
             return false;
         };
         if !self.asked.answers(&want.asked) {
             return false;
         }
+        let age = now.duration_since(at);
         if matches!(self.asked, Asked::At(_)) {
+            // One that was cut may be whole when it is read again.
             return true;
         }
-        now.duration_since(at) < KEPT && revs(&self.project, self.view.as_ref(), tasks) == self.revs
+        let kept_for = if self.mark == board.mark {
+            KEPT
+        } else {
+            KEPT
+        };
+        let (revs, ready) = watched(&self.project, self.view.as_ref(), board);
+        age < kept_for && revs == self.revs && (ready == self.ready || KEPT > SETTLED)
     }
 
     /// Whether it holds the plan's nodes, not its summary alone.
@@ -277,7 +348,7 @@ impl PlanRead {
 /// The read that says that the server has no such route.
 pub fn read_with(
     mut get: impl FnMut(&ProjectKey, &Asked, bool) -> Result<RoadmapView, ClientError>,
-    tasks: &[(TaskId, Revision)],
+    board: &Board,
     wanted: &[Want],
     now: Timestamp,
     previous: Option<&Roadmaps>,
@@ -308,14 +379,14 @@ pub fn read_with(
         let same = |r: &PlanRead| r.project == want.project && (!is_past || r.asked == want.asked);
         let kept = list.iter().position(same).map(|at| list.remove(at));
         let read = match kept {
-            Some(kept) if kept.stands(want, tasks, now) => kept,
+            Some(kept) if kept.stands(want, board, now) => kept,
             kept if !answers || spent >= FAILED_READS => match kept {
                 Some(kept) => kept,
                 None => continue,
             },
             kept => {
                 let began = clock();
-                match get_one(&mut get, want, tasks, now) {
+                match get_one(&mut get, want, board, now) {
                     Ok(read) => read,
                     Err(e) if no_route(&e) => return Err(e),
                     Err(e) => {
@@ -338,7 +409,7 @@ pub fn read_with(
 fn get_one(
     get: &mut impl FnMut(&ProjectKey, &Asked, bool) -> Result<RoadmapView, ClientError>,
     want: &Want,
-    tasks: &[(TaskId, Revision)],
+    board: &Board,
     now: Timestamp,
 ) -> Result<PlanRead, ClientError> {
     let mut no_changes = None;
@@ -353,12 +424,16 @@ fn get_one(
         }
         read => read?,
     };
+    let (revs, ready) = watched(&want.project, Some(&view), board);
     Ok(PlanRead {
         project: want.project.clone(),
         asked: want.asked.clone(),
         tried: now,
         at: Some(now),
-        revs: revs(&want.project, Some(&view), tasks),
+        revs,
+        ready,
+        mark: board.mark,
+        again: false,
         view: Some(view),
         failure: None,
         no_changes,
@@ -374,6 +449,9 @@ fn failed(kept: Option<PlanRead>, want: &Want, now: Timestamp, e: &ClientError) 
         at: None,
         view: None,
         revs: BTreeMap::new(),
+        ready: BTreeSet::new(),
+        mark: 0,
+        again: false,
         failure: None,
         no_changes: None,
     };
@@ -384,23 +462,18 @@ fn failed(kept: Option<PlanRead>, want: &Want, now: Timestamp, e: &ClientError) 
     }
 }
 
-/// The tasks' revisions, which say whether a plan still stands.
-pub fn revisions(s: &Snapshot) -> Vec<(TaskId, Revision)> {
-    s.tasks.iter().map(|t| (t.id.clone(), t.rev)).collect()
-}
-
 /// Reads what is `wanted` from `client` ([`read_with`]). A server too old for it is the answer,
 /// not a failure.
 pub fn read(
     client: &Client,
-    tasks: &[(TaskId, Revision)],
+    board: &Board,
     wanted: &[Want],
     now: Timestamp,
     previous: Option<&Roadmaps>,
 ) -> Answer<Roadmaps> {
     let get =
         |project: &ProjectKey, asked: &Asked, changes: bool| ask(client, project, asked, changes);
-    Answer::of(read_with(get, tasks, wanted, now, previous, Instant::now))
+    Answer::of(read_with(get, board, wanted, now, previous, Instant::now))
 }
 
 /// The roadmaps read, when any were asked for and the server has them.

@@ -39,7 +39,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
 use muster_api::TaskView;
-use muster_core::{AgentId, NoticeNumber, ProjectKey, Revision, TaskId};
+use muster_core::{AgentId, NoticeNumber, ProjectKey, TaskId};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 
@@ -57,7 +57,7 @@ use crate::frontier::{GraphRead, MOST_HOPS};
 use crate::graphic::CellSize;
 use crate::keys::{self, Does, On, QUIT};
 use crate::model::{DrawnAt, Model, STALE_AFTER, stale_after};
-use crate::roadmaps::{self, Roadmaps, Want};
+use crate::roadmaps::{self, Board, Roadmaps, Want};
 use crate::screens::roadmap::{Alone, Row, Seek};
 use crate::screens::{self, Screen};
 use crate::snapshot::{Answer, Dossiers, ForYou, History, Snapshot};
@@ -1562,7 +1562,7 @@ impl View {
                 self.ask_focus();
                 self.ask_outside();
                 self.ask_graph();
-                self.ask_roadmaps();
+                self.ask_for_roadmaps(true);
                 self.note = Some(("reading now".to_owned(), Instant::now() + NOTE_FOR));
                 // A terminal can drop images without a word, and only you see it.
                 self.redraw_all("key");
@@ -1864,10 +1864,13 @@ impl View {
                 }
             }
             _ => {
-                let Some(top) = options.scope(&self.snapshot) else {
+                let Some(scope) = options.scope(&self.snapshot) else {
                     return Step::Stay;
                 };
-                self.graph.options.focus = Some(top);
+                if let Some(why) = scope.instead {
+                    self.note = Some((why, Instant::now() + NOTE_FOR));
+                }
+                self.graph.options.focus = Some(scope.top);
                 self.graph.options.laid_out = if does == Does::InSteps {
                     LaidOut::Steps
                 } else {
@@ -1887,6 +1890,11 @@ impl View {
     /// that is open and a summary of each other, and on the graph the plans that order its bands.
     /// Those whose tasks haven't changed are kept, so a still board costs nothing.
     fn ask_roadmaps(&self) {
+        self.ask_for_roadmaps(false);
+    }
+
+    /// [`Self::ask_roadmaps`], and with `again` whatever has changed or not.
+    fn ask_for_roadmaps(&self, again: bool) {
         let Some(tx) = &self.roadmap.ask else {
             return;
         };
@@ -1899,7 +1907,11 @@ impl View {
         };
         if !wanted.is_empty() {
             // The reader is gone only when the loop is ending.
-            let _ = tx.send((roadmaps::revisions(s), wanted));
+            let _ = tx.send(RoadmapAsk {
+                board: Board::of(s),
+                wanted,
+                again,
+            });
         }
     }
 
@@ -2779,33 +2791,51 @@ fn spawn_graph(
     (ask_tx, rx)
 }
 
-/// What the roadmaps' reader is asked: the tasks' revisions as last listed, and what is wanted of
-/// each project's roadmap.
-type RoadmapAsk = (Vec<(TaskId, Revision)>, Vec<Want>);
+/// What the roadmaps' reader is asked: the tasks as the last poll had them, and what is wanted.
+struct RoadmapAsk {
+    board: Board,
+    wanted: Vec<Want>,
+    /// Asked for by hand (`r`): what was read before doesn't stand.
+    again: bool,
+}
 
 /// Starts the roadmaps' reader on its own thread: it reads, as the viewer, what the screen shows
-/// of each project's ([`crate::roadmaps::read`]), keeping those whose tasks haven't changed. It
-/// reads only when asked, the newest ask first.
+/// of each project's ([`crate::roadmaps::read`]).
 fn spawn_roadmaps(client: Client) -> (mpsc::Sender<RoadmapAsk>, Receiver<Answer<Roadmaps>>) {
     let (ask_tx, ask_rx) = mpsc::channel::<RoadmapAsk>();
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut kept: Option<Roadmaps> = None;
-        while let Ok(mut ask) = ask_rx.recv() {
-            while let Ok(newer) = ask_rx.try_recv() {
-                ask = newer;
-            }
-            let (tasks, wanted) = ask;
-            let read = roadmaps::read(&client, &tasks, &wanted, Timestamp::now(), kept.as_ref());
-            if let Answer::Answered(read) = &read {
-                kept = Some(read.clone());
-            }
-            if tx.send(read).is_err() {
-                return;
-            }
-        }
-    });
+    let read = move |ask: &RoadmapAsk, kept: Option<&Roadmaps>| {
+        roadmaps::read(&client, &ask.board, &ask.wanted, Timestamp::now(), kept)
+    };
+    thread::spawn(move || read_roadmaps(&ask_rx, read, |read| tx.send(read).is_ok()));
     (ask_tx, rx)
+}
+
+/// The roadmaps' reader: reads what the newest of `asks` wants, keeping what still stands of what
+/// it read, until `send` says that no one takes it. An ask by hand that a newer one comes after
+/// is for what that one wants: nobody looks at the rest any longer.
+fn read_roadmaps(
+    asks: &Receiver<RoadmapAsk>,
+    mut read: impl FnMut(&RoadmapAsk, Option<&Roadmaps>) -> Answer<Roadmaps>,
+    mut send: impl FnMut(Answer<Roadmaps>) -> bool,
+) {
+    let mut kept: Option<Roadmaps> = None;
+    while let Ok(mut ask) = asks.recv() {
+        while let Ok(newer) = asks.try_recv() {
+            let again = newer.again;
+            ask = RoadmapAsk { again, ..newer };
+        }
+        if let Some(kept) = kept.as_mut().filter(|_| ask.again) {
+            kept.read_again();
+        }
+        let read = read(&ask, kept.as_ref());
+        if let Answer::Answered(read) = &read {
+            kept = Some(read.clone());
+        }
+        if !send(read) {
+            return;
+        }
+    }
 }
 
 /// How long until the next poll, after `failures` polls in a row that failed: `every`

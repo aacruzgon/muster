@@ -20,7 +20,7 @@ use muster_core::{ProjectKey, TaskId};
 use ratatui_core::layout::Rect;
 
 use super::agents::Column;
-use super::lines::{Line, Scroll, folded, paint_scrolled, paint_whole};
+use super::lines::{Line, Scroll, cells, folded, paint_scrolled, paint_whole};
 use super::{
     NARROW_BELOW, Screen, TOO_OLD, chip, every_view_keys, own_row, tab_row, team, too_narrow,
 };
@@ -117,6 +117,15 @@ pub enum Seek {
     OnYou,
 }
 
+/// What `f` and `g` open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    /// The phase or epic, or the root.
+    pub top: TaskId,
+    /// Why it isn't the selected row's, when it isn't.
+    pub instead: Option<String>,
+}
+
 impl Options {
     /// The project whose plan is open: the one chosen, or the only one there is.
     pub fn project<'a>(&self, s: &'a Snapshot) -> Option<&'a ProjectView> {
@@ -202,19 +211,48 @@ impl Options {
         }
     }
 
-    /// The phase or epic the selected row is, or is in; with none selected, the current phase, or
-    /// the root where no phase is.
-    pub fn scope(&self, s: &Snapshot) -> Option<TaskId> {
-        let read = roadmaps::plan(s, &self.project(s)?.key)?;
-        let view = read.view.as_ref()?;
+    /// The phase or epic the selected row is, or is in, in the plan that is shown; with none
+    /// selected, the current phase, or the root where no phase is. Where it isn't known what the
+    /// row is in, one of those two as well, with that said.
+    pub fn scope(&self, s: &Snapshot) -> Option<Scope> {
+        let project = &self.project(s)?.key;
+        let view = roadmaps::plan(s, project)?.view.as_ref()?;
         let tree = Tree::of(view);
-        let chosen = match &self.row {
-            Some(Row::Task(id) | Row::More(id)) => tree.epic(id).map(|n| n.id.clone()),
+        let row = match &self.row {
+            Some(Row::Task(id) | Row::More(id)) => Some(id),
             _ => None,
         };
-        let current = || view.current.as_ref().map(|c| c.id.clone());
-        let root = || view.root.as_ref().map(|r| r.id.clone());
-        chosen.or_else(current).or_else(root)
+        let then = self.at.and_then(|at| roadmaps::past(s, project, at));
+        let then = then.and_then(PlanRead::whole).map(Tree::of);
+        let chosen = row.and_then(|id| {
+            let then = then.as_ref().and_then(|then| then.epic(id));
+            // One that is no longer in the plan may be among its changes.
+            let to = || {
+                let change = view.changes.iter().find(|c| c.id == *id)?;
+                tree.epic(&change.to.as_ref()?.id)
+            };
+            then.or_else(|| tree.epic(id)).or_else(to)
+        });
+        if let Some(epic) = chosen {
+            let top = epic.id.clone();
+            return Some(Scope { top, instead: None });
+        }
+        let current = view.current.as_ref().map(|c| (&c.id, "the current phase"));
+        let root = view.root.as_ref().map(|r| (&r.id, "the whole plan"));
+        let (top, what) = current.or(root)?;
+        let instead = row.map(|id| {
+            let unplaced = view.unplaced.iter().any(|n| n.id == *id);
+            let is = if unplaced {
+                "is unplaced"
+            } else {
+                "is in no phase of the plan as read"
+            };
+            format!("{id} {is}: this is {top}, {what}")
+        });
+        Some(Scope {
+            top: top.clone(),
+            instead: instead.filter(String::is_empty),
+        })
     }
 
     /// A day earlier, or later up to now, of midnight UTC, as `muster roadmap --at` takes a date.
@@ -510,7 +548,7 @@ fn wide(
         let opens = |row: usize| rows.get(row).map(Row::target);
         let most = paint_scrolled(c, &lines, area, &mut at, &opens);
         options.from = at.from;
-        key_row(m, c, options, false);
+        key_row(m, c, options, None);
         return (most, None);
     };
     let left_w = (width * 27 / 100).clamp(32, 46);
@@ -538,7 +576,7 @@ fn wide(
     let mut at = scroll(options, options.from);
     let most = paint_scrolled(c, &right, area, &mut at, &opens);
     options.from = at.from;
-    key_row(m, c, options, false);
+    key_row(m, c, options, None);
     (most, Some(column))
 }
 
@@ -553,7 +591,7 @@ fn narrow(
     c.panel(Rect::new(0, 0, c.width(), 1), Ink::Panel);
     let at = c.text(1, 0, "muster", Pen::bold(Ink::Fg));
     let at = c.text(at + 1, 0, tab(Screen::Roadmap).0, Pen::bold(Ink::Fg));
-    chip(m, c, at + 2, 0);
+    let chip_end = chip(m, c, at + 2, 0);
     let (w, top) = (c.width().saturating_sub(2), 2);
     let room = c.height().saturating_sub(top + 1);
     let mut page = Page::new(m, w, true, rows);
@@ -572,12 +610,13 @@ fn narrow(
     let opens = |row: usize| rows.get(row).map(Row::target);
     let most = paint_scrolled(c, &lines, area, &mut at, &opens);
     options.from = at.from;
-    key_row(m, c, options, true);
+    key_row(m, c, options, Some(chip_end));
     most
 }
 
-/// The tab's key row; `text` for the narrow form, which has no tab row over it.
-fn key_row(m: &Model<'_>, c: &mut Canvas, options: &Options, text: bool) {
+/// The tab's key row; for the narrow form, which has no tab row over it, `top` is where its first
+/// row ends: the address is there when there is no room for it beside the keys.
+fn key_row(m: &Model<'_>, c: &mut Canvas, options: &Options, top: Option<u16>) {
     let address = options.address(m.snapshot);
     let several = m.snapshot.projects.len() > 1;
     let mut own: Vec<Want> = Vec::new();
@@ -597,14 +636,19 @@ fn key_row(m: &Model<'_>, c: &mut Canvas, options: &Options, text: bool) {
             must(Does::InSteps),
         ]);
         // In the narrow form the two sections' heads answer a click themselves.
-        if !text {
+        if top.is_none() {
             own.extend([must(Does::Drift), must(Does::Changed)]);
         }
         own.push(must(Does::Days));
     }
-    if text {
+    if let Some(top) = top {
         // `j` and `k` are for the keyboard: a click goes straight to its row.
-        every_view_keys(c, Screen::Roadmap, &own, &address);
+        let beside = every_view_keys(c, Screen::Roadmap, &own, &address);
+        let start = c.width().saturating_sub(cells(&address) + 1);
+        if !beside && start > top && start == 0 {
+            every_view_keys(c, Screen::Roadmap, &own, "");
+            c.text(start, 0, &address, Pen::new(Ink::Agent));
+        }
     } else {
         own.insert(0, may(Does::Move));
         own_row(c, On::Roadmap, &own, &address);
