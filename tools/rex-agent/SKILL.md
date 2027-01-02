@@ -828,7 +828,9 @@ rex-agent spawn --account work [--require-quota] ...
   getting past it. A shell has too many forms, so one that only an adversary would write is a known
   limit, not a bug. **The known limits**, for every rule below that reads a command: a name that
   isn't written out, built by a variable (`$K 1`), a substitution, a glob
-  (`/usr/bin/pkil?`) or `$'…'` escapes; a command, or a part of one, kept in a variable or an array
+  (`/usr/bin/pkil?`), or `$'…'` escapes in a line with a form it may not read (below; elsewhere they
+  are decoded, but for bash's `\x{…}` and zsh's `\C-x` and `\M-x`; one with text after a NUL is
+  refused); a command, or a part of one, kept in a variable or an array
   (`c='…'; eval "$c"`, `"${cmd[@]}"`, `muster close p-1 $F`, `git push origin HEAD:$B`); a keyword
   spelled in parts
   (`ca''se`); an alias from an earlier
@@ -843,8 +845,9 @@ rex-agent spawn --account work [--require-quota] ...
   **Where a variable or a
   substitution names the command** (`$SUDO -n pkill x`, `$(which sudo) …`), a guarded name anywhere
   in that command's words refuses it, flags or not, and a heredoc or a here-string that it is fed is
-  read as commands (`$SSH <<'EOF'`). So does one after a variable that stands before the subcommand of
-  `gh`, `git`, `rex-agent` or `muster` (`gh $X pr merge 5`). So it also refuses some that would run nothing
+  read as commands (`$SSH <<'EOF'`). So does one after a variable that stands before or inside the
+  subcommand of `gh`, `git`, `rex`, `rex-agent` or `muster` (`gh $X pr merge 5`,
+  `muster decision $X answer`). So it also refuses some that would run nothing
   guarded, such as `$RG -n pkill docs`: write the program's name out.
 - **Workers can't kill by pattern.** The guard
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
@@ -947,7 +950,7 @@ rex-agent spawn --account work [--require-quota] ...
 - Workers count against the user's usage like any session. Start with 2–3 in parallel unless
   the user asks for more.
 - Workers may run `rex-agent tell` and `rex-agent peers`, but never `spawn`, so workers don't
-  spawn more workers; the guard blocks `rex-agent spawn` and `fanout` (local or `--host`) in a worker.
+  spawn more workers; the guard blocks `rex-agent spawn` and `fanout` (local, `-H` or `--host`) in a worker.
 - **Workers may use one subagent at a time** (the Agent tool), for example to read web pages or
   search widely. A worker-only `PreToolUse` hook on `Agent|Task`
   refuses a second while the first runs, and refuses the `Workflow` tool outright. The first

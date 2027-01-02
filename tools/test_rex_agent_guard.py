@@ -643,6 +643,7 @@ class GuardShellTest(launch.Base):
                 "sh -c 'gh api -X PATCH repos/o/r/git/refs/heads/x'",
                 # GraphQL: what moves a branch, merges or protects one, and a query that can't be read.
                 "gh api graphql -f query='mutation { updateRef(input: {}) { x } }'",
+                "gh api graphql -f query='mutation { addReaction(input:{}) { x } } mutation M( { updateRef(input:{}) { x } }'",
                 "gh api graphql -f query='mutation { a: createCommitOnBranch(input: $i) { x } }'",
                 "gh api graphql -f query='mutation{createRef(input:{}){x}}'", "gh api graphql -f query='mutation{deleteRef(input:{}){x}}'",
                 "gh api graphql -f query='mutation{updateRefs(input:{}){x}}'", "gh api graphql -f query='mutation{mergePullRequest(input:{}){x}}'",
@@ -746,7 +747,8 @@ class GuardShellTest(launch.Base):
                 ("gh repo edit --default-branch x", "gh repo edit"), ("gh repo edit o/r --enable-auto-merge", "gh repo edit"),
                 ("gh release create v1", "gh release create"), ("gh release new v1 --target x", "gh release new"),
                 ("gh release -R o/r create v1", "gh release create"), ("gh release -t x create v1", "gh release create"),
-                ("gh repo -t x sync", "gh repo sync"), ("gh release edit v1 --tag v2", "gh release edit"),
+                ("gh repo -t x sync", "gh repo sync"), ("gh skill -t x publish", "gh skill publish"),
+                ("gh agent-task -t x create y", "gh agent-task create"), ("gh issue -t x develop 5", "gh issue develop"), ("gh release edit v1 --tag v2", "gh release edit"),
                 ("gh release delete v1 --cleanup-tag -y", "gh release delete"),
                 ("gh pr close 5 -d", "gh pr close --delete-branch"),
                 ("gh pr close -d 5", "gh pr close --delete-branch"),
@@ -785,7 +787,18 @@ class GuardShellTest(launch.Base):
                             "{ c='gh repo rename x'; }", "{ c='gh repo archive'; }", "{ c='gh repo deploy-key add k'; }",
                             "{ c='gh skill publish'; }", "{ c='gh skills publish'; }", "{ c='gh agent-task create x'; }",
                             "{ c='gh agent create x'; }", "{ c='gh pr -R o/r update-branch 5'; }",
-                            "{ c='gh pr close 5 --comment all the work is done now -d'; }", "gh pr $X close 5 -d"):
+                            "{ c='gh pr close 5 --comment all the work is done now -d'; }", "gh pr $X close 5 -d",
+                            # A quoted `;` or `|`, and more flags, where a variable names the command.
+                            '$GH pr close 5 --comment "superseded; see 6" --delete-branch',
+                            '$SUDO -n gh pr close 5 -c "a | b" -d', 'gh pr $X close 5 -c "a && b" -d',
+                            "$GH pr close 5 -dR o/r", "$GH pr close 5 -dc done",
+                            "$GH pr --repo o/r --hostname github.com update-branch 5",
+                            '$GH pr -R "$(git remote get-url origin | cut -d/ -f2)" update-branch 5',
+                            # In a line with a block too.
+                            '{ $GH pr close 5 -c "a; b" -d; }', "{ $GH pr --repo o/r --hostname h update-branch 5; }",
+                            "gh repo deploy-key $X add k", "gh repo deploy-key -R o/r $X add k", "gh skill $X publish",
+                            "gh skills $X publish", "gh agent-task $X create x", "gh agent-tasks $X create x",
+                            "gh agent $X create x", "gh agents $X create x"):
                 self.assertIn("(a merge, in a form", self.ra.guard_reason(command, self.tmp.name) or "", command)
             # The words that ordinary commands have too count only near their `gh` subcommand.
             for command in ("{ gh pr view 5; }", "{ gh pr close 5; }", "{ gh release view v1; }", "gh repo $X view",
@@ -794,7 +807,9 @@ class GuardShellTest(launch.Base):
                             "{ git log --grep 'repo: edit'; gh pr view 5; }", "{ gh pr view 5; echo close -d; }",
                             "{ gh repo view; echo then we may or may not sync; }",
                             "{ gh release view v1; echo whether to create one; }",
-                            "{ gh pr list --search \"why did we need that revert\"; }"):
+                            "{ gh pr list --search \"why did we need that revert\"; }", '$GH pr close 5 -c "a; b"',
+                            "gh repo deploy-key list $R", "gh repo deploy-key $X list", "gh skill $X list",
+                            "$GH repo view", "{ $RG -n 'release create' docs; }"):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
             self.assertIsNone(self.ra.guard_reason("gh pr update-branch 5", self.tmp.name))
@@ -865,13 +880,16 @@ class GuardShellTest(launch.Base):
                             "{ c='wget --post-data=x %s'; }" % url, "{ c='curl --json x %s'; }" % url,
                             "$CURL -T f %s" % url, "{ c='http POST %s'; }" % url, "{ c='https put %s'; }" % url,
                             "{ c='xh delete %s'; }" % url, "{ c='http --raw=x %s'; }" % url,
-                            "{ c='curl -s \"%s?a=1&b=2\" -d x'; }" % url):
+                            "{ c='curl -s \"%s?a=1&b=2\" -d x'; }" % url,
+                            '$CURL -H "Content-Type: application/json; charset=utf-8" -X POST %s' % url,
+                            '$X -H "a | b" http POST %s' % url, '$X -n http -a "u:a | b" POST %s' % url,
+                            '{ $CURL -H "a; b" -d x %s; }' % url):
                 self.assertIn("(a merge, in a form", self.ra.guard_reason(command, self.tmp.name) or "", command)
             for command in ("{ curl -s %s; }" % url, "if [[ -n $x ]]; then curl -fsSL -D h %s; fi" % url,
                             "{ curl -d x https://example.com; }", "{ curl -s %s | cut -d: -f1; }" % url,
                             "{ curl -s %s && ls -d x; }" % url, "{ curl -s %s; ls -d x; }" % url,
                             "{ ls -d x; curl -s %s; }" % url, "{ curl -s %s/labels/delete; }" % url,
-                            "{ echo the http docs; echo post; curl -s %s; }" % url.replace("merges", "x")):
+                            "{ ls -d x $(curl -s %s); }" % url, "{ echo the http docs; echo post; curl -s %s; }" % url.replace("merges", "x")):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
             self.assertIsNone(self.ra.guard_reason("curl -d x %s" % url, self.tmp.name))
@@ -1000,6 +1018,59 @@ class GuardShellTest(launch.Base):
             for command in ("gh pr view $N --json merge", "gh -R $R pr view 5 merge", "git -C $D log push main",
                             "git $X status", "echo $X gh pr merge"):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+
+    def test_a_variable_inside_a_subcommand_hides_none(self):
+        """Between its two words it may be empty, or a flag, as it may before them."""
+        for command, what in (
+                ("muster decision $X answer p-1 1", "muster"), ('muster decision "$X" answer p-1 1 --answer y', "muster"),
+                ("muster decision ${X:-} answer p-1 1", "muster"), ("muster decision $(true) answer p-1 1", "muster"),
+                ("muster --project p decision --agent a $X answer p-1 1", "muster"),
+                ("rex session $X rename x", "rex session rename"), ('rex session "${A[@]}" rename x', "rex session rename"),
+                ("rex -S pc session $X rename x", "rex session rename"),
+                ("rex session --color always $X rename x", "rex session rename")):
+            self.assertIn("(%s, in a form" % what, self.ra.guard_reason(command, self.tmp.name) or "", command)
+        # Rex takes its flags between the two words too.
+        for command in ("rex session -S pc rename x", "rex session --server pc rename x", "rex session -C c rename x",
+                        "rex session --client c rename x", "rex session --color always rename x",
+                        "rex session --timeout 5s rename x", "rex -v session --autostart rename x"):
+            self.assertIn("Don't rename", self.ra.guard_reason(command, self.tmp.name) or "", command)
+        for command in ('muster decision raise "$MUSTER_TASK" --question x', "muster decision $X raise p-1",
+                        "muster decision list $ID", "muster show $MUSTER_TASK", "rex session list $FLAGS",
+                        "rex session inspect $S", "rex session $X", "rex session -S rename list",
+                        # A flag's value is no subcommand, as with a host called spawn.
+                        "rex-agent -H spawn ls", "rex-agent --host spawn ls", "rex-agent -H fanout ls",
+                        "muster --agent decision show answer", "rex -S rename session list"):
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+
+    def test_the_escapes_of_a_dollar_quoted_string_are_read(self):
+        """As bash and zsh read them, so a name can't hide in one and a newline ends a comment."""
+        self.assertEqual(self.ra._ansi(r"\a\b\e\E\f\n\r\t\v|\\|\'|\"|\101\x41\u0041\U00000041|\cJ\cj|\q|\xg|\1011\501\x4A"),
+                         "\a\b\x1b\x1b\f\n\r\t\v|\\|'|\"|AAAA|\n\n|q|xg|A1AJ")
+        self.assertEqual((self.ra._ansi(r"a\0"), self.ra._ansi(r"\x00"), self.ra._ansi(r"\UFFFFFFFF\ud800")),
+                         ("a", "", "??"))
+        for command in ("$'\\x70kill' x", "p$'\\153'ill x", "$'\\u0070kill' x", "$'\\U00000070kill' x"):
+            self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
+        self.assertEqual(self.ra.merge_rule("gh pr $'m\\x65rge' 5"), "gh pr merge")
+        for end in ("\\x0a", "\\012", "\\u000a", "\\U0000000a", "\\cJ", "\\r", "\\x0d"):
+            command = "gh api graphql -f query=$'query { a } # c%smutation { updateRef(input: {}) { x } }'" % end
+            self.assertEqual(self.ra.merge_rule(command), "a write through gh api", command)
+        # bash ends the text at a NUL and zsh's eval goes on, so what follows one can't be read.
+        for command in ("eval $'true a\\0\\npkill x'", "eval $'true\\x00\\npkill x'", "$'pki\\0z'll x",
+                        "echo $'a\\c@b'", "echo $'a\\u0000b'"):
+            self.assertIn("NUL", self.ra.guard_reason(command, self.tmp.name) or "", command)
+        for command in ("while IFS= read -r -d $'\\0' f; do echo \"$f\"; done", "tr $'\\0' '\\n' < f",
+                        "grep -z $'a\\0' f", "echo $'a\\tb\\x41'", "git commit -m $'a\\nb pkill'",
+                        "gh api graphql -f query=$'query {\\x0a a # updateRef\\x0a}'"):
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+
+    def test_a_long_line_that_cant_be_read_is_searched_in_time(self):
+        """Each word starts one of the backstop's searches, and no search may then read the whole line."""
+        for word in ("pr close curl http ", "pr close ", "curl ", "https "):
+            command = "{ gh api.github.com pr close %s; }" % (word * (200000 // len(word)))
+            with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+                started = time.monotonic()
+                self.assertIsNone(self.ra.beyond_rule(command, self.tmp.name), word)
+                self.assertLess(time.monotonic() - started, 5, word)
 
     def test_the_backstop_leaves_plain_lines_and_harmless_ones(self):
         for command in (

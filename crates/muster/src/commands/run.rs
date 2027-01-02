@@ -72,6 +72,7 @@ use muster_api::{
 };
 use muster_core::{
     BlockedOn, EventVerb, ExitCode, Lease, LeasePolicy, NoteKind, Outcome, StepKind, TaskId,
+    readable,
 };
 use nix::sys::signal::{SigSet, Signal, kill};
 use nix::unistd::{Pid, getsid};
@@ -835,7 +836,12 @@ fn who_ended(ctx: &Context, handover: &Handover, claimed: &ClaimResponse) -> End
 
 /// One line on stderr. A terminal that has gone away is no reason to stop.
 fn say(line: core::fmt::Arguments<'_>) {
-    let _ = writeln!(io::stderr().lock(), "muster run: {line}");
+    let _ = writeln!(io::stderr().lock(), "{}", line_of(line));
+}
+
+/// What [`say`] prints, with what a terminal would act on written out.
+fn line_of(line: core::fmt::Arguments<'_>) -> String {
+    format!("muster run: {}", readable(&line.to_string()))
 }
 
 /// 16 random lowercase hexadecimal digits.
@@ -1568,6 +1574,15 @@ mod tests {
             note: note.map(str::to_owned),
             kind,
         }
+    }
+
+    #[test]
+    fn hidden_characters_in_what_it_says_are_written_out() {
+        let why = "a\u{1b}[2Jb\u{202e}c\u{9b}d";
+        assert_eq!(
+            line_of(format_args!("can't close uwb-1: {why}")),
+            "muster run: can't close uwb-1: a\\u{1b}[2Jb\\u{202e}c\\u{9b}d"
+        );
     }
 
     #[test]

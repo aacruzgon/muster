@@ -6,9 +6,9 @@
 //! shown by its name, marked `(unknown)` ([`muster_api::Growing`]).
 //!
 //! Text that agents and people wrote (a title, a body, a label, a criterion, a file hint, a
-//! block's reason, a note, a report, a decision) may hold what somebody pasted into it, so the
-//! characters that a terminal acts on or that aren't seen are written out
-//! ([`muster_core::readable`]). `--json` gives the text as it was written.
+//! block's reason, a note, a report, a decision, a procedure's description) may hold what
+//! somebody pasted into it, so the characters that a terminal acts on or that aren't seen are
+//! written out ([`muster_core::readable`]). `--json` gives the text as it was written.
 //!
 //! Times are `musterd`'s, in UTC, as RFC 3339. Nothing here prints a claim token except
 //! `claimed`, which is the one place the docs have a command print it.
@@ -117,7 +117,7 @@ pub fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
             "  blocked   on {} since {}: {}",
             blocked.on,
             blocked.since,
-            readable(&blocked.reason)
+            under(&blocked.reason, "            ")
         )?;
     }
     if let Some(until) = t.defer_until {
@@ -225,6 +225,16 @@ pub fn one_line(text: &str) -> String {
     readable(&lines.collect::<Vec<_>>().join(" ")).into_owned()
 }
 
+/// `text`, [`readable`] and with each line but the first after `indent`, so that none passes for
+/// a field or a section of its own.
+pub(crate) fn under(text: &str, indent: &str) -> String {
+    let lines = readable(text);
+    lines
+        .lines()
+        .collect::<Vec<_>>()
+        .join(&format!("\n{indent}"))
+}
+
 /// A titled block of free text, indented; nothing for text that is blank.
 fn section(out: &mut dyn Write, title: &str, text: &str) -> io::Result<()> {
     if text.trim().is_empty() {
@@ -247,7 +257,7 @@ fn list_section(out: &mut dyn Write, title: &str, items: &[String]) -> io::Resul
     writeln!(out, "\n{title}")?;
     items
         .iter()
-        .try_for_each(|i| writeln!(out, "  - {}", readable(i)))
+        .try_for_each(|i| writeln!(out, "  - {}", under(i, "    ")))
 }
 
 fn note_block(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {
@@ -332,7 +342,7 @@ fn fields(evidence: &muster_core::Evidence) -> String {
         .iter()
         .map(|(k, v)| match v {
             muster_core::EvidenceValue::Int(n) => format!("{k}={n}"),
-            muster_core::EvidenceValue::Text(t) => format!("{k}={t}"),
+            muster_core::EvidenceValue::Text(t) => format!("{k}={}", one_line(t)),
         })
         .collect();
     pairs.join(" ")
@@ -407,7 +417,7 @@ pub(in crate::commands) fn procedure_line(
 ) -> io::Result<()> {
     let mut text = format!("{} v{}  {}", p.name, p.version, p.project);
     if !p.definition.description.is_empty() {
-        let _ = write!(text, "  {}", p.definition.description);
+        let _ = write!(text, "  {}", one_line(&p.definition.description));
     }
     writeln!(out, "{text}")
 }
@@ -430,7 +440,8 @@ pub(in crate::commands) fn procedure(
     )?;
     let d = &p.definition;
     if !d.description.is_empty() {
-        writeln!(out, "  {}", d.description)?;
+        // Deeper than a step and its checks, so that no line passes for one.
+        writeln!(out, "  {}", under(&d.description, "      "))?;
     }
     if let Some(head) = &d.head {
         let back = d.on_new_head.as_deref().unwrap_or("-");
@@ -464,6 +475,7 @@ pub(in crate::commands) fn procedure(
         }
         writeln!(out, "{text}")?;
         if let Some(checks) = &step.checks {
+            let checks: Vec<String> = checks.iter().map(|c| one_line(c)).collect();
             writeln!(out, "    checks: {}", checks.join(" | "))?;
         }
     }
@@ -706,6 +718,77 @@ mod tests {
         // The line of a task, as lists, searches and what was done to it print it.
         let line = text(|o| task_list(o, std::slice::from_ref(&d.task)));
         assert!(line.contains(&want("title")), "{line:?}");
+    }
+
+    #[test]
+    fn hidden_characters_in_a_procedure_are_written_out() {
+        let raw = |name: &str| format!("{name} \u{1b}[2Ja\u{202e}b\u{9b}c");
+        let want = |name: &str| format!("{name} \\u{{1b}}[2Ja\\u{{202e}}b\\u{{9b}}c");
+        let p: ProcedureView = serde_json::from_value(serde_json::json!({
+            "project": "uwb", "name": "pr", "version": 1, "defined_by": "mac:w1",
+            "defined_at": "2026-11-24T00:00:00Z",
+            "definition": {
+                "name": "pr", "description": format!("{}\nsecond", raw("first")),
+                "step": [{"name": "ci", "kind": "check", "checks": [raw("lint"), raw("test")]}]
+            }
+        }))
+        .unwrap();
+        let listed = text(|o| procedure_line(o, &p));
+        let shown = text(|o| procedure(o, "", &p));
+        // Evidence has no control characters, which `musterd` refuses in it.
+        let evidence = serde_json::json!({"branch": "a\u{202e}b\u{200b}", "pr": 17});
+        let evidence = fields(&serde_json::from_value(evidence).unwrap());
+        let mut as_they_were = vec![
+            (
+                "the list",
+                &listed,
+                format!("pr v1  uwb  {} second\n", want("first")),
+            ),
+            (
+                "the description",
+                &shown,
+                format!("\n  {}\n      second\n", want("first")),
+            ),
+            (
+                "the checks",
+                &shown,
+                format!("    checks: {} | {}\n", want("lint"), want("test")),
+            ),
+            (
+                "a run's evidence",
+                &evidence,
+                "branch=a\\u{202e}b\\u{200b} pr=17".to_owned(),
+            ),
+        ];
+        as_they_were.retain(|(_, printed, line)| !printed.contains(line));
+        assert!(as_they_were.is_empty(), "{as_they_were:#?}");
+    }
+
+    /// None of a text's lines can pass for a field of the task, or for a section's title.
+    #[test]
+    fn each_line_of_a_reason_and_of_a_listed_item_is_under_its_first() {
+        let raw = |name: &str| format!("{name}\nrun pr v2 at merge\r\nlast\n");
+        let json = serde_json::json!({
+            "task": {
+                "schema": "muster.task/1", "id": "uwb-1", "title": "Relay", "body": "",
+                "kind": "task", "priority": 2, "status": "blocked", "labels": [],
+                "acceptance": [raw("criterion"), "another"], "files": [raw("file")],
+                "claim_epoch": 0, "rev": 1,
+                "blocked": {"reason": raw("reason"), "on": "person",
+                            "since": "2026-11-24T00:00:00Z"},
+                "created_at": "2026-11-24T00:00:00Z", "updated_at": "2026-11-24T00:00:00Z"
+            },
+            "links": []
+        });
+        let d: TaskDetail = serde_json::from_value(json).unwrap();
+        let shown = text(|o| detail(o, &d));
+        let mut want = vec![
+            "since 2026-11-24T00:00:00Z: reason\n            run pr v2 at merge\n            last\n  ",
+            "  - criterion\n    run pr v2 at merge\n    last\n  - another\n",
+            "  - file\n    run pr v2 at merge\n    last\n",
+        ];
+        want.retain(|lines| !shown.contains(lines));
+        assert!(want.is_empty(), "{want:#?} in\n{shown}");
     }
 
     #[test]
