@@ -314,6 +314,17 @@ class GivenUpTest(Base):
         self.assertEqual(self.muster.leases, [("renew", "p-1", "15m")])
         self.assertEqual(self.holder("p-2"), None)
 
+    def test_a_new_claim_by_the_worker_isnt_taken_for_the_one_given_up(self):
+        self.muster.down = {"release"}
+        self.worker_gives_up("p-2")
+        self.muster.down = set()
+        self.worker("release", "p-2")  # as when it had gone through, and only its answer was lost
+        self.worker("claim", "p-2")
+        self.turn()
+        self.turn()
+        self.assertEqual(len(self.muster.of("renew", "p-2")), 1)
+        self.assertEqual(self.holder("p-2"), NAME)
+
     def worker_gives_up(self, tid):
         claim = self.ra.claim_record(self.worker("claim", tid), NAME, "15m")
         self.assertEqual(self.ra.give_up_claim(self.d, tid, claim).returncode, 6)
@@ -373,6 +384,12 @@ class RetaskTest(retask.Base):
         self.assertEqual([x for x in fake.leases if x[1] == "p-2"], [])
         self.assertEqual(fake.tasks["p-2"]["holder"], None)
         self.assertEqual(fake.tasks["p-1"]["holder"], retask.NAME)
+
+    def test_a_failed_retask_whose_release_went_through_leaves_nothing_to_do(self):
+        self.fake.down = {"show"}
+        self.assertNotEqual(self.retask(release=True)[1], 0)
+        self.assertEqual(self.fake.tasks["p-2"]["holder"], None)
+        self.assertEqual(self.ra.read_kept(self.d)["claims"], {})
 
     def test_a_task_given_back_that_it_is_retasked_to_isnt_said_to_be_lost(self):
         self.ra.change_kept(self.d, "p-2", given_back=True)

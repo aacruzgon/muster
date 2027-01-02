@@ -2508,9 +2508,17 @@ def add_env_line(d):
 
 def muster_as(claim, args, stdin=None, timeout=60):
     """`muster ARGS` as the claim's holder: its agent, with its task and token in the env.
-    The token is cut out of the text it sends (a report, a note, a reason): the worker has it in
-    its environment and may quote it, and a note is kept and shown to every agent."""
-    scrub = lambda s: s.replace(claim["token"], "[MUSTER_TOKEN]") if isinstance(s, str) else s
+    The token is cut out of the text it sends (a report, a note, a reason), and so are those of the
+    claims the worker made by hand: the worker has seen them and may quote them, and a note is kept
+    and shown to every agent."""
+    by_hand = read_kept(run_dir(claim["agent"]))["claims"].values()
+    tokens = [x for x in [claim["token"]] + [c.get("token") for c in by_hand] if x]
+
+    def scrub(text):
+        for token in tokens if isinstance(text, str) else ():
+            text = text.replace(token, "[MUSTER_TOKEN]")
+        return text
+
     return muster([scrub(x) for x in args], agent=claim["agent"], task=claim["task"],
                   token=claim["token"], stdin=scrub(stdin), timeout=timeout,
                   bin=claim.get("muster_bin"))
@@ -2893,6 +2901,9 @@ def lease_notice_tell(name, lines):
     if not meta or not (own in tasks or by_hand) or load_status(d).get("state") in ENDED \
             or worker_liveness(name, meta) != "alive":
         return set()
+    m = read_json(os.path.join(d, "muster.json")) or {}
+    if m.get("dead_seen"):  # an "alive" look: a later "dead" one is the first again
+        update_claim(d, m, dead_seen=None)
     renewed = {t for t, c in by_hand.items() if renew_hand_claim(d, t, c) == 0}
     if own in tasks and muster_renew(d, "lease notice") == 0:
         renewed.add(own)
@@ -3375,12 +3386,15 @@ def read_kept(d):
 
 def change_kept(d, task, claim=None, only=None, given_back=None):
     """Records CLAIM as the one kept on TASK, or with none forgets ONLY, the one kept so far.
+    A claim given up stays so, whoever else records it: the keeper may just be taking it up.
     GIVEN_BACK says whether the worker is to be told that it lost TASK; None leaves that as it is."""
     with claim_lock(d):
         kept = read_kept(d)
+        had = kept["claims"].get(task) or {}
         if claim:
-            kept["claims"][task] = claim
-        elif same_claim(kept["claims"].get(task), only):
+            over = had.get("over") and same_claim(had, claim)
+            kept["claims"][task] = dict(claim, over=True) if over else claim
+        elif same_claim(had, only):
             del kept["claims"][task]
         if given_back is not None:
             kept["given_back"] = [t for t in kept["given_back"] if t != task] + [task] * given_back
@@ -4475,12 +4489,16 @@ def _retask(a, d, extra):
     except BaseException as e:
         if claim["repeat"] != "already_yours":  # not one the worker had claimed itself
             why = _last_die[0] if isinstance(e, SystemExit) and _last_die else repr(e)
-            muster_release(claim, why, "rex-agent retask %s failed" % name)
+            # As in give_up_claim: the keeper, which runs on, would find this task held and keep it.
+            change_kept(d, claim["task"], dict(claim, over=True))
+            if muster_release(claim, why, "rex-agent retask %s failed" % name):
+                change_kept(d, claim["task"], only=claim)
         raise
     brief = brief.rstrip("\n") + "\n" + (EXTRA_BRIEF + extra.strip() + "\n" if extra.strip() else "")
     swapped = bool(old and old.get("task") != claim["task"])
 
     set_told_lost(d, claim["task"], False)
+    change_kept(d, claim["task"], given_back=False)  # it holds it again
     if swapped:  # no more notices of losing the task it is taken off
         set_told_lost(d, old["task"])
     if held:  # from here on the keeper releases it, should this process not get to that
