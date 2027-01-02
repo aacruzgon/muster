@@ -490,7 +490,15 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   spawn and resume, which renews every 5 minutes (a third of a shorter lease) while the
   worker's pane runs it, idle or not (log: `lease-keeper.log` in the run; a turn that raises is
   logged there and the keeper goes on). A renewal never shortens a lease (#351), so a worker's
-  own `muster renew --lease 2h` stands. A pushed `lease_expiring` or `expired` notice about the
+  own `muster renew --lease 2h` stands.
+- **Claims a worker makes by hand are kept too (muster-1064).** Each turn the keeper asks Muster
+  which tasks the worker holds (`muster list --mine`), and keeps those it claimed itself
+  (`kept.json` in the run, mode 600) as it keeps the worker's own: renewed every 5 minutes, given
+  back with a note after two "dead" looks and on `close`, forgotten once the worker ends them. So
+  tell workers to take the default lease, never `--lease 8h`. The keeper outlives the worker's own
+  task: it leaves only an idle worker that holds nothing, and the next turn starts it again. A
+  worker spawned without a Muster task has none.
+- **Lease notices.** A pushed `lease_expiring` or `expired` notice about the
   worker's own task never wakes a live worker: `tell` renews the claim itself and records the
   notice as delivered (`events.log`), and a prompt hook leaves out a lease notice its own renewal
   answered. A dead worker's notice is delivered as before and nothing renews it. A pushed `step`
@@ -555,8 +563,8 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   into that turn (or as the first prompt of a `resume`).
 - **A lease keeper that died is started again** (GitHub #167): by `status` and `wait` for a
   worker whose pane runs it, by a Claude worker's prompt hook, an agy worker's pre-invocation
-  hook and the Codex watcher's turn start, whenever the worker holds a claim and its keeper's
-  pid file names no running `lease-keep NAME` (logged in `events.log`).
+  hook and the Codex watcher's turn start, whenever the worker holds a claim or is in a turn and its
+  keeper's pid file names no running `lease-keep NAME` (logged in `events.log`).
 - **Exit 4 on a renewal** ends the claim in `muster.json` (`"ended"`); unless the worker closed
   or blocked the task itself, the orchestrator is told and the worker is told to stop.
 - **"You no longer hold it" is said once, and not for a finished task.** A task closed as `done`
@@ -567,8 +575,8 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   prompt, or with the pushed notice. A task a retask took the worker off says nothing more. A task history that stays busy (exit 5, read three times) leaves who
   ended the claim unknown: nothing is recorded or told, and the next renewal asks again
   (GitHub #495).
-- **`rex-agent close NAME`** stops the keeper and releases the task with the last report as a
-  `report` note (skipped if the Stop hook already left it); `--done` closes the task with that
+- **`rex-agent close NAME`** stops the keeper, releases what the worker claimed by hand, and
+  releases the task with the last report as a `report` note (skipped if the Stop hook already left it); `--done` closes the task with that
   report instead, `--blocked REASON` blocks it on a person. To close the task yourself, do it
   before `close` (or use `--done`); close then says the claim was already over. A procedure's run
   closes its own task, so close that task's worker without `--done`.

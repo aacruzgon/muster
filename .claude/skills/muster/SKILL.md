@@ -108,8 +108,11 @@ the CLI sends `MUSTER_TOKEN` only for the task `MUSTER_TASK` names.
    close a confirmed duplicate with `muster close NEW --duplicate-of OLD`.
 3. **Renew.** Under `rex-agent`, the hooks and the lease keeper renew for you, idle or not,
    and rex-agent answers a `lease_expiring` notice by renewing, so don't spend turns on the
-   lease: a finished worker waiting for its audit and merge just stays idle. Under `muster run`,
-   its timer renews. Holding a task by hand, run `muster renew "$MUSTER_TASK"` every third of
+   lease: a finished worker waiting for its audit and merge just stays idle. The keeper also
+   renews every other task you claim yourself, within 5 minutes of the claim, and gives it back if
+   you die, so **claim with the default lease, never a long one** (`--lease 8h`): that keeps a
+   task from everybody else for hours once nobody works on it. Under `muster run`, its timer
+   renews. Holding a task by hand, run `muster renew "$MUSTER_TASK"` every third of
    the lease (5 minutes for the default 15). A renewal never shortens a lease, so a longer one
    (`--lease 2h`) isn't undone by a launcher's 15-minute renewals.
 4. **Finish one of three ways:**
