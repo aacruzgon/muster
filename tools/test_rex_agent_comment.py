@@ -550,6 +550,17 @@ class PostTest(CommentBase):
         self.git(self.wt, "config", "remote.origin.partialclonefilter", "blob:none")
         self.assertIsNone(self.ra.comment_rule("gh pr comment 5 -b hi", self.wt))
 
+    def test_the_guard_refuses_where_git_cant_be_run(self):
+        real = subprocess.run
+
+        def run(argv, *a, **kw):
+            if argv[-2:] == ["remote", "-v"]:
+                raise subprocess.TimeoutExpired(argv, 10)
+            return real(argv, *a, **kw)
+
+        with mock.patch.object(self.ra.subprocess, "run", run):
+            self.assertIn("git can't list", self.ra.comment_rule("gh pr comment 5 -b hi", self.wt) or "")
+
     def test_the_guard_refuses_a_checkout_without_a_remote(self):
         self.git(self.wt, "remote", "remove", "origin")
         self.assertIsNotNone(self.ra.comment_rule("gh pr comment 5 -b hi", self.wt))
@@ -1023,10 +1034,10 @@ class GuardTest(CommentBase):
         """A worker of an unlisted repository: what stands beside `gh` may take it to a listed one."""
         self.write(os.path.join(self.run_folder, "meta.json"), json.dumps({"worktree": self.other}))
         gh = "gh pr comment 5 -b hi"
-        for command in (gh, gh + " > out.txt 2>&1", "( %s )" % gh,
+        for command in (gh, gh + " > out.txt 2>&1", gh + " &", gh + " # done, isn't it",
                         "gh pr comment 5 -F - <<'EOF'\ncd x; it's only text\nEOF"):
             self.assertIsNone(self.blocked(command, self.other), command)
-        for before in ("cd %s && " % self.wt, "cd ../wt; ", "pushd %s; " % self.wt, "cd $X && ", "cd - && ",
+        for before in ("cd %s && " % self.wt, "cd ../wt; ", "cd ../wt\n", "pushd %s; " % self.wt, "cd $X && ", "cd - && ",
                        "GIT_DIR=%s/.git " % self.wt, "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=c ",
                        "env -C %s " % self.wt, "export GIT_DIR=%s/.git; " % self.wt, "export GH_REPO=acme/widgets; ",
                        "GH_REPO=acme/widgets; ", "git remote set-url origin https://github.com/acme/widgets && ",
@@ -1038,12 +1049,55 @@ class GuardTest(CommentBase):
                         gh + ' -F "$(cd %s; pwd)/x"' % self.wt,
                         "cd %s && gh api repos/{owner}/{repo}/issues/5/comments -f body=x" % self.wt):
             self.assertIn("(gh ", self.blocked(command, self.other) or "", command)
+        for command in ('gh pr comment "$(<url.txt)" -b hi', "gh pr comment $(<args.txt)", "gh pr comment `<u` -b hi",
+                        "gh pr comment $URL -b hi", gh + ' "$X"', gh + " {-R,acme/widgets}",
+                        "gh pr comment {https,}://github.com/acme/widgets/pull/5 -b hi",
+                        'gh pr comment 5 -b "${ cd %s; echo hi; }"' % self.wt,
+                        gh + ' > "${ cd %s; }"' % self.wt, gh + " acme/widget?", gh + " h*//github.com/acme/x",
+                        gh + " acme/[w]idgets", "gh pr comment =(git remote set-url origin x) -b hi"):
+            self.assertIn("It names no repository", self.blocked(command, self.other) or "", command)
+        self.assertIsNone(self.blocked("gh api repos/{owner}/{repo}/issues/5/comments -f body=x", self.other))
+        for command in ("gh pr comment 5 -b 'see src/*.rs, why [this]? $5 `x` {a,b} ~'", gh + ' "src/*.rs {a,b}?"',
+                        gh + r' "costs \$5" x\*', "gh api 'repos/{owner}/{repo}/issues/5/comments?x=1' -f body=x"):
+            self.assertIsNone(self.blocked(command, self.other), command)
+        for command in ("( %s )" % gh, gh + " acme/{a,b}", gh + " ~", gh + " *", "gh pr comment ${N} -b hi",
+                        gh + " $'x'", 'gh pr comment 5 -b "$HOME"', "gh pr comment 5 -F - <<EOF\n$(x)\nEOF", gh + " -F - <<EOF\n${ cd x; }\nEOF",
+                        gh + " -b '<<\"E\"' $X"):
+            self.assertIn("It names no repository", self.blocked(command, self.other) or "", command)
+        self.assertIsNone(self.blocked("gh pr comment $N -R acme/other -b hi", self.other))
         self.assertIsNotNone(self.blocked(gh, os.path.join(self.home, "gone")))  # no folder to judge
         # The hook's own GH_REPO says nothing where the line may take it away again.
         os.environ["GH_REPO"] = "acme/other"
         self.assertIsNone(self.blocked(gh))
         for before in ("unset GH_REPO; ", "env -u GH_REPO ", "GH_REPO=acme/other env -u GH_REPO "):
             self.assertIsNotNone(self.blocked(before + gh), before)
+
+    def test_what_the_guard_takes_as_written_the_shells_pass_unchanged(self):
+        """Each shell runs in a folder with files for a glob to find, and prints what it was passed."""
+        for name in ("a", "b"):
+            self.write(os.path.join(self.wt, "glob", name), "")
+        cases = (("'$5 `x` $(y) {a,b} * ~ ?'", ["$5 `x` $(y) {a,b} * ~ ?"]), ('"{a,b} * ? [ab] ~ it\'s"', ["{a,b} * ? [ab] ~ it's"]),
+                 (r'"\$HOME \`x\`" \$x \* \~', ["$HOME `x`", "$x", "*", "~"]), ("a=b,c:d@e%f+g!h -x./y é", ["a=b,c:d@e%f+g!h", "-x./y", "é"]),
+                 ("{owner}/{repo} # $(z) *", ["{owner}/{repo}"]), ("x 2>&1", ["x"]))
+        shells = [x for x in ("bash", "zsh", "sh", "dash") if shutil.which(x)]
+        for args, passed in cases:
+            command = "printf '%s\\n' " + args
+            self.assertTrue(self.ra._as_written(command), command)
+            for shell in shells:
+                out = subprocess.run([shutil.which(shell), "-c", command], cwd=os.path.join(self.wt, "glob"),
+                                     capture_output=True, text=True, check=True).stdout
+                self.assertEqual(out.splitlines(), passed, (shell, command))
+
+    def test_an_agy_command_is_judged_by_the_folder_that_its_call_names(self):
+        self.write(os.path.join(self.run_folder, "meta.json"), json.dumps({"worktree": self.other}))
+        for folder, denied in (({}, False), ({"Cwd": self.other}, False), ({"Cwd": self.wt}, True),
+                               ({"Cwd": "../wt"}, True), ({"Cwd": "../gone"}, True), ({"Cwd": ["x"]}, True),
+                               ({"Cwd": ""}, False)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.ra.agy_guard({"cwd": self.other, "toolCall": {
+                    "name": "run_command", "args": dict(folder, CommandLine="gh pr comment 5 -b hi")}})
+            self.assertEqual("deny" in out.getvalue(), denied, folder)
 
     def test_an_unreadable_app_toml_refuses_for_every_repository(self):
         for text in ("app_id = [", "app_id = 1", None):

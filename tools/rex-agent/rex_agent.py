@@ -5597,6 +5597,49 @@ def _plain(cmd):
     return raw.outer is None and raw.words[:1] == cmd.words[:1]
 
 
+# What a shell passes on as written, one piece at a time: a redirection after a blank, ordinary
+# characters, gh's own {owner}, {repo} and {branch}, a comment, an escaped character, single quotes,
+# double quotes with no `$` or backtick, and a `&` at the end. Whatever isn't here may expand: `$`,
+# backticks, braces, `*`, `?`, `[`, `~`, `( )` and the rest.
+_AS_WRITTEN = re.compile(r"""
+      (?<=[ \t])\d?(?:>&\d|(?:>>?|<)(?=[ \t]*[\w./'"-]))
+    | [ \t]+\#[^\n]* | [ \t]+
+    | [A-Za-z0-9_./:=,@%+!-]+ | [^\x00-\x7f]+
+    | \{(?:owner|repo|branch)\}
+    | \\. | '[^']*' | "(?:\\.|[^"\\$`])*"
+    | &[ \t]*\Z
+""", re.X | re.S)
+# A heredoc with a quoted delimiter, whose body the shell doesn't expand.
+_QUOTED_HEREDOC = re.compile(r"""(?<=[ \t])<<(-?)[ \t]*(['"])(\w+)\2""")
+
+
+def _as_written(command):
+    """Whether the shell passes COMMAND's words on as they stand, so that none can turn into a `-R`,
+    a URL or a command that runs first. It allows only what it knows (_AS_WRITTEN), so what it
+    doesn't know counts as an expansion."""
+    i, bodies = 0, []
+    while i < len(command):
+        if command[i] == "\n":
+            i += 1
+            for tabs, word in bodies:  # the heredocs that the line opened
+                end = re.compile(r"(?m)^%s%s$" % (r"\t*" if tabs else "", word)).search(command, i)
+                if not end:
+                    return False
+                i = end.end()
+            bodies = []
+            continue
+        here = _QUOTED_HEREDOC.match(command, i)
+        if here:
+            bodies.append((here[1], here[3]))
+            i = here.end()
+            continue
+        piece = _AS_WRITTEN.match(command, i)
+        if not piece:
+            return False
+        i = piece.end()
+    return True
+
+
 def _own_gh_repo(cmd):
     """The GH_REPO that a `gh` command's own assignments give it, as [text] or []. What comes after
     the `gh`, such as a comment's text, is no assignment."""
@@ -5657,7 +5700,8 @@ def comment_rule(command, cwd):
             named = named or _own_gh_repo(cmd)
             # Without a name, gh goes by its folder and by git's and its own variables, and anything
             # beside it in the line may change those: `cd`, `export`, `git remote set-url` and more.
-            alone = len(commands) == 1 and _plain(cmd) and bool(cwd) and os.path.isdir(cwd)
+            alone = (len(commands) == 1 and _plain(cmd) and _as_written(command)
+                     and bool(cwd) and os.path.isdir(cwd))
             if not named and alone:
                 named = [x for x in [os.environ.get("GH_REPO")] if x]
             if named:
@@ -5670,7 +5714,9 @@ def comment_rule(command, cwd):
                     continue
             else:
                 why = (" It names no repository, and only one plain command by itself is judged by its "
-                       "checkout: no `cd` or other command with it, and no variable, wrapper or `$( )`.")
+                       "checkout: no `cd` or other command with it, no variable or wrapper, and nothing "
+                       "that the shell expands (`$`, backticks, `{a,b}`, `*`, `?`, `~`). Single quotes "
+                       "keep text as it is written.")
         return ("rex-agent blocked this command (%s): agents post on GitHub under the App's name, "
                 "never as the owner. Write the text to a file in your worktree or share folder, and "
                 "run one plain command, outside your sandbox if you have one: `rex-agent comment N "
@@ -6451,8 +6497,12 @@ def agy_guard(data):
     tc = data.get("toolCall") or {}
     if tc.get("name") != "run_command":
         return
-    command = (tc.get("args") or {}).get("CommandLine") or ""
-    reason = guard_reason(command, data.get("cwd"))
+    args = tc.get("args") or {}
+    cwd = data.get("cwd")
+    if args.get("Cwd"):  # the call's own folder, where it gives one, is where the command runs
+        # One that can't be read leaves no folder to judge by, and the comment rule then refuses.
+        cwd = os.path.join(cwd or "", args["Cwd"]) if isinstance(args["Cwd"], str) else ""
+    reason = guard_reason(args.get("CommandLine") or "", cwd)
     if reason:
         print(json.dumps({"decision": "deny", "reason": reason}))
 
