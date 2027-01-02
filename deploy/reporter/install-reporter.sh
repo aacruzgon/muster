@@ -220,7 +220,7 @@ elif [[ -z "$COMMENTS" ]] && ((!DRY_RUN)) && [[ -t 0 ]]; then
   note "the repository is heard by the agent that works on it. Anybody else's text only you can read."
   printf '   Relay them? [y/N] ' >&2
   IFS= read -r answer || answer=""
-  if [[ "$answer" != [nN] ]]; then
+  if [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]]; then
     COMMENTS=yes
     note "Agents that post from an account of their own are left out. From yours, they are taken for you."
     while printf '   An account that agents post from, such as muster-agent[bot] (Enter for no more): ' >&2; do

@@ -409,7 +409,7 @@ pub fn execute(
     let comments = relayed(args, &repository, kept, mode);
     let mut gh = Gh::new(around.gh, repository, token, config, Arc::clone(&stop));
     if comments.is_some() {
-        gh = gh.clone();
+        gh = gh.with_reviews();
     }
     let server = Server {
         passive: ctx.client.waiting(Duration::ZERO),

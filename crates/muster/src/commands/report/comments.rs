@@ -272,7 +272,7 @@ impl Text {
             note,
             "GitHub {what} by {login}, who {can} write to this repository, {}\n{page}#{}\n",
             self.item.at(),
-            self.item.place.what().1
+            self.item.place
         );
         let _ = match &self.review {
             None => writeln!(note, "Comment {id}"),
@@ -396,7 +396,7 @@ fn sort<E>(
     // word would count.
     let mut trusted = vec![author];
     for hands in core::iter::once(&item.own).chain(&item.on_code) {
-        let was_edited = false;
+        let was_edited = hands.edited.is_some() || hands.editor.is_some();
         let editor = was_edited.then_some(&hands.editor);
         for by in [Some(&hands.author), editor].into_iter().flatten() {
             let Some(by) = by else {
@@ -696,7 +696,9 @@ impl Comments {
 
     /// Whether the comment may be one to relay, as far as the list says.
     fn is_new(&self, item: &Item, talk: &Talk) -> bool {
-        item.at() >= self.settings.since && !talk.done.contains(&(item.place, item.at()))
+        !item.left_out
+            && item.at() >= self.settings.since
+            && !talk.done.contains(&(item.place, item.at()))
     }
 
     /// The comments and the reviews: of the comments, which come with those changed last first,
