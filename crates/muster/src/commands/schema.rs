@@ -8,6 +8,9 @@
 //!
 //! The document is a JSON Schema (2020-12) of its own: a `$ref` to the output's schema,
 //! and the `components.schemas` it reaches, so every `$ref` in it resolves within it.
+//!
+//! One output is no answer of the API's: `roadmap --all`, which the CLI puts together from
+//! several. Its schemas are the command's ([`super::roadmap::list`]), over the API's own.
 
 use std::collections::BTreeSet;
 
@@ -25,7 +28,8 @@ pub const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 /// Where a `$ref` to a schema starts.
 const REF_PREFIX: &str = "#/components/schemas/";
 
-/// Every name `muster schema` takes, and the `muster-api` schema it prints. A command's
+/// Every name `muster schema` takes, and the schema it prints: `muster-api`'s, or for
+/// `roadmap-all`, which is `roadmap --all`'s, the command's own. A command's
 /// name is the command line without its flags, joined by `-`: `project-list`. `watch-show`
 /// is `watch --show`'s, whose output isn't `watch`'s.
 ///
@@ -39,6 +43,12 @@ const NAMES: &[(&str, &str)] = &[
     ("search", "SearchResults"),
     ("show", "TaskDetail"),
     ("graph", "Graph"),
+    ("roadmap", "RoadmapView"),
+    ("roadmap-all", "RoadmapList"),
+    ("roadmap-init", "RoadmapChanges"),
+    ("roadmap-place", "RoadmapChanges"),
+    ("roadmap-replace", "RoadmapChanges"),
+    ("roadmap-apply", "RoadmapChanges"),
     ("create", "CreatedTaskView"),
     ("edit", "TaskView"),
     ("link", "LinkView"),
@@ -91,7 +101,7 @@ pub fn names() -> Vec<&'static str> {
     NAMES.iter().map(|(name, _)| *name).collect()
 }
 
-/// The name of the `muster-api` schema `name` prints, if `name` is one.
+/// The name of the schema `name` prints, if `name` is one.
 pub fn component(name: &str) -> Option<&'static str> {
     NAMES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
 }
@@ -103,22 +113,23 @@ pub fn component(name: &str) -> Option<&'static str> {
 /// [`CommandError::UnknownSchema`] when `name` is not one of [`names`].
 ///
 /// # Panics
-/// When `muster-api` has no schema a name in the table points at: a bug the tests catch.
+/// When there is no schema that a name in the table points at: a bug the tests catch.
 pub fn document(name: &str) -> Result<Value, CommandError> {
     let root = component(name).ok_or_else(|| CommandError::UnknownSchema {
         name: name.to_owned(),
     })?;
-    let api = serde_json::to_value(muster_api::openapi()).expect("the spec is JSON");
+    let mut api = serde_json::to_value(muster_api::openapi()).expect("the spec is JSON");
     let all = api["components"]["schemas"]
-        .as_object()
+        .as_object_mut()
         .expect("the spec has schemas");
+    all.extend(super::roadmap::list::schemas());
     let mut reached = BTreeSet::new();
     let mut todo = vec![root.to_owned()];
     while let Some(next) = todo.pop() {
         if reached.insert(next.clone()) {
             let schema = all
                 .get(&next)
-                .unwrap_or_else(|| panic!("muster-api has no schema `{next}`"));
+                .unwrap_or_else(|| panic!("there is no schema `{next}`"));
             references(schema, &mut todo);
         }
     }
@@ -220,6 +231,17 @@ mod tests {
         }
     }
 
+    /// The command's own schemas are beside the API's and never in place of one.
+    #[test]
+    fn the_schemas_made_here_take_no_name_of_the_apis() {
+        let api = serde_json::to_value(muster_api::openapi()).unwrap();
+        let own = super::super::roadmap::list::schemas();
+        assert_eq!(own.len(), 3);
+        for name in own.keys() {
+            assert!(api["components"]["schemas"].get(name).is_none(), "{name}");
+        }
+    }
+
     #[test]
     fn a_name_that_names_nothing_is_bad_input_and_lists_the_names() {
         let e = printed("claims").unwrap_err();
@@ -236,11 +258,6 @@ mod tests {
     #[test]
     fn every_operation_of_the_api_has_its_commands_name() {
         for op in OPERATIONS {
-            // `muster roadmap` and its schemas come with the living roadmap's slice 3.
-            if matches!(op.id, "getRoadmap" | "changeRoadmap") {
-                assert_eq!(component("roadmap"), None);
-                continue;
-            }
             // `show --events` and `watch --off` are flags of a command named by its words.
             let words: Vec<&str> = op
                 .command
@@ -278,6 +295,10 @@ mod tests {
             }
         }
         assert_eq!(component("unlink"), Some("LinkView"));
+        // Three more command lines send `roadmap apply`'s request.
+        for change in ["roadmap-init", "roadmap-place", "roadmap-replace"] {
+            assert_eq!(component(change), component("roadmap-apply"), "{change}");
+        }
         assert_eq!(component("procedure"), Some("ProcedureView"));
         assert_eq!(component("run"), Some("RunView"));
     }

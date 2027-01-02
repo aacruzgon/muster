@@ -15,7 +15,8 @@ use muster_api::{
 use muster_core::doctor::CLOCK_SKEW_TOLERANCE;
 use muster_core::{
     Agent, AgentId, AgentKind, BlockedOn, LeasePolicy, LinkKind, Machine, MachineSample,
-    MachineState, NoteKind, Outcome, ProjectKey, Status, Strain, TaskId, TaskKind, assess_machine,
+    MachineState, NoteKind, Outcome, ProjectKey, Status, Strain, TaskId, TaskKind, Watcher,
+    assess_machine, is_person_or_view,
 };
 
 use crate::graphic::{Axis, Graphic, Tone};
@@ -540,8 +541,8 @@ pub struct Counts {
 
 /// How recently an agent must have made a request to count as live: an idle worker, or
 /// an active first responder. The design's orchestrator is silent after 10 minutes
-/// (docs/ui/DESIGN.md, P5); `last_seen` moves at most once a minute.
-pub const SEEN_WITHIN: SignedDuration = SignedDuration::from_mins(10);
+/// (docs/ui/DESIGN.md, P5).
+pub use muster_core::SEEN_WITHIN;
 
 /// What the agents list (`GET /v1/agents`) says of the team.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1393,14 +1394,6 @@ impl Team {
     }
 }
 
-/// Whether an agent is a person, a view or a reporter: listed, never a responder.
-fn person_or_view(kind: &str, name: &str) -> bool {
-    kind == "human"
-        || name == Agent::HUMAN
-        || name == crate::VIEWER
-        || name == muster::commands::host::REPORTER
-}
-
 /// The agents of the list and every claim's holder, with the claims the tasks record.
 fn members(snapshot: &Snapshot) -> BTreeMap<AgentId, (Member, Option<&AgentView>)> {
     let list = match &snapshot.agents {
@@ -1488,34 +1481,23 @@ fn word(value: &impl serde::Serialize) -> String {
         .unwrap_or_default()
 }
 
-/// The first responder of `project`: of the orchestrators that watch it, one seen lately
-/// before one that wasn't; among those, one that names it before one that watches every
-/// project, then the longest running, then by id; among the rest, the latest seen, then
-/// by id. So it doesn't flip with each minute's `last_seen`.
+/// The first responder of `project` among the orchestrators, by `muster-core`'s rule.
 fn first_responder(
     orchestrators: &[Orchestrator],
     project: &ProjectKey,
     now: Timestamp,
 ) -> Option<AgentId> {
-    let watches = |o: &&Orchestrator| o.every || o.named.contains(project);
-    let live = orchestrators
-        .iter()
-        .filter(watches)
-        .filter(|o| o.member.live(now))
-        .min_by_key(|o| {
-            (
-                !o.named.contains(project),
-                o.member.first_seen,
-                &o.member.agent,
-            )
-        });
-    live.or_else(|| {
-        orchestrators
-            .iter()
-            .filter(watches)
-            .min_by_key(|o| (std::cmp::Reverse(o.member.last_seen), &o.member.agent))
-    })
-    .map(|o| o.member.agent.clone())
+    // An orchestrator is in the agents list, so it has been seen.
+    let watchers = orchestrators.iter().filter_map(|o| {
+        Some(Watcher {
+            agent: &o.member.agent,
+            first_seen: o.member.first_seen?,
+            last_seen: o.member.last_seen?,
+            named: &o.named,
+            every: o.every,
+        })
+    });
+    muster_core::first_responder(watchers, project, now).cloned()
 }
 
 /// Each project with its counts from the tasks, and no agent yet.
@@ -1575,7 +1557,7 @@ fn team(snapshot: &Snapshot, now: Timestamp) -> Team {
         let every = view.and_then(|v| v.watching_every_project) == Some(true);
         let orchestrates =
             listed && member.launcher.is_none() && (inferred || every || !named.is_empty());
-        if person_or_view(&member.kind, name) {
+        if is_person_or_view(&member.kind, name) {
             by_hand(&mut projects, &member);
             team.people.push(member);
         } else if orchestrates {

@@ -6,14 +6,18 @@
 //! `--procedure NAME` starts a run of the project's procedure in the same write, its
 //! `--evidence` typed by the procedure's latest version ([`evidence`]): a start the server
 //! refuses creates no task.
+//!
+//! An epic put directly under a roadmap's root is a phase, and one without acceptance criteria a
+//! standing phase, which is never the current one: the command says so, since it may not be meant.
 
 use std::io::{self, Write};
 
+use jiff::Timestamp;
 use muster_api::{CreateTaskBody, CreatedTaskView};
 use muster_core::{Evidence, Priority, TaskKind, Title};
 
-use super::shared::{self, CommandError, Host, evidence, format};
-use super::{Context, Output};
+use super::shared::{self, CommandError, Host, evidence, format, repo};
+use super::{Context, Output, roadmap};
 use crate::cli::{CreateArgs, KindArg};
 use crate::error::CliError;
 
@@ -62,8 +66,29 @@ pub(super) fn execute(
     if ctx.output == Output::Human {
         // A warning that can't be written must not make a committed create fail.
         let _ = warn_similar(host.stderr, &created);
+        if is_standing_phase(ctx, args, host) {
+            let id = &created.task.id;
+            let _ = writeln!(
+                host.stderr,
+                "{id} is {}\n  give it a gate: muster edit {id} --acceptance TEXT",
+                roadmap::STANDING,
+            );
+        }
     }
     Ok(())
+}
+
+/// Whether the new task is a phase of a roadmap with no gate. Only an epic made under another and
+/// without criteria can be, so nothing is asked of the server for any other. If the server doesn't
+/// answer, nothing is said: the task is made.
+fn is_standing_phase(ctx: &Context, args: &CreateArgs, host: &Host<'_>) -> bool {
+    let Some(parent) = &args.parent else {
+        return false;
+    };
+    args.kind == KindArg::Epic
+        && args.acceptance.is_empty()
+        && repo::fetch_projects(ctx, host, Timestamp::now())
+            .is_ok_and(|projects| projects.iter().any(|p| p.roadmap.as_ref() == Some(parent)))
 }
 
 fn warn_similar(out: &mut dyn Write, created: &CreatedTaskView) -> io::Result<()> {
@@ -204,6 +229,56 @@ mod tests {
         let out = rig().run(&["--project", "uwb", "create", "First"]);
         assert_eq!(out.out(), "created uwb-1  p2  open  First\n");
         assert_eq!(out.stderr, "");
+    }
+
+    #[test]
+    fn an_epic_under_the_root_with_no_criteria_is_said_to_be_a_standing_phase() {
+        let rig = rig();
+        let create = |args: &[&str]| {
+            let words = ["--project", "uwb", "create"].iter().chain(args).copied();
+            let made = rig.run(&words.collect::<Vec<_>>());
+            made.out();
+            made.stderr
+        };
+        rig.run(&["--project", "uwb", "roadmap", "init", "UWB"])
+            .out();
+        let upkeep = create(&["Upkeep", "--kind", "epic", "--parent", "uwb-1"]);
+        assert!(upkeep.contains("uwb-2 is a standing phase"), "{upkeep}");
+        assert!(
+            upkeep.contains("muster edit uwb-2 --acceptance"),
+            "{upkeep}"
+        );
+        // A phase with a gate, an epic below a phase, a task under the root and an epic under
+        // nothing aren't.
+        for args in [
+            &[
+                "Phase 1",
+                "--kind",
+                "epic",
+                "--parent",
+                "uwb-1",
+                "--acceptance",
+                "a",
+            ][..],
+            &["CI", "--kind", "epic", "--parent", "uwb-2"],
+            &["A task", "--parent", "uwb-1"],
+            &["Alone", "--kind", "epic"],
+        ] {
+            assert_eq!(create(args), "", "{args:?}");
+        }
+        // `--json` has one document, and nothing on stderr.
+        let json = rig.run(&[
+            "--json",
+            "--project",
+            "uwb",
+            "create",
+            "Later",
+            "--kind",
+            "epic",
+            "--parent",
+            "uwb-1",
+        ]);
+        assert_eq!(json.stderr, "");
     }
 
     #[test]

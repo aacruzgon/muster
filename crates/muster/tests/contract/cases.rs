@@ -86,6 +86,29 @@ fn two_tasks(r: &Rig) {
     r.create("uwb", "Tune the filter");
 }
 
+/// Project `uwb` with a plan: `uwb-1` is its root, `uwb-2` a phase with a gate that has `uwb-4` and
+/// `uwb-5`, and `uwb-3` a standing phase. `uwb-6` is in no plan. `uwb-4` is claimed.
+pub(super) fn plan(r: &Rig) {
+    r.add_project("uwb");
+    r.json(&["--project", "uwb", "roadmap", "init", "UWB"]);
+    for (title, more) in [
+        (
+            "Phase 1: one gateway",
+            &["--kind", "epic", "--acceptance", "no frame lost"][..],
+        ),
+        ("Upkeep", &["--kind", "epic"]),
+    ] {
+        let mut args = vec!["--project", "uwb", "create", title, "--parent", "uwb-1"];
+        args.extend_from_slice(more);
+        r.json(&args);
+    }
+    for title in ["Fix the relay", "Tune the filter"] {
+        r.json(&["--project", "uwb", "create", title, "--parent", "uwb-2"]);
+    }
+    r.create("uwb", "Bump the crate");
+    r.claim("w-1", "uwb-4");
+}
+
 /// Fix the response so the test only depends on the CLI, even if a busy index would skip
 /// the optional lookup during a real create.
 fn create_with_matches(r: &Rig) -> Stub {
@@ -132,6 +155,47 @@ cases! {
         r.json(&["link", "uwb-1", "blocks", "uwb-2"]);
         r.json(&["link", "uwb-2", "blocks", "uwb-3"]);
         r.run(&["--json", "graph", "uwb-2", "--depth", "1"])
+    }
+    roadmap: "roadmap", "roadmap", 0, |r| {
+        plan(r);
+        r.run(&["--json", "--project", "uwb", "roadmap"])
+    }
+    // With no project to show, as with `--all`.
+    roadmap_all: "roadmap-all", "roadmap-all", 0, |r| {
+        plan(r);
+        r.add_project("web");
+        r.json(&["--agent", "orch", "--project", "uwb", "watch"]);
+        r.run(&["--json", "roadmap"])
+    }
+    roadmap_init: "roadmap-init", "roadmap-init", 0, |r| {
+        r.add_project("uwb");
+        for title in ["Phase 1", "Phase 2"] {
+            r.json(&["--project", "uwb", "create", title, "--kind", "epic"]);
+        }
+        r.run(&["--json", "--project", "uwb", "roadmap", "init", "UWB", "--adopt"])
+    }
+    roadmap_place: "roadmap-place", "roadmap-place", 0, |r| {
+        plan(r);
+        r.run(&["--json", "roadmap", "place", "uwb-6", "--before", "uwb-5", "--reason",
+                "the filter needs it"])
+    }
+    roadmap_replace: "roadmap-replace", "roadmap-replace", 0, |r| {
+        plan(r);
+        r.create("uwb", "Ship the release");
+        r.json(&["link", "uwb-5", "blocks", "uwb-7"]);
+        r.run(&["--json", "roadmap", "replace", "uwb-5", "--with", "uwb-6", "--reason",
+                "the crate does it"])
+    }
+    roadmap_apply: "roadmap-apply", "roadmap-apply", 0, |r| {
+        plan(r);
+        let changes = r#"{"reason": "the relay comes first", "changes": [
+            {"change": "place", "task": "uwb-5", "under": "uwb-3"},
+            {"change": "place", "task": "uwb-6", "after": "uwb-4"}]}"#;
+        r.run_with(&["--json", "--project", "uwb", "roadmap", "apply", "-", "--dry-run"], changes, &[])
+    }
+    error_roadmap_held: "errors/3-roadmap-replace-held", "problem", 3, |r| {
+        plan(r);
+        r.run(&["--json", "roadmap", "replace", "uwb-4", "--with", "uwb-6", "--reason", "r"])
     }
     list: "list", "list", 0, |r| {
         two_tasks(r);

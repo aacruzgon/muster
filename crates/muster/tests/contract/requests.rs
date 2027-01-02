@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use muster_api::{ExportLine, Method, OPERATIONS, Operation, ProjectList, TaskDetail};
 use serde_json::{Value, json};
 
-use super::cases::{CASES, Case};
+use super::cases::{CASES, Case, plan};
 use super::rig::{MACHINE_TOKEN, Rig};
 use super::validate::validate;
 
@@ -342,7 +342,15 @@ const MORE: &[(&str, Case)] = &[
             let token = claim["token"].as_str().unwrap().to_owned();
             r.json(&["--agent", "w-1", "renew", "uwb-1", "--token", &token]);
             r.json(&[
-                "edit", "uwb-1", "--body", "more", "--label", "-ui", "--force",
+                "edit",
+                "uwb-1",
+                "--body",
+                "more",
+                "--label",
+                "-ui",
+                "--acceptance",
+                "a test",
+                "--force",
             ]);
             r.run(&[
                 "--json", "--agent", "w-1", "release", "uwb-1", "--token", &token,
@@ -391,6 +399,32 @@ const MORE: &[(&str, Case)] = &[
             r.run(&["--json", "--project", "uwb", "search", "First"])
         },
     ),
+    ("show and change a roadmap in every other way", |r| {
+        plan(r);
+        let run = |args: &[&str]| r.json(args);
+        run(&["roadmap", "uwb-3"]);
+        run(&["--project", "uwb", "roadmap", "--closed"]);
+        run(&[
+            "roadmap",
+            "init",
+            "--epic",
+            "uwb-1",
+            "--adopt",
+            "uwb-3",
+            "--dry-run",
+        ]);
+        for to in [
+            &["--under", "uwb-2"][..],
+            &["--before", "uwb-4"],
+            &["--after", "uwb-4"],
+            &["--out"],
+        ] {
+            let mut args = vec!["roadmap", "place", "uwb-5", "--reason", "r"];
+            args.extend_from_slice(to);
+            run(&args);
+        }
+        r.run(&["--project", "uwb", "roadmap", "--markdown"])
+    }),
     ("export the seeded database", |r| {
         r.add_project("uwb");
         r.create("uwb", "First");
@@ -399,17 +433,9 @@ const MORE: &[(&str, Case)] = &[
 ];
 
 /// The operations whose CLI commands are still stubs (docs/roadmap.md: `watch`, `inbox`,
-/// `push` and the stream, R4's; docs/living-roadmap.md: `roadmap`, slice 3's), and
-/// `listEvents`, which `show --events` doesn't use. When one is built, its requests are
-/// checked here too.
-const NOT_SENT_YET: &[&str] = &[
-    "listEvents",
-    "streamEvents",
-    "getRoadmap",
-    "changeRoadmap",
-    "unsubscribe",
-    "clearPush",
-];
+/// `push` and the stream, R4's), and `listEvents`, which `show --events` doesn't use. When one
+/// is built, its requests are checked here too.
+const NOT_SENT_YET: &[&str] = &["listEvents", "streamEvents", "unsubscribe", "clearPush"];
 
 /// The operations only the procedure commands send.
 const PROCEDURE_OPERATIONS: &[&str] = &[

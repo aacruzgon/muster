@@ -1,7 +1,7 @@
 //! `muster show`: one task with its links, claim, notes and history.
 
-use muster_api::TaskDetail;
-use muster_core::{Brief, BriefNote, LinkKind};
+use muster_api::{NamedTaskView, NeighbourView, PlaceView, TaskDetail};
+use muster_core::{Brief, BriefNeighbour, BriefNote, BriefPlace, LinkKind, NamedTask};
 
 use super::shared::{self, CommandError, Host, format};
 use super::{Context, Output};
@@ -35,7 +35,11 @@ pub(super) fn execute(ctx: &Context, args: &ShowArgs, host: &mut Host<'_>) -> Re
 /// kind this build doesn't know says nothing about a parent or a blocked task.
 fn brief(detail: TaskDetail) -> Brief {
     let TaskDetail {
-        task, links, notes, ..
+        task,
+        links,
+        notes,
+        place,
+        ..
     } = detail;
     let kind = |l: &muster_api::LinkView, k: LinkKind| l.kind.known() == Some(&k);
     let parent = links
@@ -66,7 +70,31 @@ fn brief(detail: TaskDetail) -> Brief {
         files: task.files,
         parent,
         blocks,
+        place: place.map(brief_place),
         notes,
+    }
+}
+
+fn brief_place(place: PlaceView) -> BriefPlace {
+    let named = |t: NamedTaskView| NamedTask {
+        id: t.id,
+        title: t.title,
+    };
+    let beside = |n: NeighbourView| BriefNeighbour {
+        task: NamedTask {
+            id: n.id,
+            title: n.title,
+        },
+        status: n.status.known().copied(),
+        outcome: n.outcome.and_then(|o| o.known().copied()),
+    };
+    BriefPlace {
+        path: place.path.into_iter().map(named).collect(),
+        at: place.position.at,
+        of: place.position.of,
+        before: place.before.map(beside),
+        after: place.after.map(beside),
+        gate: place.gate,
     }
 }
 
@@ -222,6 +250,56 @@ mod tests {
         assert!(json.stdout.is_empty(), "{}", json.stdout);
         let both = ["muster", "show", "uwb-1", "--brief", "--notes"];
         assert!(<crate::cli::Cli as clap::Parser>::try_parse_from(both).is_err());
+    }
+
+    #[test]
+    fn a_task_in_the_roadmap_shows_its_place_and_its_brief_says_where_it_fits() {
+        let rig = rig_with_task();
+        let epic = |title: &str, gate: &[&str]| {
+            let mut args = vec!["--project", "uwb", "create", title, "--kind", "epic"];
+            args.extend(gate.iter().flat_map(|g| ["--acceptance", *g]));
+            rig.run(&args).out();
+        };
+        epic("Phase 1: one gateway", &["no frame lost in 24 h"]);
+        epic("Frame path", &[]);
+        rig.create("uwb", "Ring buffer sizes");
+        assert!(!rig.run(&["show", "uwb-1"]).out().contains("  place  "));
+        for args in [
+            &[
+                "--project",
+                "uwb",
+                "roadmap",
+                "init",
+                "UWB",
+                "--adopt",
+                "uwb-2",
+            ][..],
+            &[
+                "roadmap", "place", "uwb-3", "--under", "uwb-2", "--reason", "r",
+            ],
+            &[
+                "roadmap", "place", "uwb-1", "--under", "uwb-3", "--reason", "r",
+            ],
+            &[
+                "roadmap", "place", "uwb-4", "--before", "uwb-1", "--reason", "r",
+            ],
+        ] {
+            rig.run(args).out();
+        }
+        let shown = rig.run(&["show", "uwb-1"]);
+        let line = "\n  place     Phase 1: one gateway › Frame path (2 of 2)\n";
+        assert!(shown.out().contains(line), "{}", shown.out());
+        let phase = rig.run(&["show", "uwb-2"]);
+        let line = "\n  place     a phase (1 of 1)\n";
+        assert!(phase.out().contains(line), "{}", phase.out());
+
+        let brief = rig.run(&["show", "uwb-1", "--brief"]);
+        let fits = "```text\n\
+                    uwb-2 Phase 1: one gateway › uwb-3 Frame path › this task, 2 of 2\n\
+                    before it: uwb-4 Ring buffer sizes (open)\n\
+                    the phase passes when:\n  \
+                    1. no frame lost in 24 h\n```\n";
+        assert!(brief.out().contains(fits), "{}", brief.out());
     }
 
     #[test]
