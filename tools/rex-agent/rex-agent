@@ -45,22 +45,39 @@ def _refuse(msg):
                     if not _chunk:
                         break
                     _left -= len(_chunk)
-        except (OSError, ValueError):
+        except BaseException:
             pass
-    sys.stderr.write(msg + "\n")
+    if not _BLOCKING:
+        sys.stderr.write(msg + "\n")
+        sys.exit(1)
+    # A hook that may refuse must end as a refusal whatever can't be written: Claude Code blocks on
+    # exit 2 alone, and Python ends with another code where a stream can't be written or flushed.
+    try:
+        sys.stderr.write(msg + "\n")
+        sys.stderr.flush()
+    except BaseException:
+        pass
     if _ev in ("agy-guard", "agy-subagent"):
         # agy blocks only on exit 0 with this JSON: any other exit code lets the call run.
-        import json
-        sys.stdout.write(json.dumps({"decision": "deny", "reason": msg}) + "\n")
-        sys.exit(0)
-    sys.exit(2 if _ev in ("guard", "subagent") else 1)  # Claude Code blocks on exit 2
+        try:
+            import json
+            sys.stdout.write(json.dumps({"decision": "deny", "reason": msg}) + "\n")
+            sys.stdout.flush()
+        except BaseException:
+            pass  # nothing else says no to agy
+        os._exit(0)
+    os._exit(2)
 
 
 def _failed(how, error):
     """What to say where the module is there and HOW it failed, with ERROR."""
+    try:
+        said = str(error)[:200]
+    except BaseException:
+        said = "its text can't be read"
     return ("rex-agent: %s %s (%s: %s), so this call is refused. rex-agent is broken: stop, and quote "
             "this message in your report; tools/rex-agent/install.sh installs it again."
-            % (os.path.join(_LIB, "rex_agent.py"), how, type(error).__name__, str(error)[:200]))
+            % (os.path.join(_LIB, "rex_agent.py"), how, type(error).__name__, said))
 
 
 if _LIB is None:

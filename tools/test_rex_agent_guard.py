@@ -955,7 +955,10 @@ class GuardShellTest(launch.Base):
                 ("guard", claude, "guard_reason"), ("guard", claude, "guard"), ("guard", claude, "muster_worker_env"),
                 ("guard", "not json", None), ("guard", "[1]", None), ("subagent", claude, "subagent_guard"),
                 ("subagent", "not json", None), ("agy-guard", agy, "guard_reason"), ("agy-guard", agy, "muster_worker_env"),
-                ("agy-guard", "not json", None), ("agy-subagent", agy, "agy_subagent_guard")):
+                ("agy-guard", "not json", None), ("agy-subagent", agy, "agy_subagent_guard"),
+                # A call that isn't there, or that names no tool, can't be judged.
+                *((event, data, None) for event in ("guard", "subagent", "agy-guard", "agy-subagent")
+                  for data in ("", "{}", '{"tool_name": null, "toolCall": null}', '{"tool": "Bash", "command": "true"}'))):
             code, out, err = hook(event, data, name)
             if event.startswith("agy-"):
                 said = json.loads(out)
@@ -972,6 +975,36 @@ class GuardShellTest(launch.Base):
         self.assertEqual(hook("guard", claude), (None, "", ""))
         self.assertEqual(hook("guard", claude, "audit_push_before"), (None, "", ""))
         self.assertEqual(hook("agy-guard", agy), (None, "", ""))
+        # Where the run folder is gone, the session is still a worker's. No folder named is none.
+        run = os.path.join(self.tmp.name, "gone")
+        for event in ("guard", "subagent"):
+            code, _, err = hook(event, claude)
+            self.assertEqual(code, 2, event)
+            self.assertIn("run folder", err, event)
+        for event in ("agy-guard", "agy-subagent"):
+            self.assertIn("run folder", json.loads(hook(event, agy)[1])["reason"], event)
+        self.assertEqual(hook("stop", claude), (None, "", ""))
+        run = ""
+        self.assertEqual(hook("guard", claude), (None, "", ""))
+
+    def test_a_worker_with_no_folder_to_go_by_is_taken_to_be_pr_only(self):
+        """Its meta.json unread and the call's cwd none: a merge is refused, not let through."""
+        run = os.path.join(self.tmp.name, "run")
+        os.makedirs(run)
+        gone = os.path.join(self.tmp.name, "gone")
+        with mock.patch.dict(os.environ, {"REX_AGENT_RUN": run}):
+            for meta in (None, "{", "{}", json.dumps({"repo": gone})):
+                if meta is not None:
+                    with open(os.path.join(run, "meta.json"), "w") as f:
+                        f.write(meta)
+                for cwd in (gone, None, ""):
+                    said = self.ra.guard_reason("gh pr merge 5", cwd) or ""
+                    self.assertIn("(merging): this worker's repository", said, (meta, cwd))
+                # A folder that can be judged is judged.
+                self.assertIsNone(self.ra.guard_reason("gh pr merge 5", self.tmp.name), meta)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("REX_AGENT_RUN", None)
+            self.assertIsNone(self.ra.guard_reason("gh pr merge 5", gone))
 
     def test_a_body_that_the_reader_fails_on_is_refused(self):
         """The hook lets a command run where the guard fails, whatever else is in the command."""

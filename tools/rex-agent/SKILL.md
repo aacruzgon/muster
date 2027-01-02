@@ -824,12 +824,15 @@ rex-agent spawn --account work [--require-quota] ...
   isn't seen, and a Codex worker has no hook.
 - **A hook that fails refuses.** A hook that fails lets its call run, so `rex-agent hook guard`,
   `subagent`, `agy-guard` and `agy-subagent` refuse the call where they fail themselves, in any rule
-  or while reading the call, and name the error. If ordinary calls are refused like that, it is a
-  bug in `rex-agent`: the worker stops and quotes the message in its report. The launcher refuses in
-  the same way where `rex_agent.py` is missing, can't be imported or fails before the hook answers.
-  Not covered: a launcher or a `python3` that doesn't run at all, and a hook that its host stops at
-  its time limit, which lets the call run. The guard refuses a command that it can't read in 60 s,
-  before agy's limit (set to 90 s) and Claude Code's default for a command hook (600 s).
+  or while reading the call, and name the error. They also refuse a call that is empty or names no
+  tool, and every call where the worker's run folder (`REX_AGENT_RUN`) is gone. If ordinary calls
+  are refused like that, it is a bug in `rex-agent`: the worker stops and quotes the message in its
+  report. The launcher refuses in the same way where `rex_agent.py` is missing, can't be imported or
+  fails before the hook answers, also where stderr can't be written. Not covered: a launcher or a
+  `python3` that doesn't run at all, an Antigravity deny that can't be written to stdout, and a hook
+  that its host stops at its time limit, which lets the call run. The guard refuses a command that it
+  can't read in 60 s, before agy's limit (set to 90 s) and Claude Code's default for a command hook
+  (600 s).
 - **What the guard is for: mistakes, not an adversary.** It stops a mistake, and the ways around a
   refusal that a well-meaning agent plausibly tries: another spelling of the name, a wrapper, a
   path, another order of the flags, a variable in front. It is no boundary against an agent set on
@@ -917,8 +920,9 @@ rex-agent spawn --account work [--require-quota] ...
   xargs, one in a discussion comment, a body that can't be read behind a variable that names the
   command (`$GH pr comment 5 -F note.md`), and `gh issue create --recover`.
   Workers push their own branch, open a PR, report its number and stop; the
-  orchestrator merges. Brief workers in such a repo to do exactly that. Of `gh api`, a read passes,
-  whatever the route. A REST call that writes (`-X` or `--method` other than `GET` or `HEAD`, or a
+  orchestrator merges. Brief workers in such a repo to do exactly that. A worker with no folder to
+  go by (its run's `meta.json` unread and the call's `cwd` gone) is taken to be in one. Of `gh api`,
+  a read passes, whatever the route. A REST call that writes (`-X` or `--method` other than `GET` or `HEAD`, or a
   field or `--input` with no method) passes only to `issues` and `pulls` (never a merge or an
   `update-branch`) with their comments, labels, reviews and reactions, to `statuses`, `labels` and a
   commit's comments, to a rerun or cancel of a run, and to gists, notifications and `markdown`. The

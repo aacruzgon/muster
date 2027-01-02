@@ -5921,11 +5921,15 @@ def worker_places(cwd):
 
 
 def worker_pr_only_repo(cwd):
-    """A pull-request-only repository this worker belongs to (worker_places), else None."""
-    for place in worker_places(cwd):
+    """A pull-request-only repository this worker belongs to (worker_places), else None. A worker with
+    no folder to go by, its meta.json unread and the call's cwd none, is taken to be in one."""
+    places = worker_places(cwd)
+    for place in places:
         root = pr_only_repo(place)
         if root:
             return root
+    if not places and os.environ.get("REX_AGENT_RUN"):
+        return "this worker's repository (which can't be told)"
     return None
 
 
@@ -7958,12 +7962,19 @@ def subagent_update(d, event, data):
 
 def refusing_hook(event, d):
     """The hooks that may refuse a call: `guard` and `subagent` of Claude Code, which blocks on exit 2,
-    and `agy-guard` and `agy-subagent` of Antigravity, which blocks on a deny on exit 0. Whatever they
-    raise, they refuse the call, since a hook that fails lets it run."""
+    and `agy-guard` and `agy-subagent` of Antigravity, which blocks on a deny on exit 0. A hook that
+    fails lets its call run, so they refuse one that they can't judge: whatever they raise, a call that
+    is empty or names no tool, and every call where D, the worker's run folder, is gone."""
     try:
+        text = sys.stdin.read()
+        if not os.path.isdir(d):
+            raise FileNotFoundError("the worker's run folder %s is gone" % d)
         # The claim as it is now, not as the worker was launched (retask): the guard reads MUSTER_TASK.
         os.environ.update(muster_worker_env(d))
-        data = json.loads(sys.stdin.read() or "{}")
+        data = json.loads(text)
+        tool = (data.get("toolCall") or {}).get("name") if event.startswith("agy-") else data.get("tool_name")
+        if not tool:  # an empty call, or one in a shape that this rex-agent doesn't know
+            raise ValueError("the call names no tool")
         if event == "agy-guard":
             agy_guard(data)
         elif event == "agy-subagent":
@@ -7989,12 +8000,13 @@ def refusing_hook(event, d):
 
 def cmd_hook(a):
     d = os.environ.get("REX_AGENT_RUN")
+    # A worker's hook that may refuse does so where its run folder is gone, too (refusing_hook).
+    if d and a.event in ("guard", "subagent", "agy-guard", "agy-subagent"):
+        return refusing_hook(a.event, d)
     if not d or not os.path.isdir(d):
         if a.event in ("agy-start", "agy-pre-invocation", "agy-stop", "agy-post-tool"):
             print("{}")
         return  # not a rex-agent worker: do nothing
-    if a.event in ("guard", "subagent", "agy-guard", "agy-subagent"):
-        return refusing_hook(a.event, d)
     # The claim as it is now, not as the worker was launched (retask): the guard reads MUSTER_TASK.
     os.environ.update(muster_worker_env(d))
     if a.event == "session-start":

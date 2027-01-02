@@ -476,6 +476,43 @@ class BytecodeTest(unittest.TestCase):
             p = run("allows", "def main():\n    pass\n", event)
             self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""), event)
 
+    def test_a_refusal_that_cant_be_written_still_refuses(self):
+        """Claude Code blocks on exit 2 alone, and agy on its deny: stderr that fails changes neither."""
+        run_dir = os.path.join(self.home, "run")
+        os.makedirs(run_dir)
+        env = dict(os.environ, HOME=self.home, REX_AGENT_RUN=run_dir)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        lonely = os.path.join(self.tmp.name, "lonely-mute", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        broken = os.path.join(self.tmp.name, "broken-mute", "rex-agent")
+        os.makedirs(os.path.dirname(broken))
+        shutil.copy2(LAUNCHER, broken)
+        with open(os.path.join(os.path.dirname(broken), "rex_agent.py"), "w") as f:
+            f.write("class Mute(Exception):\n    def __str__(self):\n        raise ValueError\nraise Mute\n")
+        calls = {"claude": {"tool_name": "Bash", "tool_input": {"command": "pkill -x nosuch"}, "cwd": self.home},
+                 "agy": {"toolCall": {"name": "run_command", "args": {"CommandLine": "pkill -x nosuch"}}}}
+
+        def run(script, event, **kwargs):
+            call = calls["agy" if event.startswith("agy-") else "claude"]
+            return subprocess.run([sys.executable, "-B", script, "hook", event], input=json.dumps(call),
+                                  stdout=subprocess.PIPE, text=True, env=env, timeout=30, **kwargs)
+
+        read, write = os.pipe()
+        os.close(read)  # a pipe that nobody reads: every write to it fails
+        self.addCleanup(os.close, write)
+        for stderr in ({"stderr": write}, {"preexec_fn": lambda: os.close(2)}):
+            for script, events in ((lonely, ("guard", "subagent", "agy-guard", "agy-subagent")),
+                                   (broken, ("guard", "subagent", "agy-guard", "agy-subagent")),
+                                   (LAUNCHER, ("guard", "agy-guard"))):  # the real one, refusing a kill
+                for event in events:
+                    with self.subTest(script=script, event=event, stderr=list(stderr)):
+                        p = run(script, event, **stderr)
+                        if event.startswith("agy-"):
+                            self.assertEqual((p.returncode, json.loads(p.stdout)["decision"]), (0, "deny"))
+                        else:
+                            self.assertEqual(p.returncode, 2)
+
     def test_missing_module_blocking_hooks_drain_large_stdin(self):
         lonely = os.path.join(self.tmp.name, "lonely-drain", "rex-agent")
         os.makedirs(os.path.dirname(lonely))
