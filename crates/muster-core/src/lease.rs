@@ -759,6 +759,18 @@ pub fn decide_expire_all(task: &Task) -> ExpiryDecision {
     end_as_expired(task, |_| true)
 }
 
+/// Whether nobody seems to keep a claim at `now`, for `muster doctor`: its holder is `retired`,
+/// was never seen (`last_seen` is none), or was last seen longer than `lease` ago.
+#[must_use]
+pub fn is_stale_claim(
+    lease: SignedDuration,
+    last_seen: Option<Timestamp>,
+    retired: bool,
+    now: Timestamp,
+) -> bool {
+    retired || last_seen.is_none_or(|seen| now.duration_since(seen) > lease)
+}
+
 /// Applies the spawned-round rule to an expiration or expire-all decision.
 pub fn expiry_for_round(decision: ExpiryDecision, round: SpawnRound<'_>) -> ExpiryDecision {
     match (decision, round) {

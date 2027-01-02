@@ -1466,12 +1466,14 @@ pub trait Store: Send + Sync {
         async { Ok(None) }
     }
 
-    /// Claims whose holder is retired, missing, or last seen before `unseen_since`.
+    /// The claims that nobody seems to keep at `now`, in key order
+    /// ([`muster_core::is_stale_claim`]).
     ///
     /// Stores without agent records return `None`.
     fn stale_claims(
         &self,
-        _unseen_since: Timestamp,
+        _now: Timestamp,
+        _default_lease: SignedDuration,
     ) -> impl Future<Output = StoreResult<Option<Vec<TaskId>>>> + Send {
         async { Ok(None) }
     }

@@ -45,6 +45,7 @@ pub use lease::{
     HolderDecision, HolderRefusal, Holding, Lease, LeaseError, LeaseLost, LeasePolicy,
     RenewDecision, RenewMode, Repeat, check_holder, decide_claim, decide_edit, decide_expire_all,
     decide_expiry, decide_holder_action, decide_renewal, expiry_for_round, granted_lease,
+    is_stale_claim,
 };
 pub use lifecycle::{Action, ClaimMode, RuleViolation, transition};
 pub use link::{

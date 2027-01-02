@@ -41,8 +41,9 @@ use muster_core::{
     HolderAction, HolderDecision, Lease, LeaseLost, LeasePolicy, NotReady, ProjectKey, Readiness,
     RenewDecision, RenewMode, Repeat, Status, SystemActor, Task, TaskId, TaskNumber, TaskState,
     assess, decide_claim, decide_expire_all, decide_expiry, decide_holder_action, decide_renewal,
-    granted_lease,
+    granted_lease, is_stale_claim,
 };
+use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use surrealdb::types::RecordId;
 
@@ -241,24 +242,41 @@ pub(crate) async fn release(
         .await
 }
 
-/// Joins the active claims to their holders by the agent record's compound key.
+/// When the holder of a claim was last seen, and whether it is retired; neither for an agent
+/// that isn't recorded.
+#[derive(Deserialize)]
+struct HolderRow {
+    last_seen: Option<Timestamp>,
+    retired_at: Option<Timestamp>,
+}
+
+/// The claims that [`is_stale_claim`] calls stale at `now`, in key order. Joins the active claims
+/// to their holders by the agent record's compound key.
 pub(crate) async fn stale_claims(
     store: &SurrealStore,
-    before: Timestamp,
+    now: Timestamp,
+    default_lease: SignedDuration,
 ) -> StoreResult<Vec<TaskId>> {
-    const STALE: &str = "SELECT key FROM (SELECT record::id(id) AS key, \
+    const HOLDERS: &str = "SELECT key, holder.last_seen AS last_seen, \
+        holder.retired_at AS retired_at FROM (SELECT record::id(id) AS key, \
         type::record('agent', string::split(claim.agent, ':')) AS holder \
-        FROM task WHERE status = 'in_progress') \
-        WHERE holder.last_seen = NONE OR holder.last_seen < $now OR holder.retired_at != NONE \
-        ORDER BY key";
+        FROM task WHERE status = 'in_progress') ORDER BY key";
     store
         .read(|tx| async move {
             let result = async {
-                let mut res = tx
-                    .run(Stmt::new(STALE).bind(NOW, to_datetime(before)?))
-                    .await?;
+                let mut res = tx.run(Stmt::new(HOLDERS)).await?;
                 let rows: Vec<Json> = res.take(0)?;
-                rows.into_iter().map(|row| key_of(&row)).collect()
+                let mut stale = Vec::new();
+                for row in rows {
+                    let id = key_of(&row)?;
+                    let holder: HolderRow =
+                        serde_json::from_value(row).map_err(ClaimFailure::Holder)?;
+                    let retired = holder.retired_at.is_some();
+                    if is_stale_claim(default_lease, holder.last_seen, retired, now) {
+                        stale.push(id);
+                    }
+                }
+                Ok(stale)
             }
             .await;
             (tx, result)
@@ -862,6 +880,9 @@ enum ClaimFailure {
     /// A row's key isn't a task's.
     #[error("a record key that isn't a task's")]
     Key,
+    /// A claim's holder doesn't read as an agent's record.
+    #[error("a claim's holder that doesn't decode")]
+    Holder(#[source] serde_json::Error),
 }
 
 impl From<ClaimFailure> for Fail {
