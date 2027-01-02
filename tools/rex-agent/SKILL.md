@@ -822,7 +822,7 @@ rex-agent spawn --account work [--require-quota] ...
   command is read as a shell's, so `Stop-Process -Name x` isn't seen. In an agy worker it gets
   `run_command`, not what `manage_task` sends to a running one. An MCP tool that runs commands
   isn't seen, and a Codex worker has no hook.
-- **A hook that fails refuses.** A hook that fails lets its call run, so `rex-agent hook guard`,
+- **A hook that fails refuses.** A hook that fails may let its call run, so `rex-agent hook guard`,
   `subagent`, `agy-guard` and `agy-subagent` refuse the call where they fail themselves, in any rule
   or while reading the call, and name the error. They also refuse a call that is empty or names no
   tool, a `Bash` or `PowerShell` call with no command, and every call where the worker's run folder
@@ -919,13 +919,19 @@ rex-agent spawn --account work [--require-quota] ...
   longer one. A body is also read with its backslash escapes decoded, blanked and removed, so
   `\n@copilot` or `\u0040copilot` counts even where GitHub would show it as text. In a worker, a
   comment whose body can't be read (`-F`, a variable, a substitution other than a quoted heredoc, an
-  empty one or `{}`, the editor, `--input`) is refused too, and so is a mention written into a body
-  that `gh pr edit`, `gh issue edit` or a `gh api` write changes (also GraphQL's `updateIssue` and
-  `updatePullRequest`, where a body that can't be read is refused too). Not seen: an agent under
-  another login, a label that starts one, a mention in the body of a new issue or pull request or of
-  an edited one that `gh pr edit` or a REST call takes from a file, a variable, a substitution or
-  xargs, one in a discussion comment, a body that can't be read behind a variable that names the
-  command (`$GH pr comment 5 -F note.md`), and `gh issue create --recover`.
+  empty one or `{}`, the editor, `--input`) is refused too. A `$` or a backtick in `'…'` or `$'…'`
+  is text, also beside an apostrophe (`'it'\''s $5'`); in double quotes or outside quotes it makes
+  the body unreadable, escaped or not, and so does one that an outer shell reads first
+  (`bash -c "… '$B'"`, an unquoted heredoc into a shell) or that `parallel`, `sudo -s` (or `-i`) or
+  `systemd-run` reads again. A body joined around an apostrophe like that is read only from a command
+  at the top of the line, in a line with no heredoc: elsewhere (`-c`, `eval`, `$(…)`, backticks, ssh)
+  a body with a `$` or a backtick must stand in the line in one piece, as `'…'`. Refused too is a
+  mention written into a body that `gh pr edit`, `gh issue edit` or a `gh api` write changes (also
+  GraphQL's `updateIssue` and `updatePullRequest`, where a body that can't be read is refused too).
+  Not seen: an agent under another login, a label that starts one, a mention in the body of a new
+  issue or pull request or of an edited one that `gh pr edit` or a REST call takes from a file, a
+  variable, a substitution or xargs, one in a discussion comment, a body that can't be read behind a
+  variable that names the command (`$GH pr comment 5 -F note.md`), and `gh issue create --recover`.
   Workers push their own branch, open a PR, report its number and stop; the
   orchestrator merges. Brief workers in such a repo to do exactly that. A worker with no folder to
   go by (its run's `meta.json` unread and the call's `cwd` gone) is taken to be in one. Of `gh api`,
