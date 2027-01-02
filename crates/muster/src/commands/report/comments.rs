@@ -639,7 +639,6 @@ impl Comments {
     ) -> Result<BTreeMap<u64, Pull>, TurnError> {
         self.shown.clear();
         self.unread.clear();
-        self.strangers.clear();
         self.talks.retain(|task, _| watched.contains_key(task));
         let numbers: BTreeSet<u64> = watched.values().copied().collect();
         if numbers.is_empty() {
