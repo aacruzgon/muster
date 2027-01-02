@@ -2604,6 +2604,8 @@ def muster_renew(d, why, even_ended=False):
     claim = live_claim(d)
     if not claim:
         claim = read_json(os.path.join(d, "muster.json")) or {}
+        if claim.get("dead_seen"):  # the worker is alive: a later "dead" look is the first again
+            update_claim(d, claim, dead_seen=None)
         ended = claim.get("ended") or {}
         # A worker given back as dead whose own hook runs is alive after all: ask Muster, whose
         # exit 4 (a released token is dead) tells it and the orchestrator, as for any lost claim.
@@ -2877,24 +2879,25 @@ def lease_push_task(line):
 
 
 def lease_notice_tell(name, lines):
-    """Pushed lines about worker NAME's lease: when NAME is a worker of this host whose live claim
-    is on the task they name and whose pane runs it, renew the claim as it and return that task
-    (those lines are then answered, and the worker isn't woken for them); else None."""
+    """Pushed lines about the leases of worker NAME: when NAME is a worker of this host whose pane
+    runs it, renew as it its claims on the tasks they name, its own or made by hand, and return the
+    tasks renewed (their lines are then answered, and the worker isn't woken for them)."""
     tasks = {lease_push_task(l) for l in lines} - {None}
     if not tasks or not NAME_RE.match(name or ""):
-        return None
+        return set()
     d = run_dir(name)
     meta = read_json(os.path.join(d, "meta.json"), {}) or {}
-    claim = live_claim(d)
-    if not meta or not claim or claim.get("task") not in tasks \
-            or load_status(d).get("state") in ("closed", "exited"):
-        return None
-    if worker_liveness(name, meta) != "alive":
-        return None
-    if muster_renew(d, "lease notice") != 0:
-        return None
-    ensure_lease_keeper(d, name)
-    return claim["task"]
+    own = (live_claim(d) or {}).get("task")
+    by_hand = {t: c for t, c in kept_claims(d).items() if t in tasks and not c.get("over")}
+    if not meta or not (own in tasks or by_hand) or load_status(d).get("state") in ENDED \
+            or worker_liveness(name, meta) != "alive":
+        return set()
+    renewed = {t for t, c in by_hand.items() if renew_hand_claim(d, t, c) == 0}
+    if own in tasks and muster_renew(d, "lease notice") == 0:
+        renewed.add(own)
+    if renewed:
+        ensure_lease_keeper(d, name)
+    return renewed
 
 
 # A green `step` (docs/ci-events.md, "Who is told"). When a check passes, the task's holder is told
@@ -2930,7 +2933,7 @@ def tell_notices(name, text, send):
     """`rex-agent tell` of a message whose every line is a pushed notice (`[muster #N] ...`, from
     musterd's `rex` adapter): a green `step` of NAME's own task is left in its inbox
     (`green_steps`), the lines already delivered to NAME are dropped, so are the lease
-    notices rex-agent answered by renewing NAME's claim itself (`lease_notice_tell`), SEND
+    notices rex-agent answered by renewing NAME's claims itself (`lease_notice_tell`), SEND
     delivers the rest, and their numbers are recorded once it returns. Returns SEND's note, or
     what was dropped. Any other message is SEND's as it is."""
     lines = [l for l in text.splitlines() if l.strip()]
@@ -2950,14 +2953,14 @@ def tell_notices(name, text, send):
     # Renewed before the notice log is locked: a renewal may take seconds, and a prompt hook
     # waits for that lock.
     renewed = lease_notice_tell(name, lines)
-    answered = lambda l: renewed is not None and lease_push_task(l) == renewed
+    answered = lambda l: lease_push_task(l) in renewed
     quiet = [(l, n) for l, n in zip(lines, numbers) if answered(l)]
     said = lambda: "%s: lease notice%s %s answered: rex-agent renewed its claim on %s, so the " \
                    "worker wasn't woken" % (name, "s" if len(quiet) > 1 else "",
-                                            ", ".join("#%d" % n for _, n in quiet), renewed)
+                                            ", ".join("#%d" % n for _, n in quiet), " and ".join(sorted(renewed)))
     if quiet:
         claim_log(run_dir(name), "%s: lease notice%s %s answered by renewing; not delivered" % (
-            renewed, "s" if len(quiet) > 1 else "", ", ".join("#%d" % n for _, n in quiet)))
+            " and ".join(sorted(renewed)), "s" if len(quiet) > 1 else "", ", ".join("#%d" % n for _, n in quiet)))
     rest = [(l, n) for l, n in zip(lines, numbers) if not answered(l)]
     # Judged before the notice log is locked too: it may ask Muster.
     d = run_dir(name) if NAME_RE.match(name or "") else None
@@ -3299,19 +3302,13 @@ def worker_liveness(name, meta):
     return "dead"
 
 
-def muster_release_dead(name, d, found_by):
-    """The worker's pane or program is gone: give its claims back, its own and those it made by
-    hand, with a note saying so, unless a fresh look at meta.json (a `resume` may have just moved
-    it) finds it alive. True when they are over (released, or no longer the worker's)."""
-    if not holds_claims(d):
-        return True
-    claim = read_json(os.path.join(d, "muster.json")) or {}  # the looks are noted there, over or not
-    meta = read_json(os.path.join(d, "meta.json"), {}) or {}
+def seen_dead(name, d, meta, found_by):
+    """Whether this look at the worker, whose run was given a Muster task, finds it dead for the
+    second time. The looks are noted in muster.json, whether its claim is over or not."""
+    claim = read_json(os.path.join(d, "muster.json")) or {}
     alive = worker_liveness(name, meta)
-    if alive == "alive":
-        if claim.get("dead_seen"):
-            update_claim(d, claim, dead_seen=None)
-        return False
+    if alive == "alive" and claim.get("dead_seen"):
+        update_claim(d, claim, dead_seen=None)
     if alive != "dead":
         return False
     seen, now = claim.get("dead_seen"), time.time()
@@ -3320,7 +3317,17 @@ def muster_release_dead(name, d, found_by):
         claim_log(d, "%s: %s looks dead (%s); given back if it still is in %ds"
                   % (claim.get("task"), name, found_by, DEAD_GRACE_SECONDS))
         return False
-    if now - seen < DEAD_GRACE_SECONDS:
+    return now - seen >= DEAD_GRACE_SECONDS
+
+
+def muster_release_dead(name, d, found_by):
+    """The worker's pane or program is gone: give its claims back, its own and those it made by
+    hand, with a note saying so, unless a fresh look at meta.json (a `resume` may have just moved
+    it) finds it alive. True when they are over (released, or no longer the worker's)."""
+    if not holds_claims(d):
+        return True
+    meta = read_json(os.path.join(d, "meta.json"), {}) or {}
+    if not seen_dead(name, d, meta, found_by):
         return False
     note = "rex-agent: worker %s died (its pane or program is gone; found by %s), so its claim is " \
            "given back. Its last report, if any, is in %s.\n" % (name, found_by,
@@ -3352,7 +3359,9 @@ def muster_release_dead(name, d, found_by):
 # (`already_yours`, docs/concurrency.md), so each turn the keeper asks which tasks the worker holds
 # and claims, as the worker, those it doesn't know. They are in the run's kept.json (mode 600: it
 # holds their tokens), beside the tasks a worker taken for dead is still to be told of. A claim
-# that the worker closed, blocked or released answers exit 4 and is forgotten.
+# that the worker closed, blocked or released answers exit 4 and is forgotten. One that nobody works
+# on and whose release got no answer (give_up_claim) is there as `over`: never renewed, and released
+# again at each turn.
 
 KEPT_CLAIMS = "kept.json"
 KEPT_SLACK = 60  # seconds the server's clock may be behind this machine's, as a claim's age is judged
@@ -3363,15 +3372,17 @@ def read_kept(d):
     return {"claims": got.get("claims") or {}, "given_back": got.get("given_back") or []}
 
 
-def change_kept(d, task, claim=None, only=None, given_back=False):
-    """Records CLAIM as the one kept on TASK, or with none forgets ONLY, the one kept so far."""
+def change_kept(d, task, claim=None, only=None, given_back=None):
+    """Records CLAIM as the one kept on TASK, or with none forgets ONLY, the one kept so far.
+    GIVEN_BACK says whether the worker is to be told that it lost TASK; None leaves that as it is."""
     with claim_lock(d):
         kept = read_kept(d)
         if claim:
             kept["claims"][task] = claim
         elif same_claim(kept["claims"].get(task), only):
             del kept["claims"][task]
-        kept["given_back"] = [t for t in kept["given_back"] if t != task] + [task] * given_back
+        if given_back is not None:
+            kept["given_back"] = [t for t in kept["given_back"] if t != task] + [task] * given_back
         write_atomic(os.path.join(d, KEPT_CLAIMS), json.dumps(kept, indent=2), mode=0o600)
 
 
@@ -3384,6 +3395,27 @@ def kept_claims(d):
 def holds_claims(d):
     """Whether the worker holds a task, its own or by hand, as far as rex-agent knows."""
     return bool(live_claim(d) or kept_claims(d))
+
+
+def give_up_claim(d, task, claim, note=None):
+    """Releases CLAIM on TASK, which nobody works on any more: the answer. It is recorded as `over`
+    first, so that without an answer, or cut off here, the keeper releases it again at its next
+    turn; it would otherwise find the task held, and keep it until the worker ends."""
+    change_kept(d, task, dict(claim, over=True))
+    p = muster_as(claim, ["release", task] + (["--note", "-"] if note else []), stdin=note)
+    if p.returncode in (0, 4):
+        change_kept(d, task, only=claim)
+    return p
+
+
+def renew_hand_claim(d, task, claim):
+    """Renews a claim the worker made by hand: muster's exit code."""
+    # The default lease, whatever the worker asked for: a renewal never shortens a longer one.
+    code = muster_as(claim, ["--json", "renew", task, "--lease", MUSTER_LEASE],
+                     timeout=30).returncode
+    if code == 4:  # the worker ended it, or musterd's own notice tells it of the loss
+        change_kept(d, task, only=claim)
+    return code
 
 
 def find_hand_claims(d, log):
@@ -3422,27 +3454,26 @@ def find_hand_claims(d, log):
             continue
         if claim["repeat"] != "already_yours":
             # The worker gave it back after the list was read: the claim just made is nobody's.
-            code = muster_as(claim, ["release", task], timeout=30).returncode
-            log("%s was given back meanwhile: released it again (exit %d)" % (task, code))
+            log("%s was given back meanwhile: released it again (exit %d)"
+                % (task, give_up_claim(d, task, claim).returncode))
             continue
-        change_kept(d, task, claim)
+        change_kept(d, task, claim, given_back=False)
         found.add(task)
         log("keeping %s, which the worker claimed by hand" % task)
     return found
 
 
 def keep_hand_claims(d, log):
-    """Renews the claims the worker made by hand. False when Muster didn't say which there are."""
+    """Renews the claims the worker made by hand, and releases those given up. False when Muster didn't say which there are."""
     found = find_hand_claims(d, log)
     for task, claim in kept_claims(d).items():
         if task in (found or ()):
             continue
-        # The default lease, whatever the worker asked for: a renewal never shortens a longer one.
-        code = muster_as(claim, ["--json", "renew", task, "--lease", MUSTER_LEASE],
-                         timeout=30).returncode
-        log("renewed %s, claimed by hand: exit %d" % (task, code))
-        if code == 4:  # the worker ended it, or musterd's own notice tells it of the loss
-            change_kept(d, task, only=claim)
+        if claim.get("over"):
+            log("released %s, which nobody works on, again: exit %d"
+                % (task, give_up_claim(d, task, claim).returncode))
+        else:
+            log("renewed %s, claimed by hand: exit %d" % (task, renew_hand_claim(d, task, claim)))
     return found is not None
 
 
@@ -3451,15 +3482,18 @@ def release_hand_claims(d, note, dead=False):
     couldn't be, which stays kept). DEAD has the worker told, should it come back."""
     done, failed = [], []
     for task, claim in kept_claims(d).items():
+        what = "Muster task %s%s" % (task, "" if claim.get("over") else
+                                     ", which it had claimed by hand")
         p = muster_as(claim, ["release", task, "--note", "-"], stdin=note)
         if p.returncode == 0:
-            done.append("released Muster task %s, which it had claimed by hand" % task)
+            done.append("released " + what)
         elif p.returncode != 4:
-            failed.append("couldn't release Muster task %s, which it had claimed by hand (%s, exit "
-                          "%d)" % (task, muster_problem(p), p.returncode))
+            failed.append("couldn't release %s (%s, exit %d)" % (what, muster_problem(p),
+                                                                p.returncode))
             claim_log(d, failed[-1])
             continue
-        change_kept(d, task, only=claim, given_back=dead and p.returncode == 0)
+        tell = dead and p.returncode == 0 and not claim.get("over")
+        change_kept(d, task, only=claim, given_back=True if tell else None)
         claim_log(d, "%s, claimed by hand: %s" % (task, "released" if p.returncode == 0 else
                                                   "its claim was already over"))
     return done, failed
@@ -3479,7 +3513,7 @@ def said_claim_news(d):
     if lost_notice(d):
         said_lost(d)
     for task in read_kept(d)["given_back"]:
-        change_kept(d, task)
+        change_kept(d, task, given_back=False)
 
 
 def lease_seconds(lease):
@@ -3609,7 +3643,8 @@ def lease_keep_once(d, name, log):
     if alive == "dead":
         if not holds_claims(d):
             find_hand_claims(d, log)
-        if muster_release_dead(name, d, "its lease keeper"):
+        by = "its lease keeper"
+        if muster_release_dead(name, d, by) if holds_claims(d) else seen_dead(name, d, meta, by):
             if load_status(d).get("state") in ACTIVE:
                 set_status(d, "exited", message="the worker's pane or program is gone")
             log("the worker is dead; its claims are given back; leaving")
@@ -4447,6 +4482,8 @@ def _retask(a, d, extra):
     set_told_lost(d, claim["task"], False)
     if swapped:  # no more notices of losing the task it is taken off
         set_told_lost(d, old["task"])
+    if held:  # from here on the keeper releases it, should this process not get to that
+        change_kept(d, old["task"], dict(old, over=True))
     with claim_lock(d):
         write_claim(d, claim)
     os.chmod(d, 0o700)  # it holds the claim's token
@@ -4490,13 +4527,14 @@ def _retask(a, d, extra):
     # The muster calls come after the delivery, which must follow the swap as closely as it can.
     gave = ""
     if held:
-        p = muster_as(old, ["release", old["task"], "--note", "-"],
-                      stdin="rex-agent: worker %s was retasked to %s.\n" % (name, claim["task"]))
+        p = give_up_claim(d, old["task"], old,
+                          "rex-agent: worker %s was retasked to %s.\n" % (name, claim["task"]))
         if p.returncode == 0:
             gave = "released"
         else:
-            gave = "couldn't release (%s); its lease ends at %s" % (muster_problem(p),
-                                                                   old.get("lease_until"))
+            gave = "couldn't release (%s); %sits lease ends at %s" % (
+                muster_problem(p), "" if p.returncode == 4 else "the lease keeper tries again, and ",
+                old.get("lease_until"))
         claim_log(d, "retask: %s: %s" % (old["task"], gave))
     elif swapped:
         gave = "its claim was already over"
@@ -11878,6 +11916,7 @@ def fanout_next(f, passed=()):
     for n in all_runs():
         if load_status(run_dir(n)).get("state") not in ENDED:
             held[(live_claim(run_dir(n)) or {}).get("task")] = n
+            held.update((t, n) for t, c in kept_claims(run_dir(n)).items() if not c.get("over"))
     for w in f["workers"]:
         if fanout_worker(w)[0] == "busy":  # one answered in its tab may take its task again
             held[w["task"]] = w["name"]
@@ -12518,9 +12557,11 @@ def muster_tokens():
     out = [("a claim token", os.environ.get("MUSTER_TOKEN"))]
     for name in all_runs():
         # `retask` moves muster.json to the new claim, and meta.json may still hold the one before.
-        meta = held(name, "meta.json")
-        for claim in (held(name, "muster.json"),
-                      meta.get("muster") if isinstance(meta, dict) else None):
+        meta, kept = held(name, "meta.json"), held(name, KEPT_CLAIMS)
+        by_hand = kept.get("claims") if isinstance(kept, dict) else None
+        for claim in [held(name, "muster.json"),
+                      meta.get("muster") if isinstance(meta, dict) else None] \
+                + (list(by_hand.values()) if isinstance(by_hand, dict) else []):
             if isinstance(claim, dict):
                 out.append(("a claim token", claim.get("token")))
     roots = [os.path.join(_real_home(), ".config"), os.environ.get("XDG_CONFIG_HOME") or ""]

@@ -378,6 +378,15 @@ class DeadWorkerTest(Base):
         self.assertEqual(self.holder("p-2"), NAME)
         self.assertTrue(self.turn())
 
+    def test_an_alive_look_by_status_between_two_dead_ones_starts_over(self):
+        # It looks a second time before it gives anything back, and may then find the worker back.
+        self.worker("claim", "p-2")
+        self.turn()
+        for self.liveness in ("dead", "alive", "dead"):
+            self.now += 100
+            self.assertFalse(self.ra.muster_release_dead(NAME, self.d, "a test"))
+        self.assertEqual((self.holder("p-1"), self.holder("p-2")), (NAME, NAME))
+
     def test_a_resume_prompt_or_turns_end_between_two_dead_looks_starts_over(self):
         self.end_own_task()
         self.worker("claim", "p-2")
@@ -558,8 +567,8 @@ class FanoutTest(Base):
 class TokenTest(Base):
     def test_a_kept_claims_token_is_one_that_no_comment_may_hold(self):
         self.worker("claim", "p-2")
+        token = self.muster.tasks["p-2"]["token"] = "4c" * 32  # a real one's length
         self.turn()
-        token = self.muster.tasks["p-2"]["token"]
         # Never the user's own token files, nor this process's own claim.
         with mock.patch.object(self.ra, "_real_home", lambda: self.tmp.name), \
                 mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.tmp.name}):
