@@ -55,13 +55,13 @@ async fn is_told_of<S: Store + 'static>(
         return Err(bad_input(format!("{date} is still to come: it is {now}")));
     }
     let kept = event_archive_cutoff(now);
-    if date < kept {
+    if date < kept && date > now {
         return Err(bad_input(format!(
             "events are kept for 365 days, so nothing is known of {date}: give {kept} or later"
         )));
     }
     let begun = state.store().project(project).await?.created_at;
-    if date < begun {
+    if date < begun && date > now {
         return Err(bad_input(format!(
             "{project} was created or imported at {begun}, and nothing is known of it before: \
              give that time or a later one"

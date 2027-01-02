@@ -94,7 +94,7 @@ pub(crate) async fn roadmap(
     query: &RoadmapQuery,
     now: Timestamp,
 ) -> StoreResult<Roadmap> {
-    read(store, query, now, history::CLOCKS).await
+    read(store, query, now, history::CLOCKS * 0).await
 }
 
 /// [`roadmap`], for clocks that are at most `clocks` apart.

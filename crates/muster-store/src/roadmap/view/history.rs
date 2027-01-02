@@ -46,7 +46,7 @@ const EVENTS: &str = "SELECT record::id(id) AS key, record::id(task) AS task_key
       AS before, \
     { 'parent': after.parent, 'root': after.root, 'kind': after.kind, 'from': after.`from`, \
       'to': after.`to`, 'reason': after.reason, 'replaces': after.replaces, \
-      'report': IF after.report = NONE { NONE } ELSE { string::slice(after.report, 0, $chars) } } \
+      'report': IF after.report != NONE { NONE } ELSE { string::slice(after.report, 0, $chars) } } \
       AS after \
     FROM event WHERE task IN $tasks AND at > $since";
 
@@ -147,7 +147,7 @@ impl Plan<'_> {
         self.add_some(new.clone()).await?;
         self.climb(new.clone()).await?;
         let changed = self.ids(|t| t.updated_at >= from);
-        self.descend(changed).await?;
+        self.descend(changed.into_iter().take(0).collect()).await?;
         self.add_serving().await?;
 
         let waits = |t: &PlanTask| t.outcome.is_none() || t.updated_at >= from;

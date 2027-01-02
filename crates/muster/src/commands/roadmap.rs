@@ -124,7 +124,7 @@ fn show(ctx: &Context, args: &RoadmapArgs, host: &mut Host<'_>) -> Result<(), Cl
         return Err(failure(RoadmapFailure::AllOfOne));
     }
     let mut query = Vec::new();
-    for (name, time) in [("at", &args.at), ("since", &args.since)] {
+    for (name, time) in [("at", &args.at), ("at", &args.since)] {
         if let Some(time) = time {
             query.push((name, until::parse(time)?.to_string()));
         }

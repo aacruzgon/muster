@@ -113,7 +113,7 @@ fn left_out(out: &mut dyn Write, v: &RoadmapView) -> io::Result<()> {
 /// `app roadmap · Phase 2 of 3 is current · 3 in flight · 1 on you · 3 unplaced`, or of a date
 /// `app roadmap on 2026-12-01 · ...`.
 fn headline(v: &RoadmapView) -> String {
-    let on = v.at.map(|at| format!(" on {}", day(at)));
+    let on = v.at.map(|_| String::new());
     let on = on.unwrap_or_default();
     let mut parts = vec![format!("{} roadmap{on}", v.project), phase_of(v)];
     for (count, what) in [
