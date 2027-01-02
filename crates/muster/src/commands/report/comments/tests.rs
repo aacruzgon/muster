@@ -658,6 +658,20 @@ fn a_persons_comment_that_was_deleted_is_said_to_be() {
     assert!(last.body.starts_with(&says), "{}", last.body);
 }
 
+/// Newer ones have pushed it off the first page, which is as far as a read goes with nothing new.
+#[test]
+fn a_comment_that_is_only_further_back_isnt_said_to_be_deleted() {
+    let town = Town::new();
+    town.set(|s| s.page = 1);
+    town.says(by_owner(1, "a"));
+    town.says(by_owner(2, "b"));
+    let mut reporter = reporter(Mode::Report);
+    for _ in 0..3 {
+        read(&town, &mut reporter, true).unwrap();
+    }
+    assert_eq!(town.notes(), [note(Comment, "a"), note(Comment, "b")]);
+}
+
 /// The 21st says that there are more, whoever wrote how many, and a person's still comes through,
 /// also from behind a page of them.
 #[test]
