@@ -25,13 +25,13 @@ mod helper;
 mod token_fd;
 
 use std::ffi::OsString;
-use std::io::Write as _;
 
 use muster_api::Problem;
 use muster_core::ExitCode;
 
 use crate::cli::{Cli, parse_error_exit};
 use crate::commands::Output;
+use crate::commands::shared::format::under;
 use crate::config::Environment;
 
 /// Runs `muster` with `args` (the program's name first) in `env`, prints what the
@@ -88,21 +88,52 @@ fn refusal(text: &str) -> String {
     what.strip_prefix("error: ").unwrap_or(&what).to_owned()
 }
 
-/// Prints a problem on stderr: the object on one line, or `muster: <detail>`.
+/// Prints a problem on stderr: the object on one line, or `muster: <detail>` with what a
+/// terminal would act on written out and its later lines indented, since a detail may repeat what
+/// somebody wrote.
 fn print_problem(problem: &Problem, output: Output) {
-    let mut stderr = std::io::stderr().lock();
     // Nothing to do if stderr itself is gone.
-    let _ = match output {
-        Output::Json => serde_json::to_writer(&mut stderr, problem)
-            .map_err(std::io::Error::from)
-            .and_then(|()| writeln!(stderr)),
-        Output::Human => writeln!(stderr, "muster: {}", problem.detail()),
-    };
+    let _ = write_problem(&mut std::io::stderr().lock(), problem, output);
+}
+
+fn write_problem(
+    out: &mut dyn std::io::Write,
+    problem: &Problem,
+    output: Output,
+) -> std::io::Result<()> {
+    match output {
+        Output::Json => {
+            serde_json::to_writer(&mut *out, problem)?;
+            writeln!(out)
+        }
+        Output::Human => writeln!(out, "muster: {}", under(problem.detail(), "        ")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::refusal;
+    use muster_api::Problem;
+    use muster_core::ExitCode;
+
+    use super::{Output, refusal, write_problem};
+
+    /// A problem may repeat what an agent wrote. `--json` gives it as it is, for a program.
+    #[test]
+    fn hidden_characters_in_a_problem_are_written_out() {
+        let detail = "no task \u{1b}[2Ja\u{202e}b\u{9b}c\n\tnext";
+        let problem = Problem::new(ExitCode::NotFound, detail).unwrap();
+        let printed = |output| {
+            let mut out = Vec::new();
+            write_problem(&mut out, &problem, output).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            printed(Output::Human),
+            "muster: no task \\u{1b}[2Ja\\u{202e}b\\u{9b}c\n        \tnext\n"
+        );
+        let json: serde_json::Value = serde_json::from_str(&printed(Output::Json)).unwrap();
+        assert_eq!(json["detail"], detail);
+    }
 
     #[test]
     fn a_refusal_keeps_what_clap_says_is_missing_and_drops_the_usage() {

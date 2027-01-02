@@ -8,6 +8,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, EventId, TaskId};
+use crate::note::readable;
 
 /// What an agent can be told: one set for the holder's kinds and the subscribers', which
 /// grows in `/v1` (docs/versioning.md). Readiness is computed, not an event, so "became
@@ -233,8 +234,9 @@ pub struct HealthChange {
 
 /// What a run's, a decision's or a plan's notice says after its task, such as `pr: ci → audit
 /// (head 3f2a1c9)`: one line, at most [`NoticeDetail::MAX_CHARS`] characters. It can quote what an
-/// agent wrote (a reason, a question, an answer), so runs of whitespace become one space and
-/// other control characters go; longer text ends with `…`, and the whole of it is in the task.
+/// agent wrote (a reason, a question, an answer), so runs of whitespace become one space, other
+/// control characters go, and what wouldn't be seen or turns text round is written out
+/// ([`readable`]); longer text ends with `…`, and the whole of it is in the task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
 pub struct NoticeDetail(String);
@@ -246,29 +248,58 @@ impl NoticeDetail {
 
     /// `text` as a notice shows it.
     pub fn new(text: &str) -> Self {
-        let mut line = String::new();
-        for word in text.split_whitespace() {
-            let start = line.len();
-            if start > 0 {
-                line.push(' ');
-            }
-            let bare = line.len();
-            line.extend(word.chars().filter(|c| !c.is_control()));
-            if line.len() == bare {
-                line.truncate(start);
-            }
-        }
-        if line.chars().count() > Self::MAX_CHARS {
-            line = line.chars().take(Self::MAX_CHARS - 1).collect();
-            line.push('…');
-        }
-        Self(line)
+        // Before the cut, since a character written out is longer.
+        Self(cut(readable(&flat(text)).into_owned()))
     }
 
     /// The line.
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// `text` on one line of at most [`NoticeDetail::MAX_CHARS`] characters, as a detail is, but with
+/// no character written out: for what a program reads, such as a terminal's own report.
+#[must_use]
+pub fn short_line(text: &str) -> String {
+    cut(flat(text))
+}
+
+/// `text` with each run of whitespace one space and every other control character gone.
+fn flat(text: &str) -> String {
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let start = line.len();
+        if start > 0 {
+            line.push(' ');
+        }
+        let bare = line.len();
+        line.extend(word.chars().filter(|c| !c.is_control()));
+        if line.len() == bare {
+            line.truncate(start);
+        }
+    }
+    line
+}
+
+/// `line` in at most [`NoticeDetail::MAX_CHARS`] characters, `…` where it was cut.
+fn cut(line: String) -> String {
+    if line.chars().count() <= NoticeDetail::MAX_CHARS {
+        return line;
+    }
+    let mut short: String = line.chars().take(NoticeDetail::MAX_CHARS - 1).collect();
+    // No half of a character that was written out: the longest is `\u{10ffff}`.
+    if let Some(at) = short.rfind('\\') {
+        let tail = &short[at..];
+        let begun = tail.starts_with("\\u{") || "\\u{".starts_with(tail);
+        if begun && !tail.contains('}') && tail.len() < 10 {
+            short.truncate(at);
+        }
+    }
+    // What joined an emoji to a part that is cut off: read back, it would be written out.
+    short.truncate(short.trim_end_matches(['\u{200d}', '\u{fe0f}']).len());
+    short.push('…');
+    short
 }
 
 impl From<String> for NoticeDetail {
@@ -676,6 +707,41 @@ mod tests {
         let long = NoticeDetail::new(&"a b\n".repeat(200));
         assert_eq!(NoticeDetail::new(long.as_str()), long);
         assert_eq!(String::from(long.clone()), long.as_str());
+    }
+
+    /// A push puts a detail into an agent's session.
+    #[test]
+    fn a_detail_writes_out_what_hides_in_it_and_still_fits_a_push() {
+        let of = |text: &str| NoticeDetail::new(text).as_str().to_owned();
+        assert_eq!(
+            of("drop \u{202e}it\u{200b}? \u{26a0}\u{fe0f} \u{1b}ok"),
+            "drop \\u{202e}it\\u{200b}? \u{26a0}\u{fe0f} ok"
+        );
+        // Written out, a character is up to ten, and the cut leaves none of them half.
+        let long = of(&"\u{202e}".repeat(200));
+        assert_eq!(long, format!("{}…", "\\u{202e}".repeat(24)));
+        for before in 180..=200 {
+            let long = of(&format!("{}\u{10ffff} and more", "a".repeat(before)));
+            assert!(long.chars().count() <= NoticeDetail::MAX_CHARS, "{long}");
+            assert!(!long.replace("\\u{10ffff}", "").contains('\\'), "{long}");
+        }
+    }
+
+    /// The store reads a detail back through the same rule, so what was cut has to stay as it is,
+    /// wherever in an emoji the cut fell.
+    #[test]
+    fn a_detail_that_was_cut_is_read_back_as_it_was_written() {
+        for emoji in [
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "1\u{fe0f}\u{20e3}",
+        ] {
+            for before in 190..=200 {
+                let text = format!("{}{emoji} and more", "a".repeat(before));
+                let detail = NoticeDetail::new(&text);
+                assert_eq!(NoticeDetail::new(detail.as_str()), detail, "{before}");
+            }
+        }
     }
 
     #[test]
