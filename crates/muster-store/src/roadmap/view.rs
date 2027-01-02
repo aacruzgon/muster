@@ -345,7 +345,9 @@ impl<'a> Plan<'a> {
     async fn beside(&mut self, id: &TaskId) -> Result<(), Fail> {
         let parent = self.tasks.get(id).and_then(|task| task.parent.clone());
         if let Some(parent) = parent.filter(|parent| !self.walked.contains(parent)) {
-            self.children(BTreeSet::from([parent])).await?;
+            self.children(BTreeSet::from([parent.clone()])).await?;
+            // What is under those hasn't been read, as a plan of a date may need it to be.
+            self.walked.remove(&parent);
         }
         Ok(())
     }
