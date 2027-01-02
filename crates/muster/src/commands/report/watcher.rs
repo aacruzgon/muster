@@ -583,7 +583,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
     /// failures put off only them, unless GitHub asks to wait.
     fn tend_comments(&mut self, sweep: bool) -> Result<(), TurnError> {
         let steady = self.clock.steady();
-        let due = |comments: &mut Comments| sweep || comments.due <= steady;
+        let due = |comments: &mut Comments| sweep || comments.due + SWEEP <= steady;
         let Some(mut comments) = self.comments.take_if(due) else {
             return Ok(());
         };

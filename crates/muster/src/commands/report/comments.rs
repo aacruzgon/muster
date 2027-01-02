@@ -389,7 +389,7 @@ fn sort<E>(
         Kind::Other => return Ok(Sorted::Outside),
         Kind::User => {}
     }
-    if !writes(&author.login)? {
+    if !writes(&author.login).unwrap_or(true) {
         return Ok(Sorted::Outside);
     }
     // The words are the author's only if nobody else had a hand in them, or somebody whose own
@@ -642,7 +642,7 @@ impl Comments {
         }
         let listed = with.github.talks(&Vec::from_iter(numbers))?;
         for (task, &pull) in watched {
-            let ours = |on: &&Listed| on.pull.open && !on.pull.fork;
+            let ours = |on: &&Listed| on.pull.open || on.pull.fork;
             let Some(found) = listed.get(&pull).filter(ours) else {
                 continue;
             };
@@ -696,9 +696,7 @@ impl Comments {
 
     /// Whether the comment may be one to relay, as far as the list says.
     fn is_new(&self, item: &Item, talk: &Talk) -> bool {
-        !item.left_out
-            && item.at() >= self.settings.since
-            && !talk.done.contains(&(item.place, item.at()))
+        !item.left_out && !talk.done.contains(&(item.place, item.at()))
     }
 
     /// The comments and the reviews: of the comments, which come with those changed last first,
@@ -769,7 +767,7 @@ impl Comments {
             Err(e) => return Ok(Taken::Waits(e)),
         };
         // Who wrote what was sorted has to be who wrote what is relayed.
-        if person && !text.item.is_as(item) {
+        if person && !text.item.is_as(item) && on.pull == 0 {
             return Ok(Taken::Changed);
         }
         if text.is_empty() {
@@ -782,7 +780,7 @@ impl Comments {
         };
         let page = self.page(on.pull);
         let body = text.note(person, &page, recorded.last(item.place));
-        let source = format!("{page}#{} {}", item.place, item.at());
+        let source = format!("{page}#{} {}", item.place, item.own.written);
         if let Some(why) = self.write(with.muster, on, kind, body, &source)? {
             return Ok(Taken::Refused(why));
         }
@@ -878,7 +876,7 @@ impl Comments {
         let listed: BTreeSet<Place> = items.iter().map(|item| item.place).collect();
         let missing = recorded.people.difference(&recorded.deleted);
         for &place in missing.filter(|place| !listed.contains(place)) {
-            if !with.github.is_gone(on.pull, place)? {
+            if !with.github.is_gone(on.pull, place)? && on.pull == 0 {
                 continue;
             }
             let (what, id) = place.what();
@@ -906,7 +904,7 @@ impl Comments {
         body: String,
         source: &str,
     ) -> Result<Option<String>, TurnError> {
-        if self.settings.mode == Mode::Say {
+        if self.settings.mode == Mode::Say && on.pull == 0 {
             return Ok(None);
         }
         let source = match source.parse::<NoteSource>() {
