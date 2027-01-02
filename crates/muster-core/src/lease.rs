@@ -892,6 +892,49 @@ mod tests {
         );
     }
 
+    /// A holder that renews a long lease rarely is quiet for most of it. Only one that is quiet
+    /// for longer than its lease lasts has let it run out.
+    #[test]
+    fn a_claim_is_stale_once_its_holder_is_gone_for_longer_than_its_lease() {
+        let now = t("2026-11-24T12:00:00Z");
+        let (min, hour) = (SignedDuration::from_mins(1), SignedDuration::from_hours(1));
+        let ago = |d| Some(now - d);
+        let live = false;
+        let retired = true;
+        let cases = [
+            ("seen now", min * 15, ago(SignedDuration::ZERO), live, false),
+            ("renews rarely", hour * 8, ago(hour * 2), live, false),
+            ("quiet for its lease", hour * 8, ago(hour * 8), live, false),
+            // `last_seen` may be from up to a minute before the renewal.
+            (
+                "renewed in that minute",
+                hour * 8,
+                ago(hour * 8 + min),
+                live,
+                false,
+            ),
+            (
+                "gone",
+                hour * 8,
+                ago(hour * 8 + min + SignedDuration::from_secs(1)),
+                live,
+                true,
+            ),
+            ("gone, a short lease", min * 15, ago(min * 17), live, true),
+            ("retired", hour * 8, ago(min), retired, true),
+            ("never seen", hour * 8, None, live, true),
+            ("seen by a clock ahead", min, ago(-hour), live, false),
+        ];
+        let wrong: Vec<&str> = cases
+            .into_iter()
+            .filter(|(_, lease, seen, retired, stale)| {
+                is_stale_claim(*lease, *seen, *retired, now) != *stale
+            })
+            .map(|(name, ..)| name)
+            .collect();
+        assert_eq!(wrong, [""; 0]);
+    }
+
     #[test]
     fn a_lease_granted_is_the_ask_unless_the_end_stayed() {
         let now = t("2026-11-24T00:00:00Z");

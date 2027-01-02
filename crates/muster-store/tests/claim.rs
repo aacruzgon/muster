@@ -46,16 +46,17 @@ use std::time::Duration;
 use gave_up::{GaveUp, GaveUps};
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, BlockedOn, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, Credential, ExitCode,
-    GateError, IdempotencyKey, LastClaim, Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind,
-    Outcome, Priority, ProjectKey, ProjectName, RenewMode, Repeat, Status, Task, TaskId, TaskKind,
-    Title, Versionstamp,
+    AgentId, AgentKind, BlockedOn, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, Credential,
+    ExitCode, GateError, IdempotencyKey, LastClaim, Lease, LeaseLost, Link, LinkKind, NotReady,
+    NoteKind, Outcome, Priority, ProjectKey, ProjectName, RenewMode, Repeat, Status, Task, TaskId,
+    TaskKind, Title, Versionstamp,
 };
 use muster_store::migrate;
 use muster_store::{
-    BlockRequest, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions,
-    Connection, Credentials, MalformedTaskKeys, Missing, NewNote, NewTask, Password, ReadyQuery,
-    RequestHash, Store, StoreError, StoredResponse, SurrealStore, WriteContext, Written,
+    AgentReport, BlockRequest, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest,
+    ConnectOptions, Connection, Credentials, MalformedTaskKeys, Missing, NewNote, NewTask,
+    Password, ReadyQuery, RequestHash, Store, StoreError, StoredResponse, SurrealStore,
+    WriteContext, Written,
 };
 use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
@@ -1986,6 +1987,63 @@ fn a_release_races_a_renewal_and_either_order_ends_released() {
             );
             assert_eq!(last.token, a.token);
         }
+    });
+}
+
+/// Judged by its own lease, not the server's default: a holder with a long lease makes few
+/// requests, and one that is gone is told from it once its lease has run out.
+#[test]
+fn a_claim_is_stale_only_when_its_holder_is_gone_for_longer_than_its_own_lease() {
+    const MIN: i64 = 60;
+    const HOUR: i64 = 60 * MIN;
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let (long, short) = (create(&store, "long").await, create(&store, "short").await);
+        let seen = async |who: &str, now| {
+            let agent = agent(who);
+            let report = AgentReport {
+                agent: &agent,
+                kind: AgentKind::Claude,
+                model: None,
+                launcher: None,
+                run: None,
+                orchestrator: None,
+            };
+            store.touch_agent(report, now).await.unwrap();
+        };
+        let stale = async |after: i64| {
+            let found = store.stale_claims(t0() + secs(after), secs(15 * MIN)).await;
+            let found = found.unwrap().expect("this store records agents");
+            found.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        seen(A, t0()).await;
+        let held = claim(&store, A, t0(), &long, 8 * HOUR).await;
+        seen(B, t0()).await;
+        let _ = claim(&store, B, t0(), &short, 15 * MIN).await;
+        assert_eq!(stale(15 * MIN).await, [""; 0]);
+        // Two hours later the long one may well be kept, and the short one isn't.
+        assert_eq!(stale(2 * HOUR).await, [short.to_string()]);
+
+        // A renewal less than a minute after the last request doesn't move `last_seen`.
+        let soon = t0() + secs(50);
+        seen(A, soon).await;
+        let renewed = renew(&store, A, soon, &long, &held.token, 8 * HOUR).await;
+        assert_eq!(renewed.unwrap().lease_until, soon + secs(8 * HOUR));
+        assert_eq!(stale(8 * HOUR + 40).await, [short.to_string()]);
+        // The holder is really gone: its lease has run out too.
+        let both = [long.to_string(), short.to_string()];
+        assert_eq!(stale(8 * HOUR + 61).await, both);
+        // Another request of its, and it isn't.
+        seen(A, t0() + secs(7 * HOUR)).await;
+        assert_eq!(stale(8 * HOUR + 61).await, [short.to_string()]);
+
+        // A claim from before lengths were recorded is judged by the server's default.
+        let unset = format!("UPDATE {} SET claim.lease = NONE;", record(&long));
+        let _ = one(&server, &unset).await;
+        assert_eq!(stale(7 * HOUR + 15 * MIN).await, [short.to_string()]);
+        assert_eq!(stale(7 * HOUR + 17 * MIN).await, both);
     });
 }
 
