@@ -3,7 +3,7 @@
 //!
 //! - `sort` says whose word a comment is, as a pure function but for GitHub's answers about a
 //!   login's permission.
-//! - [`Comments`] finds what is new, writes it down once, and says when one was deleted.
+//! - `Comments` finds what is new, writes it down once, and says when one was deleted.
 //!
 //! **What was written down is Muster's to know.** A note names its source, the comment's link and
 //! the time of its last edit, and a task takes each source once. So nothing here has to survive a
