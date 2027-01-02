@@ -5,6 +5,9 @@
 //! differs from the plan now only by the tasks that have changed since, and by what those brought
 //! with them or left behind. Their events since are all that is read of any history.
 //!
+//! What those events name is followed too. Naming a root writes nothing on the one before it, so a
+//! plan that was closed by then is found only by the new root's event.
+//!
 //! **It is bounded** as the plan is, by [`MOST_TASKS`] and by time. The epics' events are always
 //! read, since without them there is no plan to show. A task whose own there is no time for is
 //! named in [`PlanHistory::unread`], and the answer says that something was left out.
@@ -94,21 +97,27 @@ impl Plan<'_> {
 
         let mut history = Vec::new();
         let (mut told, mut unread) = (BTreeSet::new(), BTreeSet::new());
-        let mut waited = BTreeSet::new();
+        let (mut over, mut waited) = (BTreeSet::new(), BTreeSet::new());
         for _ in 0..LEVELS {
-            self.gather(&new, from, &mut waited).await?;
+            self.gather(&new, &over, from, &mut waited).await?;
             let events = self.events(from, since, &mut told, &mut unread).await?;
             let back = events.iter().flat_map(PlanEvent::brings_back);
             new = back
                 .filter(|id| !self.tasks.contains_key(*id))
                 .cloned()
                 .collect();
+            // One that is here may have been read without what is under it.
+            let were_over = events.iter().flat_map(PlanEvent::was_under);
+            over = were_over
+                .filter(|id| !self.walked.contains(*id))
+                .cloned()
+                .collect();
             history.extend(events);
-            if new.is_empty() {
+            if new.is_empty() && over.is_empty() {
                 break;
             }
         }
-        self.truncated |= !new.is_empty();
+        self.truncated |= !new.is_empty() || !over.is_empty();
         let epics = self.tasks.values().filter(|t| t.kind == TaskKind::Epic);
         let epics = epics.map(|t| t.id.clone()).collect();
         self.gates(&epics).await?;
@@ -135,19 +144,20 @@ impl Plan<'_> {
         self.add(&new.into_iter().collect()).await
     }
 
-    /// Reads `new` with what each is under, what is under each task that has changed since `from`,
-    /// and what runs made for any of them; then what blocks those that are open or may have been,
-    /// but for the tasks in `waited`, for which it has been read.
+    /// Reads `new` with what each is under, what is under each task that has changed since `from`
+    /// or is in `over`, and what runs made for any of them; then what blocks those that are open or
+    /// may have been, but for the tasks in `waited`, for which it has been read.
     async fn gather(
         &mut self,
         new: &BTreeSet<TaskId>,
+        over: &BTreeSet<TaskId>,
         from: Timestamp,
         waited: &mut BTreeSet<TaskId>,
     ) -> Result<(), Fail> {
         self.add_some(new.clone()).await?;
         self.climb(new.clone()).await?;
-        let changed = self.ids(|t| t.updated_at >= from);
-        self.descend(changed).await?;
+        let over = self.ids(|t| t.updated_at >= from || over.contains(&t.id));
+        self.descend(over).await?;
         self.add_serving().await?;
 
         let waits = |t: &PlanTask| t.outcome.is_none() || t.updated_at >= from;
