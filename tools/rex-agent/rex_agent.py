@@ -5648,10 +5648,11 @@ def _decoded(found):
 def _mentioned(text):
     """The mention of a coding agent in TEXT, a body or a line with one, or None. GitHub, GraphQL, JSON,
     Markdown and a shell each read backslashes their own way, so TEXT is read every way: as written,
-    with each escape decoded, with each as a blank, and with the backslashes gone, each of these also
-    with its entities decoded. A mention in any reading counts: a needless refusal costs a rewording,
-    and a missed mention starts an agent."""
-    for reading in (text, _ESCAPE.sub(_decoded, text), _ESCAPE.sub(" ", text), text.replace("\\", "")):
+    with each escape decoded, with each as a blank, with the backslashes gone, and with the `\\u` ones
+    decoded and the others as blanks, each of these also with its entities decoded. A mention in any
+    reading counts: a needless refusal costs a rewording, and a missed mention starts an agent."""
+    for reading in (text, _ESCAPE.sub(_decoded, text), _ESCAPE.sub(" ", text), text.replace("\\", ""),
+                    _ESCAPE.sub(lambda found: " " if found[3] else _decoded(found), text)):
         found = _MENTION.search(reading) or _MENTION.search(html.unescape(reading))
         if found:
             return found[0]
@@ -6568,6 +6569,15 @@ def beyond_rule(command, cwd):
     return None
 
 
+def _guard_failed(error):
+    """The refusal where a hook that refuses calls fails itself: a hook that fails lets its call run."""
+    what = ("%s: %s" % (type(error).__name__, error)).encode("ascii", "backslashreplace").decode()[:200]
+    return ("rex-agent blocked this: its guard failed on it (%s), so it can't tell whether it is "
+            "allowed. Try it another way, as a shorter command with long text in a file. If ordinary "
+            "calls are refused like this too, that is a bug in rex-agent: stop, and quote this message "
+            "in your report." % what)
+
+
 def guard_reason(command, cwd):
     """Reason a worker shell command is blocked, or None."""
     def out_of_time(*_):
@@ -6580,6 +6590,8 @@ def guard_reason(command, cwd):
     except (RecursionError, _OutOfTime):  # a hook that fails or times out lets the command run
         return ("rex-agent blocked this command: it nests too deeply, is too long, or has text after "
                 "a NUL in a $'...', for the guard to read.")
+    except BaseException as e:  # whatever fails in one rule must not switch off the others
+        return _guard_failed(e)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, before)
@@ -7941,24 +7953,49 @@ def subagent_update(d, event, data):
                 del running[key]
 
 
+def refusing_hook(event, d):
+    """The hooks that may refuse a call: `guard` and `subagent` of Claude Code, which blocks on exit 2,
+    and `agy-guard` and `agy-subagent` of Antigravity, which blocks on a deny on exit 0. Whatever they
+    raise, they refuse the call, since a hook that fails lets it run."""
+    try:
+        # The claim as it is now, not as the worker was launched (retask): the guard reads MUSTER_TASK.
+        os.environ.update(muster_worker_env(d))
+        data = json.loads(sys.stdin.read() or "{}")
+        if event == "agy-guard":
+            agy_guard(data)
+        elif event == "agy-subagent":
+            agy_subagent_guard(data)
+        elif event == "subagent":
+            subagent_guard(d, data)
+        else:
+            guard(data)
+    except BaseException as e:
+        if event in ("guard", "subagent") and isinstance(e, SystemExit) and e.code == 2:
+            raise  # the refusal itself
+        if event.startswith("agy-"):
+            print(json.dumps({"decision": "deny", "reason": _guard_failed(e)}))
+            return
+        sys.stderr.write(_guard_failed(e) + "\n")
+        sys.exit(2)
+    if event == "guard":
+        try:
+            audit_push_before(d, data)
+        except Exception:
+            pass  # no record of the branch: audit_push then has the auditor report by hand
+
+
 def cmd_hook(a):
     d = os.environ.get("REX_AGENT_RUN")
     if not d or not os.path.isdir(d):
         if a.event in ("agy-start", "agy-pre-invocation", "agy-stop", "agy-post-tool"):
             print("{}")
         return  # not a rex-agent worker: do nothing
+    if a.event in ("guard", "subagent", "agy-guard", "agy-subagent"):
+        return refusing_hook(a.event, d)
     # The claim as it is now, not as the worker was launched (retask): the guard reads MUSTER_TASK.
     os.environ.update(muster_worker_env(d))
     if a.event == "session-start":
         add_env_line(d)
-    if a.event == "guard":
-        try:
-            data = json.loads(sys.stdin.read() or "{}")
-            guard(data)
-            audit_push_before(d, data)
-        except (ValueError, KeyError, OSError, subprocess.SubprocessError):
-            pass  # no record of the branch: audit_push then has the auditor report by hand
-        return
     if a.event == "pushed":
         try:
             data = json.loads(sys.stdin.read() or "{}")
@@ -7969,18 +8006,6 @@ def cmd_hook(a):
         if said:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
                                                      "additionalContext": said}}))
-        return
-    if a.event == "agy-guard":
-        try:
-            agy_guard(json.loads(sys.stdin.read() or "{}"))
-        except ValueError:
-            pass
-        return
-    if a.event == "agy-subagent":
-        try:
-            agy_subagent_guard(json.loads(sys.stdin.read() or "{}"))
-        except ValueError:
-            pass
         return
     if a.event == "agy-post-tool":
         try:
@@ -7998,12 +8023,6 @@ def cmd_hook(a):
             print(json.dumps({"overwriteResult": "\n".join(lines)}))
         else:
             print("{}")
-        return
-    if a.event == "subagent":
-        try:
-            subagent_guard(d, json.loads(sys.stdin.read() or "{}"))
-        except ValueError:
-            pass
         return
     if a.event in ("subagent-done", "subagent-stop"):
         try:

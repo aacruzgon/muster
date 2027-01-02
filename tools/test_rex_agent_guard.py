@@ -5,6 +5,7 @@ only mentions for a command it runs. Nothing is run; Rex is never called.
 Run: python3 -I -B -m unittest discover -s tools -p 'test_rex_agent_guard.py'
 """
 
+import argparse
 import contextlib
 import io
 import json
@@ -920,6 +921,64 @@ class GuardShellTest(launch.Base):
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
             self.assertIsNone(self.ra.guard_reason("gh issue edit 5 --add-assignee @copilot", self.tmp.name))
 
+    def test_a_rule_that_fails_refuses_the_command(self):
+        """A hook that fails lets its command run, so a failure in any rule refuses it."""
+        for name in ("_segments", "merge_rule", "worker_pr_only_repo", "comment_rule", "mention_rule", "persons_decision",
+                     "muster_force", "muster_outside", "renames_session", "kill_rule", "beyond_rule"):
+            command = "gh pr merge 5" if name == "worker_pr_only_repo" else "true"
+            for error in (ValueError, TypeError, KeyError, MemoryError, SystemExit, KeyboardInterrupt):
+                with mock.patch.object(self.ra, name, side_effect=error("planted")):
+                    said = self.ra.guard_reason(command, self.tmp.name) or ""
+                self.assertIn("its guard failed on it (%s: " % error.__name__, said, name)
+
+    def test_a_hook_that_fails_refuses_the_call(self):
+        """Claude Code blocks on exit 2, Antigravity on a deny on exit 0; anything else runs the call."""
+        run = os.path.join(self.tmp.name, "run")
+        os.makedirs(run)
+        claude = {"tool_name": "Bash", "tool_input": {"command": "true"}, "cwd": self.tmp.name}
+        agy = {"toolCall": {"name": "run_command", "args": {"CommandLine": "true"}}}
+
+        def hook(event, data, name=None, error=RuntimeError("planted")):
+            out, err, code = io.StringIO(), io.StringIO(), None
+            with mock.patch.object(self.ra, name, side_effect=error) if name else contextlib.nullcontext(), \
+                    mock.patch.dict(os.environ, {"REX_AGENT_RUN": run}), \
+                    mock.patch.object(sys, "stdin", io.StringIO(data if isinstance(data, str) else json.dumps(data))), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    self.ra.cmd_hook(argparse.Namespace(event=event))
+                except SystemExit as e:
+                    code = e.code
+            return code, out.getvalue(), err.getvalue()
+
+        huge = "gh pr comment 5 -b '&#%s;'; pkill -x nosuch" % ("1" * 5000)
+        for event, data, name in (
+                ("guard", claude, "guard_reason"), ("guard", claude, "guard"), ("guard", claude, "muster_worker_env"),
+                ("guard", "not json", None), ("guard", "[1]", None), ("subagent", claude, "subagent_guard"),
+                ("subagent", "not json", None), ("agy-guard", agy, "guard_reason"), ("agy-guard", agy, "muster_worker_env"),
+                ("agy-guard", "not json", None), ("agy-subagent", agy, "agy_subagent_guard")):
+            code, out, err = hook(event, data, name)
+            if event.startswith("agy-"):
+                said = json.loads(out)
+                self.assertEqual((code, said["decision"]), (None, "deny"), (event, name))
+                said = said["reason"]
+            else:
+                self.assertEqual((code, out), (2, ""), (event, name))
+                said = err
+            self.assertIn("rex-agent blocked this", said, (event, name))
+            self.assertIn("quote this message in your report", said, (event, name))
+        self.assertEqual(hook("guard", claude, "guard_reason", SystemExit(0))[0], 2)
+        self.assertEqual(hook("guard", dict(claude, tool_input={"command": huge}))[0], 2)
+        # What is allowed still runs, also where the record that an auditor's push needs fails.
+        self.assertEqual(hook("guard", claude), (None, "", ""))
+        self.assertEqual(hook("guard", claude, "audit_push_before"), (None, "", ""))
+        self.assertEqual(hook("agy-guard", agy), (None, "", ""))
+
+    def test_a_body_that_the_reader_fails_on_is_refused(self):
+        """The hook lets a command run where the guard fails, whatever else is in the command."""
+        for body in ("&#%s;" % ("1" * 5000), r"\u{%s}" % ("f" * 5000)):
+            for command in ("gh pr comment 5 -b '%s'; pkill -x nosuch" % body, "$GH pr comment 5 -b '%s'; pkill -x nosuch" % body):
+                self.assertIn("rex-agent blocked", self.ra.guard_reason(command, self.tmp.name) or "", command[:40])
+
     def test_a_mention_counts_however_its_backslashes_and_entities_are_read(self):
         """GitHub, GraphQL, JSON, Markdown and a shell each read them their own way."""
         mentions = "(mentioning a coding agent"
@@ -929,6 +988,8 @@ class GuardShellTest(launch.Base):
                          r"\u0040copilot", r"\u{40}claude", r"x\u000A\u0040copilot",  # only decoded
                          r"x\a@copilot", r"x\u0061@copilot", r"@copilot\_x",  # only as a blank
                          r"x\n\u0040copilot",  # a blank for the `\n`, its character for the other
+                         r"x\t\u0040copilot", r"\u0040claude\\a",  # so for every other escape
+                         r"x\n@co\pilot", r"x\t@co\pilot",  # an escape that is its character beside blanks
                          r"@curso\r", r"@devi\n-ai-integration",  # only without backslashes
                          "@&#99;opilot", r"@\u0026#99;opilot", r"x\a&#64;copilot",  # with entities decoded
                          "@copilot&#45;x",  # only before they are
@@ -936,7 +997,8 @@ class GuardShellTest(launch.Base):
                          r"Done.\n@copilot"):
                 self.assertIn(mentions, self.ra.guard_reason(comment % body, self.tmp.name) or "", body)
             for body in (r"\nsomeone@copilot.example.com", r"\tsomeone@claude.example.com", r"see \@alice", r"C:\new\build @copilot-fan",
-                         r"\u0040claude/reviewers", "costs $5 &amp; a &lt;tag&gt;", r"ask copilot\nclaude"):
+                         r"\u0040claude/reviewers", "costs $5 &amp; a &lt;tag&gt;", r"ask copilot\nclaude",
+                         r"\u{ffffffffff} fine"):
                 self.assertIsNone(self.ra.guard_reason(comment % body, self.tmp.name), body)
             # Wherever a body is checked, and behind a variable that names the command.
             for command in (
