@@ -833,17 +833,18 @@ class SettleTest(Base):
 
     def test_a_retask_or_close_waits_for_it_and_then_says_so(self):
         self.keeper = None  # else a close that went on would stop this very process
-        for command, a in ((self.ra.cmd_retask, dict(task_id="p-2", brief=None, lease=None,
-                                                    release=True)),
-                           (self.ra.cmd_close, dict(done=False, blocked=None, force=False,
-                                                    remove_worktree=False))):
+        for command, holders, a in (
+                (self.ra.cmd_retask, "another spawn, retask or close of %s is under way" % NAME,
+                 dict(task_id="p-2", brief=None, lease=None, release=True)),
+                (self.ra.cmd_close, "a spawn or retask of it is under way",
+                 dict(done=False, blocked=None, force=False, remove_worktree=False))):
             err = io.StringIO()
             with self.ra.spawn_lock(NAME), contextlib.redirect_stderr(err), \
                     mock.patch.object(self.ra, "SPAWN_NAME_SECONDS", 0.2), \
                     self.assertRaises(SystemExit) as e:
                 command(argparse.Namespace(name=NAME, **a))
             self.assertEqual(e.exception.code, 3)
-            self.assertIn("is under way", err.getvalue())
+            self.assertIn(holders, err.getvalue())
             self.assertEqual((self.holder("p-1"), self.muster.calls), (NAME, []))
 
 
@@ -919,6 +920,71 @@ class SpawnTest(Base):
         self.keeper_turns(1)
         self.assertEqual((self.holder("p-2"), self.holder("q-3")), (None, self.OTHER))
         self.assertEqual(self.ra.read_kept(self.ra.run_dir(self.OTHER))["claiming"], [])
+
+    def answers(self, answer):
+        """The fake, with ANSWER(n, ask) in place of the Nth claim, whose own answer is ASK()."""
+        real, n = self.muster, [0]
+
+        def muster(args, **kw):
+            args = list(args)
+            if "claim" not in args:
+                return real(args, **kw)
+            if args[args.index("claim") + 1] == "--lease":  # of --next: the top ready one
+                args.insert(args.index("claim") + 1, "p-2")
+            n[0] += 1
+            return answer(n[0], lambda: real(args, **kw))
+
+        return mock.patch.object(self.ra, "muster", muster)
+
+    def not_kept(self):
+        """What is left on p-2 isn't kept by the next worker of that name."""
+        self.assertEqual(self.holder("p-2"), self.OTHER)
+        self.assertEqual(self.spawn("q-3"), 0)
+        self.muster.leases = []
+        self.keeper_turns(2)
+        self.assertEqual((self.holder("p-2"), self.holder("q-3")), (None, self.OTHER))
+        self.assertNotIn(("renew", "p-2", "15m"), self.muster.leases)
+
+    def test_one_refused_after_a_try_without_an_answer_isnt_kept(self):
+        # The first try made the claim, whatever the second says.
+        answer = lambda code: retask.subprocess.CompletedProcess([], code, "", "x")
+        with self.answers(lambda n, ask: (ask(), answer(6))[1] if n == 1 else answer(3)):
+            self.assertEqual(self.spawn(), 3)
+        self.not_kept()
+
+    def test_what_spawn_next_left_isnt_kept_after_another_spawn_next(self):
+        lost = lambda n, ask: (ask(), retask.subprocess.CompletedProcess([], 6, "", "x"))[1]
+        with self.answers(lost):
+            self.assertEqual(self.spawn(None), 6)
+        self.assertEqual(self.spawn(None), 1)  # it "already holds" p-2
+        self.not_kept()
+
+    def test_nor_after_one_that_claims_in_another_project(self):
+        # --next lists the tasks held in its own project, so what the first one left doesn't stop it.
+        self.ra.set_claiming(self.ra.run_dir(self.OTHER), self.ra.ANY_TASK)
+        self.muster(["claim", "q-3"], agent=self.OTHER)
+        self.now += 5
+        with mock.patch.object(self.ra, "muster_held", lambda name, base: []), \
+                self.answers(lambda n, ask: ask()):
+            self.assertEqual(self.spawn(None), 0)
+        self.keeper_turns(2)
+        self.assertEqual((self.holder("p-2"), self.holder("q-3")), (self.OTHER, None))
+
+    def test_a_worker_with_no_task_doesnt_take_over_a_failed_spawns(self):
+        d = self.ra.run_dir(self.OTHER)
+        claim = self.ra.claim_record(json.loads(
+            self.muster(["claim", "p-2"], agent=self.OTHER).stdout), self.OTHER, "15m")
+        os.makedirs(d)
+        self.ra.write_claim(d, claim)  # and then it was killed
+        a = argparse.Namespace(task_id=None, next_task=False)
+        # While a spawn of that name from Muster runs, they are that one's.
+        for lock, left in ((self.ra.spawn_lock(self.OTHER), True), (contextlib.nullcontext(), False)):
+            with lock, mock.patch.object(self.ra, "_spawn", lambda *a: None), \
+                    mock.patch.object(self.ra, "orchestrator_id", lambda a: None):
+                self.ra._claim_and_spawn(a, "s", self.OTHER, d, "a brief", "/", "claude", "default",
+                                         None, [], None, None)
+            self.assertEqual([os.path.exists(os.path.join(d, file))
+                              for file in ("muster.json", self.ra.CLAIM_ENV)], [left, left])
 
     def test_a_spawn_that_fails_cleanly_leaves_no_folder(self):
         d = self.ra.run_dir(self.OTHER)
@@ -1063,6 +1129,62 @@ class TokenTest(Base):
         self.ra.muster_turn_report(self.d, "I hold token-one and %s." % token)
         [(_, _, _, _, note)] = self.muster.of("note", "p-1")
         self.assertEqual(note, "I hold [MUSTER_TOKEN] and [MUSTER_TOKEN].\n")
+
+
+class FailedRetaskTest(retask.Base):
+    """Retasks that get no brief, and can't release what they claimed unless DOWN says otherwise, with
+    the fake that gives each claim its epoch."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake = Muster(time.time)
+        self.fake.tasks["p-1"]["holder"] = retask.NAME
+        self.down = {"show", "release"}  # from the claim on
+
+        def muster(args, **kw):
+            p = self.fake(args, **kw)
+            if "claim" in args:
+                self.fake.down = self.down
+            return p
+
+        patch = mock.patch.object(self.ra, "muster", muster)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def given_back_after_the_list(self):
+        """A retask to p-2, which the worker gives back once the retask has read that it holds it."""
+        self.fake(["claim", "p-2"], agent=retask.NAME)
+        self.fake.after_list = lambda: self.fake.tasks["p-2"].update(status="open", holder=None)
+        self.assertEqual(self.retask(release=True)[1], 6)
+
+    def test_one_the_worker_gave_back_after_the_list_isnt_kept(self):
+        def killed(*a):  # as nothing of the retask runs any more, not even what undoes a failure
+            pass
+
+        for undo in (self.ra.release_unused, killed):
+            with self.subTest(undo=undo.__name__):
+                with mock.patch.object(self.ra, "release_unused", undo):
+                    self.given_back_after_the_list()
+                self.assertEqual(self.fake.tasks["p-2"]["holder"], retask.NAME)
+                self.keeper, self.down, self.fake.down, self.fake.leases = os.getpid(), set(), set(), []
+                for _ in range(2):
+                    self.ra.lease_keep_once(self.d, retask.NAME, lambda text: None)
+                self.assertIsNone(self.fake.tasks["p-2"]["holder"])
+                self.assertNotIn(("renew", "p-2", "15m"), self.fake.leases)
+                self.keeper, self.down = None, {"show", "release"}
+
+    def test_and_is_released_at_once_if_muster_answers(self):
+        self.down = {"show"}
+        self.given_back_after_the_list()
+        self.assertIsNone(self.fake.tasks["p-2"]["holder"])
+
+    def test_no_keeper_is_promised_to_a_worker_that_has_none(self):
+        os.unlink(os.path.join(self.d, "muster.json"))  # spawned with no Muster task
+        _, code, err = self.retask()
+        self.assertEqual(code, 6)
+        self.assertIn("its lease ends at", err)
+        self.assertNotIn("keeper", err)
+        self.assertFalse(self.ra.keeper_wanted(self.d, "done"))
 
 
 class ListCallTest(launch.Base):

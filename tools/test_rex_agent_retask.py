@@ -65,7 +65,7 @@ class Muster:
         if verb == "claim":
             if t["holder"] == agent:
                 return done(0, {"task": tid, "token": t["token"], "repeat": "already_yours",
-                                "lease_until": "2027-01-01T00:00:00Z"})
+                                "epoch": 1, "lease_until": "2027-01-01T00:00:00Z"})
             if t["status"] != "open":
                 return done(3, err="held")
             t.update(status="in_progress", holder=agent, token="token-of-" + tid)
