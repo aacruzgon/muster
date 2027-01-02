@@ -1,1 +1,149 @@
-{}
+{
+  "changes": [
+    {
+      "actor": {
+        "agent": "mac:human"
+      },
+      "at": "2026-11-24T00:00:00.09Z",
+      "id": "uwb-6",
+      "kind": "added",
+      "reason": "the crate does it",
+      "title": "Bump the crate",
+      "to": {
+        "id": "uwb-2",
+        "title": "Phase 1: one gateway"
+      }
+    },
+    {
+      "actor": {
+        "agent": "mac:human"
+      },
+      "at": "2026-11-24T00:00:00.09Z",
+      "id": "uwb-5",
+      "kind": "replaced",
+      "reason": "the crate does it",
+      "title": "Tune the filter",
+      "with": [
+        {
+          "id": "uwb-6",
+          "title": "Bump the crate"
+        }
+      ]
+    }
+  ],
+  "current": {
+    "id": "uwb-2",
+    "number": 1,
+    "progress": {
+      "added": 1,
+      "done": 0,
+      "dropped": 1,
+      "held": 1,
+      "open": 2
+    },
+    "state": "under_way",
+    "title": "Phase 1: one gateway"
+  },
+  "drift": [
+    {
+      "kind": "empty",
+      "task": "uwb-3"
+    }
+  ],
+  "drift_counts": [
+    {
+      "count": 1,
+      "kind": "empty"
+    }
+  ],
+  "gates": 1,
+  "in_flight": 1,
+  "next": [
+    {
+      "id": "uwb-6",
+      "title": "Bump the crate"
+    }
+  ],
+  "nodes": [
+    {
+      "depth": 1,
+      "display": "waiting",
+      "gate": [
+        "no frame lost"
+      ],
+      "id": "uwb-2",
+      "kind": "epic",
+      "parent": "uwb-1",
+      "phase": "under_way",
+      "position": {
+        "at": 1,
+        "of": 2
+      },
+      "progress": {
+        "added": 1,
+        "done": 0,
+        "dropped": 1,
+        "held": 1,
+        "open": 2
+      },
+      "title": "Phase 1: one gateway",
+      "updated_at": "2026-11-24T00:00:00.09Z"
+    },
+    {
+      "claimed_by": "mac:w-1",
+      "depth": 2,
+      "display": "claimed",
+      "id": "uwb-4",
+      "kind": "task",
+      "parent": "uwb-2",
+      "position": {
+        "at": 1,
+        "of": 3
+      },
+      "title": "Fix the relay",
+      "updated_at": "2026-11-24T00:00:00.09Z"
+    },
+    {
+      "depth": 2,
+      "display": "ready",
+      "id": "uwb-6",
+      "kind": "task",
+      "parent": "uwb-2",
+      "position": {
+        "at": 2,
+        "of": 3
+      },
+      "title": "Bump the crate",
+      "updated_at": "2026-11-24T00:00:00.09Z"
+    },
+    {
+      "depth": 1,
+      "display": "waiting",
+      "id": "uwb-3",
+      "kind": "epic",
+      "parent": "uwb-1",
+      "phase": "standing",
+      "position": {
+        "at": 2,
+        "of": 2
+      },
+      "progress": {
+        "added": 0,
+        "done": 0,
+        "dropped": 0,
+        "held": 0,
+        "open": 0
+      },
+      "title": "Upkeep",
+      "updated_at": "2026-11-24T00:00:00.04Z"
+    }
+  ],
+  "on_person": 0,
+  "open": 2,
+  "project": "uwb",
+  "root": {
+    "id": "uwb-1",
+    "title": "UWB"
+  },
+  "since": "2026-11-24T00:00:00.08Z"
+}
