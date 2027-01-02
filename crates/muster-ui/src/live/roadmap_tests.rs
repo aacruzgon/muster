@@ -276,7 +276,8 @@ fn the_reader_is_asked_for_what_is_on_the_screen() {
     assert!(asked.try_recv().is_err());
 }
 
-/// A reading by hand isn't lost when another ask comes before the reader takes it.
+/// A reading by hand isn't lost when another ask comes before the reader takes it, or came before
+/// it.
 #[test]
 fn a_reading_by_hand_outlives_a_newer_ask() {
     let s = world::unread();
@@ -310,11 +311,12 @@ fn a_reading_by_hand_outlives_a_newer_ask() {
         match sent {
             1 => ask(false),
             2 => [true, false].into_iter().for_each(ask),
+            3 => [false, true].into_iter().for_each(ask),
             _ => return false,
         }
         true
     });
-    assert_eq!(asked, [5, 0, 5]);
+    assert_eq!(asked, [5, 0, 5, 5]);
 }
 
 /// `f` and `g` on a row that is in no phase say what they open instead.

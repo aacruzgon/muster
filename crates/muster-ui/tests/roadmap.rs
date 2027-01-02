@@ -899,7 +899,9 @@ fn another_projects_task_in_a_plan_has_it_read_again() {
         .unwrap();
     let nodes = &mut plan.view.as_mut().unwrap().nodes;
     nodes[0].id = id("web-1");
-    plan.revs.insert(id("web-1"), server.world.tasks[0].rev);
+    let web = task(&mut server.world, "web-1").rev;
+    plan.revs.insert(id("web-1"), web);
+    plan.ready.insert(id("web-1"));
     server.asked();
     let read = server.read(&wanted, now, Some(&read)).unwrap();
     assert_eq!(server.asked(), Vec::<String>::new());
@@ -910,6 +912,13 @@ fn another_projects_task_in_a_plan_has_it_read_again() {
         .find(|t| t.id == id("web-1"))
         .unwrap();
     task.rev = task.rev.next().unwrap();
+    server.read(&wanted, now, Some(&read)).unwrap();
+    let mut asked = server.asked();
+    asked.sort();
+    assert_eq!(asked, ["app", "web"]);
+    // One that isn't ready any longer, too.
+    task(&mut server.world, "web-1").rev = web;
+    server.world.ready.retain(|t| *t != id("web-1"));
     server.read(&wanted, now, Some(&read)).unwrap();
     let mut asked = server.asked();
     asked.sort();
