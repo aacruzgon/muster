@@ -3,8 +3,9 @@
 //! The text is untrusted: any agent writes it. It becomes text styles and nothing
 //! else. A link is its text and its address, and nothing opens it; an image is its alt
 //! text, and nothing fetches it; HTML is shown as it was written; and every span is
-//! written through the [`Canvas`], which drops control characters, so an escape in the
-//! text is shown, not obeyed.
+//! written through the [`Canvas`], which drops control characters. Before that, what a
+//! terminal would act on and what wouldn't be seen (a change of direction, a zero-width
+//! character) is written out, `\u{202e}`, so it is shown, not obeyed and not missed.
 //!
 //! In the vivid [`Style`] headings take the key ink, links and bare addresses the link
 //! ink, inline code the code ink, and code that names a file, or a path in the text,
@@ -13,7 +14,8 @@
 
 use std::borrow::Cow;
 
-use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use muster_core::readable;
+use pulldown_cmark::{Alignment, CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui_core::layout::Rect;
 
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -152,9 +154,43 @@ impl Line {
 pub fn render(text: &str, room: u16, style: Style) -> Vec<Line> {
     let mut w = Writer::new(room, style);
     for event in Parser::new_ext(&shallow(text), options()) {
-        w.event(event);
+        w.event(seen(event));
     }
     w.finish()
+}
+
+/// `event` with the text in it [`readable`]. It is done to what the parser gives, not to what it
+/// reads, since an entity (`&#x202e;`) is a character only then.
+fn seen(event: Event<'_>) -> Event<'_> {
+    match event {
+        Event::Text(t) => Event::Text(seen_text(t)),
+        Event::Code(t) => Event::Code(seen_text(t)),
+        Event::Html(t) => Event::Html(seen_text(t)),
+        Event::InlineHtml(t) => Event::InlineHtml(seen_text(t)),
+        Event::FootnoteReference(t) => Event::FootnoteReference(seen_text(t)),
+        Event::InlineMath(t) => Event::InlineMath(seen_text(t)),
+        Event::DisplayMath(t) => Event::DisplayMath(seen_text(t)),
+        Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => Event::Start(Tag::Link {
+            link_type,
+            dest_url: seen_text(dest_url),
+            title,
+            id,
+        }),
+        other => other,
+    }
+}
+
+fn seen_text(text: CowStr<'_>) -> CowStr<'_> {
+    let changed = match readable(&text) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(out) => Some(out),
+    };
+    changed.map_or(text, CowStr::from)
 }
 
 /// `text` with each line's run of quote and list markers cut to [`MAX_LEAD`] bytes. A
@@ -934,7 +970,7 @@ fn blocks(text: &str) -> Vec<(bool, String)> {
         *heading = false;
     };
     for event in Parser::new_ext(&shallow(head(text)), options()) {
-        match event {
+        match seen(event) {
             Event::Text(t)
             | Event::Code(t)
             | Event::Html(t)
@@ -1068,6 +1104,34 @@ mod tests {
         assert_eq!(pen_of(&lines, "bold"), Pen::bold(Ink::Fg));
         assert_eq!(pen_of(&lines, "slanted"), Pen::new(Ink::Fg).italic());
         assert_eq!(pen_of(&lines, "code"), Pen::new(CODE_INK).on(CODE_BG));
+    }
+
+    /// What isn't seen, or would act, is written out wherever Markdown has text, whether it was
+    /// written as itself or as an entity, and an emoji stays whole.
+    #[test]
+    fn hidden_characters_are_written_out_in_every_construct() {
+        let md = "a\u{202e}b &#x202e;c &#27;[2J\n\n`d\u{200b}` <i\u{2066}> \
+                  [e\u{feff}](https://a.io/\u{200f}f)\n\n```\ng\u{9b}1m\n```\n\n\
+                  | h\u{2067} |\n|---|\n| ![i\u{2060}](x) |\n\n\u{26a0}\u{fe0f} done";
+        let set = text(&render(md, 200, Style::Vivid)).join("\n");
+        for want in [
+            "a\\u{202e}b \\u{202e}c \\u{1b}[2J",
+            "d\\u{200b}",
+            "<i\\u{2066}>",
+            "e\\u{feff}",
+            "https://a.io/\\u{200f}f",
+            "g\\u{9b}1m",
+            "h\\u{2067}",
+            "i\\u{2060}",
+            "\u{26a0}\u{fe0f} done",
+        ] {
+            assert!(set.contains(want), "{want} in {set}");
+        }
+        let hostile = "x &#x202e;y\u{200b}. More.";
+        let want = "x \\u{202e}y\\u{200b}.";
+        assert_eq!(first_sentence(hostile), want);
+        assert_eq!(plain(hostile), format!("{want} More."));
+        assert_eq!(flat(hostile), format!("{want} More."));
     }
 
     #[test]

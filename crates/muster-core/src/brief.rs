@@ -10,7 +10,7 @@
 use core::fmt::Write as _;
 
 use crate::ids::{AgentId, TaskId};
-use crate::note::NoteKind;
+use crate::note::{NoteKind, readable};
 use crate::roadmap::NamedTask;
 use crate::task::{Outcome, Priority, Status, Title};
 
@@ -228,7 +228,8 @@ impl Brief {
 
     /// The last [`Brief::LAST_NOTES`] notes, oldest first, marked as data, and what a `comment`
     /// among them is. Of the notes from outside only how many there are: they are left out
-    /// before the last ones are taken, so they can't push the others out.
+    /// before the last ones are taken, so they can't push the others out. Characters that can't be
+    /// seen are written out, so a note holds nothing that a person who looks at it misses.
     fn last_notes(&self, out: &mut String) -> core::fmt::Result {
         let id = &self.id;
         let (outside, all): (Vec<&BriefNote>, Vec<&BriefNote>) = self
@@ -268,7 +269,7 @@ impl Brief {
                     note.created_at
                 )?;
                 writeln!(out)?;
-                fenced(out, &note.body)?;
+                fenced(out, &readable(&note.body))?;
             }
         }
         if !outside.is_empty() {
@@ -702,6 +703,19 @@ mod tests {
         b.notes[2].kind = None;
         b.notes[0].kind = Some(NoteKind::Comment);
         assert!(!b.render().contains("`comment`"), "{}", b.render());
+    }
+
+    #[test]
+    fn hidden_characters_in_a_note_are_written_out() {
+        let mut b = brief();
+        b.notes = vec![note(1), note(2)];
+        b.notes[1].kind = Some(NoteKind::Comment);
+        for n in &mut b.notes {
+            n.body = "one\u{202e}two\u{e0041}\n\tthree\u{1b}[2J".to_owned();
+        }
+        let text = b.render();
+        let want = "```text\none\\u{202e}two\\u{e0041}\n\tthree\\u{1b}[2J\n```\n";
+        assert_eq!(text.matches(want).count(), 2, "{text}");
     }
 
     /// Of the notes from outside, how many there are and nothing else, whatever their bodies

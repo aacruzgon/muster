@@ -2760,17 +2760,18 @@ mod tests {
                     .collect();
                 if cols == 200 {
                     // Styles, not markers; the link's address shown as text; the
-                    // image only as its alt text; the HTML as written.
-                    assert!(shown.contains("Head ]0;owned bold[2J slant31m"), "{shown}");
-                    assert!(
-                        shown.contains("click2J me (javascript:alert(1))"),
-                        "{shown}"
-                    );
+                    // image only as its alt text; the HTML as written. Each control
+                    // character is written out, so that it is seen.
+                    let head = "Head \\u{1b}]0;owned\\u{7} bold\\u{1b}[2J slant\\u{9b}31m";
+                    assert!(shown.contains(head), "{shown}");
+                    let link = "click\\u{9b}2J\\u{7} me (javascript:alert(1))";
+                    assert!(shown.contains(link), "{shown}");
                     // A destination with an escape in it isn't a link: it stays text.
-                    assert!(shown.contains("[raw](x_Ga=d)"), "{shown}");
-                    assert!(shown.contains("[image: tracker]"), "{shown}");
+                    assert!(shown.contains("[raw](x\\u{1b}_Ga=d)"), "{shown}");
+                    assert!(shown.contains("[image: tracker\\u{7}]"), "{shown}");
                     assert!(!shown.contains("evil.example"), "{shown}");
-                    assert!(shown.contains("<script>alert('P+q\\')</script>"), "{shown}");
+                    let html = "<script>alert('\\u{1b}P+q\\u{1b}\\')</script>";
+                    assert!(shown.contains(html), "{shown}");
                     assert!(shown.contains("[x] done"), "{shown}");
                     assert!(!shown.contains("**"), "{shown}");
                 }
