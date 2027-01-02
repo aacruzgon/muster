@@ -666,6 +666,30 @@ class GuardShellTest(launch.Base):
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
             self.assertIn("(a merge, in a form", self.ra.guard_reason("$S -n gh pr merge 5", self.tmp.name) or "")
 
+    def test_a_command_named_by_a_variable_may_run_what_it_is_fed(self):
+        """`$SSH`, or a shell after `$SUDO -n`, runs a heredoc or a here-string as `ssh` and `bash` do."""
+        for form in ("$SSH <<'E'\n{}\nE", "$SSH -T pc 'bash -s' <<'E'\ncd /x\n{}\nE", "$SUDO -n bash <<'E'\n{}\nE",
+                     "$(which bash) <<'E'\n{}\nE", "\"${SSH[@]}\" <<'E'\n{}\nE", "$SSH <<< '{}'"):
+            for command in ("pkill x", "kill $(pgrep x)"):
+                self.assertIsNotNone(self.ra.kill_rule(form.replace("{}", command)), (form, command))
+        for command in ("$SSH <<'E'\nls\nkill 123\nE", "\"$M\" note t --body - <<'E'\nDon't use pkill.\nE",
+                        "$SHELL -c ls <<'E'\npkill x\nE", "$HOME/bin/tool <<'E'\npkill x\nE"):
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+
+    def test_a_variable_before_a_subcommand_hides_none(self):
+        """It may be empty, or a flag."""
+        self.assertIn("(rex-agent spawn, in", self.ra.guard_reason("rex-agent $X spawn x", self.tmp.name) or "")
+        for command in ('rex-agent "${A[@]}" spawn x', "rex $X session rename x", "muster $X close p-1 --force",
+                        "muster $X show p-1 --outside", "muster $X decision answer p-1 1"):
+            self.assertIsNotNone(self.ra.guard_reason(command, self.tmp.name), command)
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+            for command in ("gh $X pr merge 5", "gh pr $X merge 5", 'gh "$X" pr merge 5', "gh -R $R $X pr merge 5",
+                            "gh $X api repos/o/r/pulls/5/merge", 'gh "${A[@]}" pr merge 5', "git $X push origin main", "git -C $D $X push origin main"):
+                self.assertIn("(a merge, in a form", self.ra.guard_reason(command, self.tmp.name) or "", command)
+            for command in ("gh pr view $N --json merge", "gh -R $R pr view 5 merge", "git -C $D log push main",
+                            "git $X status", "echo $X gh pr merge"):
+                self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+
     def test_the_backstop_leaves_plain_lines_and_harmless_ones(self):
         for command in (
                 # No such form: the name is only text.

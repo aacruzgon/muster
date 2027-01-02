@@ -4936,8 +4936,8 @@ def _reads_stdin_as_script(cmd):
         return True
     if prog in (".", "source"):
         return cmd.words[1:2] in [[x] for x in stdin]
-    if prog not in _SHELL_PROGRAMS:
-        return False
+    if prog not in _SHELL_PROGRAMS:  # `$SSH <<EOF` and `$SUDO -n bash <<EOF` may run it
+        return _unnamed(cmd.words[0])
     return any(_shell_reads_stdin(kind, cmd.words, stdin) for kind in _shell_kinds(prog))
 
 
@@ -5935,13 +5935,29 @@ def _unnamed(name):
     return bool(re.search(r"[$`]", name) and re.search(r"[$`]|[)}]$", os.path.basename(name)))
 
 
+def _subcommand_unread(words):
+    """Whether a variable or a substitution stands where the subcommand of WORDS, a guarded program's,
+    would be, so that the one after it may be it: `gh $X pr merge 5`, `gh pr $X merge 5`."""
+    prog, args = os.path.basename(words[0]), words[1:]
+    if prog == "gh":
+        args = _gh_words(args)
+        args = args[1:] if args[:1] in (["pr"], ["issue"]) else args
+    elif prog in ("git", "rex-agent", "muster"):
+        args = _positionals(args, {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--host"})
+    else:
+        return False
+    return bool(args and _unnamed(args[0]))
+
+
 def beyond_rule(command, cwd):
     """The backstop for where the guard can't tell which words run: a guarded command's name counts
     anywhere in a line with a form the reader may not read (_beyond), and else anywhere in the words
-    of a command that a variable or a substitution names (_unnamed). What it names, or None."""
+    of a command that a variable or a substitution names (_unnamed), or that has one in its
+    subcommand's place. What it names, or None."""
     from urllib.parse import unquote
     searched = command if _beyond(command) else "\n".join(
-        " ".join(words) for words in _segments(command) if _unnamed(words[0]))
+        " ".join(words) for words in _segments(command)
+        if _unnamed(words[0]) or _subcommand_unread(words))
     if not searched:
         return None
     # As written, but for what may only dress a name up: quotes, backslashes and %XX. And once more

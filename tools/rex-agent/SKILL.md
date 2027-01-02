@@ -828,19 +828,23 @@ rex-agent spawn --account work [--require-quota] ...
   getting past it. A shell has too many forms, so one that only an adversary would write is a known
   limit, not a bug. **The known limits**, for every rule below that reads a command: a name that
   isn't written out, built by a variable (`$K 1`), a substitution, a glob
-  (`/usr/bin/pkil?`), a brace list in a block or `$'…'` escapes; a keyword spelled in parts
+  (`/usr/bin/pkil?`) or `$'…'` escapes; a command, or a part of one, kept in a variable or an array
+  (`c='…'; eval "$c"`, `"${cmd[@]}"`, `muster close p-1 $F`, `git push origin HEAD:$B`); a keyword
+  spelled in parts
   (`ca''se`); an alias from an earlier
   call or the shell's own files; a command inside a script or `python3 -c`, or run by `docker
   exec`, `csh -c`, `script`, `perl -e`, `awk`, `fd -x` or another program that runs one; one passed
   after a shell's `-c TEXT` for that `TEXT` to run (`sh -c 'eval "$0"' '…'`); text that a
-  substitution produces and `eval`, `sh -c` or a shell's input then runs; nested backticks with a
-  heredoc inside; `ksh TEXT` without `-c`, macOS `ksh -c- TEXT`, `ksh +c /dev/stdin` or
+  substitution produces and `eval`, `sh -c` or a shell's input then runs, unless the substitution
+  stands where a command's name does (`eval "$(echo pkill x)"` is refused); `ksh TEXT` without `-c`, macOS `ksh -c- TEXT`, `ksh +c /dev/stdin` or
   `-eoc /dev/stdin`; a `$SHELL` that is `dash` (`$SHELL` is read as `bash` and `zsh`); a kill of
   pids that went through a file or through a shell's `-c TEXT`
   (`pgrep x | zsh -c cat | while read p; do kill $p; done`); text piped into a shell; and a
   `gh api` write of `git/refs/heads/main`, which the merge rule doesn't read. **Where a variable or a
   substitution names the command** (`$SUDO -n pkill x`, `$(which sudo) …`), a guarded name anywhere
-  in that command's words refuses it, flags or not. So it also refuses some that would run nothing
+  in that command's words refuses it, flags or not, and a heredoc or a here-string that it is fed is
+  read as commands (`$SSH <<'EOF'`). So does one after a variable that stands before the subcommand of
+  `gh`, `git`, `rex-agent` or `muster` (`gh $X pr merge 5`). So it also refuses some that would run nothing
   guarded, such as `$RG -n pkill docs`: write the program's name out.
 - **Workers can't kill by pattern.** The guard
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
