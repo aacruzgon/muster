@@ -532,7 +532,7 @@ async fn a_random_past(case: u32) -> (u32, u32) {
 
     let now = plan.read(PlanTime::Now, SignedDuration::ZERO).await;
     let (mut compared, mut of_old_roots) = (0, 0);
-    for date in dates {
+    for (n, date) in dates.into_iter().enumerate() {
         for time in [PlanTime::At(date), PlanTime::Since(date)] {
             let narrow = plan.read(time, SignedDuration::ZERO).await;
             let wide = plan.read(time, SignedDuration::from_hours(1)).await;
@@ -540,13 +540,13 @@ async fn a_random_past(case: u32) -> (u32, u32) {
             if time == PlanTime::At(date) {
                 compared += 1;
                 let has_closed = wide.nodes.iter().any(|n| n.outcome.is_some());
-                let is_old = wide.root != now.root;
-                of_old_roots += u32::from(is_old && has_closed);
-                let parts = if is_old { 3 } else { 1 };
-                for _ in 0..parts {
-                    if let Some(asked) = rng.choice(&wide.nodes) {
-                        plan.compare_part(&wide, asked.id.number.get(), time).await;
-                    }
+                of_old_roots += u32::from(wide.root != now.root && has_closed);
+                // Every part of the plan whose phases were still open, and one of each other.
+                let parts = if n == 0 { wide.nodes.len() } else { 1 };
+                let mut asked: Vec<u32> = wide.nodes.iter().map(|n| n.id.number.get()).collect();
+                rng.shuffle(&mut asked);
+                for of in asked.into_iter().take(parts) {
+                    plan.compare_part(&wide, of, time).await;
                 }
             }
         }
