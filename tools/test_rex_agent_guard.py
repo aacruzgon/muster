@@ -880,7 +880,7 @@ class GuardShellTest(launch.Base):
                             "{ c='xh delete %s'; }" % url, "{ c='http --raw=x %s'; }" % url,
                             "{ c='curl -s \"%s?a=1&b=2\" -d x'; }" % url,
                             '$CURL -H "Content-Type: application/json; charset=utf-8" -X POST %s' % url,
-                            '$X -H "a | b" http POST %s' % url, '$X http -a "u:a | b" POST %s' % url,
+                            '$X -H "a | b" http POST %s' % url, '$X -n http -a "u:a | b" POST %s' % url,
                             '{ $CURL -H "a; b" -d x %s; }' % url):
                 self.assertIn("(a merge, in a form", self.ra.guard_reason(command, self.tmp.name) or "", command)
             for command in ("{ curl -s %s; }" % url, "if [[ -n $x ]]; then curl -fsSL -D h %s; fi" % url,
