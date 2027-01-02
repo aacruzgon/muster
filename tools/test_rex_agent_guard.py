@@ -1635,7 +1635,7 @@ class GuardShellTest(launch.Base):
                 with open(claude, "w") as f:
                     f.write(text)
                 for _ in range(2):  # read, then from the cache, which holds both answers
-                    hooks = self.ra.worker_settings()["hooks"]
+                    hooks = self.ra.worker_settings(audit=True)["hooks"]  # every hook there is
                     self.assertEqual({"StopFailure", "PreSkillShellCommand"} & set(hooks), known, text)
                     # The hooks that may refuse a call block it where they fail, if this one can.
                     blocks = {(event, h["command"].rsplit(" ", 1)[1]) for event, groups in hooks.items()
@@ -1676,6 +1676,7 @@ class GuardShellTest(launch.Base):
             refusing = [hooks["PreToolUse"][0], hooks["PreToolUse"][1], hooks["PreSkillShellCommand"][0]]
             for group in refusing:
                 [hook] = group["hooks"]
+                self.assertEqual(hook["timeout"], 120)  # past the guard's own 60 s, and not 600
                 self.assertEqual(blocked(hook), blocks, (name, hook["command"]))
                 if name in ("crashes", "hangs", "missing"):  # without the setting, the call would run
                     self.assertFalse(blocked({"command": hook["command"]}), name)

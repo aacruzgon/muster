@@ -7785,8 +7785,10 @@ def worker_settings(audit=False):
     # Claude Code lets a call run where its hook fails: one that can't start, ends with another code
     # than 0 or 2, or times out. From 2.1.295 `onFailure` makes it block the call instead
     # (https://code.claude.com/docs/en/hooks, "Block the action when a hook fails"); a Claude Code
-    # that can says so in this message. For the hooks that may refuse a call.
-    blocking = {"onFailure": "block"} if claude_has_hook('onFailure is "block"') else {}
+    # that can says so in this message. For the hooks that may refuse a call, which then have twice
+    # the guard's own time limit rather than 600 s: a hung one blocks its call sooner.
+    blocking = ({"onFailure": "block", "timeout": 2 * _MOST_SECONDS}
+                if claude_has_hook('onFailure is "block"') else {})
     return {"hooks": {"Stop": [hook("stop")],
                       "Notification": [hook("notify")],
                       "UserPromptSubmit": [hook("prompt", timeout=HOOK_SECONDS)],

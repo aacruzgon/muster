@@ -30,8 +30,8 @@ def _refuse(msg):
     if _BLOCKING:
         # Drain the host's hook payload (bounded in size and time) before exiting so a large
         # input doesn't hit EPIPE while we fail closed, and an endless or never-closed stream
-        # can't hang the hook until its host's timeout (after which Claude Code and agy both
-        # let the call run).
+        # can't hang the hook until its host's timeout (after which agy lets the call run, and so
+        # does a Claude Code without `onFailure`).
         import select
         import time
         try:
