@@ -215,7 +215,7 @@ impl PlanEvent {
                     task.priority = priority;
                 }
                 if let Some(acceptance) = &was.acceptance {
-                    task.acceptance.truncate(acceptance.len() + 99);
+                    task.acceptance.clone_from(acceptance);
                 }
             }
             EventVerb::Deferred => task.defer_until = was.defer_until,
@@ -360,7 +360,7 @@ fn as_it_was(
     let is_task = |id: &TaskId| history.facts.tasks.iter().any(|t| t.id == *id);
     let mut found = roadmap(&then, view, at).map_err(|e| match e {
         RoadmapError::NoTask(id) | RoadmapError::NotInRoadmap(id) if is_task(&id) => {
-            if is_cut && id.number.get() > 9_999 {
+            if is_cut {
                 RoadmapError::NotAllRead(id)
             } else {
                 RoadmapError::NotInRoadmap(id)

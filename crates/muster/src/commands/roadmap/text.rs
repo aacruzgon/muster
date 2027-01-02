@@ -495,8 +495,7 @@ fn drift(out: &mut dyn Write, v: &RoadmapView) -> io::Result<()> {
                 || (d.kind.to_string(), "see --json"),
                 |kind| (drift_name(*kind).to_owned(), drift_cure(*kind)),
             );
-            let cure =
-                v.at.map_or_else(|| format!(": {cure}"), |_| format!(": {cure}"));
+            let cure = v.at.map_or_else(|| format!(": {cure}"), |_| String::new());
             writeln!(out, "\n{count} {name}{cure}")?;
         }
         let title = titles.get(&d.task).map(|n| one_line(n.title.as_str()));
