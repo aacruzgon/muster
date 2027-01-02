@@ -16,6 +16,7 @@
     <string>__PROJECT__</string>
     <string>report</string>
     <string>github</string>
+    __COMMENTS__
     <string>--token-file</string>
     <string>__HOME__/.config/muster/github.token</string>
   </array>

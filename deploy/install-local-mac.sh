@@ -7,6 +7,7 @@
 #   bash deploy/install-local-mac.sh [--dry-run] [--bin-dir DIR] [--machine NAME]
 #   bash deploy/install-local-mac.sh --uninstall [--purge] [--dry-run]
 #   bash deploy/install-local-mac.sh --reporter [--dry-run] [--project KEY] [--new-token] [--uninstall]
+#     [--comments [--agent-login LOGIN]... | --no-comments]
 #
 # Run it as yourself from a checkout of the repository. --dry-run prints every change and
 # makes none. Each step is skipped when it is already done, so run it again after a
@@ -73,6 +74,7 @@ usage() {
   echo "usage: bash $0 [--dry-run] [--bin-dir DIR] [--machine NAME]" >&2
   echo "       bash $0 --uninstall [--purge] [--dry-run]" >&2
   echo "       bash $0 --reporter [--dry-run] [--project KEY] [--new-token] [--uninstall]" >&2
+  echo "         [--comments [--agent-login LOGIN]... | --no-comments]" >&2
   exit 2
 }
 if [[ "${1:-}" == --reporter ]]; then

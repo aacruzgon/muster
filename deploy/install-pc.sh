@@ -5,6 +5,7 @@
 #   sudo bash deploy/install-pc.sh [--dry-run] [--user NAME]
 #   bash deploy/install-pc.sh --watchdog [--dry-run] [--interval SECONDS] [--uninstall]
 #   bash deploy/install-pc.sh --reporter [--dry-run] [--project KEY] [--new-token] [--uninstall]
+#     [--comments [--agent-login LOGIN]... | --no-comments]
 #
 # --watchdog does none of the server's steps below and runs without sudo: it installs only
 # the watchdog, for a Linux machine that watches a Muster server elsewhere with
@@ -76,6 +77,7 @@ usage() {
   echo "usage: sudo bash $0 [--dry-run] [--user NAME]" >&2
   echo "       bash $0 --watchdog [--dry-run] [--interval SECONDS] [--uninstall]" >&2
   echo "       bash $0 --reporter [--dry-run] [--project KEY] [--new-token] [--uninstall]" >&2
+  echo "         [--comments [--agent-login LOGIN]... | --no-comments]" >&2
   exit 2
 }
 DRY_RUN=0

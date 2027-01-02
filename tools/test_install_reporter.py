@@ -47,8 +47,10 @@ esac
 MUSTER = LOG + """env >> "$HOME/muster-env"
 case "$*" in
   status) [ ! -e "$HOME/no-server" ] ;;
-  "report github --help") [ ! -e "$HOME/old-muster" ] ;;
-  *"report github --once --dry-run --token-file "*)
+  "report github --help")
+    [ -e "$HOME/no-comments" ] || echo "--comments-since <TIME>"
+    [ ! -e "$HOME/old-muster" ] ;;
+  *"report github "*"--once --dry-run --token-file "*)
     for file; do :; done
     cat "$file" >> "$HOME/tried"
     if [ -e "$HOME/refused" ]; then echo "GitHub refused the token (401)" >&2; exit 8; fi
@@ -61,6 +63,8 @@ case "$*" in
   --version) cat "$HOME/gh-version" ;;
   *"/actions/runs?"*) [ ! -e "$HOME/no-actions" ] ;;
   *"/pulls?"*) echo 17 ;;
+  "api user --jq .login") echo owner ;;
+  *"/collaborators/owner/permission "*) [ ! -e "$HOME/no-metadata" ] ;;
   "event listen "*)
     if [ -e "$HOME/no-streams" ]; then echo "HTTP 422: not enabled" >&2; exit 1; fi
     exit 8 ;;
@@ -160,6 +164,45 @@ class Base(unittest.TestCase):
         self.install("--uninstall")
         self.assertEqual(self.read(job), "")
 
+    def relays_comments(self, job, options):
+        """Comments are off until an option turns them on, and stay as they are after that. JOB is the
+        file, and OPTIONS reads the reporter's options from it, but for the token's."""
+        bot = "muster-agent[bot]"
+        said, _ = self.install(token=NEW)
+        self.assertIn("not relayed", said)
+        off = self.read(job)
+        self.assertNotIn("comments", options(off))
+        self.assertNotIn("__", "".join(options(off)))
+        # The time at which they were turned on, in UTC.
+        before = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        _, calls = self.install("--comments", "--agent-login", bot, "--agent-login", "ci-helper")
+        after = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        on = self.read(job)
+        flag, since, *logins = options(on)
+        self.assertEqual(flag, "--comments-since")
+        self.assertTrue(before <= since <= after, since)
+        self.assertEqual(logins, ["--agent-login", bot, "--agent-login", "ci-helper"])
+        # It is tried as it is installed, and with the events that it would ask for.
+        tried = [c for c in calls if "--once --dry-run" in c]
+        self.assertIn(" report github --comments-since %s --agent-login %s " % (since, bot), tried[0])
+        self.assertTrue([c for c in calls if "review.submitted.v1" in c])
+        # A rerun, a new token and a dry run change neither the time nor the logins.
+        for args, token in (((), None), (("--new-token",), OLD), (("--dry-run",), None),
+                            (("--comments",), None)):
+            self.install(*args, token=token)
+            self.assertEqual(self.read(job), on, args)
+        self.install("--comments", "--agent-login", bot)
+        self.assertEqual(options(self.read(job)), ["--comments-since", since, "--agent-login", bot])
+        said, calls = self.install("--no-comments")
+        self.assertEqual(self.read(job), off)
+        self.assertFalse([c for c in calls if "comments-since" in c or "review.submitted" in c])
+        # Nothing that isn't a login gets into a job, and logins alone turn nothing on.
+        for args in (("--comments", "--agent-login", "a b"), ("--comments", "--agent-login", "x|y"),
+                     ("--comments", "--agent-login", "[bot]"), ("--comments", "--agent-login"),
+                     ("--agent-login", bot), ("--no-comments", "--agent-login", bot)):
+            self.install(*args, fails=True)
+            self.assertEqual(self.read(job), off, args)
+
     def jobs(self, calls):
         """The calls that change the service manager's jobs."""
         reads = ("launchctl print", "launchctl print-disabled")
@@ -255,7 +298,7 @@ class LinuxTest(Base):
     # shell around it outlives a Ctrl-C, which reaches both.
     TERMINAL = """trap : INT
 echo "before: $(stty -g)"
-/bin/bash "$0" && code=0 || code=$?
+/bin/bash "$0" "$@" && code=0 || code=$?
 printf '\\nafter: %s\\n' "$(stty -g)"
 echo "code: $code"
 """
@@ -273,9 +316,13 @@ echo "code: $code"
 }
 """
 
-    def at_a_terminal(self, typed, pause=0):
+    def at_a_terminal(self, typed, pause=0, answers=None):
         """Types TYPED when the installer asks for the token, PAUSE seconds later; what the terminal
-        showed, and the installer's exit code."""
+        showed, and the installer's exit code. ANSWERS are what is typed at the questions before
+        that, each after a part of its prompt; without them the installer is told not to ask."""
+        args = [] if answers else ["--no-comments"]
+        asked = [(prompt, answer, 0) for prompt, answer in answers or ()]
+        asked.append((b"Paste it here", typed, pause))
         self.write("slow-prompt", self.SLOW_PROMPT)
         if not os.path.exists(self.path("never")):
             os.mkfifo(self.path("never"))
@@ -284,8 +331,8 @@ echo "code: $code"
         if pid == 0:
             # A caller that ignores Ctrl-C, as CI's may, would pass that on.
             signal.signal(signal.SIGINT, signal.SIG_DFL)
-            os.execve("/bin/sh", ["/bin/sh", "-c", self.TERMINAL, INSTALLER], env)
-        shown = b""
+            os.execve("/bin/sh", ["/bin/sh", "-c", self.TERMINAL, INSTALLER, *args], env)
+        shown, since = b"", 0
         try:
             while True:
                 if not select.select([ours], [], [], 30)[0]:
@@ -297,11 +344,12 @@ echo "code: $code"
                     break
                 if not more:
                     break
-                asked = b"Paste it here" in shown
                 shown += more
-                if not asked and b"Paste it here" in shown:
+                while asked and asked[0][0] in shown[since:]:
+                    prompt, answer, pause = asked.pop(0)
+                    since = shown.index(prompt, since) + len(prompt)
                     time.sleep(pause)
-                    os.write(ours, typed)
+                    os.write(ours, answer)
         finally:
             os.close(ours)
             os.waitpid(pid, 0)
@@ -325,6 +373,36 @@ echo "code: $code"
             self.assertNotEqual(code, 0, shown)
             self.assertNotIn(b"ghp_classic", shown)
             self.assertEqual((self.token, self.read("tried"), self.unit()), ("", "", ""), typed)
+
+    def test_a_terminal_is_asked_about_comments_and_whom_agents_post_as(self):
+        relay, login = b"Relay them?", b"agents post from, such as"
+        answers = [(relay, b"y\n"), (login, b"no login\n"), (login, b"muster-agent[bot]\n"),
+                   (login, b"\n")]
+        shown, code = self.at_a_terminal(NEW.encode() + b"\n", answers=answers)
+        self.assertEqual((code, self.token), (0, NEW), shown)
+        self.assertIn(b"that isn't a login", shown)
+        self.assertRegex(self.unit(), r"report github --comments-since \S+Z --agent-login "
+                                      r"muster-agent\[bot\] --token-file")
+        # Nothing but a yes turns them on.
+        self.install("--uninstall")
+        shown, code = self.at_a_terminal(NEW.encode() + b"\n", answers=[(relay, b"\n")])
+        self.assertEqual(code, 0, shown)
+        self.assertNotIn("comments", self.unit())
+
+    def test_comments_are_relayed_only_if_an_option_says_so_and_then_stay_so(self):
+        def options(unit):
+            line, = [l for l in unit.splitlines() if l.startswith("ExecStart=")]
+            return line.split(" report github")[1].split(" --token-file")[0].split()
+        self.relays_comments(".config/systemd/user/" + UNIT, options)
+
+    def test_comments_need_a_muster_that_knows_them_and_a_token_that_may_ask(self):
+        for missing in ("no-comments", "no-metadata"):
+            self.write(missing)
+            _, calls = self.install("--comments", token=NEW, fails=True)
+            self.assertEqual((self.unit(), self.jobs(calls)), ("", []), missing)
+            self.install(token=NEW)
+            self.install("--uninstall")
+            os.remove(self.path(missing))
 
     def test_a_dry_run_changes_nothing_and_asks_nothing(self):
         before = self.tree()
@@ -432,6 +510,10 @@ class MacTest(Base):
         self.stays_with_its_project(
             self.PLIST, "launchctl bootstrap gui/%d %s" % (os.getuid(), self.path(self.PLIST)))
 
+    def test_comments_are_relayed_only_if_an_option_says_so_and_then_stay_so(self):
+        self.relays_comments(self.PLIST, lambda plist: plistlib.loads(
+            plist.encode())["ProgramArguments"][5:-2])
+
     def test_a_second_instance_keeps_its_own_project(self):
         self.install("--project", "uwb", token=OLD)
         second = {**self.environment(), "MUSTER_LABEL_PREFIX": "scratch.muster"}
@@ -473,6 +555,7 @@ class RealUnitTest(unittest.TestCase):
     """The unit under a real systemd, in the home of CI's own user."""
 
     JOB = """case "$*" in
+  *--help*) echo "--comments-since"; exit 0 ;;
   *--once*) mkdir -p "$HOME/.local/state/muster/report-github/gh"
     echo '{"repository": "someone/project"}'; exit 0 ;;
   *--token-file*) ;;
@@ -499,7 +582,11 @@ exec sleep 600
             self.assertFalse(os.path.exists(os.path.join(folder, name)))
             self.addCleanup(os.remove, os.path.join(folder, name))
         script(os.path.join(folder, "muster"), self.JOB)
-        script(os.path.join(folder, "gh"), 'case "$*" in --version) echo "gh version 2.0.0" ;; esac\n')
+        script(os.path.join(folder, "gh"), """case "$*" in
+  --version) echo "gh version 2.0.0" ;;
+  "api user"*) echo owner ;;
+esac
+""")
         os.makedirs(os.path.join(home, ".config/muster"), exist_ok=True)
 
         def run(*args, **kw):
@@ -508,7 +595,8 @@ exec sleep 600
         def journal():
             return run("systemctl", "--user", "status", "--no-pager", UNIT).stdout
 
-        installed = run("/bin/bash", INSTALLER, input=NEW + "\n")
+        installed = run("/bin/bash", INSTALLER, "--comments", "--agent-login", "muster-agent[bot]",
+                        input=NEW + "\n")
         self.addCleanup(run, "/bin/bash", INSTALLER, "--uninstall")
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         seen = os.path.join(home, ".local/state/muster/report-github/seen")
@@ -519,7 +607,8 @@ exec sleep 600
         with open(seen) as f:
             said = dict(l.rstrip("\n").split(": ", 1) for l in f)
         self.assertRegex(said.pop("args"),
-                         r"^--project muster report github --token-file /run/.*/github\.token$")
+                         r"^--project muster report github --comments-since \S+Z --agent-login "
+                         r"muster-agent\[bot\] --token-file /run/.*/github\.token$")
         self.assertEqual(said, {"token": NEW, "agent": "ci-reporter", "home": "read-only",
                                 "gh": os.path.join(folder, "gh")})
         limit = run("systemctl", "--user", "show", "-p", "MemoryMax", "--value", UNIT).stdout
