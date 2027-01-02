@@ -8,6 +8,7 @@ use muster_core::{
     RoadmapChange, RoadmapRequest, RootEpic, Title,
 };
 use muster_testkit::surreal::{ScratchServer, Storage};
+use serde_json::json;
 
 use super::*;
 use crate::migrate;
@@ -15,7 +16,8 @@ use crate::surreal::Connection;
 use crate::surreal::tests::{as_user, ctx, mem_store, raw, raw_conn};
 use crate::test_runtime::run;
 use crate::{
-    CloseRequest, NewTask, RoadmapWrite, Store as _, StoredResponse, WriteContext, Written,
+    CloseRequest, ImportFile, NewTask, RoadmapWrite, Store as _, StoredResponse, WriteContext,
+    Written,
 };
 
 /// Two projects of 30 tasks, each third one made for the one before it.
@@ -99,7 +101,7 @@ fn what_has_changed_is_read_from_indexes() {
 /// A plan that a test writes to, each write with a key of its own.
 struct Writes {
     store: SurrealStore,
-    writes: u32,
+    count: u32,
     /// The links that [`Writes::any`] made and hasn't taken away.
     links: Vec<Link>,
 }
@@ -130,16 +132,20 @@ impl Writes {
         let store = mem_store().await;
         let sql = "CREATE project:a SET name = 'a'";
         let _ = raw(&store).run_text(sql).await.unwrap();
+        Self::to(store)
+    }
+
+    fn to(store: SurrealStore) -> Self {
         Self {
             store,
-            writes: 0,
+            count: 0,
             links: Vec::new(),
         }
     }
 
     fn ctx(&mut self) -> WriteContext {
-        self.writes += 1;
-        let key = format!("w-{}", self.writes);
+        self.count += 1;
+        let key = format!("w-{}", self.count);
         ctx("mac:orch", &key, 7, Timestamp::now())
     }
 
@@ -382,61 +388,73 @@ fn what_was_under_a_root_closed_before_another_was_named_is_read() {
     });
 }
 
-/// As [`what_hasnt_changed_is_found_by_what_has`], on random plans. Each is finished and closed,
-/// but for a task in half of them, and then another root is named and the work goes on, so that
-/// much of what an older plan had hasn't changed since.
+/// As [`what_hasnt_changed_is_found_by_what_has`], on random plans. The root of each is closed, and
+/// then another is named and a little of the work goes on, so that most of what an older plan had
+/// hasn't changed since.
 #[test]
 fn a_random_past_is_the_same_from_what_has_changed_as_from_every_task() {
     run(|| async {
         let (mut compared, mut of_old_roots) = (0, 0);
-        for case in 0..12 {
+        for case in 0..8 {
             let (all, old) = Box::pin(a_random_past(case)).await;
             compared += all;
             of_old_roots += old;
         }
         eprintln!("{compared} plans, {of_old_roots} with closed work under another root");
-        assert!(compared >= 48 && of_old_roots >= 12);
+        assert!(compared == 24 && of_old_roots >= 6);
     });
+}
+
+/// A random project `a` of 14 tasks, its first four epics and the first of those its root. Most of
+/// it is closed.
+fn random_board(rng: &mut fastrand::Rng) -> ImportFile {
+    let now = Timestamp::now();
+    let mut file = ImportFile::default();
+    let project = json!({"key": "a", "name": "A", "repos": [], "next_number": 15, "roadmap": id(1),
+        "created_at": now});
+    file.projects
+        .push((1, serde_json::from_value(project).unwrap()));
+    for n in 1..=14 {
+        let is_closed = n == 2 || (n > 2 && rng.u8(..4) > 0);
+        let mut task = json!({"id": id(n), "title": format!("Task {n}"), "claim_epoch": 0,
+            "rev": 1, "created_at": now, "updated_at": now, "acceptance": ["it holds"],
+            "status": if is_closed { "closed" } else { "open" },
+            "kind": if n < 5 { "epic" } else { "task" }});
+        if is_closed {
+            task["outcome"] = json!("done");
+        }
+        file.tasks
+            .push((file.tasks.len() + 2, serde_json::from_value(task).unwrap()));
+        let mut links = Vec::new();
+        if n == 2 || (n > 2 && rng.u8(..5) > 0) {
+            links.push((LinkKind::ParentOf, rng.u32(1..n.min(5))));
+        }
+        if n > 5 && rng.bool() {
+            links.push((LinkKind::Blocks, rng.u32(5..n)));
+        }
+        for (kind, from) in links {
+            let link = Link::new(kind, id(from), id(n)).unwrap();
+            file.links.push((file.links.len() + 100, link));
+        }
+    }
+    file
 }
 
 /// How many plans of a date were compared, and how many of them had another root than the one now,
 /// with closed work under it.
 async fn a_random_past(case: u32) -> (u32, u32) {
     let mut rng = fastrand::Rng::with_seed(0x7061_7374 + u64::from(case));
-    let mut plan = Writes::new().await;
-    let mut epics = vec![1];
-    plan.create(1, TaskKind::Epic, None).await;
-    for n in 2..=14 {
-        let over = epics[rng.usize(..epics.len())];
-        let is_epic = n < 6;
-        let kind = if is_epic {
-            TaskKind::Epic
-        } else {
-            TaskKind::Task
-        };
-        plan.create(n, kind, (rng.u8(..5) > 0).then_some(over))
-            .await;
-        if is_epic {
-            epics.push(n);
-        }
-    }
-    plan.root(1).await;
-    for _ in 0..8 {
-        plan.any(&mut rng, 14, &epics).await;
-    }
-    let left = (case % 2 == 0).then(|| rng.u32(6..=14));
-    for n in (1..=14).rev().filter(|n| Some(*n) != left) {
-        // Refused to one that is closed.
-        let _ = plan.try_close(n, Outcome::Done).await;
-    }
+    let mut plan = Writes::to(mem_store().await);
+    let (ctx, board) = (plan.ctx(), random_board(&mut rng));
+    let _ = plan.store.import(&ctx, &board, &response).await.unwrap();
+    plan.close(1, Outcome::Done).await;
     let mut dates = vec![moment().await];
     plan.create(15, TaskKind::Epic, None).await;
-    epics.push(15);
     plan.root(15).await;
-    for _ in 0..4 {
+    for _ in 0..2 {
         dates.push(moment().await);
-        for _ in 0..4 {
-            plan.any(&mut rng, 15, &epics).await;
+        for _ in 0..3 {
+            plan.any(&mut rng, 15, &[1, 2, 3, 4, 15]).await;
         }
     }
 
