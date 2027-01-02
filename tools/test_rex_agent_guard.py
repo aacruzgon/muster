@@ -600,12 +600,96 @@ class GuardShellTest(launch.Base):
     def test_a_merge_through_a_roundabout_api_path_is_caught(self):
         for path in ("repos/o/r/pulls/5/x/../merge", "repos/o/r/pulls/5/./merge", "repos/o/r/pulls/5/merg%65",
                      "repos/o/r/pulls/5/x/%2e%2e/merge"):
-            self.assertEqual(self.ra.merge_rule("gh api %s -X PUT" % path), "a merge through gh api", path)
+            self.assertEqual(self.ra.merge_rule("gh api %s -X PUT" % path), "a write through gh api", path)
         # gh takes the word after any flag before its subcommand for that flag's value.
         for flag in ("-X PUT", "--method PUT", "--method=PUT", "-XPUT"):
-            self.assertEqual(self.ra.merge_rule("gh %s api repos/o/r/pulls/5/merge" % flag), "a merge through gh api", flag)
+            self.assertEqual(self.ra.merge_rule("gh %s api repos/o/r/pulls/5/merge" % flag), "a write through gh api", flag)
         for command in ("gh -t title pr merge 5", "gh pr -t title merge 5", "gh pr --subject title merge 5"):
             self.assertEqual(self.ra.merge_rule(command), "gh pr merge", command)
+
+    def test_a_write_through_gh_api_passes_only_where_it_moves_no_branch(self):
+        what = "a write through gh api"
+        for command in (
+                # Refs, files, merges and what protects a branch, with each way of asking for a write.
+                "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=a", "gh api --method=DELETE repos/o/r/git/refs/heads/x",
+                "gh api -XPOST repos/o/r/git/refs", "gh api --method put repos/o/r/contents/README.md",
+                "gh api repos/o/r/git/refs -f ref=refs/heads/x", "gh api repos/o/r/git/refs -F sha=a",
+                "gh api repos/o/r/git/refs --input body.json", "gh api repos/o/r/git/refs --field=sha=a",
+                "gh api repos/o/r/git/refs --raw-field sha=a", "gh api repos/o/r/merges -f base=main -f head=x",
+                "gh api repos/o/r/merge-upstream -f branch=main", "gh api -X PUT repos/o/r/pulls/5/merge",
+                "gh api -X PUT repos/o/r/pulls/5/update-branch", "gh api -X DELETE repos/o/r/branches/main/protection",
+                "gh api repos/o/r/branches/main/rename -f new_name=x", "gh api repos/o/r/releases -f tag_name=v1",
+                "gh api -X PATCH repos/o/r -f default_branch=x", "gh api repos/o/r/rulesets --input r.json",
+                "gh api repos/o/r/dispatches -f event_type=x", "gh api repos/o/r/actions/workflows/ci.yml/dispatches -f ref=main",
+                "gh api -X PATCH https://api.github.com/repos/o/r/git/refs/heads/main",
+                "gh api -X PATCH /repos/:owner/:repo/git/refs/heads/main",
+                "gh api -X PATCH 'repos/{owner}/{repo}/git/refs/heads/{branch}'", "gh api -X PATCH 'repos/o/r/git/refs/heads/main?x=1'",
+                "gh api -X PATCH 'repos/o/r/git/refs#/../../issues'", "gh api -X $M repos/o/r/git/refs/heads/x",
+                # The route can't be told.
+                'gh api -X PATCH "$ROUTE" -f sha=a', "gh api repos/o/r/$X -f a=b", "gh api repos/$R/$X -f a=b",
+                "gh api -X PUT repos/$R/contents/labels", "gh api -X PUT repos/$R/git/statuses/x",
+                "gh api $(cat route) -f a=b", "echo x | xargs gh api -X DELETE",
+                'gh api -X PATCH $R/git/refs/heads/x', "gh api -X PUT $R/contents/labels", "gh api $R/merges -f base=x",
+                "gh api -X PATCH $R -f default_branch=x",
+                # Written oddly.
+                "gh api rep%6Fs/o/r/git/refs -f a=b", "gh api repos%2Fo%2Fr%2Fgit%2Frefs -f a=b",
+                "gh api repos/o/r/git%2Frefs -f a=b", "gh api repos/o/r/issues/../git/refs -f a=b",
+                "gh api -X DELETE repos/o/r/labels/%2e%2e", "gh api -X DELETE repos/o/r/labels/x%2F..%2Fy",
+                "gh api REPOS/o/r/git/refs -f a=b", "gh api repos//o/r/git/refs -f a=b", "gh api repositories/1/git/refs -f a=b",
+                # A flag's value is no route, and the last method counts.
+                "gh api -q repos/o/r/issues -X DELETE repos/o/r/git/refs/heads/x",
+                "gh api -f body=repos/o/r/issues repos/o/r/git/refs", "gh api -H 'Accept: x' -X PATCH repos/o/r/git/refs/heads/x",
+                "gh api -X GET -X PATCH repos/o/r/git/refs/heads/x", "gh -X PATCH api repos/o/r/git/refs/heads/x",
+                "sh -c 'gh api -X PATCH repos/o/r/git/refs/heads/x'",
+                # GraphQL: what moves a branch, merges or protects one, and a query that can't be read.
+                "gh api graphql -f query='mutation { updateRef(input: {}) { x } }'",
+                "gh api graphql -f query='mutation { a: createCommitOnBranch(input: $i) { x } }'",
+                "gh api graphql -f query='mutation{createRef(input:{}){x}}'", "gh api graphql -f query='mutation{deleteRef(input:{}){x}}'",
+                "gh api graphql -f query='mutation{updateRefs(input:{}){x}}'", "gh api graphql -f query='mutation{mergePullRequest(input:{}){x}}'",
+                "gh api graphql -f query='mutation{enablePullRequestAutoMerge(input:{}){x}}'", "gh api graphql -f query='mutation{mergeBranch(input:{}){x}}'",
+                "gh api graphql -f query='mutation{updatePullRequestBranch(input:{}){x}}'", "gh api graphql -f query='mutation{enqueuePullRequest(input:{}){x}}'",
+                "gh api graphql -f query='mutation{deleteBranchProtectionRule(input:{}){x}}'",
+                "gh api graphql -f query='mutation{updateRepositoryRuleset(input:{}){x}}'",
+                "gh api https://api.github.com/graphql -f query='mutation{updateRef(input:{}){x}}'",
+                "gh api graphql -F query=@q.graphql", "gh api graphql --input q.json", 'gh api graphql -f query="$Q"',
+                'gh api graphql -f query="$(cat q)"', 'gh api graphql -f "$FIELDS"'):
+            self.assertEqual(self.ra.merge_rule(command), what, command)
+        for command in (
+                # A read, of any route.
+                "gh api repos/o/r/git/refs/heads/main", "gh api repos/o/r/contents/README.md --jq .content",
+                "gh api repos/o/r/pulls/5/merge", "gh api repos/o/r/branches/main/protection", "gh api -X HEAD repos/o/r/merges",
+                "gh api -X GET repos/o/r/commits -f sha=main", "gh api --method=GET search/issues -f q=merges",
+                'gh api "$ROUTE"', "gh api -q .merged repos/o/r/pulls/5",
+                "gh api graphql -f query='query($n: Int!) { r { pullRequest(number: $n) { id } } }' -F n=5",
+                "gh api graphql -f query='{ viewer { login } }'",
+                "gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: \"x\"}) { thread { id } } }'",
+                # Writes that move no branch.
+                'gh api repos/o/r/statuses/"$(gh pr view 5 --json headRefOid -q .headRefOid)" -f state=success -f context=audit',
+                'gh api "repos/$REPO/statuses/$(git rev-parse origin/x)" -f state=success',
+                "gh api repos/{owner}/{repo}/issues/5/labels -f 'labels[]=x'",
+                "gh api -X DELETE repos/o/r/issues/5/labels/audit%3A%20needed", "gh api repos/o/r/labels -f name=x",
+                "gh api repos/o/r/pulls -f title=x", "gh api -X PATCH repos/o/r/pulls/5 -f body=x",
+                "gh api repos/o/r/pulls/5/comments/7/replies -f body=x", "gh api repos/o/r/pulls/5/reviews -f event=COMMENT",
+                "gh api repos/o/r/issues/$N/comments -f body=x", "gh api -X DELETE repos/$REPO/issues/comments/$ID",
+                "gh api -X POST repos/$O/$R/actions/runs/$ID/rerun", "gh api -X POST repos/$O/r/actions/jobs/7/rerun",
+                "gh api repos/o/r/commits/abc/comments -f body=x", "gh api -X PATCH repos/o/r/issues/5 -f state=closed",
+                "gh api gists -F 'files[a][content]=@a'", "gh api markdown -f text=x",
+                "gh api 'repos/o/r/pulls/5?x=1' -f body=x", "gh api 'repos/o/r/pulls/5#x' -f body=x",
+                "gh api -X PATCH https://api.github.com/repos/o/r/pulls/5 -f body=x",
+                "gh api repos/:owner/:repo/statuses/abc -f state=success",
+                # `$R` for `repos/OWNER/NAME`, as auditors write it.
+                'gh api $R/statuses/$H -f state=success -f context=audit', 'gh api "$R/issues/5/comments" -F body=@f',
+                'gh api -X DELETE "$R/issues/5/labels/audit:%20passed"', "gh api -X PATCH $R/pulls/5 -F body=@f",
+                # A flag's value is no route.
+                "gh api -f body=repos/o/r/git/refs repos/o/r/issues/5/comments",
+                "gh api -q repos/o/r/git/refs repos/o/r/issues -f title=x"):
+            self.assertIsNone(self.ra.merge_rule(command), command)
+        command = "gh api -X PATCH repos/o/r/git/refs/heads/x -f sha=a"
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+            self.assertIn("(%s)" % what, self.ra.guard_reason(command, self.tmp.name) or "")
+            self.assertIn("(a merge, in a form", self.ra.guard_reason("$S -n " + command, self.tmp.name) or "")
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name))
 
     def test_the_kill_rule_takes_no_mention_in_a_block_for_a_command(self):
         """The rule's own reading; the backstop refuses such a line all the same."""
@@ -643,7 +727,14 @@ class GuardShellTest(launch.Base):
             self.assertIn("form it can't read fully", self.ra.guard_reason(command, self.tmp.name) or "", command)
         # A merge counts only in a repository that takes pull requests only.
         merges = ("{ c='gh pr merge 5'; }", "{ c='git push origin HEAD:main'; }", "{ c='git push --mirror'; }",
-                  "{ c='gh api repos/o/r/pulls/5/merg%65'; }", "{ c='tools/merge-pr 5'; }")
+                  "{ c='gh api repos/o/r/pulls/5/merg%65'; }", "{ c='tools/merge-pr 5'; }",
+                  "{ c='gh api -X PATCH repos/o/r/git/refs/heads/x'; }", "{ c='gh api repos/o/r/merge-upstream'; }",
+                  "{ c='gh api repos/o/r/contents/x'; }", "{ c='gh api repos/o/r/branches/x/protection'; }",
+                  "{ c='gh api repos/o/r/pulls/5/update-branch'; }", "{ c='gh api graphql -f query=createCommitOnBranch'; }",
+                  "{ c='gh api graphql -f query=updateRefs'; }", "{ c='gh api graphql -f query=enqueuePullRequest'; }",
+                  "{ c='gh api repos/o/r/rulesets/1'; }")
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+            self.assertIsNone(self.ra.guard_reason("{ c='gh api repos/o/r/issues'; }", self.tmp.name))
         for command in merges:
             # Not by the worker that runs these tests, whose own repository may be such a one.
             with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):

@@ -839,8 +839,8 @@ rex-agent spawn --account work [--require-quota] ...
   stands where a command's name does (`eval "$(echo pkill x)"` is refused); `ksh TEXT` without `-c`, macOS `ksh -c- TEXT`, `ksh +c /dev/stdin` or
   `-eoc /dev/stdin`; a `$SHELL` that is `dash` (`$SHELL` is read as `bash` and `zsh`); a kill of
   pids that went through a file or through a shell's `-c TEXT`
-  (`pgrep x | zsh -c cat | while read p; do kill $p; done`); text piped into a shell; and a
-  `gh api` write of `git/refs/heads/main`, which the merge rule doesn't read. **Where a variable or a
+  (`pgrep x | zsh -c cat | while read p; do kill $p; done`); and text piped into a shell.
+  **Where a variable or a
   substitution names the command** (`$SUDO -n pkill x`, `$(which sudo) …`), a guarded name anywhere
   in that command's words refuses it, flags or not, and a heredoc or a here-string that it is fed is
   read as commands (`$SSH <<'EOF'`). So does one after a variable that stands before the subcommand of
@@ -877,9 +877,20 @@ rex-agent spawn --account work [--require-quota] ...
   hook blocks `rex … session rename`. Rex's SessionStart note tells every session to name
   itself, and workers obeyed it over the prompt.
 - **Pull-request-only repositories:** in a repo with a `.rex-agent-pr-only` file at its root
-  (Muster has one), the guard refuses a worker's `gh pr merge` or `merge-pr`, a merge through `gh api`, and
-  a `git push` naming `main` or `master`. Workers push their own branch, open a PR, report its
-  number and stop; the orchestrator merges. Brief workers in such a repo to do exactly that.
+  (Muster has one), the guard refuses a worker's `gh pr merge` or `merge-pr`, a `git push` naming
+  `main` or `master`, and a `gh api` call that may move a branch or a tag, merge, or change what
+  protects one. Workers push their own branch, open a PR, report its number and stop; the
+  orchestrator merges. Brief workers in such a repo to do exactly that. Of `gh api`, a read passes,
+  whatever the route. A REST call that writes (`-X` or `--method` other than `GET` or `HEAD`, or a
+  field or `--input` with no method) passes only to `issues` and `pulls` (never a merge or an
+  `update-branch`) with their comments, labels, reviews and reactions, to `statuses`, `labels` and a
+  commit's comments, to a rerun or cancel of a run, and to gists, notifications and `markdown`. The
+  route must be written out, but for a variable that stands for `OWNER/NAME`, for
+  `repos/OWNER/NAME`, or for a number or a sha. So `git/refs`, `contents`, `merges`,
+  `merge-upstream`, `releases`, a branch's protection and any route written oddly (`rep%6Fs`, a
+  `..`) are refused. A GraphQL call is refused when it names a mutation that writes a ref or a
+  commit, merges, or changes a branch's protection or a ruleset, and when its query can't be read
+  (`-F query=@FILE`, `--input`, `query="$Q"`): write the query in the command.
 - **Public text uses placeholders:** a worker's commits, pull requests and comments must not carry
   real host names, user names, addresses or home paths. The brief and the reports you relay are full
   of them, so replace them before you put any of it on GitHub, and say so in the brief if the
