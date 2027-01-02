@@ -830,6 +830,17 @@ rex-agent spawn --account work [--require-quota] ...
   command is read as a shell's, so `Stop-Process -Name x` isn't seen. In an agy worker it gets
   `run_command`, not what `manage_task` sends to a running one. An MCP tool that runs commands
   isn't seen, and a Codex worker has no hook.
+- **A hook that fails refuses.** A hook that fails lets its call run, so `rex-agent hook guard`,
+  `subagent`, `agy-guard` and `agy-subagent` refuse the call where they fail themselves, in any rule
+  or while reading the call, and name the error. They also refuse a call that is empty or names no
+  tool, a `Bash` or `PowerShell` call with no command, and every call where the worker's run folder
+  (`REX_AGENT_RUN`) is gone. If ordinary calls are refused like that, it is a bug in `rex-agent`:
+  the worker stops and quotes the message in its report. The launcher refuses in the same way where
+  `rex_agent.py` is missing, can't be imported or fails before the hook answers, also where stderr
+  can't be written. Not covered: a launcher or a `python3` that doesn't run at all, an Antigravity
+  deny that can't be written to stdout, and a hook that its host stops at its time limit, which lets
+  the call run. The guard refuses a command that it can't read in 60 s, before agy's limit (set to
+  90 s) and Claude Code's default for a command hook (600 s).
 - **What the guard is for: mistakes, not an adversary.** It stops a mistake, and the ways around a
   refusal that a well-meaning agent plausibly tries: another spelling of the name, a wrapper, a
   path, another order of the flags, a variable in front. It is no boundary against an agent set on
@@ -837,7 +848,8 @@ rex-agent spawn --account work [--require-quota] ...
   limit, not a bug. **The known limits**, for every rule below that reads a command: a name that
   isn't written out, built by a variable (`$K 1`), a substitution, a glob
   (`/usr/bin/pkil?`), or `$'…'` escapes in a line with a form it may not read (below; elsewhere they
-  are decoded, but for bash's `\x{…}` and zsh's `\C-x` and `\M-x`; one with text after a NUL is
+  are decoded, but for bash's `\x{…}` and zsh's `\C-x` and `\M-x`, and an escape that bash
+  doesn't know loses its backslash here, which bash keeps; one with text after a NUL is
   refused); a command, or a part of one, kept in a variable or an array
   (`c='…'; eval "$c"`, `"${cmd[@]}"`, `muster close p-1 $F`, `git push origin HEAD:$B`); a keyword
   spelled in parts
@@ -894,10 +906,33 @@ rex-agent spawn --account work [--require-quota] ...
   `pr close --delete-branch`, `issue develop` (but `--list`), `repo sync`, `edit`, `delete`,
   `rename`, `archive` and `deploy-key add`, `release create`, `edit` and `delete`, `skill publish`
   and `agent-task create`, and a write to GitHub's API by another program (below).
+  So is **handing an issue or a pull request to a hosted coding agent**, which starts it: `gh issue`
+  or `gh pr` `create` and `edit` with `--assignee` or `--add-assignee`, a `gh api` write of
+  `assignees` or `agent_assignment` (in a field or the route's query), and a GraphQL
+  `agentAssignment`, `assigneeIds`, `actorIds`, `actorLogins` or `assignees: [{actorId}]`. The
+  agents are known by login (Copilot, Claude, Codex, Devin, Jules, Cursor) and any `[bot]`; a
+  login that isn't written out (an empty one or `{}`, as xargs fills them, too), an ID and an
+  issue's `--input` body are refused, as what can't be read. A person's login passes, and
+  `@me`. **A mention starts an agent too**, so a comment or a review with `@copilot` or another of
+  these logins is refused, in code as well (write the name without the `@`): by `gh` or `gh api` in
+  a worker, and by `rex-agent comment` for anyone. It counts after any mark (`.@copilot`,
+  `_@copilot_`) and with the `@` as an entity (`&#64;`), but not in an address, a team's name or a
+  longer one. A body is also read with its backslash escapes decoded, blanked and removed, so
+  `\n@copilot` or `\u0040copilot` counts even where GitHub would show it as text. In a worker, a
+  comment whose body can't be read (`-F`, a variable, a substitution other than a quoted heredoc, an
+  empty one or `{}`, the editor, `--input`) is refused too, and so is a mention written into a body
+  that `gh pr edit`, `gh issue edit` or a `gh api` write changes (also GraphQL's `updateIssue` and
+  `updatePullRequest`, where a body that can't be read is refused too). Not seen: an agent under
+  another login, a label that starts one, a mention in the body of a new issue or pull request or of
+  an edited one that `gh pr edit` or a REST call takes from a file, a variable, a substitution or
+  xargs, one in a discussion comment, a body that can't be read behind a variable that names the
+  command (`$GH pr comment 5 -F note.md`), and `gh issue create --recover`.
   Workers push their own branch, open a PR, report its number and stop; the
-  orchestrator merges. Brief workers in such a repo to do exactly that. Of `gh api`, a read passes,
-  whatever the route. A REST call that writes (`-X` or `--method` other than `GET` or `HEAD`, or a
-  field or `--input` with no method) passes only to `issues` and `pulls` (never a merge or an
+  orchestrator merges. Brief workers in such a repo to do exactly that. A worker with no folder to
+  go by (its run's `meta.json` unread and the call's `cwd` gone) is taken to be in one. Of `gh api`,
+  a read passes, whatever the route. A REST call that writes (`-X` or `--method` other than `GET`
+  or `HEAD`, or a field or `--input` with no method) passes only to `issues` and `pulls` (never a
+  merge or an
   `update-branch`) with their comments, labels, reviews and reactions, to `statuses`, `labels` and a
   commit's comments, to a rerun or cancel of a run, and to gists, notifications and `markdown`. The
   route must be written out, but for a variable that stands for `OWNER/NAME`, for
