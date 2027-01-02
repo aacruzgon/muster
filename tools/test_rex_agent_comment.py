@@ -971,6 +971,7 @@ class GuardTest(CommentBase):
                 "gh pr comment 5 -b= -R acme/widgets",  # pflag takes the `=`, and then reads the -R
                 "=gh pr comment 5 -b hi", "GH pr comment 5 -b hi", "noglob gh pr comment 5 -b hi",
                 "repeat 1 gh pr comment 5 -b hi -R acme/widgets",
+                "gh -X POST api repos/acme/widgets/issues/5/comments",
                 "gh api repos/acme/other/../widgets/issues/5/comments -f body=x",
                 "gh api repos/acme/other/%2e%2e/widgets/issues/5/comments -f body=x",
                 "gh api 'repos/{owner}/{repo}/../widgets/issues/5/comments' -f body=x",
@@ -1083,6 +1084,19 @@ class GuardTest(CommentBase):
         self.assertIsNone(self.blocked('gh pr comment $N -R acme/other -b "hi" > out', self.other))
         # It names a listed repository after `-b=`, which an unlisted checkout wouldn't save.
         self.assertIsNotNone(self.blocked("gh pr comment 5 -b= -R acme/widgets", self.other))
+        for command in (
+                "{gh pr comment 5 -b hi -R acme/widgets}",  # its -R ends in a } that zsh takes off
+                "if { command -v gh } gh pr comment 5 -b hi -R acme/widgets",
+                # Each block's own -R, not the last one's.
+                "if [[ a ]] { gh pr comment 5 -b hi -R acme/widgets } else { gh pr view 5 -R acme/other }"):
+            self.assertIsNotNone(self.blocked(command, self.other), command)
+        # Where the reader can't tell which words run, a named unlisted repository doesn't help.
+        for command in ("ls *(e:'gh pr comment 5 -b hi':)", "{ c='gh pr close 5 -dc bye'; }",
+                        "{ c='gh api repos/acme/other/issues/5/comments -f body=x'; }",
+                        "{ c='rex-agent comment 5 --body-file x'; }"):
+            self.assertIn("(a comment on GitHub, in a form", self.blocked(command, self.other) or "", command)
+        for command in ("if [[ a ]]; then gh pr view 5 --comments; fi", "{ gh pr checks 5; }"):
+            self.assertIsNone(self.blocked(command, self.other), command)
         self.assertIsNotNone(self.blocked(gh, os.path.join(self.home, "gone")))  # no folder to judge
         # The hook's own GH_REPO says nothing where the line may take it away again.
         os.environ["GH_REPO"] = "acme/other"

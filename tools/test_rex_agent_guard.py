@@ -25,6 +25,13 @@ WRAPPED = (
     "repeat 2 do {}; done", "repeat 1 noglob {}", "repeat $n {}", "repeat $((1+1)) {}", "if [[ -n x ]] {}", "while [[ 1 ]] {}",
     "[[ -n x ]] && [[ y ]] {}", "if [[ a = ']]' ]] {}", "if [[ a ]] {{ {} }}", "if {{ true }} {}", "{{ {} }}",
     "{{ true }} always {{ {} }}", "{{ :; }} always {{ {}; }}", "cat =({})", "echo ${{ {}; }}",
+    # A brace that touches its command, and a block after one that runs a shell, or nothing it names.
+    "{{{}}}", "{{{};}}", "f() {{{}}}; f", "f(){{{};}}; f", "() {{{}}}", "if {{true}} {}", "repeat 1 {{{}}}", "[[ a ]] && {{{}}}",
+    "{{ ls }} always {{{}}}", "function f g {{ {} }}; f", "function -T f {{ {} }}; f", "function {{ {} }}",
+    "if {{ command -v ls }} {}", "if {{ sh -c true }} {}", "{{ sh -c true }} always {{ {} }}", "{{ trap ls USR1 }} always {{ {} }}",
+    "{{ alias a=b }} always {{ {} }}", "if [[ -z a ]] {{ command -v ls }} else {{ {} }}", "if [[ a ]] {{ {} }} else {{ ls }}",
+    "{{ ls; {} }}", "{{ls; {}}}", "{{ {} }} always {{ ls }}", "emulate zsh -c '{}'", "emulate -LR sh -c '{}'", "x==({})", "{{fd}}>/dev/null {}",
+    "cat <<!\nit's\n!\n{}; echo 'a'", "cat <<123\nit's\n123\n{}; echo 'a'", "cat <<-!\nit's\n\t!\n{}; echo 'a'",
     # A heredoc's closing word in parts: the shell takes all of them, and EOF ends it.
     "cat <<'E'OF\nbody\nEOF\n{}", "cat <<E\"O\"F\nEOF\n{}", "cat <<E\\OF\nEOF\n{}", "cat <<E\\\nOF\nEOF\n{}",
     "{}", "cd /tmp && {}", "true; {}", "true || {}", "echo x | {}", "sleep 1 & {}", "({})",
@@ -284,8 +291,7 @@ ORDINARY = (
     "P=$(pgrep x); if a; then P=1; bash <<EOF\nkill $P\nEOF\nfi",
     "eval 'kill $(eval \"find . -exec a {} + -exec b {} +\")'",
     "x=`cat <<'EOF'\npkill y\nEOF`",
-    "[[ $x =~ ^(pkill|killall)$ ]] && ls", "[[ $x == a || $x =~ (pkill) ]]",
-    "[[ $x == a ||\n  killall == $x ]]", "cat <<\\EOF\n$(pkill x)\nEOF",
+    "cat <<\\EOF\n$(pkill x)\nEOF",
     "case $c in pkill) ls;; esac", "case $c in\n  ls) ;;\n  pkill|killall) ls ;;\nesac",
     "case $c in (pkill) ls;; a | killall) ;; esac", "cat <<'END OF FILE'\npkill x\nEND OF FILE",
     "orb list", "orb -m vm cat <<'EOF'\npkill x\nEOF", "orb -s 'grep pkill f'", "orb -ms ls",
@@ -302,7 +308,7 @@ ORDINARY = (
     "at -l && cat > f <<'EOF'\npkill x\nEOF", "at -f j now; cat <<'EOF'\npkill x\nEOF",
     "sudo -psimon; cat <<'EOF'\npkill x\nEOF", "sudo -gstaff; cat <<'EOF'\npkill x\nEOF", "parallel -V; cat <<'EOF'\npkill x\nEOF",
     "bash -eox pipefail run.sh <<< 'pkill x'", "zsh -opipefail run.sh <<< 'pkill x'", "ksh -opipefail run.sh <<< 'pkill x'", "bash --posix run.sh <<< 'pkill x'",
-    "bash -noprofile -norc run.sh <<< 'pkill x'", "[[ ; cat <<a\n$([[ x =~ (pkill) ]])\na",
+    "bash -noprofile -norc run.sh <<< 'pkill x'",
     "bash -noprofile run.sh <<< 'pkill x'", "bash -login run.sh <<< 'pkill x'",
     "bash --rcfile x -posix run.sh <<< 'pkill x'", "bash -noediting run.sh <<< 'pkill x'",
     "bash -norc 'pkill x'", "sh -c ls <<< 'pkill x'", "dash -c ls <<< 'pkill x'", "bash -s -c ls <<< 'pkill x'",
@@ -369,6 +375,12 @@ FORCES = {
     "muster release --force": ("muster release p-1 --force",),
     "muster --force": ("muster --force",),
 }
+
+# A name that is only mentioned between [[ ]]: the kill rule takes it for no command, and the backstop
+# refuses the line all the same, since zsh has short forms there that the reader may not read.
+TESTED_MENTIONS = (
+    "[[ $x =~ ^(pkill|killall)$ ]] && ls", "[[ $x == a || $x =~ (pkill) ]]", "[[ $x == a ||\n  killall == $x ]]",
+    "[[ ; cat <<a\n$([[ x =~ (pkill) ]])\na")
 
 NOT_FORCES = (
     'muster close "$MUSTER_TASK" --report "done"', "muster block p-1 --on person --reason 'why'",
@@ -569,7 +581,7 @@ class GuardShellTest(launch.Base):
 
     def test_a_command_is_known_however_its_name_is_written(self):
         """zsh runs `=name` as `name`, and the Mac's disk takes a name in any case."""
-        for command in ("=pkill x", "PKILL x", "/usr/bin/Pkill x", "SUDO =killall x", "=env KillAll x", "x=1 =pkill y"):
+        for command in ("=pkill x", "PKILL x", "/usr/bin/Pkill x", "SUDO =killall x", "=env KillAll x", "x=1 =pkill y", "$HOME/bin/PKILL x"):
             self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
         self.assertEqual(self.ra.merge_rule("=gh pr merge 5"), "gh pr merge")
         self.assertEqual(self.ra.merge_rule("GH pr merge 5"), "gh pr merge")
@@ -582,6 +594,55 @@ class GuardShellTest(launch.Base):
         for path in ("repos/o/r/pulls/5/x/../merge", "repos/o/r/pulls/5/./merge", "repos/o/r/pulls/5/merg%65",
                      "repos/o/r/pulls/5/x/%2e%2e/merge"):
             self.assertEqual(self.ra.merge_rule("gh api %s -X PUT" % path), "a merge through gh api", path)
+        # gh takes the word after any flag before its subcommand for that flag's value.
+        for flag in ("-X PUT", "--method PUT", "--method=PUT", "-XPUT"):
+            self.assertEqual(self.ra.merge_rule("gh %s api repos/o/r/pulls/5/merge" % flag), "a merge through gh api", flag)
+        self.assertEqual(self.ra.merge_rule("gh -t title pr merge 5"), "gh pr merge")
+
+    def test_the_kill_rule_takes_no_mention_in_a_block_for_a_command(self):
+        """The rule's own reading; the backstop refuses such a line all the same."""
+        for command in ("{ rg '}' pkill.txt; }", "{ echo {pkill,killall}; }", "if awk '{ print }' f; then rg pkill f; fi",
+                        "{ git stash show stash@{0} pkill; }", "if [[ $x == a ]] { echo pkill }", "{rg pkill f}",
+                        "for f in {1..3}; do echo pkill; done", "find . -exec grep -l {} pkill \\;"):
+            self.assertIsNone(self.ra.kill_rule(command), command)
+
+    def test_where_the_reader_cant_tell_a_guarded_name_anywhere_refuses(self):
+        """Forms that zsh runs and the reader may not: the command is a name in the line all the same."""
+        for command in (
+                "ls *(e:'pkill x':)", "ls *(e{'pkill x'})", "ls a(+pkill)", "print ${(e):-'$(pkill x)'}",
+                'print "${(e)${:-\\$(pkill x)}}"', "x='$(pkill x)'; print ${(e)x}", ">! out pkill x", "functions[f]='pkill x'; f",
+                "autoload -Uz zargs; zargs -- a -- pkill", "(\\case x in; pkill x)", "('case' x in; pkill x)",
+                "cat <<E`O`F\nit's\nE`O`F\npkill x; echo 'a'", "x='pkill x'; if [[ a ]] { eval $x }",
+                "{ c='/usr/bin/PKILL x'; }", "f() { c='=killall x'; }", "repeat 1 echo 'p''kill'",
+                "if [[ -n $p ]]; then kill \"$p\"; fi", "always 'pk\\\nill x'"):
+            self.assertIn("form it can't read fully", self.ra.guard_reason(command, self.tmp.name) or "", command)
+        for command, what in (("{ c='rex-agent spawn x'; }", "rex-agent spawn"),
+                              ("{ c='muster close p-1 --force'; }", "muster"),
+                              ("{ c='muster show p-1 --outside'; }", "muster"),
+                              ("{ c='muster decision answer p-1 1'; }", "muster"),
+                              ("{ c='rex session rename x'; }", "rex session rename")):
+            self.assertIn("(%s, in a form" % what, self.ra.guard_reason(command, self.tmp.name) or "", command)
+        for command in TESTED_MENTIONS:
+            self.assertIsNone(self.ra.kill_rule(command), command)
+            self.assertIn("form it can't read fully", self.ra.guard_reason(command, self.tmp.name) or "", command)
+        # A merge counts only in a repository that takes pull requests only.
+        merges = ("{ c='gh pr merge 5'; }", "{ c='git push origin HEAD:main'; }", "{ c='git push --mirror'; }",
+                  "{ c='gh api repos/o/r/pulls/5/merg%65'; }", "{ c='tools/merge-pr 5'; }")
+        for command in merges:
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+            with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+                self.assertIn("(a merge, in a form", self.ra.guard_reason(command, self.tmp.name) or "", command)
+
+    def test_the_backstop_leaves_plain_lines_and_harmless_ones(self):
+        for command in (
+                # No such form: the name is only text.
+                "git commit -m 'kill { } [[ ]] repeat >!'", "cat > f <<'EOF'\n{ pkill x }\nEOF",
+                "echo ${x} pkill", "echo \"${x:-pkill}\" {}", "git stash show stash@{0} pkill", "ls src/{a,b}.rs pkill",
+                "find . -name x -exec grep -l pkill {} \\;", "echo $((1+2)) $(date) pkill", "x=(pkill kill); echo pkill",
+                "case $a in b) echo pkill;; esac", "gh api repos/{owner}/{repo}/pulls pkill",
+                # Such a form, with nothing guarded in it.
+                "if [[ -n $x ]] { echo hi }", "ls *(.)", "f() { echo skills; }; f", "{ echo killed --kill-after; }"):
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
 
     def test_a_heredocs_closing_word_is_read_as_the_shell_reads_it(self):
         for command in ("cat <<'E'OF\nEOF\npkill x\nE", 'cat <<E"O"F\nEOF\npkill x\nE', "cat <<E\\OF\nEOF\npkill x\nE",

@@ -834,20 +834,25 @@ rex-agent spawn --account work [--require-quota] ...
   (`$SHELL`, `su`, `at` and `batch` included, and one that `orb` or `sudo -s` starts with no
   command), in `su -c`, and behind `timeout`, `env`, `nice`, `xargs`, `orb`, `sshpass` and the
   like, a script that `python3` runs, and the command in
-  `osascript`'s `do shell script "…"`. It reads zsh's `noglob`, `nocorrect`, `repeat`, short forms
-  and `=(…)`, and takes a command's name in any case and with zsh's leading `=`. A command that only
-  mentions one, in a quoted string, a comment or a heredoc written to a file, passes; the text after
-  a `${ ` is the exception, which bash 5.3 runs even there. It still misses some, as accepted limits
-  of a guard against mistakes: a kill inside a script or `python3 -c` or run by `docker exec`, one
-  passed after a shell's `-c TEXT` for that `TEXT` to run (`sh -c 'eval "$0"' '…'`), one
-  named by a variable (`$K 1`) or by a substitution used as the command itself, text that a
-  substitution produces and `eval`, `sh -c` or a shell's input then runs, nested backticks with a
-  heredoc inside, `ksh TEXT` without `-c`, macOS `ksh -c- TEXT`, `ksh +c /dev/stdin` or `-eoc /dev/stdin`, a `$SHELL` that is `dash`
-  (`$SHELL` is read as `bash` and `zsh`), one whose pids went through a file or through a shell's
-  `-c TEXT` (`pgrep x | zsh -c cat | while read p; do kill $p; done`), and one in text piped
-  into a shell. Many distinct heredoc delimiters are slow (2 to 21 s measured at ~100,000
-  characters, longest with many short delimiters), though still refused; a command too large to
-  read, or one it can't read within 60 s, is refused (fails closed). Added after `pkill -f '<pat>' -n` (on macOS
+  `osascript`'s `do shell script "…"`. It reads zsh's `noglob`, `nocorrect`, `repeat`, `emulate -c`,
+  short forms, `{cmd}` and `=(…)`, and takes a command's name in any case and with zsh's leading `=`.
+  A command that only mentions one, in a quoted string, a comment or a heredoc written to a file,
+  passes; the text after a `${ ` is the exception, which bash 5.3 runs even there. **Where a line has
+  a form it may not read as zsh does** (a `{ }` block, `[[ ]]`, `always`, `function`, `repeat`,
+  `foreach`, `emulate`, `zargs`, a glob qualifier or a function's `()`, `functions[…]`, `>!`,
+  `${(…)…}`), a guarded name anywhere in it refuses, quoted or not, even one that would not run:
+  write such a thing as plain commands. It still misses some, as accepted limits of a guard against
+  mistakes: a name that isn't written out, built by a variable (`$K 1`, `c=eval; $c 'pkill x'`), a
+  substitution, a brace list or `$'…'` escapes; an alias of a program (`alias g=gh`); a kill inside a
+  script or `python3 -c` or run by `docker exec`; one passed after a shell's `-c TEXT` for that
+  `TEXT` to run (`sh -c 'eval "$0"' '…'`); text that a substitution produces and `eval`, `sh -c` or a
+  shell's input then runs; nested backticks with a heredoc inside; `ksh TEXT` without `-c`, macOS
+  `ksh -c- TEXT`, `ksh +c /dev/stdin` or `-eoc /dev/stdin`; a `$SHELL` that is `dash` (`$SHELL` is read
+  as `bash` and `zsh`); a kill of pids that went through a file or through a shell's `-c TEXT`
+  (`pgrep x | zsh -c cat | while read p; do kill $p; done`); and one in text piped into a shell.
+  Many distinct heredoc delimiters are slow (2 to 21 s measured at ~100,000 characters, longest with
+  many short delimiters), though still refused; a command too large to read, or one it can't read
+  within 60 s, is refused (fails closed). Added after `pkill -f '<pat>' -n` (on macOS
   `-n` after the pattern is a second pattern) killed every `claude -n` worker at once. Denying
   `Bash(pkill:*)` and `Bash(killall:*)` in `~/.claude/settings.json` covers main sessions too.
 - **The brief isn't on the command line:** the worker is told to read `runs/<name>/task.md`, so a

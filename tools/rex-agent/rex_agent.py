@@ -4591,6 +4591,28 @@ class _Command:
         self.found = self.fed = False  # it prints, or its input is, a process search's result
 
 
+# The shell syntax that the reader passed outside quotes and heredoc bodies, with "_" for what was
+# quoted: filled by _read_shell, emptied by each _commands of a whole command line.
+_bare = []
+# Of braces: a parameter's, a reflog's, `{}`, gh's placeholders and a list inside a word open no block.
+_NO_BLOCK = re.compile(r"\$\{[^{}()\s|]*\}|@\{[^{}\s]*\}|\{\}|(?<=/)\{(?:owner|repo|branch)\}"
+                       r"|(?<=[^\s;|&()<>{}])\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}")
+# What the reader may not read as zsh does: a block or a test, the words of its other forms, a `(`
+# that touches a word (a glob qualifier, a function's), `>!`, and a backtick in a heredoc's word.
+_BEYOND = re.compile(r"[{}]|\[\[|\]\]"
+                     r"|(?<![\w-])(?:always|function|repeat|foreach|emulate|zargs|autoload)(?![\w-])"
+                     r"|(?<![\w-])(?:functions|aliases|galiases|commands)\["
+                     r"|[^\s;|&()=<>$]\(|>!|<<-?[ \t]*[^\s;|&()<>]*`")
+
+
+def _beyond(command):
+    """Whether COMMAND holds syntax that the reader may not read as the shell does (_BEYOND), or,
+    as written, a parameter's flags, as in `"${(e)x}"`, or a quoted `case`, which is no keyword."""
+    _commands(command)
+    return bool(re.search(r"""\$\{\(|\\case\b|(['"])case\1""", command)
+                or _BEYOND.search(_NO_BLOCK.sub("_", "".join(_bare))))
+
+
 def _read_quoted(t, i, close, substitute):
     """The text from t[i] up to `close` (None: the end) read as inside double quotes, where only
     $( ) and backticks run, and the index after `close`."""
@@ -4724,6 +4746,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
         nonlocal word
         word = (word or "") + text
 
+    bare = _bare.append
     while i < len(t):
         c = t[i]
         # End the word first, then ask about the state it leaves: `esac` ends a case and `]]` a
@@ -4746,33 +4769,43 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
                 continue
         if c == "\\":
             if t[i + 1:i + 2] != "\n":  # a continuation joins the lines
+                bare("_")
                 add(t[i + 1:i + 2])
             i += 2
         elif c == "'":
             j = t.find("'", i + 1)
+            bare("_")
             add(t[i + 1:j] if j > 0 else c)
             i = j + 1 if j > 0 else i + 1
         elif c == '"':
+            bare("_")
             text, i = _read_quoted(t, i + 1, '"', substitute)
             add(text)
         elif t.startswith("$'", i) and _ANSI_QUOTED.match(t, i + 2):
             m = _ANSI_QUOTED.match(t, i + 2)
+            bare("_")
             add(re.sub(r"\\(.)", lambda e: {"n": "\n", "t": "\t"}.get(e[1], e[1]), m[1]))
             i = m.end()
         elif c == "`" or t.startswith(("$(", "<(", ">("), i) or word is None and t.startswith("=(", i):
+            bare(t[i:i + (1 if c == "`" else 2)])
             j = substitute(t, i, 1 if c == "`" else 2, "`" if c == "`" else ")")
+            bare("`" if c == "`" else ")")
             add(t[i:j])
             i = j
         elif c in " \t\r" or (test and c == "\n"):
+            bare(" ")
             i += 1
         elif test and c in ";&|()<>":
+            bare(c)
             add(c)
             i += 1
         elif c == "#" and word is None:  # a comment, up to the end of its line
             end = re.compile(r"\n|`" if closer == "`" else r"\n").search(t, i)
             i = end.start() if end else len(t)
-        elif c == "(" and word and word.endswith("="):  # NAME=( ... )
-            j = substitute(t, i, 1, ")", data=True)
+        elif c == "(" and word and word.endswith("="):  # NAME=( ... ), or zsh's NAME==(COMMAND)
+            runs = word.endswith("==") and _ASSIGNMENT.fullmatch(word[:-1])
+            bare(c)
+            j = substitute(t, i, 1, ")", data=not runs)
             add(t[i:j])
             i = j
         elif c in "<>" or t.startswith("&>", i):
@@ -4780,6 +4813,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
             if word is not None and word.isdigit():
                 word = None  # the descriptor in 2>
             end_word()
+            bare(op)
             i += len(op)
             m = _HEREDOC_WORD.match(t, i) if op in ("<<", "<<-") else None
             delim, quoted = _heredoc_delimiter(m[1]) if m else (None, False)
@@ -4793,10 +4827,12 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
             # Only with its closing line: `$((1<<n))` isn't a heredoc.
             if m and at is not None:
                 heredocs.append((delim, quoted, op == "<<-"))
+                bare(m[0])
                 i = m.end()
             else:
                 redirect = op
         elif c == "\n":
+            bare(c)
             if end_command():  # else the list goes on, after a && or a |
                 branch, either = base, False
             i += 1
@@ -4819,10 +4855,12 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
                                  _read_shell(text, start + skip, close, out, False, (branch,), ahead))
             heredocs, line = [], []
         elif cases and t.startswith((";;", ";&"), i):  # the next pattern follows
+            bare(";")
             end_command()
             pattern = True
             i += 3 if t.startswith(";;&", i) else 2
         elif c in ";&|()":
+            bare(c)
             closes = c == ")" and depth
             end_command()
             if c == "(":
@@ -4843,6 +4881,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
             i += 2 if t.startswith(("&&", "||", "|&"), i) else 1
         else:  # a run of plain characters at once: a word built one by one is copied each time
             plain = _PLAIN.match(t, i)
+            bare(plain[0] if plain else c)
             add(plain[0] if plain else c)
             i += len(plain[0]) if plain else 1
     end_command()
@@ -5034,13 +5073,48 @@ def _takes_next(word, flags):
 def _as_run(word):
     """WORD, the name of a command, as it may be run: zsh runs `=name` as `name`, and the Mac's disk
     takes a name in any case (`PKILL`, `GH`)."""
-    if "$" in word:
-        return word  # `${SHELL}`, say
     head, slash, name = (word[1:] if word.startswith("=") else word).rpartition("/")
+    if "$" in name:
+        return word  # `${SHELL}`, say
     return head + slash + name.lower()
 
 
+# The words that a command with a block or a test in it can begin with: its parts are read by themselves.
+_BLOCKS = _KEYWORDS | {"}", "[[", "]]", "for", "foreach", "select", "function", "repeat", "always"}
+
+
+def _block_parts(words):
+    """What stands between the `{`, `}` and `]]` among WORDS, as commands of their own; [] where
+    there is nothing to part. zsh's short forms put a command after one of these with nothing
+    between them (`[[ -n x ]] pkill y`, `if { true } pkill y`, `{ a } always { b }`), and zsh takes
+    a `{` and a `}` that touch a word, as in `f() {pkill x}`. Quotes are gone here, so an argument
+    that looks like one parts a command too: _unwrap reads the whole as well."""
+    if not words or not (words[0] in _BLOCKS or words[0][:1] == "{"
+                         or words[-1][-1:] == "}" and "{" not in words[-1]):  # the end of a { a; b }
+        return []
+    parts = [[]]
+    for word in words:
+        if re.match(r"\{[^\s}'\"]", word):  # not an awk program's `{ print }`, nor `{}`
+            parts.append([])
+            word = word[1:]
+        closes = word[-1:] == "}" and "{" not in word
+        if word in ("{", "]]") or closes:
+            word = word[:-1] if closes else ""
+            parts[-1] += [word] if word else []
+            parts.append([])
+        else:
+            parts[-1].append(word)
+    parts = [part for part in parts if part]
+    return [] if parts == [words] else parts
+
+
 def _unwrap(cmd, wrappers=()):
+    """The commands one simple command really runs: each of its _block_parts, and it as one."""
+    return [c for part in _block_parts(cmd.words)
+            for c in _unwrap(_Command(part, cmd.subs), wrappers)] + _unwrap_one(cmd, wrappers)
+
+
+def _unwrap_one(cmd, wrappers=()):
     """The commands one simple command really runs: without the wrappers (sudo, env, timeout, ...)
     and their arguments, `uv run`, `function NAME` and VAR=value assignments, and, for the text a
     shell, eval, ssh and the like run, the commands in that text."""
@@ -5113,8 +5187,6 @@ def _unwrap(cmd, wrappers=()):
             out += _unwrap(_Command(["sh"], cmd.subs), seen)
         return out
     seg = [_as_run(seg[0])] + seg[1:]
-    while "{" in seen and len(seg) > 1 and seg[-1] == "}":  # zsh closes a block without a `;`
-        seg.pop()
     prog, scripted = _program(seg[0]), []
     if prog in _SHELL_PROGRAMS:
         kinds = _shell_kinds(prog)
@@ -5138,6 +5210,10 @@ def _unwrap(cmd, wrappers=()):
                 return _commands(word[glued.end():], seen)
     elif prog == "eval":
         return _commands(" ".join(seg[1:]), seen)
+    elif prog == "emulate":  # zsh: `emulate zsh -c TEXT`
+        for k, word in enumerate(seg):
+            if re.fullmatch(r"-[A-Za-z]*c", word):
+                return _commands(" ".join(seg[k + 1:k + 2]), seen)
     elif prog == "trap":
         pos = _positionals(seg[1:])
         return _commands(pos[0], seen) if len(pos) > 1 else []
@@ -5150,13 +5226,6 @@ def _unwrap(cmd, wrappers=()):
         return _commands(" ".join(seg[k:]), seen)
     me = _Command(seg, cmd.subs, seen)
     out = scripted + [me]
-    # zsh's short forms put a command after a test or a block with nothing between them, as in
-    # `[[ -n x ]] pkill y` and `if { true } pkill y`. The rest is read at the first such word, and
-    # what comes after the next one is read with it.
-    if prog in ("[[", "]]", "}", "for", "foreach", "select") or seen & {"if", "elif", "while", "until", "{"}:
-        rest = next((k + 1 for k, w in enumerate(seg[:-1]) if w in ("{", "}", "]]")), None)
-        if rest:
-            out += _unwrap(_Command(seg[rest:], cmd.subs), seen)
     if prog == "ssh":
         out += _commands(" ".join(_ssh_command(seg)), seen)
     elif prog == "find":
@@ -5214,6 +5283,7 @@ def _commands(command, wrappers=None):
     branch = None
     if wrappers is None:
         _unwrapped, _text_read, wrappers = 0, 0, ()
+        del _bare[:]
     else:
         branch = [None]  # what another shell (`sh -c`, ssh) assigns ends with it
         _text_read += len(command or "")
@@ -5227,6 +5297,15 @@ def _commands(command, wrappers=None):
         if _text_read > _MOST_TEXT:
             raise RecursionError("too much text to read")
         _read_shell(command, found.end(), None, out, branch=(branch,))
+    # An unquoted closing word that is no name, as in `<<!` and `<<123`, may be a number that `((`
+    # shifts by, so its text is read as commands. A quote in it must not hide what comes after.
+    for found in re.finditer(r"(?<!<)<<-?[ \t]*([^\s\w<;&|()>'\"\\`-][^\s;&|()<>]*|\d[^\s;&|()<>]*)", command or ""):
+        end = re.compile(r"(?m)^\t*%s$" % re.escape(found[1])).search(command, found.end())
+        if end:
+            _text_read += len(command) - found.end()
+            if _text_read > _MOST_TEXT:
+                raise RecursionError("too much text to read")
+            _read_shell(command, end.end(), None, out, branch=(branch,))
     return _unwrap_all(out, wrappers)
 
 
@@ -5263,6 +5342,16 @@ def push_destination(spec):
     return dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
 
 
+def _gh_words(args):
+    """ARGS of `gh` from its subcommand on. Before it gh takes a flag for one with a value, whatever
+    it is, so `gh -X PUT api PATH` is `gh api`."""
+    k = 0
+    while k < len(args) and args[k][:1] == "-":
+        bare = "=" not in args[k] and (args[k][:2] == "--" or len(args[k]) == 2)
+        k += 2 if bare else 1
+    return args[k:] + args[:k]
+
+
 def merge_rule(command):
     """What a command does that a pull-request-only repository forbids a worker, or None."""
     from urllib.parse import unquote
@@ -5272,6 +5361,7 @@ def merge_rule(command):
         if prog == "merge-pr":  # Muster's tools/merge-pr, which runs `gh pr merge`
             return "merge-pr"
         if prog == "gh":
+            args = _gh_words(args)
             pos = _positionals(args, {"-R", "--repo", "-H", "--hostname"})
             if pos[:2] == ["pr", "merge"]:
                 return "gh pr merge"
@@ -5625,6 +5715,7 @@ def gh_comment(seg):
     does nothing to one."""
     if os.path.basename(seg[0]) != "gh":
         return None
+    seg = seg[:1] + _gh_words(seg[1:])
     words, _ = _flags(seg[1:], "RbFc", {"--repo", "--body", "--body-file", "--comment"})
     if words[:1] == ["api"]:
         words, flags = _flags(seg[1:], "HXfFqtp", {
@@ -5799,6 +5890,37 @@ def comment_rule(command, cwd):
     return None
 
 
+def beyond_rule(command, cwd):
+    """The backstop for what the reader may not read (_beyond): there it can't tell which words run,
+    so a guarded command's name anywhere in the line counts. What it names, or None."""
+    from urllib.parse import unquote
+    if not _beyond(command):
+        return None
+    # As written, but for what may only dress a name up: quotes, backslashes and %XX.
+    text = unquote(re.sub(r"[\\'\"]", "", command.replace("\\\n", "")))
+
+    def has(*words):
+        return all(re.search(r"(?<![\w-])(?:%s)(?![\w-])" % word, text, re.I) for word in words)
+
+    if has("pkill|killall|kill"):
+        return "kill"
+    if has("rex-agent", "spawn|fanout|fanout-run"):
+        return "rex-agent spawn"
+    if has("rex", "session", "rename"):
+        return "rex session rename"
+    if has("muster", "--force|--outside") or has("muster", "decision", "answer"):
+        return "muster"
+    if (has("merge-pr") or has("gh", "pr", "merge")
+            or has("gh", "api", "merge|merges|mergePullRequest|enablePullRequestAutoMerge|mergeBranch")
+            or has("git", "push", "main|master|--all|--mirror|--branches")) and worker_pr_only_repo(cwd):
+        return "a merge"
+    if guarded_comments() and (
+            has("gh", r"comment|review|comments|replies|reviews|--comment|graphql")
+            or has("gh", "close|reopen", r"-[a-z]*c\w*") or has("rex-agent", "comment")):
+        return "a comment on GitHub"
+    return None
+
+
 def guard_reason(command, cwd):
     """Reason a worker shell command is blocked, or None."""
     def out_of_time(*_):
@@ -5867,6 +5989,12 @@ def _broken_rule(command, cwd):
                 "pattern. A pattern kill on 2026-11-14 killed every worker at once. Stop a process "
                 "only with `kill <pid>`, using a pid you recorded when you started it ($! or the "
                 "pid a tool printed); check it first with `ps -p <pid> -o command=`." % what)
+    what = beyond_rule(command, cwd)
+    if what:
+        return ("rex-agent blocked this command (%s, in a form it can't read fully): it has a `{ }` "
+                "block, `[[ ]]`, a zsh short form, a glob qualifier or the like, where the guard "
+                "can't tell which words run, and it names something that workers are refused. Write "
+                "it as plain commands without those, and pass text in a file." % what)
     return None
 
 
