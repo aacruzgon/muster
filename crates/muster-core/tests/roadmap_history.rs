@@ -232,8 +232,8 @@ fn a_task_is_where_it_was_and_one_created_since_isnt_there() {
     assert_eq!(numbers(&then.unplaced), [7]);
     assert_eq!(numbers(&past.at(10).nodes), [2, 5, 7, 3, 4]);
     // A part of it, which the roadmap may not have had yet.
-    let part = past.view(Some(2), PlanTime::At(days_ago(11))).unwrap();
-    assert_eq!(numbers(&part.nodes), [2, 4]);
+    let only = past.view(Some(2), PlanTime::At(days_ago(11))).unwrap();
+    assert_eq!(numbers(&only.nodes), [2, 4]);
     for (n, error) in [
         (5, RoadmapError::NotInRoadmap(id(5))),
         (7, RoadmapError::NotInRoadmap(id(7))),
@@ -412,8 +412,8 @@ fn what_has_changed_since_a_date_is_listed_by_kind() {
     assert_eq!(plan.current.unwrap().progress.added, Some(1));
     assert_eq!(past.at(10).nodes[0].progress.unwrap().added, None);
     // A part has the changes to what is under it or was.
-    let part = past.view(Some(3), PlanTime::Since(days_ago(10))).unwrap();
-    assert_eq!(kinds(&part.changes), [(Moved, 4)]);
+    let only = past.view(Some(3), PlanTime::Since(days_ago(10))).unwrap();
+    assert_eq!(kinds(&only.changes), [(Moved, 4)]);
     // Nothing has happened since the last event, which the date itself is the time of.
     assert_eq!(past.since(2).changes, []);
 }
