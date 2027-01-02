@@ -864,13 +864,8 @@ fn a_plan_is_read_again_only_when_one_of_its_tasks_changed_or_it_is_old() {
     assert_eq!(server.asked(), Vec::<String>::new());
     assert_eq!(first, second);
     // A task of one project moves that project's alone.
-    let task = server
-        .world
-        .tasks
-        .iter_mut()
-        .find(|t| t.id == id("ops-31"))
-        .unwrap();
-    task.rev = task.rev.next().unwrap();
+    let moved = task(&mut server.world, "ops-31");
+    moved.rev = moved.rev.next().unwrap();
     let third = server.read(&wanted, now, Some(&second)).unwrap();
     assert_eq!(server.asked(), ["ops"]);
     // What changes with time alone is read again after a while.
@@ -905,13 +900,8 @@ fn another_projects_task_in_a_plan_has_it_read_again() {
     server.asked();
     let read = server.read(&wanted, now, Some(&read)).unwrap();
     assert_eq!(server.asked(), Vec::<String>::new());
-    let task = server
-        .world
-        .tasks
-        .iter_mut()
-        .find(|t| t.id == id("web-1"))
-        .unwrap();
-    task.rev = task.rev.next().unwrap();
+    let moved = task(&mut server.world, "web-1");
+    moved.rev = moved.rev.next().unwrap();
     server.read(&wanted, now, Some(&read)).unwrap();
     let mut asked = server.asked();
     asked.sort();
