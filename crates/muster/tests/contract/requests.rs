@@ -404,6 +404,15 @@ const MORE: &[(&str, Case)] = &[
         let run = |args: &[&str]| r.json(args);
         run(&["roadmap", "uwb-3"]);
         run(&["--project", "uwb", "roadmap", "--closed"]);
+        for date in ["--at", "--since"] {
+            run(&[
+                "--project",
+                "uwb",
+                "roadmap",
+                date,
+                "2026-11-24T00:00:00.05Z",
+            ]);
+        }
         run(&[
             "roadmap",
             "init",

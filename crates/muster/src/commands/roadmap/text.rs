@@ -1,18 +1,20 @@
-//! The text form of a plan, of its drift and of a change to it. Nothing parses it: `--json` has
+//! The text form of a plan, of its drift, of what has changed in it and of a change to it. Nothing parses it: `--json` has
 //! it all. A title is one line here, whatever it holds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
+use jiff::Timestamp;
 use muster_api::{
-    DriftView, Growing, MovedView, NamedTaskView, ProgressView, RoadmapChanges, RoadmapNodeView,
-    RoadmapView,
+    DriftView, Growing, MovedView, NamedTaskView, PlanChangeView, ProgressView, RoadmapChanges,
+    RoadmapNodeView, RoadmapView,
 };
 use muster_core::{
-    BlockedOn, DECISION_BYTES, DEFAULT_GATE, DisplayStatus, DriftKind, Outcome, PhaseState, TaskId,
+    BlockedOn, DECISION_BYTES, DEFAULT_GATE, DisplayStatus, DriftKind, Outcome, PhaseState,
+    PlanChangeKind, TaskId,
 };
 
-use crate::commands::shared::format::{link_text, one_line};
+use crate::commands::shared::format::{link_text, one_line, who};
 
 /// How many of the next tasks, and of the tasks of one kind of drift, a line names.
 const NAMED: usize = 3;
@@ -36,10 +38,17 @@ pub(super) enum How {
     Part,
     /// Only where the plan and the work disagree.
     Drift,
+    /// Only the phases, or the part asked for, and under them what has changed since a date.
+    Since,
 }
 
 /// A plan, as `how` says.
 pub(super) fn plan(out: &mut dyn Write, v: &RoadmapView, how: How) -> io::Result<()> {
+    if let (None, Some(at)) = (&v.root, v.at) {
+        let (project, open) = (&v.project, v.open);
+        let at = day(at);
+        return writeln!(out, "{project} had no roadmap on {at} · {open} open");
+    }
     let Some(root) = &v.root else {
         return writeln!(
             out,
@@ -54,7 +63,14 @@ pub(super) fn plan(out: &mut dyn Write, v: &RoadmapView, how: How) -> io::Result
         drift(out, v)?;
         return left_out(out, v);
     }
-    if v.gates == 0 {
+    if how == How::Since {
+        writeln!(out)?;
+        nodes(out, v, how)?;
+        what_changed(out, v)?;
+        return left_out(out, v);
+    }
+    // What to do about a plan is said of the one there is.
+    if v.gates == 0 && v.at.is_none() {
         let has_phase = v.nodes.iter().any(|n| n.phase.is_some());
         let hint = if has_phase {
             "give a phase a gate: muster edit PHASE --acceptance TEXT".to_owned()
@@ -94,9 +110,12 @@ fn left_out(out: &mut dyn Write, v: &RoadmapView) -> io::Result<()> {
     Ok(())
 }
 
-/// `app roadmap · Phase 2 of 3 is current · 3 in flight · 1 on you · 3 unplaced`.
+/// `app roadmap · Phase 2 of 3 is current · 3 in flight · 1 on you · 3 unplaced`, or of a date
+/// `app roadmap on 2026-12-01 · ...`.
 fn headline(v: &RoadmapView) -> String {
-    let mut parts = vec![format!("{} roadmap", v.project), phase_of(v)];
+    let on = v.at.map(|at| format!(" on {}", day(at)));
+    let on = on.unwrap_or_default();
+    let mut parts = vec![format!("{} roadmap{on}", v.project), phase_of(v)];
     for (count, what) in [
         (v.in_flight, "in flight"),
         (v.on_person, "on you"),
@@ -208,8 +227,14 @@ impl<'a> Tree<'a> {
 fn nodes(out: &mut dyn Write, v: &RoadmapView, how: How) -> io::Result<()> {
     let tree = Tree::of(v);
     let mut shown: BTreeSet<&TaskId> = BTreeSet::new();
+    let top = v.nodes.iter().map(|n| n.depth).min();
     for n in &v.nodes {
-        if how != How::Brief || tree.is_shown(n) {
+        let is_shown = match how {
+            How::Brief => tree.is_shown(n),
+            How::Since => Some(n.depth) == top,
+            How::Full | How::Part | How::Drift => true,
+        };
+        if is_shown {
             shown.insert(&n.id);
             shown.extend(tree.above(n).iter().map(|above| &above.id));
         }
@@ -228,9 +253,14 @@ fn nodes(out: &mut dyn Write, v: &RoadmapView, how: How) -> io::Result<()> {
     let width = widths.max().unwrap_or(0).min(WIDEST);
     for n in &shown {
         let waiting = tree.waiting.get(&n.id).copied().unwrap_or(0);
-        let line = format!("{:<width$}  {}", left(n), facts(n, waiting));
+        let line = format!("{:<width$}  {}", left(n), facts(n, waiting, v.since));
         writeln!(out, "{}", line.trim_end())?;
-        if how != How::Brief || tree.current == Some(&n.id) {
+        let has_gate = match how {
+            How::Brief => tree.current == Some(&n.id),
+            How::Since => false,
+            How::Full | How::Part | How::Drift => true,
+        };
+        if has_gate {
             for (i, criterion) in n.gate.iter().enumerate() {
                 let label = if i == 0 { "gate" } else { "" };
                 let criterion = one_line(criterion);
@@ -276,8 +306,9 @@ fn mark(n: &RoadmapNodeView) -> char {
     }
 }
 
-/// What a line says of its node after the title.
-fn facts(n: &RoadmapNodeView, waiting: u32) -> String {
+/// What a line says of its node after the title, with how many tasks an epic has gained since
+/// `since`.
+fn facts(n: &RoadmapNodeView, waiting: u32, since: Option<Timestamp>) -> String {
     let mut parts = Vec::new();
     if let Some(state) = &n.phase {
         parts.push(match state.known() {
@@ -289,6 +320,9 @@ fn facts(n: &RoadmapNodeView, waiting: u32) -> String {
     }
     if let Some(progress) = &n.progress {
         parts.extend(counts(progress));
+        if let (Some(added @ 1..), Some(since)) = (progress.added, since) {
+            parts.push(format!("+{added} since {}", since.strftime("%b %-d")));
+        }
         let is_standing = n.phase.as_ref().is_some_and(|s| *s == PhaseState::Standing);
         let any = progress.done + progress.dropped + progress.open;
         if n.display != DisplayStatus::Closed && !progress.cut {
@@ -341,8 +375,18 @@ fn until(what: &str, n: &RoadmapNodeView) -> String {
 }
 
 /// A time's date in UTC.
-pub(super) fn date(at: jiff::Timestamp) -> String {
+pub(super) fn date(at: Timestamp) -> String {
     at.strftime("%Y-%m-%d").to_string()
+}
+
+/// A time as somebody gave it: the date alone when it is that date's start.
+fn day(at: Timestamp) -> String {
+    let date = date(at);
+    if format!("{date}T00:00:00Z") == at.to_string() {
+        date
+    } else {
+        at.to_string()
+    }
 }
 
 /// `9 done`, `2 dropped` and `9 open`, those there are.
@@ -475,6 +519,64 @@ fn about(d: &DriftView) -> String {
         _ => return String::new(),
     };
     format!("  ({text})")
+}
+
+// ---- what has changed -----------------------------------------------------------------------
+
+/// Each change since `since`, by kind, with when, who and why.
+fn what_changed(out: &mut dyn Write, v: &RoadmapView) -> io::Result<()> {
+    let since = v.since.map(day).unwrap_or_default();
+    if v.changes.is_empty() {
+        return writeln!(out, "\nnothing has changed since {since}");
+    }
+    writeln!(out, "\nsince {since}")?;
+    let mut last = None;
+    for c in &v.changes {
+        if last != Some(&c.kind) {
+            last = Some(&c.kind);
+            let count = v.changes.iter().filter(|other| other.kind == c.kind);
+            writeln!(out, "\n{} {}", count.count(), c.kind)?;
+        }
+        let title = one_line(c.title.as_str());
+        writeln!(out, "  {}  {title}{}", c.id, where_to(c))?;
+        let who = who(&c.actor);
+        let why = c.reason.as_deref().map(one_line).unwrap_or_default();
+        let why = if why.trim().is_empty() {
+            String::new()
+        } else {
+            format!(": {}", first(&why))
+        };
+        writeln!(out, "    {} {who}{why}", date(c.at))?;
+    }
+    Ok(())
+}
+
+/// Where a change put its task, such as `, from app-3 Phase 2 to app-5 Later`.
+fn where_to(c: &PlanChangeView) -> String {
+    let (from, to) = (c.from.as_ref().map(named), c.to.as_ref().map(named));
+    match c.kind.known() {
+        Some(PlanChangeKind::Added) => to.map(|to| format!(", to {to}")).unwrap_or_default(),
+        Some(PlanChangeKind::Moved) => {
+            let nothing = || "no epic".to_owned();
+            let (from, to) = (from.unwrap_or_else(nothing), to.unwrap_or_else(nothing));
+            format!(", from {from} to {to}")
+        }
+        Some(PlanChangeKind::Replaced) => {
+            let with: Vec<String> = c.with.iter().map(named).collect();
+            format!(", by {}", with.join(" and "))
+        }
+        _ => String::new(),
+    }
+}
+
+/// The start of a reason, which may be a whole report's.
+fn first(text: &str) -> String {
+    const SHOWN: usize = 160;
+    if text.chars().count() <= SHOWN {
+        return text.to_owned();
+    }
+    let start: String = text.chars().take(SHOWN).collect();
+    format!("{}…", start.trim_end())
 }
 
 // ---- a change -------------------------------------------------------------------------------

@@ -244,11 +244,15 @@ fn note_block(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {
 }
 
 fn event_line(out: &mut dyn Write, e: &HistoryView) -> io::Result<()> {
-    let who = match &e.actor {
+    writeln!(out, "  {}  {}  {}", e.at, e.verb, who(&e.actor))
+}
+
+/// Who made a change.
+pub(in crate::commands) fn who(actor: &ActorView) -> String {
+    match actor {
         ActorView::Agent(agent) => agent.to_string(),
         ActorView::System(system) => system.to_string(),
-    };
-    writeln!(out, "  {}  {}  {who}", e.at, e.verb)
+    }
 }
 
 /// `pr v1 at ci, round 2`, and how the run ended if it did.
