@@ -151,7 +151,8 @@ class RestoredPaneTest(launch.Base):
 
     def test_the_lease_keeper_renews_only_for_the_worker(self):
         self.ra.write_claim(self.d, {"agent": "pc:w", "task": "p-1", "token": "t", "lease": "15m"})
-        with mock.patch.object(self.ra, "keeper_pid", lambda *a: os.getpid()):
+        with mock.patch.object(self.ra, "keeper_pid", lambda *a: os.getpid()), \
+                mock.patch.object(self.ra, "find_hand_claims", lambda d, log: set()):
             for process, want in ((RESUMED, ["renew"]), (SHELL, [])):
                 self.did.clear()
                 self.process = process

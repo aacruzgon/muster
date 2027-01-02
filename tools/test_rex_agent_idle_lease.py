@@ -206,6 +206,7 @@ class LeaseKeeperTest(Base):
         logged = []
         with self.patched()[0], self.patched()[1], \
                 mock.patch.object(self.ra, "keeper_pid", lambda d, name: os.getpid()), \
+                mock.patch.object(self.ra, "find_hand_claims", lambda d, log: set()), \
                 mock.patch.object(self.ra, "deliver", side_effect=AssertionError("woken")), \
                 mock.patch.object(self.ra, "paste_into_pane", side_effect=AssertionError("woken")):
             leave = self.ra.lease_keep_once(self.d, NAME, logged.append)

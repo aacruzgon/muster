@@ -852,7 +852,8 @@ Muster: run each `muster` command as one plain command, the subcommand first and
 it, with any text as an argument rather than on standard input (`muster note "$MUSTER_TASK" \
 --kind progress --body "<text>"`, `muster close "$MUSTER_TASK" --report "<report>"`, `muster \
 show "$MUSTER_TASK" --json`): if Claude Code's sandbox is on, only such a command runs outside it \
-and reaches the server; a pipe or a heredoc stays inside, and so does `muster run`."""
+and reaches the server; a pipe or a heredoc stays inside, and so does `muster run`. If you claim another task yourself, take the default \
+lease: rex-agent renews it while you run, as it does your own."""
 
 # Added to an agy worker's system prompt when it holds a Muster task (#326): agy's terminal
 # sandbox has no network and hides ~/.config, where the CLI's config and machine token are, so
@@ -865,7 +866,8 @@ every `muster` command with run_command's BypassSandbox set to true, as one plai
 the subcommand first, options after it and any text as an argument, never through a pipe or a \
 heredoc (`muster run` is never allowed): `muster note "$MUSTER_TASK" --kind \
 progress --body "<text>"`, `muster close "$MUSTER_TASK" --report "<report>"`, `muster block \
-"$MUSTER_TASK" --on person --reason "<why>"`."""
+"$MUSTER_TASK" --on person --reason "<why>"`. If you claim another task yourself, take the default \
+lease: rex-agent renews it while you run, as it does your own."""
 
 CODEX_PROMPT = """\
 You are a worker agent started by an orchestrating agent through rex-agent, running in \
@@ -888,7 +890,8 @@ You hold Muster task {task}: `MUSTER_AGENT`, `MUSTER_TASK` and `MUSTER_TOKEN` ar
 shell and your sandbox reaches the server, so run `muster` yourself, as the task says: your own \
 `muster show`, `note`, `inbox`, `close` and `block` on {task} act as its holder, and rex-agent \
 renews the claim for you. Your final message of each turn is also added to the task as a report \
-note."""
+note. If you claim another task yourself, take the default \
+lease: rex-agent renews it while you run, as it does your own."""
 
 # Added instead when its commands can't reach Muster (R3; codex_muster_fallback says why): its
 # watcher, outside the sandbox, acts on the task from its final message.
@@ -2144,7 +2147,8 @@ def default_session():
 # turn start and end (R3, which also turns a final message's DONE or BLOCKED marker into a close
 # or block), and by a lease keeper, a small process per worker that renews every 5 minutes
 # while the worker's pane runs it (started again by status, wait, the hooks and the watcher if
-# it dies: #167). The claim is given
+# it dies: #167). The keeper also keeps the claims the worker makes by hand (find_hand_claims).
+# The claim is given
 # back when the worker dies (found by status, wait, revive or the keeper) and when `rex-agent
 # close` closes the worker; `resume` (Rex's restore, or `revive`) renews it with the stored
 # token, and exit 4 there tells the worker to stop.
@@ -2262,14 +2266,16 @@ def muster_takes_agy(agent, ident, bin=None):
     return p.returncode == 0
 
 
-def muster(args, agent=None, task=None, token=None, stdin=None, timeout=120, bin=None, ident=None):
+def muster(args, agent=None, task=None, token=None, stdin=None, timeout=120, bin=None, ident=None,
+           cwd=None):
     """Runs `muster ARGS` as AGENT (MUSTER_AGENT), with no claim from this process's own
     environment unless TASK and TOKEN are given (the CLI sends MUSTER_TOKEN only for the task
     MUSTER_TASK names, so the token stays off the command line). AGENT's kind, launcher, run and
     orchestrator are IDENT, else a worker's own, so a call made for a worker never carries the
-    caller's."""
+    caller's. With CWD, a folder outside any repository, the call names no project: `muster list`
+    then spans them all."""
     env = dict(os.environ)
-    for k in ("MUSTER_AGENT", "MUSTER_TASK", "MUSTER_TOKEN"):
+    for k in ("MUSTER_AGENT", "MUSTER_TASK", "MUSTER_TOKEN") + (("MUSTER_PROJECT",) if cwd else ()):
         env.pop(k, None)
     if agent:
         env["MUSTER_AGENT"] = agent
@@ -2285,7 +2291,7 @@ def muster(args, agent=None, task=None, token=None, stdin=None, timeout=120, bin
         # rex-agent writes would differ from the one `muster show --brief` printed.
         p = subprocess.run([bin or muster_bin()] + list(args),
                            input=None if stdin is None else stdin.encode(),
-                           capture_output=True, env=env, timeout=timeout)
+                           capture_output=True, env=env, timeout=timeout, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(args, 6, "", "can't run muster: %s" % e)
     return subprocess.CompletedProcess(p.args, p.returncode,
@@ -3294,12 +3300,12 @@ def worker_liveness(name, meta):
 
 
 def muster_release_dead(name, d, found_by):
-    """The worker's pane or program is gone: give its claim back with a note saying so, unless a
-    fresh look at meta.json (a `resume` may have just moved it) finds it alive. True when the
-    claim is over (released, or no longer the worker's)."""
-    claim = live_claim(d)
-    if not claim:
+    """The worker's pane or program is gone: give its claims back, its own and those it made by
+    hand, with a note saying so, unless a fresh look at meta.json (a `resume` may have just moved
+    it) finds it alive. True when they are over (released, or no longer the worker's)."""
+    if not holds_claims(d):
         return True
+    claim = read_json(os.path.join(d, "muster.json")) or {}  # the looks are noted there, over or not
     meta = read_json(os.path.join(d, "meta.json"), {}) or {}
     alive = worker_liveness(name, meta)
     if alive == "alive":
@@ -3312,22 +3318,168 @@ def muster_release_dead(name, d, found_by):
     if not seen or now - seen > DEAD_STALE_SECONDS:
         update_claim(d, claim, dead_seen=now)
         claim_log(d, "%s: %s looks dead (%s); given back if it still is in %ds"
-                  % (claim["task"], name, found_by, DEAD_GRACE_SECONDS))
+                  % (claim.get("task"), name, found_by, DEAD_GRACE_SECONDS))
         return False
     if now - seen < DEAD_GRACE_SECONDS:
         return False
-    msg = muster_give_back(d, "release",
-                           note="rex-agent: worker %s died (its pane or program is gone; found by "
-                                "%s), so its claim is given back. Its last report, if any, is in "
-                                "%s.\n" % (name, found_by, os.path.join(d, "result.md")))
-    m = read_json(os.path.join(d, "muster.json")) or {}
-    if (m.get("ended") or {}).get("how") == "released":
-        update_claim(d, m, ended=dict(m["ended"], dead=True))
-    if not live_claim(d):
+    note = "rex-agent: worker %s died (its pane or program is gone; found by %s), so its claim is " \
+           "given back. Its last report, if any, is in %s.\n" % (name, found_by,
+                                                                os.path.join(d, "result.md"))
+    find_hand_claims(d, lambda text: claim_log(d, text))  # one made since the keeper last looked
+    said = []
+    if live_claim(d):
+        msg = muster_give_back(d, "release", note=note)
+        m = read_json(os.path.join(d, "muster.json")) or {}
+        if (m.get("ended") or {}).get("how") == "released":
+            update_claim(d, m, ended=dict(m["ended"], dead=True))
+        if not live_claim(d):
+            said.append(msg)
+    said += release_hand_claims(d, note, dead=True)[0]
+    if said:
         push_to_orchestrator(d, meta, "[rex-agent] worker %s died (found by %s): %s."
-                             % (name, found_by, msg))
-        return True
-    return False
+                             % (name, found_by, "; ".join(said)))
+    return not holds_claims(d)
+
+
+# ---- the claims a worker makes by hand (muster-1064)
+#
+# A worker may claim another task itself (`muster claim ID`), beside the one it was spawned for or
+# after it. Its lease keeper keeps those claims like the worker's own: renewed while the worker
+# lives, given back once it is dead, and when it is closed. So the worker needs no longer lease
+# than the default, which nothing could tell from a dead worker's until it ran out.
+#
+# Only the worker saw the claim's token, but Muster gives it again to the agent that holds the task
+# (`already_yours`, docs/concurrency.md), so each turn the keeper asks which tasks the worker holds
+# and claims, as the worker, those it doesn't know. They are in the run's kept.json (mode 600: it
+# holds their tokens), beside the tasks a worker taken for dead is still to be told of. A claim
+# that the worker closed, blocked or released answers exit 4 and is forgotten.
+
+KEPT_CLAIMS = "kept.json"
+KEPT_SLACK = 60  # seconds the server's clock may be behind this machine's, as a claim's age is judged
+
+
+def read_kept(d):
+    got = read_json(os.path.join(d, KEPT_CLAIMS), {}) or {}
+    return {"claims": got.get("claims") or {}, "given_back": got.get("given_back") or []}
+
+
+def change_kept(d, task, claim=None, only=None, given_back=False):
+    """Records CLAIM as the one kept on TASK, or with none forgets ONLY, the one kept so far."""
+    with claim_lock(d):
+        kept = read_kept(d)
+        if claim:
+            kept["claims"][task] = claim
+        elif same_claim(kept["claims"].get(task), only):
+            del kept["claims"][task]
+        kept["given_back"] = [t for t in kept["given_back"] if t != task] + [task] * given_back
+        write_atomic(os.path.join(d, KEPT_CLAIMS), json.dumps(kept, indent=2), mode=0o600)
+
+
+def kept_claims(d):
+    """The claims the worker made by hand, by task, without one that a retask made its own."""
+    own = (live_claim(d) or {}).get("task")
+    return {t: c for t, c in read_kept(d)["claims"].items() if t != own}
+
+
+def holds_claims(d):
+    """Whether the worker holds a task, its own or by hand, as far as rex-agent knows."""
+    return bool(live_claim(d) or kept_claims(d))
+
+
+def find_hand_claims(d, log):
+    """Asks Muster which tasks the worker holds and takes up the claims rex-agent doesn't know: the
+    tasks found, whose leases that renewed, or None when Muster gives no list."""
+    m = read_json(os.path.join(d, "muster.json")) or {}
+    p = muster(["--json", "list", "--mine", "--status", "in_progress"], agent=m.get("agent"),
+               timeout=30, bin=m.get("muster_bin"), cwd=d)
+    try:
+        if p.returncode != 0:
+            raise ValueError(muster_problem(p))
+        held = [(t["id"], t["claim"]["epoch"], iso_epoch(t["claim"]["claimed_at"]) or 0)
+                for t in json.loads(p.stdout)["tasks"]]
+    except (ValueError, KeyError, TypeError) as e:
+        log("couldn't list the tasks the worker holds (exit %d): %s" % (p.returncode, e))
+        return None
+    spawned = (read_json(os.path.join(d, "meta.json"), {}) or {}).get("created") or 0
+    own, kept, found = (live_claim(d) or {}).get("task"), kept_claims(d), set()
+    for task, epoch, claimed in held:
+        if task == own or (kept.get(task) or {}).get("epoch") == epoch:
+            continue
+        if claimed < spawned - KEPT_SLACK:
+            log("%s was claimed before this worker was spawned, under the same name: not kept" % task)
+            continue
+        p = muster(["--json", "claim", task, "--lease", MUSTER_LEASE], agent=m["agent"],
+                   timeout=30, bin=m.get("muster_bin"))
+        if p.returncode != 0:
+            log("couldn't take up the claim on %s: %s (exit %d)" % (task, muster_problem(p),
+                                                                   p.returncode))
+            continue
+        try:
+            claim = dict(claim_record(json.loads(p.stdout), m["agent"], MUSTER_LEASE),
+                         muster_bin=m.get("muster_bin"))
+        except (ValueError, KeyError, TypeError):
+            log("muster claim %s printed no claim" % task)  # never what it printed: the token
+            continue
+        if claim["repeat"] != "already_yours":
+            # The worker gave it back after the list was read: the claim just made is nobody's.
+            code = muster_as(claim, ["release", task], timeout=30).returncode
+            log("%s was given back meanwhile: released it again (exit %d)" % (task, code))
+            continue
+        change_kept(d, task, claim)
+        found.add(task)
+        log("keeping %s, which the worker claimed by hand" % task)
+    return found
+
+
+def keep_hand_claims(d, log):
+    """Renews the claims the worker made by hand. False when Muster didn't say which there are."""
+    found = find_hand_claims(d, log)
+    for task, claim in kept_claims(d).items():
+        if task in (found or ()):
+            continue
+        # The default lease, whatever the worker asked for: a renewal never shortens a longer one.
+        code = muster_as(claim, ["--json", "renew", task, "--lease", MUSTER_LEASE],
+                         timeout=30).returncode
+        log("renewed %s, claimed by hand: exit %d" % (task, code))
+        if code == 4:  # the worker ended it, or musterd's own notice tells it of the loss
+            change_kept(d, task, only=claim)
+    return found is not None
+
+
+def release_hand_claims(d, note, dead=False):
+    """Gives back the claims the worker made by hand, each with NOTE: (what was released, what
+    couldn't be, which stays kept). DEAD has the worker told, should it come back."""
+    done, failed = [], []
+    for task, claim in kept_claims(d).items():
+        p = muster_as(claim, ["release", task, "--note", "-"], stdin=note)
+        if p.returncode == 0:
+            done.append("released Muster task %s, which it had claimed by hand" % task)
+        elif p.returncode != 4:
+            failed.append("couldn't release Muster task %s, which it had claimed by hand (%s, exit "
+                          "%d)" % (task, muster_problem(p), p.returncode))
+            claim_log(d, failed[-1])
+            continue
+        change_kept(d, task, only=claim, given_back=dead and p.returncode == 0)
+        claim_log(d, "%s, claimed by hand: %s" % (task, "released" if p.returncode == 0 else
+                                                  "its claim was already over"))
+    return done, failed
+
+
+def claim_news(d):
+    """What a worker is told at its next prompt about claims that are over, or ''. Whoever delivers
+    it records that with said_claim_news."""
+    back = read_kept(d)["given_back"]
+    return "\n\n".join(x for x in (lost_notice(d), back and (
+        "[rex-agent] You no longer hold %s, which you had claimed by hand: your pane looked dead, so "
+        "rex-agent gave %s back. Claim again what you still work on, if it is free."
+        % (", ".join(back), "them" if len(back) > 1 else "it"))) if x)
+
+
+def said_claim_news(d):
+    if lost_notice(d):
+        said_lost(d)
+    for task in read_kept(d)["given_back"]:
+        change_kept(d, task)
 
 
 def lease_seconds(lease):
@@ -3339,8 +3491,8 @@ def lease_seconds(lease):
 
 
 def start_lease_keeper(d, name):
-    """Start cmd_lease_keep detached, unless the run has no live claim."""
-    if not live_claim(d):
+    """Start cmd_lease_keep detached, for a worker that was given a Muster task."""
+    if not read_json(os.path.join(d, "muster.json")):
         return
     log = open(os.path.join(d, "lease-keeper.log"), "a")
     # Not the caller's own claim: a spawn from a worker would hand the keeper its token.
@@ -3349,16 +3501,22 @@ def start_lease_keeper(d, name):
                      stdout=log, stderr=log, start_new_session=True, close_fds=True, env=env)
 
 
+def keeper_wanted(d, state):
+    """Whether a worker in STATE needs its lease keeper: it holds a task, or it is in a turn, in
+    which it may claim one by hand."""
+    return holds_claims(d) or (state in ACTIVE and bool(read_json(os.path.join(d, "muster.json"))))
+
+
 def ensure_lease_keeper(d, name):
-    """Start the worker's lease keeper again if it holds a claim and its keeper isn't running
-    (it died, or was killed): otherwise only the hooks would renew (GitHub #167). Called by the
-    hooks, the Codex watcher, and `status` and `wait` for a worker they don't find dead. True
-    when it started one."""
-    claim = live_claim(d)
-    if not claim or load_status(d).get("state") in ("closed", "exited") or keeper_pid(d, name):
+    """Start the worker's lease keeper again if it needs one (keeper_wanted) and it isn't running
+    (it died, was killed, or left an idle worker that held nothing): otherwise only the hooks would
+    renew (GitHub #167). Called by the hooks, the Codex watcher, and `status` and `wait` for a
+    worker they don't find dead. True when it started one."""
+    state = load_status(d).get("state")
+    if state in ENDED or not keeper_wanted(d, state) or keeper_pid(d, name):
         return False
     start_lease_keeper(d, name)
-    claim_log(d, "%s: the lease keeper wasn't running; started it again" % claim["task"])
+    claim_log(d, "the lease keeper wasn't running; started it again")
     return True
 
 
@@ -3415,9 +3573,9 @@ def proc_start(pid):
 
 
 def cmd_lease_keep(a):
-    """Background, one per worker with a claim: every 5 minutes (a third of a shorter lease),
-    renew the claim while the worker's pane runs it; give it back once the worker is dead; stop
-    when the claim is over or the worker is closed."""
+    """Background, one per worker with a Muster task: every 5 minutes (a third of a shorter lease),
+    renew its claim, and those it made by hand, while the worker's pane runs it; give them back
+    once the worker is dead; stop when it is idle and holds none, or is closed."""
     d = need_run(a.name)
     log = lambda msg: print("%s %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
     other = keeper_pid(d, a.name)
@@ -3427,7 +3585,7 @@ def cmd_lease_keep(a):
     write_atomic(os.path.join(d, "lease-keeper.pid"), "%d\n" % os.getpid())
     claim = live_claim(d)
     period = min(MUSTER_RENEW_SECONDS, max(30, (lease_seconds((claim or {}).get("lease")) or 900) // 3))
-    log("keeping %s's claim on %s, every %ds" % (a.name, (claim or {}).get("task"), period))
+    log("keeping %s's claims (its own: %s), every %ds" % (a.name, (claim or {}).get("task"), period))
     while True:
         time.sleep(period)
         try:
@@ -3443,31 +3601,40 @@ def lease_keep_once(d, name, log):
     if keeper_pid(d, name) != os.getpid():
         log("another keeper took over; leaving")
         return True
-    claim = live_claim(d)
-    if not claim:
-        log("the claim is over; leaving")
-        return True
     if load_status(d).get("state") == "closed":
         log("the worker is closed; leaving")
         return True
     meta = read_json(os.path.join(d, "meta.json"), {}) or {}
     alive = worker_liveness(name, meta)
     if alive == "dead":
+        if not holds_claims(d):
+            find_hand_claims(d, log)
         if muster_release_dead(name, d, "its lease keeper"):
             if load_status(d).get("state") in ACTIVE:
                 set_status(d, "exited", message="the worker's pane or program is gone")
-            log("the worker is dead; its claim is given back; leaving")
+            log("the worker is dead; its claims are given back; leaving")
             return True
-        log("the worker looks dead; looking again before giving its claim back")
+        log("the worker looks dead; looking again before giving its claims back")
         return False
     if alive == "unknown":
         log("Rex can't be asked; not renewing this time")
         return False
-    code = muster_renew(d, "keeper")
-    log("renewed %s: exit %s" % (claim["task"], code))
-    if code == 4:
-        log("the claim is lost; leaving")
-        return True
+    claim = live_claim(d)
+    if claim:
+        log("renewed %s: exit %s" % (claim["task"], muster_renew(d, "keeper")))
+    elif (read_json(os.path.join(d, "muster.json")) or {}).get("dead_seen"):
+        update_claim(d, dead_seen=None)  # as a renewal does: a later "dead" look is the first again
+    known = keep_hand_claims(d, log)
+    if known and not keeper_wanted(d, load_status(d).get("state")):
+        # Its next prompt's hook starts a keeper. Without the pid file first, so that a turn that
+        # begins right now either finds none running or is seen here.
+        pid_file = os.path.join(d, "lease-keeper.pid")
+        with contextlib.suppress(OSError):
+            os.unlink(pid_file)
+        if not keeper_wanted(d, load_status(d).get("state")):
+            log("the worker is idle and holds no task; leaving")
+            return True
+        write_atomic(pid_file, "%d\n" % os.getpid())
     return False
 
 
@@ -7802,12 +7969,12 @@ def cmd_hook(a):
             inbox = inbox_text(muster_inbox(d, "prompt"))
             # The held messages are taken last, with nothing left to wait for: a hook stopped at
             # its time limit leaves them for the next one.
-            lost = lost_notice(d)
+            lost = claim_news(d)
             queued = agy_inbox_drain(d) + [x for x in (lost, inbox) if x]
             if queued:
                 print(json.dumps({"injectSteps": [{"userMessage": "\n\n".join(queued)}]}))
                 if lost:
-                    said_lost(d)
+                    said_claim_news(d)
             else:
                 print("{}")
             return
@@ -7858,12 +8025,12 @@ def cmd_hook(a):
         inbox = inbox_text(muster_inbox(d, "prompt"))
         # The held messages are taken last, with nothing left to wait for: a hook stopped at its
         # time limit leaves them for the next one.
-        lost = lost_notice(d)
+        lost = claim_news(d)
         for said in (lost, held_messages(d), inbox):
             if said:
                 print(said)
         if lost:
-            said_lost(d)
+            said_claim_news(d)
     elif a.event == "session-start":
         # A resumed worker takes no first prompt: hand its held messages to its inbox from
         # outside the hook (Claude Code may register the inbox after this hook runs).
@@ -8991,7 +9158,7 @@ def snapshot(name, check_pane=True):
             st = set_status(d, "exited", message="the worker's pane or program is gone",
                             record=tend)
             state = "exited"
-    if tend and state != "closed" and meta.get("block") and live_claim(d):
+    if tend and state != "closed" and meta.get("block") and keeper_wanted(d, state):
         if state == "exited" or pane_gone(d, meta)[0]:
             # A worker that holds a task and is gone, idle or not, gives it back.
             if muster_release_dead(name, d, "rex-agent %s" % (sys.argv[1] if len(sys.argv) > 1
@@ -9000,7 +9167,7 @@ def snapshot(name, check_pane=True):
                     st = set_status(d, "exited", message="the worker's pane or program is gone")
                     state = "exited"
         else:
-            # A live worker with a claim: restart its lease keeper if it died (#167).
+            # A live worker: restart its lease keeper if it died (#167).
             ensure_lease_keeper(d, name)
     read_pane = check_pane and not REX_SILENT and meta.get("block")
     if read_pane and state == "blocked" and meta.get("agent", "claude") in ("claude", "agy"):
@@ -9539,7 +9706,7 @@ def codex_turn_started(d, name, meta, thread):
         return
     muster_renew(d, "turn started")
     ensure_lease_keeper(d, name)
-    notice = lost_notice(d)
+    notice = claim_news(d)
     tell_lost = bool(notice)
     waiting = read_json(os.path.join(d, CODEX_INBOX), []) or []
     parts = ([notice] if tell_lost else []) + ([inbox_text(waiting)] if waiting else [])
@@ -9552,7 +9719,7 @@ def codex_turn_started(d, name, meta, thread):
                   % ("its claim is over" if tell_lost else "its notices", e))
         return
     if tell_lost:
-        said_lost(d)
+        said_claim_news(d)
     if waiting:
         # Only what was steered: the watcher may have fetched more since it read the file.
         left = (read_json(os.path.join(d, CODEX_INBOX), []) or [])[len(waiting):]
@@ -9931,12 +10098,14 @@ def fresh_worker_settings(launch, audit=False):
 
 
 def revive_release(name, d, a):
-    """A dead worker revive can't bring back gives its claim back: '; released ...' or ''."""
-    if a.dry_run or not live_claim(d):
+    """A dead worker revive can't bring back gives its claims back: '; released ...' or ''."""
+    if a.dry_run or not holds_claims(d):
         return ""
-    task = live_claim(d)["task"]
+    own = live_claim(d)
+    tasks = ([own["task"]] if own else []) + sorted(kept_claims(d))
     if muster_release_dead(name, d, "rex-agent revive"):
-        return "; its Muster task %s is given back" % task
+        return "; its Muster task%s %s given back" % ("s" if len(tasks) > 1 else "", ", ".join(tasks)
+                                                      + (" are" if len(tasks) > 1 else " is"))
     return ""
 
 
@@ -10269,10 +10438,10 @@ def cmd_resume(a):
     if read_json(os.path.join(d, "muster.json")):
         # Renew with the stored token, however the worker came back; exit 4 tells it to stop.
         muster_renew(d, "resume", even_ended=True)
-        notice = lost_notice(d)
+        notice = claim_news(d)
         if notice and meta.get("agent") in ("claude", "codex"):
             cmd = cmd + [notice]  # its first prompt (agy reads it at its next prompt's hook)
-            said_lost(d)
+            said_claim_news(d)
         start_lease_keeper(d, a.name)
     exec_worker(a.name, cmd, meta.get("cwd"))
 
@@ -10461,6 +10630,11 @@ def cmd_close(a):
             if report:
                 done += " (its last report is already a report note)"
         msg += "; " + done
+    if read_json(os.path.join(d, "muster.json")):
+        find_hand_claims(d, lambda text: claim_log(d, text))
+        done, failed = release_hand_claims(d, "rex-agent: worker %s was closed, so its claim is "
+                                              "given back.\n" % a.name)
+        msg += "".join("; " + x for x in done + failed)
     if a.remove_worktree and meta.get("worktree"):
         # Closing the pane and returning a claim can take time. Check again before Git.
         try:
