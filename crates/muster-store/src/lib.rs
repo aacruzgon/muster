@@ -1408,6 +1408,10 @@ pub trait Store: Send + Sync {
     /// project is [`Missing::Project`] and an unknown task to look under [`Missing::Task`]; a
     /// project with no roadmap has its counts and what is next.
     ///
+    /// For a date ([`RoadmapQuery::time`]) it is worked out from each task's events since
+    /// ([`muster_core::dated_roadmap`]), which the store keeps for [`EVENT_RETENTION`]: a
+    /// plan of an older date would be wrong and not say so, so a caller refuses it first.
+    ///
     /// It is bounded as [`Store::project_graph`] is: at most
     /// [`muster_core::PROJECT_GRAPH_MAX_TASKS`] open tasks, and what is left out is said
     /// ([`muster_core::Roadmap::truncated`], [`muster_core::Progress::cut`]).

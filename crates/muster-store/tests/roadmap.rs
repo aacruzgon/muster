@@ -14,8 +14,8 @@ use std::time::Instant;
 use jiff::Timestamp;
 use muster_core::{
     Adopt, Destination, DisplayStatus, DriftKind, ExitCode, Link, LinkKind, Outcome, PlanReason,
-    PlanView, Roadmap, RoadmapChange, RoadmapError, RoadmapRequest, RootEpic, RunEnd, Status,
-    TaskId, TaskKind, Title, Versionstamp,
+    PlanTime, PlanView, Roadmap, RoadmapChange, RoadmapError, RoadmapRequest, RootEpic, RunEnd,
+    Status, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::telemetry::{StoreEvent, with_observer};
 use muster_store::{
@@ -89,6 +89,7 @@ async fn read(store: &SurrealStore) -> Roadmap {
             under: None,
             closed: true,
         },
+        time: PlanTime::Now,
     };
     store.roadmap(&query, t0()).await.unwrap()
 }
@@ -468,7 +469,42 @@ fn a_gate_too_long_to_list_is_still_a_gate() {
     });
 }
 
-/// How long a plan, a task's place and a new root that adopts every epic take in a project of
+/// The same plan on a date and since one, when every task has changed since, with three events each.
+async fn measure_dates(server: &ScratchServer, store: &SurrealStore) {
+    let date = Timestamp::now();
+    let mut events = Vec::new();
+    for first in (0..10).map(|n| 1 + 1000 * n) {
+        events.push(format!(
+            "INSERT INTO event array::flatten(array::map(array::range({first}, {}), |$n| \
+             array::map([101, 102, 103], |$rev| {{ \
+             task: type::record('task', ['uwb', $n]), task_rev: $rev, task_seq: 0, \
+             actor: 'mac:a', machine: 'mac', verb: 'edited', at: time::now(), \
+             before: {{ title: 'Before' }}, after: {{ title: 'After' }} }}))) RETURN NONE;",
+            first + 1000
+        ));
+    }
+    seeded(server, &events).await;
+    for time in [PlanTime::At(date), PlanTime::Since(date)] {
+        let query = RoadmapQuery {
+            project: "uwb".parse().unwrap(),
+            view: PlanView::Plan {
+                under: None,
+                closed: false,
+            },
+            time,
+        };
+        for _ in 0..3 {
+            let begun = Instant::now();
+            let plan = store.roadmap(&query, Timestamp::now()).await;
+            let took = begun.elapsed();
+            let plan = plan.map(|plan| (plan.nodes.len(), plan.open, plan.truncated));
+            eprintln!("{time:?}: {took:?}, nodes, open and cut: {plan:?}");
+        }
+    }
+}
+
+/// How long a plan, as it is and on a date, a task's place and a new root that adopts every epic
+/// take in a project of
 /// N4's: 10,000 tasks of which 500 are open, a third of the closed ones audits, all but those
 /// under 46 epics. A measurement, not a check: run it by hand, once.
 #[test]
@@ -529,6 +565,7 @@ fn measure_a_plan_at_n4s_scale() {
             let query = RoadmapQuery {
                 project: "uwb".parse().unwrap(),
                 view,
+                time: PlanTime::Now,
             };
             for _ in 0..3 {
                 let begun = Instant::now();
@@ -539,6 +576,7 @@ fn measure_a_plan_at_n4s_scale() {
                 assert_eq!(plan.open, 500);
             }
         }
+        measure_dates(&server, &store).await;
         let plain = ShowRequest {
             notes: None,
             events: None,

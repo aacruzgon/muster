@@ -228,13 +228,7 @@ fn plan_task(row: Row) -> Result<(PlanTask, Revision), Fail> {
         parent: None,
         rank: row.rank,
         serves: serves.transpose()?,
-        display: match (row.status, row.blocked_on) {
-            (Status::Closed, _) => DisplayStatus::Closed,
-            (Status::InProgress, _) => DisplayStatus::Claimed,
-            (Status::Blocked, Some(BlockedOn::Person)) => DisplayStatus::OnPerson,
-            (Status::Blocked, _) => DisplayStatus::Blocked,
-            (Status::Open, _) => DisplayStatus::Waiting,
-        },
+        display: DisplayStatus::unjudged(row.status, row.blocked_on),
         outcome: row.outcome,
         defer_until: row.defer_until,
         acceptance: Vec::new(),
@@ -247,6 +241,7 @@ fn plan_task(row: Row) -> Result<(PlanTask, Revision), Fail> {
 }
 
 /// The roots of every project's roadmap.
+#[derive(Clone)]
 pub(super) struct Roots {
     /// The project's own.
     pub(super) own: Option<TaskId>,

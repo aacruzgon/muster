@@ -326,7 +326,7 @@ pub struct RoadmapArgs {
     pub id: Option<TaskId>,
     /// Every project's roadmap, an entry each, as without a project to show. A server with one
     /// project shows that one's, except with `--json`.
-    #[arg(long, conflicts_with_all = ["id", "closed", "drift", "markdown"])]
+    #[arg(long, conflicts_with_all = ["id", "closed", "drift", "markdown", "at", "since"])]
     pub all: bool,
     /// Show every phase in full, with its closed tasks.
     #[arg(long, conflicts_with_all = ["drift", "markdown"])]
@@ -334,6 +334,14 @@ pub struct RoadmapArgs {
     /// List where the plan and the work disagree, and what to do about each.
     #[arg(long, conflicts_with_all = ["id", "markdown"])]
     pub drift: bool,
+    /// Show the plan as it was then (RFC 3339 or a date, which is its start in UTC), at most 365
+    /// days ago. Who was working on what isn't known of then.
+    #[arg(long, value_name = "TIME", conflicts_with = "markdown")]
+    pub at: Option<String>,
+    /// List what was added, moved, replaced, dropped and done since then, under each phase with its
+    /// counts.
+    #[arg(long, value_name = "TIME", conflicts_with_all = ["at", "closed", "drift", "markdown"])]
+    pub since: Option<String>,
     /// Print the plan as Markdown for a file: phases, gates, titles, ids and counts, with no
     /// agent, machine, note or report in it; not with `--json`.
     #[arg(long, conflicts_with = "id")]
@@ -1883,6 +1891,26 @@ mod tests {
         assert!(!parses(&["list", "--status", "in-progress"]));
         assert!(parses(&["link", "uwb-1", "parent_of", "uwb-2"]));
         assert!(parses(&["note", "uwb-1", "--kind", "report"]));
+    }
+
+    #[test]
+    fn a_plan_is_of_one_date_or_since_one() {
+        let parses_with = |args: &[&str]| parses(&[&["roadmap"], args].concat());
+        assert!(parses_with(&["app-3", "--closed", "--at", "2026-12-01"]));
+        assert!(parses_with(&["--drift", "--at", "2026-12-01"]));
+        assert!(parses_with(&["app-3", "--since", "2026-12-01"]));
+        for other in [
+            "--at=2026-12-01",
+            "--closed",
+            "--drift",
+            "--markdown",
+            "--all",
+        ] {
+            assert!(!parses_with(&["--since", "2026-12-01", other]), "{other}");
+        }
+        for other in ["--markdown", "--all"] {
+            assert!(!parses_with(&["--at", "2026-12-01", other]), "{other}");
+        }
     }
 
     #[test]

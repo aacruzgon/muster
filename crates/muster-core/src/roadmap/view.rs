@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::drift::{self, Drift, DriftKind};
 use super::facts::{NamedTask, PlanFacts, PlanRun, PlanTask};
+use super::history::PlanChange;
 use super::tree::{Tree, ready_order};
 use crate::display::DisplayStatus;
 use crate::ids::{AgentId, ProjectKey, TaskId};
@@ -68,6 +69,9 @@ pub struct Progress {
     pub held: usize,
     /// Some were left out for want of room, so there may be more of each.
     pub cut: bool,
+    /// How many of them weren't under it on the date that a roadmap since a date names. None in
+    /// any other.
+    pub added: Option<usize>,
 }
 
 /// A task's place among those under the same epic, closed ones included.
@@ -150,6 +154,11 @@ pub enum PlanView {
 pub struct Roadmap {
     /// The project.
     pub project: ProjectKey,
+    /// The date, when this is the plan as it was then. Nothing says who was at work: `in_flight`
+    /// and what an epic has `held` are 0, and nothing is stale or ahead.
+    pub at: Option<Timestamp>,
+    /// The date that [`Roadmap::changes`] and [`Progress::added`] count from, if one was asked for.
+    pub since: Option<Timestamp>,
     /// The root epic.
     pub root: Option<NamedTask>,
     /// How many tasks of the project are open, epics aside.
@@ -173,7 +182,9 @@ pub struct Roadmap {
     pub unplaced: Vec<RoadmapNode>,
     /// Where the plan and the work disagree, by kind, then in plan order.
     pub drift: Vec<Drift>,
-    /// Something was left out for want of room, so a count may be low.
+    /// What has changed since [`Roadmap::since`], by kind, then the newest first.
+    pub changes: Vec<PlanChange>,
+    /// Something was left out for want of room, so a count may be too low or too high.
     pub truncated: bool,
 }
 
@@ -354,6 +365,8 @@ pub fn roadmap(
     let next = in_plan_order(&tree, now);
     let mut found = Roadmap {
         project: facts.project.clone(),
+        at: None,
+        since: None,
         root: tree.root().map(PlanTask::named),
         open: own().filter(|t| t.is_open() && !t.is_epic()).count(),
         in_flight: own()
@@ -374,6 +387,7 @@ pub fn roadmap(
         nodes: Vec::new(),
         unplaced: Vec::new(),
         drift: Vec::new(),
+        changes: Vec::new(),
         truncated: facts.truncated || !facts.cut.is_empty(),
     };
     if let PlanView::Plan { under, closed } = view {

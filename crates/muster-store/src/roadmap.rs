@@ -3,7 +3,8 @@
 //! is here reads the facts they need, which [`muster_core::PlanFacts`] lists, and writes what a
 //! change decides.
 //!
-//! - [`view`]: the facts of a whole plan, bounded, and those of one task's place.
+//! - [`view`]: the facts of a whole plan, bounded, what has happened since a date, and the facts
+//!   of one task's place.
 //! - [`change`]: the facts of a request, and its one commit.
 //! - [`rows`]: how both read a task and its links.
 
@@ -11,7 +12,7 @@ mod change;
 mod rows;
 mod view;
 
-use muster_core::{PlanView, ProjectKey, RoadmapDecision, RoadmapRequest};
+use muster_core::{PlanTime, PlanView, ProjectKey, RoadmapDecision, RoadmapRequest};
 
 use crate::{NotImplemented, PendingTask, StoreError, StoreResult};
 
@@ -25,6 +26,8 @@ pub struct RoadmapQuery {
     pub project: ProjectKey,
     /// The whole plan, a part of it, or only its counts.
     pub view: PlanView,
+    /// The plan as it is, as it was on a date, or with what has changed since one.
+    pub time: PlanTime,
 }
 
 /// A request to change a plan.

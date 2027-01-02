@@ -160,6 +160,11 @@ cases! {
         plan(r);
         r.run(&["--json", "--project", "uwb", "roadmap"])
     }
+    roadmap_since: "roadmap-since", "roadmap", 0, |r| {
+        plan(r);
+        r.json(&["roadmap", "replace", "uwb-5", "--with", "uwb-6", "--reason", "the crate does it"]);
+        r.run(&["--json", "--project", "uwb", "roadmap", "--since", "2026-11-24T00:00:00.08Z"])
+    }
     // With no project to show, as with `--all`.
     roadmap_all: "roadmap-all", "roadmap-all", 0, |r| {
         plan(r);

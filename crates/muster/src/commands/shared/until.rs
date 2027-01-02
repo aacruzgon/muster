@@ -1,4 +1,5 @@
-//! `--until`: the one reading of a date or a time, for `defer` and `watch`.
+//! `--until`: the one reading of a date or a time, for `defer` and `watch`, and for `roadmap`'s
+//! `--at` and `--since`.
 //!
 //! A date (`2026-12-01`) is the start of that day, **midnight UTC**: `musterd`'s own
 //! clock, the same on both machines, whatever time zone this one is in. A time is RFC 3339
