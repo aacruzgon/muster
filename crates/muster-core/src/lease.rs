@@ -772,8 +772,8 @@ pub fn is_stale_claim(
     retired: bool,
     now: Timestamp,
 ) -> bool {
-    let most = lease.max(Lease::MAX) + Agent::LAST_SEEN_EVERY;
-    !retired && last_seen.is_some_and(|seen| now.duration_since(seen) > most)
+    let most = lease + Agent::LAST_SEEN_EVERY;
+    retired || last_seen.is_none_or(|seen| now.duration_since(seen) > most)
 }
 
 /// Applies the spawned-round rule to an expiration or expire-all decision.
