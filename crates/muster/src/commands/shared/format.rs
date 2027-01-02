@@ -12,9 +12,9 @@ use core::fmt::Write as _;
 use std::io::{self, Write};
 
 use muster_api::{
-    ActorView, ClaimResponse, DecisionView, HistoryView, LinkView, NoteView, ProcedureView,
-    ProjectView, RenewResponse, RepoView, RunSummary, RunView, SearchHitView, ServerStatus,
-    TaskDetail, TaskView,
+    ActorView, ClaimResponse, DecisionView, HistoryView, LinkView, NoteView, PlaceView,
+    ProcedureView, ProjectView, RenewResponse, RepoView, RunSummary, RunView, SearchHitView,
+    ServerStatus, TaskDetail, TaskView,
 };
 use muster_core::{
     ClaimEnd, ClaimMode, NoteKind, RenewMode, Repeat, SearchField, Status, TaskId, quoted,
@@ -129,6 +129,9 @@ pub fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
         let labels: Vec<&str> = t.labels.iter().map(String::as_str).collect();
         writeln!(out, "  labels    {}", labels.join(", "))?;
     }
+    if let Some(place) = &d.place {
+        writeln!(out, "  place     {}", place_text(place))?;
+    }
     write!(out, "  created   {}", t.created_at)?;
     if let Some(by) = &t.created_by {
         write!(out, " by {by}")?;
@@ -192,6 +195,27 @@ pub fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `Phase 2: every gateway › Frame path (4 of 7)`, or `a phase (2 of 4)` for a phase itself.
+fn place_text(place: &PlaceView) -> String {
+    let path: Vec<String> = place
+        .path
+        .iter()
+        .map(|t| one_line(t.title.as_str()))
+        .collect();
+    let path = if path.is_empty() {
+        "a phase".to_owned()
+    } else {
+        path.join(" › ")
+    };
+    format!("{path} ({} of {})", place.position.at, place.position.of)
+}
+
+/// `text` with each line break a space: a title may hold one.
+pub(in crate::commands) fn one_line(text: &str) -> String {
+    let lines = text.split(['\r', '\n']).filter(|l| !l.is_empty());
+    lines.collect::<Vec<_>>().join(" ")
 }
 
 /// A titled block of free text, indented; nothing for text that is blank.

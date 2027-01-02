@@ -1,0 +1,7 @@
+{
+  "code": 3,
+  "detail": "already claimed by mac:w-1",
+  "status": 409,
+  "title": "Already claimed",
+  "type": "https://muster.local/errors/already-claimed"
+}

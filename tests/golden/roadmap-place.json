@@ -1,0 +1,29 @@
+{
+  "closed": [],
+  "dry_run": false,
+  "gated": [],
+  "links": [],
+  "moved": [
+    {
+      "id": "uwb-6",
+      "title": "Bump the crate",
+      "to": {
+        "id": "uwb-2",
+        "title": "Phase 1: one gateway"
+      },
+      "to_phase": {
+        "id": "uwb-2",
+        "title": "Phase 1: one gateway"
+      }
+    }
+  ],
+  "project": "uwb",
+  "ranked": [
+    {
+      "id": "uwb-4",
+      "title": "Fix the relay"
+    }
+  ],
+  "reason": "the filter needs it",
+  "standing": []
+}

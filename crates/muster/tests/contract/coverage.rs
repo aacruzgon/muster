@@ -18,7 +18,8 @@ fn commands() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for command in muster::cli::Cli::command().get_subcommands() {
         let subs: Vec<_> = command.get_subcommands().collect();
-        if subs.is_empty() {
+        // `roadmap` prints a document without a subcommand too.
+        if subs.is_empty() || !command.is_subcommand_required_set() {
             names.insert(command.get_name().to_owned());
         }
         for sub in subs {

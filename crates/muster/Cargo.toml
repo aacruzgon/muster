@@ -22,6 +22,8 @@ getrandom.workspace = true
 hex.workspace = true
 fastrand.workspace = true
 zstd.workspace = true
+# `roadmap --into`: the new file, beside the one it takes the place of.
+tempfile.workspace = true
 # `muster run`: the signals it catches and passes on, with the process that sent each
 # (`extended-siginfo`: a small C shim, built with the `cc` that `aws-lc-sys` already needs).
 signal-hook = { workspace = true, features = ["extended-siginfo"] }
@@ -61,7 +63,6 @@ muster-store.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 proptest.workspace = true
 insta.workspace = true
-tempfile.workspace = true
 # The HTTPS test (`client.rs`): a CA and a server certificate made in the test, and a TLS
 # server for them, with `aws-lc-rs` as ureq has.
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
