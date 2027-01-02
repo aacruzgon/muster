@@ -2797,7 +2797,9 @@ mod tests {
                     .map(|p| frame.cells[p].symbol().to_owned())
                     .collect();
                 if cols == 200 {
-                    assert!(shown.contains("x]52;c;"), "the hostile title isn't drawn");
+                    // `muster show` writes it, so what can't be drawn is written out.
+                    let title = "x\\u{1b}]52;c;ZXZpbA==\\u{7}";
+                    assert!(shown.contains(title), "the hostile title isn't drawn");
                 }
             }
         }
