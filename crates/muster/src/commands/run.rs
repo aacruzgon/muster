@@ -1576,6 +1576,15 @@ mod tests {
     }
 
     #[test]
+    fn hidden_characters_in_what_it_says_are_written_out() {
+        let why = "a\u{1b}[2Jb\u{202e}c\u{9b}d";
+        assert_eq!(
+            line_of(format_args!("can't close uwb-1: {why}")),
+            "muster run: can't close uwb-1: a\\u{1b}[2Jb\\u{202e}c\\u{9b}d"
+        );
+    }
+
+    #[test]
     fn exit_0_closes_only_with_close_on_success() {
         let ok = Ended::Exited(0);
         let close = |report: &str| Record::Close {

@@ -678,6 +678,37 @@ mod tests {
         assert_eq!(String::from(long.clone()), long.as_str());
     }
 
+    /// A push puts a detail into an agent's session.
+    #[test]
+    fn a_detail_writes_out_what_hides_in_it_and_still_fits_a_push() {
+        let of = |text: &str| NoticeDetail::new(text).as_str().to_owned();
+        assert_eq!(
+            of("drop \u{202e}it\u{200b}? \u{26a0}\u{fe0f} \u{1b}ok"),
+            "drop \\u{202e}it\\u{200b}? \u{26a0}\u{fe0f} ok"
+        );
+        // Written out, a character is up to ten.
+        let long = of(&"\u{202e}".repeat(200));
+        assert_eq!(long.chars().count(), NoticeDetail::MAX_CHARS);
+        assert!(long.ends_with('…'), "{long}");
+    }
+
+    /// The store reads a detail back through the same rule, so what was cut has to stay as it is,
+    /// wherever in an emoji the cut fell.
+    #[test]
+    fn a_detail_that_was_cut_is_read_back_as_it_was_written() {
+        for emoji in [
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "1\u{fe0f}\u{20e3}",
+        ] {
+            for before in 190..=200 {
+                let text = format!("{}{emoji} and more", "a".repeat(before));
+                let detail = NoticeDetail::new(&text);
+                assert_eq!(NoticeDetail::new(detail.as_str()), detail, "{before}");
+            }
+        }
+    }
+
     #[test]
     fn a_webhooks_name_is_the_text_it_was_read_from() {
         let name: WebhookName = "a_b-9".parse().unwrap();

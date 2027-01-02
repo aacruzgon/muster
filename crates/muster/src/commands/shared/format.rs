@@ -705,6 +705,77 @@ mod tests {
     }
 
     #[test]
+    fn hidden_characters_in_a_procedure_are_written_out() {
+        let raw = |name: &str| format!("{name} \u{1b}[2Ja\u{202e}b\u{9b}c");
+        let want = |name: &str| format!("{name} \\u{{1b}}[2Ja\\u{{202e}}b\\u{{9b}}c");
+        let p: ProcedureView = serde_json::from_value(serde_json::json!({
+            "project": "uwb", "name": "pr", "version": 1, "defined_by": "mac:w1",
+            "defined_at": "2026-11-24T00:00:00Z",
+            "definition": {
+                "name": "pr", "description": format!("{}\nsecond", raw("first")),
+                "step": [{"name": "ci", "kind": "check", "checks": [raw("lint"), raw("test")]}]
+            }
+        }))
+        .unwrap();
+        let listed = text(|o| procedure_line(o, &p));
+        let shown = text(|o| procedure(o, "", &p));
+        // Evidence has no control characters, which `musterd` refuses in it.
+        let evidence = serde_json::json!({"branch": "a\u{202e}b\u{200b}", "pr": 17});
+        let evidence = fields(&serde_json::from_value(evidence).unwrap());
+        let mut as_they_were = vec![
+            (
+                "the list",
+                &listed,
+                format!("pr v1  uwb  {} second\n", want("first")),
+            ),
+            (
+                "the description",
+                &shown,
+                format!("\n  {}\n  second\n", want("first")),
+            ),
+            (
+                "the checks",
+                &shown,
+                format!("    checks: {} | {}\n", want("lint"), want("test")),
+            ),
+            (
+                "a run's evidence",
+                &evidence,
+                "branch=a\\u{202e}b\\u{200b} pr=17".to_owned(),
+            ),
+        ];
+        as_they_were.retain(|(_, printed, line)| !printed.contains(line));
+        assert!(as_they_were.is_empty(), "{as_they_were:#?}");
+    }
+
+    /// None of a text's lines can pass for a field of the task, or for a section's title.
+    #[test]
+    fn each_line_of_a_reason_and_of_a_listed_item_is_under_its_first() {
+        let raw = |name: &str| format!("{name}\nrun pr v2 at merge\r\nlast\n");
+        let json = serde_json::json!({
+            "task": {
+                "schema": "muster.task/1", "id": "uwb-1", "title": "Relay", "body": "",
+                "kind": "task", "priority": 2, "status": "blocked", "labels": [],
+                "acceptance": [raw("criterion"), "another"], "files": [raw("file")],
+                "claim_epoch": 0, "rev": 1,
+                "blocked": {"reason": raw("reason"), "on": "person",
+                            "since": "2026-11-24T00:00:00Z"},
+                "created_at": "2026-11-24T00:00:00Z", "updated_at": "2026-11-24T00:00:00Z"
+            },
+            "links": []
+        });
+        let d: TaskDetail = serde_json::from_value(json).unwrap();
+        let shown = text(|o| detail(o, &d));
+        let mut want = vec![
+            "since 2026-11-24T00:00:00Z: reason\n            run pr v2 at merge\n            last\n  ",
+            "  - criterion\n    run pr v2 at merge\n    last\n  - another\n",
+            "  - file\n    run pr v2 at merge\n    last\n",
+        ];
+        want.retain(|lines| !shown.contains(lines));
+        assert!(want.is_empty(), "{want:#?} in\n{shown}");
+    }
+
+    #[test]
     fn a_title_is_one_line_with_what_hides_in_it_written_out() {
         assert_eq!(one_line("a\r\nb\rc\n\nd"), "a b c d");
         assert_eq!(
