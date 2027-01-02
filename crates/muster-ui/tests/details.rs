@@ -610,6 +610,26 @@ fn a_comment_from_outside_changes_nothing_of_the_holder() {
     }
 }
 
+/// Nor does it say that the work began: on a task with no run, only another's note does.
+#[test]
+fn a_comment_from_outside_is_no_sign_of_work() {
+    let mut s = fixture("agent-detail");
+    let task = "mus-88";
+    let at = s.taken_at - SignedDuration::from_secs(1);
+    read_mut(&mut s, task).notes = Some(Vec::new());
+    assert!(read_mut(&mut s, task).task.procedure.is_none());
+    let bare = provenance(&s, task).rungs;
+    assert_eq!(bare[..2], [Rung::Done, Rung::Current]);
+
+    add_note(&mut s, task, "pc:ci-reporter", at);
+    let notes = read_mut(&mut s, task).notes.as_mut().unwrap();
+    notes[0].kind = serde_json::from_value(serde_json::json!("outside")).unwrap();
+    assert_eq!(provenance(&s, task).rungs, bare);
+
+    add_note(&mut s, task, "mac:r4-notifier", at);
+    assert_eq!(provenance(&s, task).rungs[1], Rung::Done);
+}
+
 #[test]
 fn the_track_record_counts_a_missed_audit_as_a_fail() {
     let s = fixture("agent-detail");
