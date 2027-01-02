@@ -88,6 +88,10 @@ pub struct RenderArgs {
     /// its detail shows it, `muster show` with its Markdown set, over that screen.
     #[arg(long)]
     pub task: Option<String>,
+    /// With `roadmap`, the project whose roadmap is opened, such as `app`; the list of them when
+    /// absent, unless there is only one.
+    #[arg(long)]
+    pub project: Option<String>,
     /// The agent of `agent`'s detail (06), such as `mac:r4-notifier`.
     #[arg(long)]
     pub agent: Option<String>,
@@ -98,6 +102,8 @@ pub struct RenderArgs {
 pub enum ScreenArg {
     /// Does anything need me? (wireframes 01 and 02).
     Overview,
+    /// Where each project is, or `--project`'s plan (13); its text form below 100 columns.
+    Roadmap,
     /// The dependency graph's frontier (04); its text form below 100 columns.
     Graph,
     /// Each project's agents and who answers for it (12); its text form below 100

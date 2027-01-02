@@ -137,7 +137,7 @@ fn phase_of(v: &RoadmapView) -> String {
 }
 
 /// Why no phase is the current one.
-pub(super) const fn no_current(v: &RoadmapView) -> &'static str {
+pub const fn no_current(v: &RoadmapView) -> &'static str {
     if v.gates > 0 {
         "every gate passed"
     } else {
@@ -406,7 +406,7 @@ pub(super) fn counts(p: &ProgressView) -> Vec<String> {
 // ---- drift ----------------------------------------------------------------------------------
 
 /// A kind of drift in a few words.
-fn drift_name(kind: DriftKind) -> &'static str {
+pub fn drift_name(kind: DriftKind) -> &'static str {
     match kind {
         DriftKind::Unplaced => "unplaced",
         DriftKind::DoneButOpen => "all closed but open",
@@ -421,7 +421,7 @@ fn drift_name(kind: DriftKind) -> &'static str {
 }
 
 /// What to do about a kind of drift.
-fn drift_cure(kind: DriftKind) -> &'static str {
+pub fn drift_cure(kind: DriftKind) -> &'static str {
     match kind {
         DriftKind::Unplaced => "place it: muster roadmap place ID --under EPIC --reason TEXT",
         DriftKind::DoneButOpen => "close it, a phase once its gate holds: muster close ID",
@@ -507,7 +507,7 @@ fn drift(out: &mut dyn Write, v: &RoadmapView) -> io::Result<()> {
 }
 
 /// What else a drift is about, such as `  (app-21? it is linked to app-41, which is there)`.
-fn about(d: &DriftView) -> String {
+pub fn about(d: &DriftView) -> String {
     let text = match (d.kind.known(), &d.about, &d.epic) {
         (Some(DriftKind::Unplaced), Some(linked), Some(epic)) => {
             format!("{epic}? it is linked to {linked}, which is there")
@@ -555,7 +555,7 @@ fn what_changed(out: &mut dyn Write, v: &RoadmapView) -> io::Result<()> {
 }
 
 /// Where a change put its task, such as `, from app-3 Phase 2 to app-5 Later`.
-fn where_to(c: &PlanChangeView) -> String {
+pub fn where_to(c: &PlanChangeView) -> String {
     let (from, to) = (c.from.as_ref().map(named), c.to.as_ref().map(named));
     match c.kind.known() {
         Some(PlanChangeKind::Added) => to.map(|to| format!(", to {to}")).unwrap_or_default(),

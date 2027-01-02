@@ -6,7 +6,7 @@ use ratatui_core::buffer::{Buffer, CellWidth as _};
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Modifier, Style};
 
-use muster_core::{AgentId, NoticeNumber, TaskId};
+use muster_core::{AgentId, NoticeNumber, ProjectKey, TaskId};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::graphic::Graphic;
@@ -152,6 +152,25 @@ pub enum Target {
     Wheel(i32),
     /// Back from what a click opened.
     Back,
+    /// Something of a roadmap.
+    Plan(Plan),
+}
+
+/// What a click on a roadmap does, where a task's detail isn't what it opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// Opens this project's roadmap.
+    Open(ProjectKey),
+    /// Opens it at its first task on you.
+    OnYou(ProjectKey),
+    /// Opens where it and the work disagree.
+    Drift(ProjectKey),
+    /// Back to the list of every project's.
+    List,
+    /// Opens this phase, or folds it to a line.
+    Fold(TaskId),
+    /// Shows all that is under this epic, closed and waiting work too, or folds it again.
+    All(TaskId),
 }
 
 /// The agents' list as drawn, when the screen has one: where it is, so the wheel over

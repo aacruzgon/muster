@@ -24,6 +24,7 @@ use muster_core::{DisplayStatus, LinkKind, ProjectKey, Revision, Status, TaskId,
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Display, Model};
+use crate::roadmaps;
 use crate::runs::{self, At};
 use crate::snapshot::{Answer, Snapshot, no_route};
 
@@ -462,7 +463,7 @@ fn unread_of_projects(tasks: &[TaskView], read: &[ProjectRead]) -> usize {
 
 /// Whether `e` is what became of an answer, so that the server may well answer another
 /// request.
-const fn answered(e: &ClientError) -> bool {
+pub(crate) const fn answered(e: &ClientError) -> bool {
     matches!(
         e,
         ClientError::Server(_) | ClientError::Status(_) | ClientError::Response(_)
@@ -470,7 +471,7 @@ const fn answered(e: &ClientError) -> bool {
 }
 
 /// A failed read in words.
-fn why(e: &ClientError) -> String {
+pub(crate) fn why(e: &ClientError) -> String {
     match e {
         ClientError::Server(problem) => problem.detail().to_owned(),
         e => e.to_string(),
@@ -838,7 +839,8 @@ pub struct Frontier<'a> {
     pub nodes: BTreeMap<&'a TaskId, Node<'a>>,
     /// The `blocks` edges among them.
     pub edges: Vec<(&'a TaskId, &'a TaskId)>,
-    /// The bands with a task drawn, in project and epic order.
+    /// The bands with a task drawn, by project, then in plan order; the epics that no plan has
+    /// follow, by number, and last the tasks with no epic.
     pub bands: Vec<Band<'a>>,
     /// The bands with open work folded and none drawn.
     pub elsewhere: Vec<Band<'a>>,
@@ -870,6 +872,8 @@ pub struct Frontier<'a> {
     pub unlisted: BTreeSet<&'a TaskId>,
     /// Whether every epic's graph was read, so that a task with no epic here has none.
     pub epics_known: bool,
+    /// The projects with a roadmap, where a task with no epic is unplaced.
+    pub planned: BTreeSet<&'a ProjectKey>,
     /// Every task's display status.
     pub display: BTreeMap<&'a TaskId, Display>,
 }
@@ -1039,8 +1043,12 @@ fn topological<'a>(ids: &BTreeSet<&'a TaskId>, edges: &Edges<'a>) -> Vec<&'a Tas
     out
 }
 
-/// The longest chain of `open` tasks along `blocks` edges.
-fn longest_chain<'a>(open: &BTreeSet<&'a TaskId>, edges: &Edges<'a>) -> Vec<&'a TaskId> {
+/// The longest chain of `open` tasks along `blocks` edges, to a task that `ends` holds of.
+fn longest_chain<'a>(
+    open: &BTreeSet<&'a TaskId>,
+    edges: &Edges<'a>,
+    ends: impl Fn(&TaskId) -> bool,
+) -> Vec<&'a TaskId> {
     // Each task's longest chain ending at it: its length, and the task before it.
     let mut best: BTreeMap<&TaskId, (usize, Option<&TaskId>)> = BTreeMap::new();
     for id in topological(open, edges) {
@@ -1057,7 +1065,7 @@ fn longest_chain<'a>(open: &BTreeSet<&'a TaskId>, edges: &Edges<'a>) -> Vec<&'a 
     }
     let end = best
         .iter()
-        .filter(|(_, (n, _))| *n > 1)
+        .filter(|(id, (n, _))| *n > 1 && ends(id))
         .max_by(|(a, (n, _)), (b, (m, _))| n.cmp(m).then(b.cmp(a)))
         .map(|(id, _)| *id);
     let mut chain = Vec::new();
@@ -1113,11 +1121,29 @@ fn layers<'a>(
 
 /// Works out the graph of `m`'s tasks: the frontier and what is within `hops` of it.
 /// With `expand`, closed work within those hops is drawn however long ago it closed.
+pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
+    frontier_of(m, hops, expand, None)
+}
+
+/// What the bands are ordered by: the project, whether they have no epic, the epic's place in its
+/// plan, and the epic.
+type Place<'a> = (ProjectKey, bool, usize, Option<&'a TaskId>);
+
+/// [`frontier`] of what is under the epic `focus` alone, when one is given: its frontier, and what
+/// is within the hops of that wherever it is. The longest chain is then the one to its tasks, and
+/// so to its gate.
 #[expect(
     clippy::too_many_lines,
     reason = "one walk over the tasks, in the order the picture is built"
 )]
-pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
+pub fn frontier_of<'a>(
+    m: &Model<'a>,
+    hops: u8,
+    expand: bool,
+    focus: Option<&TaskId>,
+) -> Frontier<'a> {
+    let scope = focus.map(|top| roadmaps::within(m.snapshot, top));
+    let in_scope = |id: &TaskId| scope.as_ref().is_none_or(|scope| scope.contains(id));
     let snapshot: &'a Snapshot = m.snapshot;
     let tasks: BTreeMap<&TaskId, &TaskView> = snapshot.tasks.iter().map(|t| (&t.id, t)).collect();
     let ready: BTreeSet<&TaskId> = snapshot.ready.iter().collect();
@@ -1161,6 +1187,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
     let mut drawn: BTreeSet<&TaskId> = display
         .iter()
         .filter(|(id, d)| on_frontier(**d) || gated.contains(*id))
+        .filter(|(id, _)| in_scope(id))
         .map(|(id, _)| *id)
         .collect();
     let mut ring: Vec<&TaskId> = drawn.iter().copied().collect();
@@ -1268,13 +1295,15 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         .map(|r| &r.root)
         .collect();
 
-    // The bands, keyed so that they keep their order: by project, epics first by number.
-    let mut bands: BTreeMap<(ProjectKey, bool, Option<&TaskId>), Band<'_>> = BTreeMap::new();
+    // The bands, keyed so that they keep their order: by project, its plan's epics first, in its
+    // order, then the others by number.
+    let order = roadmaps::order(snapshot);
+    let mut bands: BTreeMap<Place<'_>, Band<'_>> = BTreeMap::new();
     let mut closed_folded: BTreeMap<ProjectKey, usize> = BTreeMap::new();
     let mut all = Vec::new();
     for (id, task) in &tasks {
         let is_drawn = nodes.contains_key(id);
-        if is_epic(task) && !is_drawn {
+        if !is_drawn && (is_epic(task) || !in_scope(id)) {
             continue;
         }
         let d = display.get(id).copied().unwrap_or(Display::Waiting);
@@ -1287,8 +1316,10 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
             edges.epic(home, &tasks)
         };
         let project = epic.map_or(&id.project, |e| &e.project).clone();
+        let place = epic.and_then(|e| order.get(e).copied());
+        let place = place.unwrap_or(usize::MAX);
         let band = bands
-            .entry((project.clone(), epic.is_none(), epic))
+            .entry((project.clone(), epic.is_none(), place, epic))
             .or_insert_with(|| Band {
                 epic: epic.and_then(|e| tasks.get(e).copied()),
                 project,
@@ -1322,11 +1353,12 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
 
     let mut leverage: Vec<(&TaskView, Display, usize)> = held_up
         .iter()
+        .filter(|(id, _)| in_scope(id))
         .filter_map(|(id, n)| Some((*tasks.get(id)?, *display.get(id)?, *n)))
         .collect();
     leverage.sort_by(|(a, _, n), (b, _, m)| m.cmp(n).then(a.id.cmp(&b.id)));
     Frontier {
-        critical: longest_chain(&open, &edges),
+        critical: longest_chain(&open, &edges, in_scope),
         nodes,
         edges: drawn_edges,
         bands,
@@ -1347,6 +1379,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
                 .iter()
                 .filter(|(_, t)| is_epic(t))
                 .all(|(id, _)| counted.contains(id)),
+        planned: roadmaps::planned(snapshot),
         display,
     }
 }

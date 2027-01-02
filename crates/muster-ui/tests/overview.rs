@@ -325,7 +325,7 @@ fn four_orchestrators_have_three_bands_and_a_count_of_the_rest() {
                 "◑ mac:orchestrator 1st · app",
                 "◑ build-box:orchestrator 1st · ops · web",
                 "◑ mac:orch-3 2nd · app",
-                "+1 more → 3 Agents",
+                "+1 more → 4 Agents",
             ],
             &["◑ build-box:orch-4"],
         );
@@ -360,12 +360,12 @@ fn four_orchestrators_have_three_bands_and_a_count_of_the_rest() {
     let (y, line) = lines(&f)
         .into_iter()
         .enumerate()
-        .find(|(_, l)| l.contains("+1 more → 3 Agents"))
+        .find(|(_, l)| l.contains("+1 more → 4 Agents"))
         .unwrap();
     let x = line[..line.find("+1 more").unwrap()].chars().count();
     let (x, y) = (u16::try_from(x).unwrap(), u16::try_from(y).unwrap());
     let hit = f.target_at(x, y).map(|(_, target)| target.clone());
-    assert_eq!(hit, Some(Target::Key('3')));
+    assert_eq!(hit, Some(Target::Key('4')));
 }
 
 #[test]
@@ -853,7 +853,7 @@ fn a_24_row_pane_keeps_the_escalation_line_under_an_alarm() {
     let p = page(&s, (171, 24));
     let column = words_of_column(&p);
     let listed = column.matches('✕').count();
-    let more = column.split_once(" more · $ muster doctor · 5 Health");
+    let more = column.split_once(" more · $ muster doctor · 6 Health");
     let more = more.and_then(|(before, _)| before.rsplit_once('+')?.1.parse::<usize>().ok());
     // The chip and the receipt's own line have a mark each.
     assert_eq!(more.map(|n| n + listed), Some(6 + 2), "{p}");
@@ -1295,7 +1295,7 @@ fn the_named_orchestrator_always_has_a_band() {
                 "◑ mac:orchestrator 1st · app",
                 "◑ build-box:orchestrator 1st · ops · web",
                 "◑ build-box:orch-4 2nd · ops",
-                "+1 more → 3 Agents",
+                "+1 more → 4 Agents",
             ],
             &["◑ mac:orch-3"],
         );
@@ -1371,7 +1371,7 @@ fn more_orchestrators_take_their_rows_from_the_agents_list() {
     for cols in [130, 100] {
         says(
             &page(&s, (cols, 34)),
-            &["+1 more → 3 Agents", "checks: "],
+            &["+1 more → 4 Agents", "checks: "],
             &[],
         );
     }

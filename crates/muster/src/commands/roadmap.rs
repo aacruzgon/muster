@@ -35,6 +35,8 @@ mod markdown;
 mod text;
 
 pub(super) use text::STANDING;
+// What `muster-ui` says of a plan too.
+pub use text::{about, drift_cure, drift_name, no_current, where_to};
 
 /// What the command refuses itself.
 #[derive(Debug, thiserror::Error)]

@@ -10,11 +10,13 @@ pub mod detail;
 pub mod graph;
 pub mod health;
 pub mod inbox;
+mod lines;
 mod machines;
 mod narrow;
 pub mod outside;
 mod overview;
 pub mod queue;
+pub mod roadmap;
 mod sheet;
 mod steps;
 pub mod task;
@@ -38,24 +40,28 @@ pub enum Screen {
     /// 1, the overview: does anything need me? Wireframes 01 and 02 by the data, and
     /// 11 below [`NARROW_BELOW`] columns.
     Overview,
-    /// 2, the dependency graph: the frontier (04).
+    /// 2, the roadmaps: where each project is, and one of them opened (13).
+    Roadmap,
+    /// The roadmaps' narrow text form at any width: the text twin of `@roadmap`.
+    RoadmapText,
+    /// 3, the dependency graph: the frontier (04).
     Graph,
     /// The graph's text form at any width: the text twin of `@graph`.
     GraphText,
-    /// 3, the agents: each project's, and who answers for it (12).
+    /// 4, the agents: each project's, and who answers for it (12).
     Agents,
     /// The agents' narrow text form at any width: the text twin of `@agents`.
     AgentsText,
-    /// 5, health: checks and vitals (08).
+    /// 6, health: checks and vitals (08).
     Health,
     /// The overview's narrow text form at any width (11): also the text twin of
     /// `@overview`.
     Narrow,
-    /// 4, the inbox and the attention model (07).
+    /// 5, the inbox and the attention model (07).
     Inbox,
     /// The inbox's narrow text form at any width.
     InboxText,
-    /// 6, the debrief: since you left (03).
+    /// 7, the debrief: since you left (03).
     Debrief,
     /// The debrief's narrow text form at any width.
     DebriefText,
@@ -66,6 +72,7 @@ impl Screen {
     pub const fn address(self) -> &'static str {
         match self {
             Self::Overview | Self::Narrow => "@overview",
+            Self::Roadmap | Self::RoadmapText => "@roadmap",
             Self::Graph | Self::GraphText => "@graph",
             Self::Agents | Self::AgentsText => "@agents",
             Self::Health => "@health",
@@ -79,6 +86,7 @@ impl Screen {
     pub const fn view(self) -> Self {
         match self {
             Self::Narrow => Self::Overview,
+            Self::RoadmapText => Self::Roadmap,
             Self::GraphText => Self::Graph,
             Self::AgentsText => Self::Agents,
             Self::InboxText => Self::Inbox,
@@ -92,6 +100,7 @@ impl Screen {
     pub const fn text_form(self) -> Self {
         match self {
             Self::Overview => Self::Narrow,
+            Self::Roadmap => Self::RoadmapText,
             Self::Graph => Self::GraphText,
             Self::Agents => Self::AgentsText,
             Self::Inbox => Self::InboxText,
@@ -104,7 +113,12 @@ impl Screen {
     pub const fn is_text(self) -> bool {
         matches!(
             self,
-            Self::Narrow | Self::GraphText | Self::AgentsText | Self::InboxText | Self::DebriefText
+            Self::Narrow
+                | Self::RoadmapText
+                | Self::GraphText
+                | Self::AgentsText
+                | Self::InboxText
+                | Self::DebriefText
         )
     }
 }
@@ -139,6 +153,9 @@ pub fn draw(screen: Screen, model: &Model<'_>, canvas: &mut Canvas) {
         Screen::Overview if canvas.width() < NARROW_BELOW => narrow::draw(model, canvas),
         Screen::Overview => overview::draw(model, canvas),
         Screen::Narrow => narrow::draw(model, canvas),
+        Screen::Roadmap | Screen::RoadmapText => {
+            roadmap::draw_with(model, canvas, screen, &mut roadmap::Options::default());
+        }
         Screen::Graph | Screen::GraphText => {
             graph::draw_with(model, canvas, screen, &graph::Options::default());
         }

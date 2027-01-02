@@ -4,17 +4,18 @@
 
 use crate::screens::Screen;
 
-/// The six views of the design, each named as its tab is: its key, then its name.
-pub(crate) const TABS: [(&str, Screen); 6] = [
+/// The seven views of the design, each named as its tab is: its key, then its name.
+pub(crate) const TABS: [(&str, Screen); 7] = [
     ("1 Overview", Screen::Overview),
-    ("2 Graph", Screen::Graph),
-    ("3 Agents", Screen::Agents),
-    ("4 Inbox", Screen::Inbox),
-    ("5 Health", Screen::Health),
-    ("6 Debrief", Screen::Debrief),
+    ("2 Roadmap", Screen::Roadmap),
+    ("3 Graph", Screen::Graph),
+    ("4 Agents", Screen::Agents),
+    ("5 Inbox", Screen::Inbox),
+    ("6 Health", Screen::Health),
+    ("7 Debrief", Screen::Debrief),
 ];
 
-/// The tab of `screen`'s view: `3 Agents`, and its key.
+/// The tab of `screen`'s view: `4 Agents`, and its key.
 pub(crate) fn tab(screen: Screen) -> (&'static str, char) {
     TABS.iter()
         .find(|(_, tab)| *tab == screen.view())
@@ -30,6 +31,8 @@ pub(crate) const QUIT: char = 'q';
 pub(crate) enum On {
     /// The overview, in either form.
     Overview,
+    /// The roadmaps: their list, or one of them.
+    Roadmap,
     /// The dependency graph.
     Graph,
     /// The Agents tab.
@@ -58,6 +61,7 @@ impl On {
     /// The view `screen` is a form of, with nothing opened over it.
     pub(crate) const fn view(screen: Screen) -> Self {
         match screen.view() {
+            Screen::Roadmap => Self::Roadmap,
             Screen::Graph => Self::Graph,
             Screen::Agents => Self::Agents,
             Screen::Inbox => Self::Inbox,
@@ -114,6 +118,22 @@ pub(crate) enum Does {
     Group,
     /// Lays the runs out by the step they are at, or shows the graph again.
     ByStep,
+    /// Shows the graph of the phase or epic selected in a roadmap.
+    InGraph,
+    /// Shows the runs of the phase selected in a roadmap by the step they are at.
+    InSteps,
+    /// Shows the whole graph, or every run, again.
+    WholeGraph,
+    /// Shows only where the plan and the work disagree, or the plan again.
+    Drift,
+    /// Shows only what has changed in the plan since your last look, or the plan again.
+    Changed,
+    /// `[` and `]` as one label.
+    Days,
+    /// Shows the plan as it was a day earlier.
+    Earlier,
+    /// Shows it a day later, up to now.
+    Later,
     /// Draws the graph a hop further.
     MoreHops,
     /// Draws it a hop less far.
@@ -170,6 +190,7 @@ const fn key(
 /// Everywhere but in a question, which waits for its answer.
 const EVERY: &[On] = &[
     On::Overview,
+    On::Roadmap,
     On::Graph,
     On::Agents,
     On::Inbox,
@@ -185,6 +206,7 @@ const EVERY: &[On] = &[
 /// Everywhere, a question too.
 const ALWAYS: &[On] = &[
     On::Overview,
+    On::Roadmap,
     On::Graph,
     On::Agents,
     On::Inbox,
@@ -202,7 +224,7 @@ const ALWAYS: &[On] = &[
 const SHEETS: &[On] = &[On::Queue, On::Outside];
 
 /// Every key but the views' own, which are [`TABS`]'s. A key has one meaning in one place.
-const KEYS: [Key; 33] = [
+const KEYS: [Key; 41] = [
     key("t", &['t'], Does::TextForm, "text form", EVERY),
     key("r", &['r'], Does::ReadNow, "read now", EVERY),
     key("q", &[QUIT], Does::Quit, "quit", ALWAYS),
@@ -228,19 +250,27 @@ const KEYS: [Key; 33] = [
         &['↵', '\r'],
         Does::Open,
         "open",
-        &[On::Agents, On::Inbox, On::Question],
+        &[On::Roadmap, On::Agents, On::Inbox, On::Question],
     ),
     key(
         "e",
         &['e'],
         Does::Expand,
         "expand",
-        &[On::Graph, On::Agents, On::Inbox],
+        &[On::Roadmap, On::Graph, On::Agents, On::Inbox],
     ),
     key("e", &['e'], Does::Expand, "all of them", &[On::Overview]),
     key("n", &['n'], Does::NextUnread, "next unread", &[On::Inbox]),
     key("m", &['m'], Does::ReadToHere, "read to here", &[On::Inbox]),
     key("M", &['M'], Does::ReadAll, "all read", &[On::Inbox]),
+    key("f", &['f'], Does::InGraph, "graph", &[On::Roadmap]),
+    key("g", &['g'], Does::InSteps, "by step", &[On::Roadmap]),
+    key("d", &['d'], Does::Drift, "drift", &[On::Roadmap]),
+    key("c", &['c'], Does::Changed, "changed", &[On::Roadmap]),
+    key("[ ]", &[], Does::Days, "time", &[On::Roadmap]),
+    key("[", &['['], Does::Earlier, "a day back", &[On::Roadmap]),
+    key("]", &[']'], Does::Later, "a day on", &[On::Roadmap]),
+    key("f", &['f'], Does::WholeGraph, "all of it", &[On::Graph]),
     key("g", &['g'], Does::Group, "group", &[On::Agents]),
     key("g", &['g'], Does::ByStep, "by step", &[On::Graph]),
     key("+", &['+', '='], Does::MoreHops, "more hops", &[On::Graph]),
@@ -283,7 +313,7 @@ pub(crate) struct Hint {
 }
 
 impl Hint {
-    /// Whether it is a view's own key, `1` to `6`.
+    /// Whether it is a view's own key, `1` to `7`.
     pub(crate) fn is_tab(self) -> bool {
         self.key.starts_with(|c: char| c.is_ascii_digit())
     }
@@ -393,6 +423,6 @@ mod tests {
             assert_eq!(does(On::Health, key), Some(Does::View(screen)));
             assert_eq!(does(On::Question, key), None);
         }
-        assert_eq!(tab(Screen::Agents), ("3 Agents", '3'));
+        assert_eq!(tab(Screen::Agents), ("4 Agents", '4'));
     }
 }

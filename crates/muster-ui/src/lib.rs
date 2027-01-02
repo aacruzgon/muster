@@ -32,6 +32,7 @@ pub mod model;
 pub mod needs_you;
 pub mod provenance;
 pub mod raster;
+pub mod roadmaps;
 pub mod runs;
 pub mod screens;
 pub mod snapshot;
@@ -49,7 +50,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster::client::{Client, Policy, Reads};
 use muster::config::{Environment, Settings, agent_id};
-use muster_core::{AgentKind, TaskId};
+use muster_core::{AgentKind, ProjectKey, TaskId};
 
 use crate::canvas::{Canvas, Pixels};
 use crate::cli::{Cli, Command, GraphicsArg, MediumArg, RenderArgs, ScreenArg, StyleArg, ThemeArg};
@@ -146,7 +147,7 @@ pub fn run() -> anyhow::Result<()> {
     match &cli.command {
         Some(Command::Render(args)) => render(args),
         Some(Command::Snapshot { out }) => {
-            let snapshot = read_once(None, GraphReads::EdgesAndProcedures)?;
+            let snapshot = read_once(None, &Also::Everything)?;
             let json = serde_json::to_string_pretty(&snapshot)?;
             write_out(out, json.as_bytes())
         }
@@ -213,28 +214,46 @@ fn clients() -> anyhow::Result<(Client, Client)> {
     Ok((viewer, you))
 }
 
-/// What [`read_once`] reads of the graph screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GraphReads {
+/// What [`read_once`] reads beside what every screen shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Also {
     Nothing,
-    /// The dependency graph's edges.
-    Edges,
-    /// Those, and the procedures that the by-step view of a snapshot file draws, which
-    /// `render` has no form of.
-    EdgesAndProcedures,
+    /// The dependency graph's edges, and the plans that order its bands.
+    Graph,
+    /// The roadmaps, this project's whole.
+    Roadmap(Option<ProjectKey>),
+    /// What a snapshot file holds: all of these, each plan whole, and the procedures that the
+    /// by-step view draws, which `render` has no form of.
+    Everything,
 }
 
 /// One snapshot of the server, with what it holds for you, what `focus`'s detail screen
-/// reads in full, and what `graph` says of the graph screen.
-fn read_once(focus: Option<&Focus>, graph: GraphReads) -> anyhow::Result<Snapshot> {
+/// reads in full, and what `also` says.
+fn read_once(focus: Option<&Focus>, also: &Also) -> anyhow::Result<Snapshot> {
     let (client, you) = clients()?;
     let now = Timestamp::now();
     let mut snapshot =
         Snapshot::fetch(&client, now, &Snapshot::empty(now)).context("reading the server")?;
     snapshot.you = Some(ForYou::fetch(&you, now));
     snapshot.history = Some(History::answer(&client, &snapshot, None));
-    if graph != GraphReads::Nothing {
-        let procedures_of = if graph == GraphReads::EdgesAndProcedures {
+    let wanted = match also {
+        Also::Nothing => Vec::new(),
+        Also::Graph => roadmaps::wanted_by_graph(&snapshot),
+        Also::Everything => roadmaps::wanted_by_file(&snapshot),
+        Also::Roadmap(project) => {
+            let options = screens::roadmap::Options {
+                open: project.clone(),
+                ..screens::roadmap::Options::default()
+            };
+            roadmaps::wanted(&snapshot, &options.shown(&snapshot))
+        }
+    };
+    if *also != Also::Nothing {
+        let tasks = roadmaps::revisions(&snapshot);
+        snapshot.roadmaps = Some(roadmaps::read(&client, &tasks, &wanted, now, None));
+    }
+    if matches!(also, Also::Graph | Also::Everything) {
+        let procedures_of = if *also == Also::Everything {
             runs::without_runs(&snapshot)
         } else {
             Vec::new()
@@ -271,6 +290,7 @@ const fn screen(arg: ScreenArg) -> Screen {
         ScreenArg::Overview | ScreenArg::Task | ScreenArg::Agent | ScreenArg::NeedsYou => {
             Screen::Overview
         }
+        ScreenArg::Roadmap => Screen::Roadmap,
         ScreenArg::Graph => Screen::Graph,
         ScreenArg::Agents => Screen::Agents,
         ScreenArg::Health => Screen::Health,
@@ -325,14 +345,20 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
         ScreenArg::NeedsYou => Some(Focus::NeedsYou),
         _ => None,
     };
-    let graph = if args.screen == ScreenArg::Graph {
-        GraphReads::Edges
-    } else {
-        GraphReads::Nothing
+    let project: Option<ProjectKey> = args
+        .project
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .context("--project")?;
+    let also = match args.screen {
+        ScreenArg::Graph => Also::Graph,
+        ScreenArg::Roadmap => Also::Roadmap(project.clone()),
+        _ => Also::Nothing,
     };
     let snapshot = match &args.snapshot {
         Some(path) => read_snapshot(path)?,
-        None => read_once(focus.as_ref(), graph)?,
+        None => read_once(focus.as_ref(), &also)?,
     };
     let r = Render {
         screen: screen(args.screen),
@@ -354,7 +380,17 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
         task: if focus.is_some() { None } else { task },
         focus,
     };
-    let png = render_png(&snapshot, &r)?;
+    let png = render_png_with(&snapshot, &r, |model, canvas| {
+        if args.screen == ScreenArg::Roadmap && r.task.is_none() {
+            let mut options = screens::roadmap::Options {
+                open: project,
+                ..screens::roadmap::Options::default()
+            };
+            screens::roadmap::draw_with(model, canvas, r.screen, &mut options);
+        } else {
+            draw(&r, model, canvas);
+        }
+    })?;
     write_out(&args.out, &png)
 }
 
@@ -366,6 +402,7 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
         let (client, you) = clients()?;
         let (focus, _) = clients()?;
         let (graph, _) = clients()?;
+        let (roadmaps, _) = clients()?;
         let (_, act) = clients()?;
         // As the CLI's guard: a worker's environment is never given what strangers wrote.
         let outside = if Environment::from_process().claim.is_set() {
@@ -379,6 +416,7 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
             every,
             focus: Box::new(focus),
             graph: Box::new(graph),
+            roadmaps: Box::new(roadmaps),
             act: Box::new(act),
             outside,
         }
