@@ -186,7 +186,10 @@ class Base(unittest.TestCase):
         tried = [c for c in calls if "--once --dry-run" in c]
         self.assertIn(" report github --comments-since %s --agent-login %s " % (since, bot), tried[0])
         self.assertTrue([c for c in calls if "review.submitted.v1" in c])
-        # A rerun, a new token and a dry run change neither the time nor the logins.
+        # A rerun, a new token and a dry run change neither the time nor the logins. The time is set
+        # back first, since a rerun within the same second would write the same one.
+        on, since = on.replace(since, "2026-12-01T00:00:00Z"), "2026-12-01T00:00:00Z"
+        self.write(job, on)
         for args, token in (((), None), (("--new-token",), OLD), (("--dry-run",), None),
                             (("--comments",), None)):
             self.install(*args, token=token)
