@@ -578,8 +578,16 @@ fn own_row(c: &mut Canvas, on: On, own: &[Want], address: &str) {
 
 /// A key row of what of `hints` the pane has room for beside `address`.
 fn fitted_keys(c: &mut Canvas, hints: &[Hint], address: &str) {
-    let address_w = u16::try_from(width(address)).unwrap_or(u16::MAX);
-    let room = c.width().saturating_sub(address_w.saturating_add(3));
+    let cells = |s: &str| u16::try_from(width(s)).unwrap_or(u16::MAX);
+    let room = c.width().saturating_sub(cells(address).saturating_add(3));
+    // Where the keys all fit beside the address only with no gap between two, they have none.
+    let bare: u16 = hints.iter().map(|h| cells(h.key).saturating_add(2)).sum();
+    let gaps = u16::try_from(hints.len().saturating_sub(1)).unwrap_or(u16::MAX);
+    if bare <= room && bare.saturating_add(gaps) > room {
+        let keys: Vec<(&str, &str)> = hints.iter().map(|h| (h.key, "")).collect();
+        keys_spaced(c, &keys, address, 0);
+        return;
+    }
     // Where not even the keys that must be there fit beside it, the address is cut.
     let least = c.width().saturating_sub(2);
     let (keys, gap) = fit_keys(hints, room, least);

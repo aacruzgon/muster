@@ -323,8 +323,10 @@ fn hostile_text_in_a_plan_never_reaches_the_pane_as_an_escape() {
             for key in ['t', 'd', 'd', 'c'] {
                 view.key(key);
                 view.shown = None;
-                let composed = view.compose().expect("a frame");
-                only_our_escapes(&composed.out);
+                view.frame().expect("a frame");
+                let mut out = String::new();
+                crate::live::cells::draw(&mut out, None, view.shown.as_ref().expect("a frame"));
+                only_our_escapes(&out);
             }
             view.plan_click(Plan::List);
         }

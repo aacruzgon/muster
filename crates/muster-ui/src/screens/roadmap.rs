@@ -1,7 +1,7 @@
 //! The Roadmap tab (wireframe 13, docs/ui/DESIGN.md, section 13): where each project is, what
 //! comes next, and whether the plan is still true. It opens on the list of every project's
-//! roadmap ([`list`]), or with one project straight on its plan ([`plan`]), with what follows from
-//! the plan beside it ([`side`]). Below [`NARROW_BELOW`] columns and on `t`, one column in the same
+//! roadmap (`list`), or with one project straight on its plan (`plan`), with what follows from
+//! the plan beside it (`side`). Below [`NARROW_BELOW`] columns and on `t`, one column in the same
 //! order: the text twin of `@roadmap`.
 //!
 //! It writes nothing. What `musterd` worked out is drawn as it came ([`crate::roadmaps`]), and the

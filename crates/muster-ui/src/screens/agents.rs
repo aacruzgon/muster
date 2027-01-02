@@ -14,8 +14,8 @@ use ratatui_core::layout::Rect;
 
 use super::lines::{Line, Scroll, cells, folded, paint_scrolled, paint_whole};
 use super::{
-    NARROW_BELOW, Screen, TOO_OLD, chip, every_view_keys, health_words, idle_words, liveness,
-    own_row, tab_row, team, too_narrow,
+    NARROW_BELOW, Screen, TOO_OLD, chip, health_words, idle_words, liveness, own_row, tab_row,
+    team, too_narrow, view_keys,
 };
 use crate::canvas::{Canvas, Pen, Target, take_width};
 use crate::graphic::Tone;
@@ -215,7 +215,7 @@ fn key_row(c: &mut Canvas, group: Group, text: bool) {
     if text {
         // `j` and `k` are for the keyboard: a click goes straight to its row. The folds
         // answer a click themselves.
-        every_view_keys(c, Screen::Agents, &own[1..], group.address());
+        view_keys(c, Screen::Agents, &own[1..], group.address());
     } else {
         own_row(c, On::Agents, &own, group.address());
     }
