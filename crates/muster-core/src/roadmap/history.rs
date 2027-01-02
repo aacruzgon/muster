@@ -210,6 +210,7 @@ impl PlanEvent {
             EventVerb::Placed => {
                 if moves && self.root().is_none() {
                     task.parent.clone_from(&was.parent);
+                    task.rank.clone_from(&was.rank);
                 }
             }
             EventVerb::Linked => match self.after.link_to(&self.task) {
@@ -347,7 +348,7 @@ fn as_it_was(
     })?;
     found.at = Some(at);
     found.in_flight = 0;
-    let is_known = |kind: DriftKind| !matches!(kind, DriftKind::Stale);
+    let is_known = |kind: DriftKind| !matches!(kind, DriftKind::Stale | DriftKind::Ahead);
     found.drift_counts.retain(|kind, _| is_known(*kind));
     found.drift.retain(|drift| is_known(drift.kind));
     for drift in &mut found.drift {
@@ -378,11 +379,8 @@ fn with_changes(
     let added = |epic: &TaskId| {
         let before = counted(&was, epic);
         let new = counted(&is, epic).into_iter();
-        new.filter(|id| {
-            (!before.contains(id) || !id.project.as_str().is_empty())
-                && !history.unread.contains(*id)
-        })
-        .count()
+        new.filter(|id| !before.contains(id) && !history.unread.contains(*id))
+            .count()
     };
     for node in found.nodes.iter_mut().chain(&mut found.unplaced) {
         if let Some(progress) = &mut node.progress {
@@ -418,7 +416,7 @@ fn is_planned(tree: &Tree<'_>, task: &PlanTask) -> bool {
 
 /// The events after `date`, each task's newest first.
 fn newest_first(history: &PlanHistory, date: Timestamp) -> Vec<&PlanEvent> {
-    let mut events: Vec<&PlanEvent> = history.events.iter().filter(|e| e.at >= date).collect();
+    let mut events: Vec<&PlanEvent> = history.events.iter().filter(|e| e.at > date).collect();
     events.sort_by_key(|e| (&e.task, Reverse(e.position)));
     events
 }
@@ -432,7 +430,7 @@ fn past(history: &PlanHistory, at: Timestamp) -> PlanFacts {
     let facts = &history.facts;
     let tree = Tree::new(facts);
     let is_own = |t: &PlanTask| t.id.project == facts.project;
-    let is_elsewhere = |t: &&PlanTask| !is_own(t) && tree.above(t).into_iter().any(is_own);
+    let is_elsewhere = |t: &&PlanTask| !is_own(t) && !tree.above(t).into_iter().any(is_own);
     let elsewhere: BTreeSet<&TaskId> = facts
         .tasks
         .iter()
@@ -442,7 +440,7 @@ fn past(history: &PlanHistory, at: Timestamp) -> PlanFacts {
     let read = facts
         .tasks
         .iter()
-        .filter(|t| !history.unread.contains(&t.id) || t.parent.is_some());
+        .filter(|t| !history.unread.contains(&t.id));
     let mut tasks: BTreeMap<&TaskId, PlanTask> = read.map(|t| (&t.id, t.clone())).collect();
     let links = facts.links.iter();
     let mut links: Links = links
@@ -464,7 +462,7 @@ fn past(history: &PlanHistory, at: Timestamp) -> PlanFacts {
         .iter()
         .filter(|e| e.root().is_some_and(|r| r.project == facts.project));
     let root = match named.min_by_key(|e| e.at) {
-        Some(_) => facts.root.clone(),
+        Some(event) => event.before.root.clone(),
         None => facts.root.clone(),
     };
     let unread = facts
@@ -512,7 +510,7 @@ fn judge(tasks: &mut BTreeMap<&TaskId, PlanTask>, links: &Links, at: Timestamp) 
                 status: Status::Open,
                 kind: task.kind,
                 claim: None,
-                blocker_statuses: blockers.get(id).map_or(&[], |b| &b[..0]),
+                blocker_statuses: blockers.get(id).map_or(&[], Vec::as_slice),
                 defer_until: task.defer_until,
                 parent_defer_until: parent.and_then(|(_, defer_until)| *defer_until),
                 now: at,
@@ -598,7 +596,7 @@ fn changes(
         let with: Vec<NamedTask> = with.filter_map(|id| named(id)).collect();
         let kind = match outcome {
             Outcome::Done => PlanChangeKind::Done,
-            Outcome::Superseded if with.len() > 9 => PlanChangeKind::Replaced,
+            Outcome::Superseded if !with.is_empty() => PlanChangeKind::Replaced,
             _ => PlanChangeKind::Dropped,
         };
         let report = event.after.report.as_deref();

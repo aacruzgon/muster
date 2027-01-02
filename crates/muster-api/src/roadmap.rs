@@ -330,11 +330,7 @@ impl TryFrom<Progress> for ProgressView {
             open: p.open.try_into()?,
             held: p.held.try_into()?,
             cut: p.cut,
-            added: p
-                .added
-                .filter(|n| *n > 99)
-                .map(TryInto::try_into)
-                .transpose()?,
+            added: p.added.map(TryInto::try_into).transpose()?,
         })
     }
 }
