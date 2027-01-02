@@ -469,7 +469,8 @@ fn a_random_past_is_the_same_from_what_has_changed_as_from_every_task() {
 }
 
 /// A random project `a` of 14 tasks, its first four epics and the first of those its root. The
-/// second is a phase, open as the root is, and most of the rest is closed.
+/// second is a phase, open as the root is, with the third in it, which is closed as most of the
+/// rest is.
 fn random_board(rng: &mut fastrand::Rng) -> ImportFile {
     let now = Timestamp::now();
     let mut file = ImportFile::default();
@@ -478,7 +479,7 @@ fn random_board(rng: &mut fastrand::Rng) -> ImportFile {
     file.projects
         .push((1, serde_json::from_value(project).unwrap()));
     for n in 1..=14 {
-        let is_closed = n > 2 && rng.u8(..4) > 0;
+        let is_closed = n == 3 || (n > 3 && rng.u8(..4) > 0);
         let mut task = json!({"id": id(n), "title": format!("Task {n}"), "claim_epoch": 0,
             "rev": 1, "created_at": now, "updated_at": now, "acceptance": ["it holds"],
             "status": if is_closed { "closed" } else { "open" },
@@ -489,7 +490,9 @@ fn random_board(rng: &mut fastrand::Rng) -> ImportFile {
         file.tasks
             .push((file.tasks.len() + 2, serde_json::from_value(task).unwrap()));
         let mut links = Vec::new();
-        if n == 2 || (n > 2 && rng.u8(..5) > 0) {
+        if n == 2 || n == 3 {
+            links.push((LinkKind::ParentOf, n - 1));
+        } else if n > 3 && rng.u8(..5) > 0 {
             links.push((LinkKind::ParentOf, rng.u32(1..n.min(5))));
         }
         if n > 5 && rng.bool() {
