@@ -836,15 +836,19 @@ fn any_order_of_reads_ends_in_the_same_notes() {
         let state = town.state.borrow();
         let sources: BTreeSet<_> = state.notes.iter().map(|n| n.source.clone()).collect();
         assert_eq!(sources.len(), state.notes.len(), "{case}");
+        let says_more = |note: &NoteView| note.body.starts_with("There are more comments");
+        let full = state.notes.iter().any(says_more);
+        let outside = |note: &&NoteView| note.kind.known() == Some(&Outside);
+        let kept = state.notes.iter().filter(outside).count();
+        assert!(if full { kept == 21 } else { kept <= 20 }, "{case}: {kept}");
         for text in &state.texts {
             let of_it = |note: &&NoteView| note.body.ends_with(&format!("\n{}", text.body));
-            assert_eq!(
-                state.notes.iter().filter(of_it).count(),
-                1,
-                "{case}: {text:?}"
-            );
+            let of_it = state.notes.iter().filter(of_it).count();
+            // One from outside may have come after the last that is kept.
+            let over = full && text.item.own.author != Some(user("owner"));
+            assert!(of_it == 1 || (of_it == 0 && over), "{case}: {text:?}");
         }
-        for note in &state.notes {
+        for note in state.notes.iter().filter(|note| !says_more(note)) {
             let person = note.kind.known() == Some(&Comment);
             let last = note.body.lines().last().unwrap();
             assert!(
