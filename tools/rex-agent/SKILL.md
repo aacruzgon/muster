@@ -923,12 +923,15 @@ rex-agent spawn --account work [--require-quota] ...
   is text, also beside an apostrophe (`'it'\''s $5'`); in double quotes or outside quotes it makes
   the body unreadable, escaped or not, and so does one that an outer shell reads first
   (`bash -c "… '$B'"`, an unquoted heredoc into a shell) or that `parallel`, `sudo -s` (or `-i`) or
-  `systemd-run` reads again. Refused too is a mention written into a body that `gh pr edit`,
-  `gh issue edit` or a `gh api` write changes (also GraphQL's `updateIssue` and `updatePullRequest`, where a body that can't be read is refused too). Not seen: an agent under
-  another login, a label that starts one, a mention in the body of a new issue or pull request or of
-  an edited one that `gh pr edit` or a REST call takes from a file, a variable, a substitution or
-  xargs, one in a discussion comment, a body that can't be read behind a variable that names the
-  command (`$GH pr comment 5 -F note.md`), and `gh issue create --recover`.
+  `systemd-run` reads again. A body joined around an apostrophe like that is read only from a command
+  at the top of the line, in a line with no heredoc: elsewhere (`-c`, `eval`, `$(…)`, backticks, ssh)
+  a body with a `$` or a backtick must stand in the line in one piece, as `'…'`. Refused too is a
+  mention written into a body that `gh pr edit`, `gh issue edit` or a `gh api` write changes (also
+  GraphQL's `updateIssue` and `updatePullRequest`, where a body that can't be read is refused too).
+  Not seen: an agent under another login, a label that starts one, a mention in the body of a new
+  issue or pull request or of an edited one that `gh pr edit` or a REST call takes from a file, a
+  variable, a substitution or xargs, one in a discussion comment, a body that can't be read behind a
+  variable that names the command (`$GH pr comment 5 -F note.md`), and `gh issue create --recover`.
   Workers push their own branch, open a PR, report its number and stop; the
   orchestrator merges. Brief workers in such a repo to do exactly that. A worker with no folder to
   go by (its run's `meta.json` unread and the call's `cwd` gone) is taken to be in one. Of `gh api`,

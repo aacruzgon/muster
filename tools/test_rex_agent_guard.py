@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -1053,7 +1054,8 @@ class GuardShellTest(launch.Base):
 
     def test_a_body_in_single_quotes_is_read_however_its_words_are_joined(self):
         """An apostrophe ends the quotes and starts them again (`'it'\''s'`): a `$` or a backtick that
-        stays inside them is text. One that the shell reads still makes the body unreadable."""
+        stays inside them is text. One that the shell reads still makes the body unreadable. Only a
+        command at the top of the line is judged so: elsewhere the body must stand as `'VALUE'`."""
         unread, api = "a comment that can't be read", "gh api repos/o/r/issues/5/comments"
         query = """gh api graphql -f query='mutation { addComment(input: {body: "%s"}) { x } }'"""
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
@@ -1064,20 +1066,37 @@ class GuardShellTest(launch.Base):
                     r"""gh pr comment 99 -b 'a $x'' and `y`'""", r"""gh pr close 99 -c 'cost $5, it'\''s'""",
                     r"""gh pr review 99 -c -b 'it'\''s `x`'""", r"""%s -f body='it'\''s `x` $5'""" % api,
                     r"""%s --raw-field=body='it'\''s $5'""" % api, query % r"""it'\''s $5, for $x""",
+                    # At the top of the line, whatever runs before or beside it.
+                    r"""cd /tmp; gh pr comment 99 --body 'costs $5, it'\''s fine'""", r"""cd /tmp && (gh pr comment 99 -b 'it'\''s $5') | cat""",
+                    r"""if true; then { gh pr comment 99 -b 'it'\''s $5'; }; fi <<< 'x'""",
                     r"""env A=1 timeout 5 gh pr comment 99 -b 'it'\''s $5'""", r"""bash -c 'gh pr comment 99 -b '\''costs $5'\'''""",
                     r"""bash <<< 'gh pr comment 99 -b '\''costs $5'\'''""",
-                    "bash <<'E'\ngh pr comment 99 -b 'it'\\''s $5'\nE", "bash <<E\ngh pr comment 99 -b 'it'\\''s fine'\nE",
-                    "cat <<E\n$(gh pr comment 99 -b 'it'\\''s $5')\nE", "parallel gh pr comment 99 -b 'all fine' ::: x",
+                    "bash <<'E'\ngh pr comment 99 -b '$5'\nE", "bash <<E\ngh pr comment 99 -b 'it'\\''s fine'\nE",
+                    "cat <<E\n$(gh pr comment 99 -b '$5')\nE", "parallel gh pr comment 99 -b 'all fine' ::: x",
                     """xargs gh pr comment 99 -b 'it'\\''s $5'""",
                     r"""sudo -u x gh pr comment 99 -b 'it'\''s $5'""", r"""rex run -- gh pr comment 99 -b 'it'\''s $5'""",
-                    "x=`gh pr comment 99 -b 'it'\\''s $5'`", "x=\"`gh pr comment 99 -b 'it'\\''s $5'`\"",
-                    "bash <<'E'\ngh pr comment 99 -b 'it'\\''s $5'", "gh pr comment 99 -b 'it'\\''s $5'\nbash <<E\necho x", "x=$((1<<n)); gh pr comment 99 -b 'it'\\''s $5'",
+                    "x=`gh pr comment 99 -b '$5'`", "x=\"`gh pr comment 99 -b '$5'`\"",
+                    "bash <<'E'\ngh pr comment 99 -b '$5'", "gh pr comment 99 -b '$5'\nbash <<E\necho x", "x=$((1<<n)); gh pr comment 99 -b '$5'",
+                    "x=$((1<<2)); gh pr comment 99 -b '$5'", "bash <<'!'\ngh pr comment 99 -b '$5'\n!",
+                    "x=$(cat <<E\nls\nE\n); gh pr comment 99 -b '$5'", "cat <<'E'\nls \\\nE\ngh pr comment 99 -b '$5'",
+                    "cat <<E>f;ls\nE\ngh pr comment 99 -b '$5'", "bash <<'E'\r\nls\nE\ngh pr comment 99 -b '$5'",
                     """gh pr comment "$N"'$x' -b '$5'""",  # each word by itself
                     "gh pr comment 99 -b 'costs $5'\nbash <<E\necho $B\nE",
-                    "bash <<E\necho $B\nE\ngh pr comment 99 -b 'it'\\''s $5'",
+                    "bash <<E\necho $B\nE\ngh pr comment 99 -b '$5'",
                     """bash -c 'gh pr comment 99 -b "$(cat <<'\\''E'\\''\ncosts $5\nE\n)"'""",
                     r"""gh api graphql -f query='mutation($b: String!) { updateIssue(input: {body: $b}) { x } }' -f b='it'\''s $5'"""):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+            # Anywhere else, a joined body is unread, though this shell would post it as it is.
+            joined = r"""gh pr comment 99 -b 'it'\''s $5'"""
+            for command in (
+                    *("%s %s" % (runner, shlex.quote(joined)) for runner in (
+                        "bash -c", "sh -c", "eval", "env -S", "bash <<<", "ssh pc", "watch", "su -c", "flock /l -c", "orb -s")),
+                    "trap %s EXIT" % shlex.quote(joined), "x=$(%s)" % joined, 'echo "$(%s)"' % joined, "x=`%s`" % joined,
+                    "diff <(%s) f" % joined, 'echo "${ %s; }"' % joined, "bash <<'E'\n%s\nE" % joined,
+                    "cat <<'E'\nls\nE\n%s" % joined, "%s; cat <<E\nls\nE" % joined, "%s; cat <\\\n<E\nls\nE" % joined,
+                    "x=$((1<<2)); %s" % joined, "bash <<!\n%s\n!" % joined, "bash <<E\nls \\\n E\n%s\nE" % joined,
+                    "bash <<E\r\nls\nE\n%s" % joined, "x=$(bash <<E\n(ls\nE)\n%s\nE\n)" % joined):
+                self.assertIn("(%s)" % unread, self.ra.guard_reason(command, self.tmp.name) or "", command)
             for command in (
                     'gh pr comment 99 -b "$(cat f)"', 'gh pr comment 99 -b "$B"', "gh pr comment 99 -b $B", "gh pr comment 99 -b `cat f`",
                     'gh pr comment 99 -b "see `foo`"', "gh pr comment 99 -b $(cat f)", r"gh pr comment 99 -b \$B", r'gh pr comment 99 -b "costs \$5"',
@@ -1089,15 +1108,22 @@ class GuardShellTest(launch.Base):
                     # Text and then a variable, and a text in a text, of which only the outermost shell reads the `$`.
                     """gh pr comment 99 -b 'costs $5, '"$B\"""", r"""bash -c "eval 'gh pr comment 99 -b '\\''$B'\\'''" """,
                     # The shell around an unquoted heredoc fills it in, and backticks take one of two backslashes.
-                    "bash <<E\ngh pr comment 99 -b 'it'\\''s $B'\nE", "ssh pc <<E\ngh pr comment 99 -b 'it'\\''s $(cat f)'\nE",
+                    "bash <<E\ngh pr comment 99 -b '$B'\nE", "ssh pc <<E\ngh pr comment 99 -b '$(cat f)'\nE",
                     "bash <<E\ngh pr comment 99 -b '$B'\nE", "bash <<X\nbash <<'E'\ngh pr comment 99 -b '$B'\nE\nX",
                     "osascript <<E\ndo shell script \"gh pr comment 99 -b '$B'\"\nE",
                     r"""x=`gh pr comment 99 -b \\'$B\\'`""",
                     # In double quotes they take the one of `\"` too, so the '...' here quotes nothing.
                     r"""x="`gh pr comment 99 -b \"'$B' x\"`" """, r"""echo "`gh pr comment 99 -b \"x'\`cat f\`'\"`" """,
                     # A heredoc with no closing line, or an indented one, goes on to the end.
-                    "bash <<E\ngh pr comment 99 -b 'it'\\''s $B'", "bash <<E\ngh pr comment 99 -b 'it'\\''s $B'\n  E",
-                    "bash <<E\ngh pr comment 99 -b 'it'\\''s $B'\ncat <<F",  # the first one counts
+                    "bash <<E\ngh pr comment 99 -b '$B'", "bash <<E\ngh pr comment 99 -b '$B'\n  E",
+                    "bash <<E\ngh pr comment 99 -b '$B'\ncat <<F",  # the first one counts
+                    # So does one whose closing word isn't read, or goes on, or whose closing line is joined to the one before.
+                    "bash <<!\ngh pr comment 99 -b '$B'\n!", "ssh pc <<-1\ngh pr comment 99 -b '$B'\n1",
+                    "bash <<\u00c9\ngh pr comment 99 -b '$B'\n\u00c9", "bash <<`x`\ngh pr comment 99 -b '$B'\n`x`",
+                    "bash <<E\r\nls\nE\ngh pr comment 99 -b '$B'", "bash <<E\nls \\\nE\ngh pr comment 99 -b '$B'\nE",
+                    # Not every shell ends a `$(` at the `E)` of its heredoc, or at a `)` in one that isn't read.
+                    "x=$(bash <<E\n(ls\nE)\ngh pr comment 99 -b '$B'\nE\n)",
+                    "x=$(bash <<!\n(ls\n!))\ngh pr comment 99 -b '$B'\n!\n)",
                     """bash -c "gh pr comment 99 -b \\"\\$(cat <<'E'\n$B\nE\n)\\"\"""",
                     # `parallel` and `sudo -s` give the words to a shell again, and systemd expands them itself.
                     r"""sudo -s gh pr comment 99 -b 'it'\''s $B'""", r"""sudo -u x -i gh pr comment 99 -b 'costs $B'""",
@@ -1108,7 +1134,7 @@ class GuardShellTest(launch.Base):
                     """gh api graphql -f query='query { viewer { login } }' -f query="mutation { addComment(input: {body: \\"$B\\"}) { x } }\"""", 'gh api graphql -f query="mutation { addComment(input: {body: \\"$B\\"}) { x } }"'):
                 self.assertIn("(%s)" % unread, self.ra.guard_reason(command, self.tmp.name) or "", command)
             # A value that no word of the command ends with can't be judged.
-            self.assertIsNone(self.ra._body_read("$x", self.ra._Command([self.ra._Word("y", "y")])))
+            self.assertIsNone(self.ra._body_read("$x", self.ra._Command([self.ra._Word("y", "y")]), "y '$x'"))
             # What is read is still searched for a mention.
             for command in (r"""gh pr comment 99 -b 'ask @copilot, it'\''s `x`'""", query % r"""it'\''s @claude for $5""",
                             r"""gh pr edit 99 -b 'ask @codex, it'\''s $5'"""):
