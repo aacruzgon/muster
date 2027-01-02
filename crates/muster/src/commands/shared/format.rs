@@ -5,9 +5,10 @@
 //! A value of a set that grew since this CLI was built (a status, a kind, a verb) is
 //! shown by its name, marked `(unknown)` ([`muster_api::Growing`]).
 //!
-//! Text that agents and people wrote at length (a note, a report, a body, a decision) may hold
-//! what somebody pasted into it, so the characters that a terminal acts on or that aren't seen
-//! are written out ([`muster_core::readable`]). `--json` gives the text as it was written.
+//! Text that agents and people wrote (a title, a body, a label, a criterion, a file hint, a
+//! block's reason, a note, a report, a decision) may hold what somebody pasted into it, so the
+//! characters that a terminal acts on or that aren't seen are written out
+//! ([`muster_core::readable`]). `--json` gives the text as it was written.
 //!
 //! Times are `musterd`'s, in UTC, as RFC 3339. Nothing here prints a claim token except
 //! `claimed`, which is the one place the docs have a command print it.
@@ -37,7 +38,7 @@ fn line(t: &TaskView, id_width: usize, status_width: usize) -> String {
         id = t.id,
         priority = t.priority.get(),
         status = t.status.to_string(),
-        title = t.title.as_str(),
+        title = one_line(t.title.as_str()),
     );
     if let Some(claim) = &t.claim {
         // Writing to a `String` can't fail.
@@ -99,7 +100,7 @@ pub(in crate::commands) fn search_hits(
 /// When `out` can't be written.
 pub fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
     let t = &d.task;
-    writeln!(out, "{}  {}", t.id, t.title.as_str())?;
+    writeln!(out, "{}  {}", t.id, one_line(t.title.as_str()))?;
     writeln!(out, "  status    {}", t.status)?;
     if let Some(claim) = &t.claim {
         writeln!(
@@ -114,7 +115,9 @@ pub fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
         writeln!(
             out,
             "  blocked   on {} since {}: {}",
-            blocked.on, blocked.since, blocked.reason
+            blocked.on,
+            blocked.since,
+            readable(&blocked.reason)
         )?;
     }
     if let Some(until) = t.defer_until {
@@ -130,7 +133,7 @@ pub fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
         t.priority.get()
     )?;
     if !t.labels.is_empty() {
-        let labels: Vec<&str> = t.labels.iter().map(String::as_str).collect();
+        let labels: Vec<String> = t.labels.iter().map(|l| one_line(l)).collect();
         writeln!(out, "  labels    {}", labels.join(", "))?;
     }
     if let Some(place) = &d.place {
@@ -216,10 +219,10 @@ fn place_text(place: &PlaceView) -> String {
     format!("{path} ({} of {})", place.position.at, place.position.of)
 }
 
-/// `text` with each line break a space: a title may hold one.
+/// `text`, [`readable`] and with each line break a space: a title may hold one.
 pub(in crate::commands) fn one_line(text: &str) -> String {
     let lines = text.split(['\r', '\n']).filter(|l| !l.is_empty());
-    lines.collect::<Vec<_>>().join(" ")
+    readable(&lines.collect::<Vec<_>>().join(" ")).into_owned()
 }
 
 /// A titled block of free text, indented; nothing for text that is blank.
@@ -242,7 +245,9 @@ fn list_section(out: &mut dyn Write, title: &str, items: &[String]) -> io::Resul
         return Ok(());
     }
     writeln!(out, "\n{title}")?;
-    items.iter().try_for_each(|i| writeln!(out, "  - {i}"))
+    items
+        .iter()
+        .try_for_each(|i| writeln!(out, "  - {}", readable(i)))
 }
 
 fn note_block(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {

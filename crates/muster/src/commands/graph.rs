@@ -7,6 +7,7 @@ use muster_api::{Graph, GraphTask};
 use muster_core::{LinkKind, TaskId};
 
 use super::Context;
+use super::shared::format::one_line;
 use super::shared::{self, Host};
 use crate::cli::GraphArgs;
 use crate::error::CliError;
@@ -93,7 +94,7 @@ fn node(id: &TaskId, tasks: &BTreeMap<&TaskId, &GraphTask>) -> String {
     if let Some(on) = &task.blocked_on {
         state = format!("{state} on {on}");
     }
-    let title = task.title.as_str().replace(char::is_control, " ");
+    let title = one_line(task.title.as_str());
     format!("{id} [{state}] {title}")
 }
 

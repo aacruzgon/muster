@@ -99,7 +99,7 @@ fn warn_similar(out: &mut dyn Write, created: &CreatedTaskView) -> io::Result<()
             out,
             "warning: {id} looks like {other} ({}): {}\n  inspect:        muster show {other}\n  the same work?  muster close {id} --duplicate-of {other}\n  related work?   muster link {id} relates_to {other}",
             similar.status,
-            similar.title.as_str(),
+            format::one_line(similar.title.as_str()),
         )?;
     }
     Ok(())
