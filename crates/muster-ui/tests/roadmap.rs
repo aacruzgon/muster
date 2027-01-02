@@ -84,9 +84,9 @@ fn has(f: &Frame, target: &Target) -> bool {
 #[test]
 fn the_list_has_an_entry_for_each_project_the_busy_first() {
     let s = listed();
-    let page = page(&s, &mut Options::default(), 171);
+    let list = page(&s, &mut Options::default(), 171);
     in_order(
-        &page,
+        &list,
         &[
             "2 Roadmap",
             "ROADMAPS 5 projects",
@@ -119,7 +119,7 @@ fn the_list_has_an_entry_for_each_project_the_busy_first() {
             "at @roadmap",
         ],
     );
-    assert!(!page.contains("Archive"), "{page}");
+    assert!(!list.contains("Archive"), "{list}");
     let mut all = Options {
         expand: true,
         ..Options::default()

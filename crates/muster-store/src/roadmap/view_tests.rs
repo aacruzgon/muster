@@ -235,7 +235,7 @@ impl Writes {
                 let done = self.store.reopen(&ctx, &a, why, &response).await;
                 done.map(drop)
             }
-            // From what it is under, or from what blocks it.
+            // From what it is under, or from what blocks it: the seeds used here come to no blocker.
             12..15 => {
                 let mut links = self.store.links(&a, NonZeroU32::MIN).await.unwrap();
                 links.retain(|l| *l.to() == a);

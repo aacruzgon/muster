@@ -20,7 +20,6 @@ mod common;
 #[expect(dead_code, reason = "tests/overview.rs uses the rest")]
 mod worlds;
 
-#[expect(dead_code, reason = "tests/roadmap.rs uses the rest")]
 #[path = "worlds/roadmap.rs"]
 mod roadmaps;
 
