@@ -405,15 +405,8 @@ pub fn execute(
     } else {
         Mode::Report
     };
-    let comments = args.comments_since.map(|since| {
-        Comments::new(comments::Settings {
-            since,
-            agents: args.agent_logins.clone(),
-            pulls: repository.pulls(),
-            kept: state.join(format!("{project}.pulls.json")),
-            mode,
-        })
-    });
+    let kept = state.join(format!("{project}.pulls.json"));
+    let comments = relayed(args, &repository, kept, mode);
     let mut gh = Gh::new(around.gh, repository, token, config, Arc::clone(&stop));
     if comments.is_some() {
         gh = gh.with_reviews();
@@ -441,13 +434,9 @@ pub fn execute(
         comments,
     });
     if once {
-        let (runs, read) = read_once(&mut watcher, &*clock, &inbox, args.dry_run);
+        let (found, read) = read_once(&mut watcher, &*clock, &inbox, args.dry_run);
         // What was reported stays reported, so it is printed whatever failed after it. With
         // nothing but a failure there is nothing to print, not even that no run waits.
-        let found = Found {
-            runs,
-            comments: watcher.shown_comments(),
-        };
         if !found.is_empty() || read.is_ok() {
             print(ctx.output, host, gh.repository(), args.dry_run, &found)?;
         }
@@ -471,6 +460,23 @@ pub fn execute(
     stop.store(true, Ordering::SeqCst);
     log.say(json!({"event": "stopped"}));
     Ok(())
+}
+
+/// The comments to relay, if the command says to.
+fn relayed(
+    args: &ReportGithubArgs,
+    repository: &Repository,
+    kept: PathBuf,
+    mode: Mode,
+) -> Option<Comments> {
+    let settings = comments::Settings {
+        since: args.comments_since?,
+        agents: args.agent_logins.clone(),
+        pulls: repository.pulls(),
+        kept,
+        mode,
+    };
+    Some(Comments::new(settings))
 }
 
 /// Reads and reports until it is told to stop.
@@ -507,7 +513,7 @@ fn read_once<M: Muster, G: github::Forge>(
     clock: &dyn Clock,
     wakes: &Receiver<Wake>,
     dry_run: bool,
-) -> (Vec<Shown>, Result<(), CliError>) {
+) -> (Found, Result<(), CliError>) {
     let mut found = BTreeMap::new();
     let read = read_into(&mut found, watcher, clock, wakes, dry_run).and_then(|()| {
         let unread = watcher.take_unread();
@@ -517,7 +523,11 @@ fn read_once<M: Muster, G: github::Forge>(
             Err(ReportError::Unread(unread).into())
         }
     });
-    (found.into_values().collect(), read)
+    let found = Found {
+        runs: found.into_values().collect(),
+        comments: watcher.shown_comments(),
+    };
+    (found, read)
 }
 
 /// [`read_once`], up to the first failure that is about more than one pull request.

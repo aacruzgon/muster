@@ -1290,7 +1290,9 @@ fn one_reading_goes_on_beside_a_pull_request_that_cant_be_read() {
     let once = |watcher: &mut Watcher<'_, World, World>, clock: &Stopped, dry_run| {
         let (_wakes, inbox) = std::sync::mpsc::channel();
         let (found, read) = read_once(watcher, clock, &inbox, dry_run);
-        let found: Vec<_> = found.iter().map(|s| (s.pull_request, s.report)).collect();
+        let found: Vec<_> = (found.runs.iter())
+            .map(|s| (s.pull_request, s.report))
+            .collect();
         (found, read.unwrap_err().problem().detail().to_owned())
     };
     let why = "couldn't read pull request #18 (uwb-2): GitHub refuses to show a workflow run's jobs (HTTP 404): \

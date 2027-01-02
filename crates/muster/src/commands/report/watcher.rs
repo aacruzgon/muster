@@ -598,16 +598,12 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             log: self.log,
         };
         let read = comments.read(&with, &watched, sweep);
-        let pause = match &read {
-            Ok(_) => {
-                comments.failures = 0;
-                comments::PACE
-            }
-            Err(_) => {
-                let pause = pause_after(comments.failures);
-                comments.failures += 1;
-                pause
-            }
+        let pause = if read.is_ok() {
+            comments.failures = 0;
+            comments::PACE
+        } else {
+            comments.failures += 1;
+            pause_after(comments.failures - 1)
         };
         comments.due = steady + pause;
         self.comments = Some(comments);
