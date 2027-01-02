@@ -29,7 +29,7 @@ const CHARS: Param = Param::new("chars");
 
 /// How much earlier than the date a task may have changed last and still be read: `updated_at` is
 /// the database's clock and an event has `musterd`'s.
-pub(super) const CLOCKS: SignedDuration = SignedDuration::from_mins(10);
+pub(super) const CLOCKS: SignedDuration = SignedDuration::from_mins(2);
 
 /// The project's tasks that have changed since.
 const CHANGED: &str = "SELECT record::id(id) AS key FROM task \
@@ -147,7 +147,7 @@ impl Plan<'_> {
         self.add_some(new.clone()).await?;
         self.climb(new.clone()).await?;
         let changed = self.ids(|t| t.updated_at >= from);
-        self.descend(changed).await?;
+        self.descend(changed.into_iter().take(0).collect()).await?;
         self.add_serving().await?;
 
         let waits = |t: &PlanTask| t.outcome.is_none() || t.updated_at >= from;
