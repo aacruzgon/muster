@@ -4591,6 +4591,7 @@ class _Command:
         self.wrappers = set(wrappers)
         self.source = self.end = self.branch = self.raw = self.outer = None
         self.found = self.fed = False  # it prints, or its input is, a process search's result
+        self.input = False  # it reads a file or a heredoc: `< FILE`, `<<E`
 
 
 # The shell syntax that the reader passed outside quotes and heredoc bodies, with "_" for what was
@@ -4691,6 +4692,8 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
         if word is not None:
             if redirect == "<<<":
                 cmd.here.append(word)
+            elif redirect == "<":
+                cmd.input = word != "/dev/null"
             elif redirect is None:  # else a redirection's target
                 cmd.words.append(word)
                 if word == "]]":
@@ -4845,6 +4848,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
             # Only with its closing line: `$((1<<n))` isn't a heredoc.
             if m and at is not None:
                 heredocs.append((delim, quoted, op == "<<-"))
+                cmd.input = True
                 bare(m[0])
                 i = m.end()
             else:
@@ -5540,15 +5544,21 @@ def _gh_api_writes_a_branch(args):
     return not _API_WRITES.fullmatch(route)
 
 
-# The `gh` commands besides `pr merge` and `api` that move, make or delete a branch or a tag, or change
-# what a merge goes by. `issue develop --list` only reads, and `pr close` deletes a branch only with -d.
+# The `gh` commands besides `pr merge` and `api` that move, make or delete a branch or a tag, change
+# what a merge goes by, or do away with the repository or hand out a way to push to it. `issue develop
+# --list` only reads, and `pr close` deletes a branch only with -d. An agent task pushes a branch.
 _GH_WRITES = {("pr", "update-branch"), ("pr", "revert"), ("issue", "develop"), ("repo", "sync"),
-              ("repo", "edit"), ("release", "create"), ("release", "new"), ("release", "edit"),
-              ("release", "delete")}
+              ("repo", "edit"), ("repo", "delete"), ("repo", "rename"), ("repo", "archive"),
+              ("repo", "deploy-key", "add"), ("release", "create"), ("release", "new"), ("release", "edit"),
+              ("release", "delete"), ("skill", "publish"), ("skills", "publish")}
+_GH_WRITES |= {(name, "create") for name in ("agent-task", "agent-tasks", "agent", "agents")}
 
 
 def _switched_on(args, shorts, longs, names):
-    """Whether one of the boolean flags NAMES is on in ARGS, read as _flags reads them."""
+    """Whether the boolean flag NAMES, its short and its long spelling, is on in ARGS, read as _flags
+    reads them."""
+    short, long = names
+    args = [long + a[2:] if a.startswith(short + "=") else a for a in args]  # `-l=false`
     values = [v for f, v in _flags(args, shorts, longs)[1] if f in names]
     return bool(values) and values[-1].lower() not in ("false", "f", "0")
 
@@ -5556,7 +5566,8 @@ def _switched_on(args, shorts, longs, names):
 def _gh_write(args):
     """The one of _GH_WRITES that `gh` with ARGS, from the subcommand on, runs, as `gh repo sync`, or
     None."""
-    pos = tuple(_positionals(args, {"-R", "--repo", "-H", "--hostname"})[:2])
+    words = _positionals(args, {"-R", "--repo", "-H", "--hostname"})
+    pos = tuple(words[:3 if words[:2] == ["repo", "deploy-key"] else 2])
     if pos == ("pr", "close"):
         on = _switched_on(args, "cR", {"--comment", "--repo"}, ("-d", "--delete-branch"))
         return "gh pr close --delete-branch" if on else None
@@ -5567,12 +5578,14 @@ def _gh_write(args):
 
 
 # Programs that send HTTP requests, the start of a URL on GitHub's API, and what in a command says that
-# GitHub is meant where the URL can't be read.
+# GitHub is meant where the URL can't be read. A URL is matched as _collapsed writes it, so the `$` after
+# the host is a variable or a substitution that holds the path (`"https://api.github.com$P"`).
 _HTTP_CLIENTS = {"curl", "wget", "http", "https", "xh", "xhs"}
-_API_URL = re.compile(r"(?i)(?:https?://)?(?:[^/@\s]*@)?api\.github\.com\.?(?=[:/?#]|$)")
+_API_URL = re.compile(r"(?i)(?:https?://)?(?:[^/@\s]*@)?api\.github\.com\.?(?=[:/?#$]|\Z)")
 _MEANS_GITHUB = re.compile(r"(?i)api\.github\.com|GH_TOKEN|GITHUB_TOKEN|GITHUB_API_URL|\bgh\s+auth\s+token\b")
-# HTTPie's and xh's items that make a body: `key=value`, `key:=json`, `key@file`. `q==v` goes in the URL.
-_HTTP_ITEM = re.compile(r"[^\s:=@/?#]+(?::=@?|=@?|@)(?!=)")
+# HTTPie's and xh's items that make a body: `key=value`, `key:=json`, `key@file`, `@file`. `q==v` goes in
+# the URL.
+_HTTP_ITEM = re.compile(r"[^\s:=@/?#]+(?::=@?|=@?|@)(?!=)|@")
 # curl's flags: the short ones that take a value, those that give a body, and the long ones whose value
 # must not be taken for a URL. Each long one may be written --expand-NAME too.
 _CURL_SHORTS = "AbcCdDeEFHKmoPQrtTuUwxXyYz"
@@ -5605,7 +5618,7 @@ def _http_writes(prog, cmd):
             f == "--method" and v.upper() not in ("GET", "HEAD") for f, v in _flags(args, "", {"--method"})[1])
     # HTTPie and xh: a method, an item that makes a body, or a body from their input.
     read = cmd.raw or cmd
-    return (read.source is not None or bool(read.here) or any(a.split("=")[0] == "--raw" for a in args)
+    return (read.source is not None or bool(read.here) or read.input or any(a.split("=")[0] == "--raw" for a in args)
             or any(a.upper() in ("POST", "PUT", "PATCH", "DELETE") or _HTTP_ITEM.match(a)
                    for a in args if not a.startswith("-")))
 
@@ -5624,7 +5637,7 @@ def _github_write(cmd, command):
     else:
         urls = [a for a in args if not a.startswith("-")]
     unread = not urls or any(re.match(r"(?i)(?:https?://)?[$`]", u) for u in urls)
-    if any(_API_URL.match(u) for u in urls) or unread and _MEANS_GITHUB.search(command):
+    if any(_API_URL.match(_collapsed(u)) for u in urls) or unread and _MEANS_GITHUB.search(command):
         return prog
     return None
 
@@ -6184,8 +6197,7 @@ def _subcommand_unread(words):
 
 
 # A flag of curl or wget that may make a request write, in a line that the guard can't read fully.
-_BODY_FLAG = re.compile(r"(?<![\w-])(?:-[a-zA-Z#]*[XdFTK]|--(?:request|data|json|form|upload-file|post-|body-|"
-                        r"method|config|expand-))")
+_BODY_FLAG = r"(?-i:-[a-zA-Z#]*[XdFTK]|--(?:request|data|json|form|upload-file|post-|body-|method|config|expand-))"
 
 
 def beyond_rule(command, cwd):
@@ -6207,6 +6219,13 @@ def beyond_rule(command, cwd):
     def has(*words):
         return all(re.search(r"(?<![\w-])(?:%s)(?![\w-])" % word, text, re.I) for word in words)
 
+    # FIRST and then THEN, for words that ordinary commands have too: a few words apart (`near`), or
+    # anywhere up to the next pipe, `&&`, `; ` or line (`same`).
+    near, same = r"(?:[ \t]+[^\s;|&]+){0,3}?[ \t]+", r"(?:(?!\||&&|;[ \t])[^\n])*?"
+
+    def soon(first, then, gap=near, end=r"(?![\w-])"):
+        return re.search(r"(?<![\w-])(?:%s)(?![\w-])%s(?<![\w-])(?:%s)%s" % (first, gap, then, end), text, re.I)
+
     if has("pkill|killall|kill"):
         return "kill"
     if has("rex-agent", "spawn|fanout|fanout-run"):
@@ -6218,10 +6237,15 @@ def beyond_rule(command, cwd):
     if (has("merge-pr") or has("gh", "pr", "merge")
             or has("gh", "api", "merge|merges|merge-upstream|update-branch|refs|contents|protection|rulesets|"
                    + _BRANCH_MUTATIONS)
-            or has("gh", "pr", "update-branch|revert") or has("gh", "pr", "close", "--delete-branch|-d")
-            or has("gh", "issue", "develop") or has("gh", "repo", "sync|edit")
-            or has("gh", "release", "create|new|edit|delete")
-            or has("curl|wget|xh|xhs", r"api\.github\.com") and _BODY_FLAG.search(text)
+            or has("gh") and (
+                soon("pr", "update-branch|revert") or soon("pr", "close") and soon("close", "-d|--delete-branch", same)
+                or soon("issue", "develop") or soon("repo", "sync|edit|delete|rename|archive")
+                or soon("deploy-key", "add") or soon("release", "create|new|edit|delete")
+                or soon("skills?", "publish") or soon("agent-tasks?|agents?", "create"))
+            or has(r"api\.github\.com") and (
+                soon("curl|wget", _BODY_FLAG, same, "")
+                # Only a program: `https` also begins a URL.
+                or soon(r"(?:https?|xhs?)(?=[ \t])", "post|put|patch|delete|--raw", same))
             or has("git", "push", "main|master|--all|--mirror|--branches")) and worker_pr_only_repo(cwd):
         return "a merge"
     if guarded_comments() and (

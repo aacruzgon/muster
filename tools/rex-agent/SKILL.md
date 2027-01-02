@@ -880,8 +880,9 @@ rex-agent spawn --account work [--require-quota] ...
   (Muster has one), the guard refuses a worker's `gh pr merge` or `merge-pr`, a `git push` naming
   `main` or `master`, and what else may move, make or delete a branch or a tag, merge, or change what
   protects one: a `gh api` call, the `gh` commands `pr update-branch`, `pr revert`,
-  `pr close --delete-branch`, `issue develop` (but `--list`), `repo sync`, `repo edit` and
-  `release create`, `edit` and `delete`, and a write to GitHub's API by another program (below).
+  `pr close --delete-branch`, `issue develop` (but `--list`), `repo sync`, `edit`, `delete`,
+  `rename`, `archive` and `deploy-key add`, `release create`, `edit` and `delete`, `skill publish`
+  and `agent-task create`, and a write to GitHub's API by another program (below).
   Workers push their own branch, open a PR, report its number and stop; the
   orchestrator merges. Brief workers in such a repo to do exactly that. Of `gh api`, a read passes,
   whatever the route. A REST call that writes (`-X` or `--method` other than `GET` or `HEAD`, or a
@@ -905,9 +906,11 @@ rex-agent spawn --account work [--require-quota] ...
   `GET` or `HEAD`, a body or an upload (`-d`, `--json`, `-F`, `-T`, `--post-data`, `key=value`), or
   `curl -K`, whose options are in a file. So a GraphQL query goes by `gh api`, which is read. Where
   the URL is in a variable or in that file, such a write is refused if the line names
-  `api.github.com`, `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`. Not seen: a token or a URL that
-  an earlier call left in a file or the environment with no such name in this one, curl's own
-  `.curlrc`, and a program's or a script's own requests (`python3 -c`, `node`).
+  `api.github.com`, `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`. HTTPie and `xh` also send a
+  body from their input, so one fed by a pipe, a file or a heredoc writes. Not seen: a token or a
+  URL that an earlier call left in a file or the environment with no such name in this one, curl's
+  own `.curlrc`, URLs that `wget -i FILE` reads, a variable inside the host (`https://api.$D/x`),
+  and a program's or a script's own requests (`python3 -c`, `node`).
 - **Public text uses placeholders:** a worker's commits, pull requests and comments must not carry
   real host names, user names, addresses or home paths. The brief and the reports you relay are full
   of them, so replace them before you put any of it on GitHub, and say so in the brief if the
