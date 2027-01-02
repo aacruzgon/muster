@@ -154,7 +154,7 @@ impl Options {
     }
 
     /// The rows are others now: none stays selected, from the top.
-    fn to_the_top(&mut self) {
+    fn go_to_top(&mut self) {
         (self.from, self.left_from) = (0, 0);
         (self.selected, self.row) = (None, None);
     }
@@ -166,7 +166,7 @@ impl Options {
         } else {
             alone
         };
-        self.to_the_top();
+        self.go_to_top();
     }
 
     /// Opens or folds the phase `id`.
