@@ -419,12 +419,12 @@ fn the_graph_of_a_change_is_of_where_it_went() {
 /// With no phase the current one it is the whole plan's.
 #[test]
 fn with_no_current_phase_the_graph_is_of_the_whole_plan() {
-    let none = |view: &mut muster_api::RoadmapView| view.current = None;
-    let (top, note) = graph_of(Some("app-63"), None, none);
+    let phaseless = |view: &mut muster_api::RoadmapView| view.current = None;
+    let (top, note) = graph_of(Some("app-63"), None, phaseless);
     assert_eq!(top, Some(id("app-1")));
     let note = note.expect("a note");
     assert_eq!(note, "app-63 is unplaced: this is app-1, the whole plan");
-    let (top, note) = graph_of(None, None, none);
+    let (top, note) = graph_of(None, None, phaseless);
     assert_eq!((top, note), (Some(id("app-1")), None));
 }
 
