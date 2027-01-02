@@ -431,6 +431,88 @@ class BytecodeTest(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertIn("rex_agent.py", p.stderr)
 
+    def test_a_module_that_fails_to_run_fails_closed_for_blocking_hooks(self):
+        """One that can't be imported, raises as it is, or fails before a hook answers."""
+        run_dir = os.path.join(self.home, "run")
+        os.makedirs(run_dir)
+        env = dict(os.environ, HOME=self.home, REX_AGENT_RUN=run_dir)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+
+        def run(name, body, event):
+            lonely = os.path.join(self.tmp.name, name, "rex-agent")
+            os.makedirs(os.path.dirname(lonely), exist_ok=True)
+            shutil.copy2(LAUNCHER, lonely)
+            with open(os.path.join(os.path.dirname(lonely), "rex_agent.py"), "w") as f:
+                f.write(body)
+            return subprocess.run([sys.executable, "-B", lonely, "hook", event], input="{}",
+                                  capture_output=True, text=True, env=env, timeout=10)
+
+        broken = {"syntax": "def (\n", "raises": "raise RuntimeError('planted')\n", "exits": "raise SystemExit(0)\n",
+                  "interrupted": "raise KeyboardInterrupt\n", "empty": "",
+                  "main-raises": "def main():\n    raise RuntimeError('planted')\n",
+                  "main-exits": "def main():\n    raise SystemExit(0)\n"}
+        for name, body in broken.items():
+            for event in ("guard", "subagent", "agy-guard", "agy-subagent"):
+                with self.subTest(name=name, event=event):
+                    p = run(name, body, event)
+                    self.assertEqual(p.returncode, 0 if event.startswith("agy-") else 2, p.stderr)
+                    self.assertIn("rex_agent.py", p.stderr)
+                    self.assertIn("quote this message in your report", p.stderr)
+                    self.assertNotIn("Traceback", p.stderr)
+                    if event.startswith("agy-"):
+                        self.assertEqual(json.loads(p.stdout),
+                                         {"decision": "deny", "reason": p.stderr.rstrip("\n")})
+                    else:
+                        self.assertEqual(p.stdout, "")
+        # Other hooks and commands fail as Python does.
+        p = run("raises", broken["raises"], "stop")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("Traceback", p.stderr)
+        # A module that runs answers for itself: its refusal passes, and so does what it allows.
+        refuses = "import sys\ndef main():\n    sys.stderr.write('no'); sys.exit(2)\n"
+        p = run("refuses", refuses, "guard")
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (2, "", "no"))
+        for event in ("guard", "agy-guard"):
+            p = run("allows", "def main():\n    pass\n", event)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""), event)
+
+    def test_a_refusal_that_cant_be_written_still_refuses(self):
+        """Claude Code blocks on exit 2 alone, and agy on its deny: stderr that fails changes neither."""
+        run_dir = os.path.join(self.home, "run")
+        os.makedirs(run_dir)
+        env = dict(os.environ, HOME=self.home, REX_AGENT_RUN=run_dir)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        lonely = os.path.join(self.tmp.name, "lonely-mute", "rex-agent")
+        os.makedirs(os.path.dirname(lonely))
+        shutil.copy2(LAUNCHER, lonely)
+        broken = os.path.join(self.tmp.name, "broken-mute", "rex-agent")
+        os.makedirs(os.path.dirname(broken))
+        shutil.copy2(LAUNCHER, broken)
+        with open(os.path.join(os.path.dirname(broken), "rex_agent.py"), "w") as f:
+            f.write("class Mute(Exception):\n    def __str__(self):\n        raise ValueError\nraise Mute\n")
+        calls = {"claude": {"tool_name": "Bash", "tool_input": {"command": "pkill -x nosuch"}, "cwd": self.home},
+                 "agy": {"toolCall": {"name": "run_command", "args": {"CommandLine": "pkill -x nosuch"}}}}
+
+        def run(script, event, **kwargs):
+            call = calls["agy" if event.startswith("agy-") else "claude"]
+            return subprocess.run([sys.executable, "-B", script, "hook", event], input=json.dumps(call),
+                                  stdout=subprocess.PIPE, text=True, env=env, timeout=30, **kwargs)
+
+        read, write = os.pipe()
+        os.close(read)  # a pipe that nobody reads: every write to it fails
+        self.addCleanup(os.close, write)
+        for stderr in ({"stderr": write}, {"preexec_fn": lambda: os.close(2)}):
+            for script, events in ((lonely, ("guard", "subagent", "agy-guard", "agy-subagent")),
+                                   (broken, ("guard", "subagent", "agy-guard", "agy-subagent")),
+                                   (LAUNCHER, ("guard", "agy-guard"))):  # the real one, refusing a kill
+                for event in events:
+                    with self.subTest(script=script, event=event, stderr=list(stderr)):
+                        p = run(script, event, **stderr)
+                        if event.startswith("agy-"):
+                            self.assertEqual((p.returncode, json.loads(p.stdout)["decision"]), (0, "deny"))
+                        else:
+                            self.assertEqual(p.returncode, 2)
+
     def test_missing_module_blocking_hooks_drain_large_stdin(self):
         lonely = os.path.join(self.tmp.name, "lonely-drain", "rex-agent")
         os.makedirs(os.path.dirname(lonely))
