@@ -4612,6 +4612,20 @@ class _OutOfTime(BaseException):
     """The guard's time is up. Not an Exception, so nothing on the way up takes it for its own."""
 
 
+_EXPANDS = re.compile(r"[$`]")
+_AS_TEXT = str.maketrans("$`", "__")
+
+
+class _Word(str):
+    """A word with a `$` or a backtick that the shell keeps as text, from '...' or $'...': `marked` is the
+    word with "_" in the place of each. The shell reads every other one, and every one of a plain str."""
+
+    def __new__(cls, word, marked):
+        self = super().__new__(cls, word)
+        self.marked = marked
+        return self
+
+
 class _Command:
     """One simple command: its words, the commands its $( ) and backticks run, its here-strings,
     and the wrappers that run it.
@@ -4707,6 +4721,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
     into a shell, and returns the index after the closer. With `data` (an array's words) only those
     run. BRANCH is the one the text is in."""
     cmd, word, redirect, depth = _Command(), None, None, 0
+    marked = None  # `word` as a _Word's `marked`, once it holds a `$` or a backtick that is text
     # Shared by substitutions in this text, never across texts (even a heredoc's body).
     searches = searches or ([0, -1], {})
     test_end, closing = searches  # for _test_ends, and (closer, delimiter) -> next line or None
@@ -4723,14 +4738,14 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
         return all(cmd.words[k] in _KEYWORDS for k in range(n))
 
     def end_word():
-        nonlocal cmd, word, redirect, cases, pattern, test, base, branch
+        nonlocal cmd, word, marked, redirect, cases, pattern, test, base, branch
         if word is not None:
             if redirect == "<<<":
-                cmd.here.append(word)
+                cmd.here.append(word if marked is None else _Word(word, marked))
             elif redirect == "<":
                 cmd.input = word != "/dev/null"
             elif redirect is None:  # else a redirection's target
-                cmd.words.append(word)
+                cmd.words.append(word if marked is None else _Word(word, marked))
                 if word == "]]":
                     test = False
                 elif (word == "[[" and t.endswith("[[", 0, i) and not t.endswith("\\[[", 0, i)
@@ -4743,7 +4758,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
                     cases, pattern = cases - 1, False
                     if blocks:
                         base, branch, _ = blocks.pop()
-            word = redirect = None
+            word = marked = redirect = None
 
     def end_command():
         """Whether there was one."""
@@ -4787,8 +4802,11 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
         cmd.subs.extend(inner)
         return end
 
-    def add(text):
-        nonlocal word
+    def add(text, literal=False):
+        """Adds TEXT to the word; LITERAL: from '...' or $'...', where the shell reads nothing."""
+        nonlocal word, marked
+        if marked is not None or literal and _EXPANDS.search(text):
+            marked = (word or "" if marked is None else marked) + (text.translate(_AS_TEXT) if literal else text)
         word = (word or "") + text
 
     bare = _bare.append
@@ -4821,7 +4839,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
         elif c == "'":
             j = t.find("'", i + 1)
             bare("_")
-            add(t[i + 1:j] if j > 0 else c)
+            add(t[i + 1:j] if j > 0 else c, literal=j > 0)
             i = j + 1 if j > 0 else i + 1
         elif c == '"':
             bare("_")
@@ -4836,7 +4854,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
         elif t.startswith("$'", i) and _ANSI_QUOTED.match(t, i + 2):
             m = _ANSI_QUOTED.match(t, i + 2)
             bare("_")
-            add(_ansi(m[1]))
+            add(_ansi(m[1]), literal=True)
             i = m.end()
         elif c == "`" or t.startswith(("$(", "<(", ">("), i) or word is None and t.startswith("=(", i):
             bare(t[i:i + (1 if c == "`" else 2)])
@@ -4867,7 +4885,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
         elif c in "<>" or t.startswith("&>", i):
             op = _REDIRECT.match(t, i)[0]
             if word is not None and word.isdigit():
-                word = None  # the descriptor in 2>
+                word = marked = None  # the descriptor in 2>
             end_word()
             bare(op)
             i += len(op)
@@ -6341,35 +6359,52 @@ def comment_rule(command, cwd):
     return None
 
 
-def _body_read(value, command):
-    """The text of a comment's body that the words of COMMAND give as VALUE, or None where it can't be
-    read: where a variable or a substitution makes it, but for one in single quotes, or a heredoc that
-    cat gives."""
+def _filled_by_shell(value, cmd):
+    """Whether the shell may fill in VALUE, a word of CMD or the end of one: a `$` or a backtick of it
+    isn't in '...' or $'...', or a text that CMD is read from, as the `-c` of a shell, has one that
+    the shell around it reads first."""
+    if not _EXPANDS.search(value):
+        return False
+    ends = [w for w in cmd.words if w.endswith(value)]
+    if not ends:
+        return True
+    outer = (cmd.raw or cmd).outer
+    while outer:
+        ends += outer.words + outer.here
+        outer = outer.outer
+    return any(_EXPANDS.search(getattr(w, "marked", w)) for w in ends)
+
+
+def _body_read(value, cmd):
+    """The text of a comment's body that the words of CMD give as VALUE, or None where it can't be
+    read: where the shell may fill it in (_filled_by_shell), but for a heredoc that cat gives."""
     wrapped = _HEREDOC_QUERY.fullmatch(value)
     if wrapped:
         quoted, end, text = wrapped[1], wrapped[2], wrapped[3]
         if re.search(r"(?m)^[ \t]*%s[ \t]*$" % end, text) or not quoted and re.search(r"[$`]", text):
             return None
         return text
-    return value if not re.search(r"[$`]", value) or "'%s'" % value in command else None
+    return None if _filled_by_shell(value, cmd) else value
 
 
-def _body_text(value, typed, command):
-    """The text of the body that VALUE gives in COMMAND, or None where it can't be read (_body_read),
+def _body_text(value, typed, cmd):
+    """The text of the body that VALUE gives in CMD, or None where it can't be read (_body_read),
     where gh reads `@FILE` (TYPED, as of `-F`), and where it is empty or `{}`: where xargs puts what it
     reads."""
     if value in ("", "{}") or typed and value.startswith("@"):
         return None
-    return _body_read(value, command)
+    return _body_read(value, cmd)
 
 
-def _query_mentions(query, named, command):
-    """What QUERY, the GraphQL document of COMMAND, writes into a body itself: _MENTIONS for a mention of
+def _query_mentions(fields, cmd):
+    """What the query of FIELDS, CMD's, writes into a body itself: _MENTIONS for a mention of
     a coding agent, _BODY_UNREAD for a body that the shell fills in (`body: "$B"` in double quotes), else
-    None. NAMED are the fields that the call gives for its variables."""
+    None."""
+    queries = [value for _, name, value in fields if name == "query"]
+    query, named = " ".join(queries), {name for _, name, _ in fields}
     if _mentioned(query):
         return _MENTIONS
-    if _body_read(query, command) is not None:
+    if all(_body_read(value, cmd) is not None for value in queries):
         return None
     for found in re.finditer(r'\bbody\s*:\s*(?:\$\{?(\w+)|"""(?:(?!""").)*"""|"(?:\\.|[^"\\])*")', query, re.S):
         if found[1] not in named if found[1] else re.search(r"[$`]", found[0]):
@@ -6377,11 +6412,12 @@ def _query_mentions(query, named, command):
     return None
 
 
-def _edit_mentions(seg, command):
-    """What SEG, of COMMAND, writes into the body of an issue or a pull request that it edits:
+def _edit_mentions(cmd):
+    """What CMD writes into the body of an issue or a pull request that it edits:
     _MENTIONS for a mention of a coding agent, _BODY_UNREAD for a GraphQL body that can't be read, else
     None. A body that `gh pr edit` or a REST call takes from a file or a variable is not read: that is
     how a worker writes its pull request's."""
+    seg = cmd.words
     if os.path.basename(seg[0]) != "gh":
         return None
     args = _gh_words(seg[1:])
@@ -6394,12 +6430,12 @@ def _edit_mentions(seg, command):
             query = " ".join(value for _, name, value in fields if name == "query")
             if not re.search(r"\bupdate(?:Issue|PullRequest)\b", query):
                 return None
-            written = _query_mentions(query, {name for _, name, _ in fields}, command)
+            written = _query_mentions(fields, cmd)
             if any(_mentioned(value) for _, _, value in fields):  # the query too
                 return _MENTIONS
             held = set(re.findall(r"\bbody\s*:\s*\$(\w+)", query))  # the variables that hold a body
             unread = any(("body" in name or name in held)
-                         and _body_text(value, flag in ("-F", "--field"), command) is None
+                         and _body_text(value, flag in ("-F", "--field"), cmd) is None
                          for flag, name, value in fields if name != "query")
             return _BODY_UNREAD if unread or written else None
         edits = method not in ("GET", "HEAD", "DELETE") and re.search(r"(?:\A|/)(?:issues|pulls)/[^/]+\Z", route)
@@ -6416,7 +6452,7 @@ def mention_rule(command):
     a body that can't be read (_BODY_UNREAD). None if neither."""
     unread = False
     for cmd in _commands(command):
-        edited = _edit_mentions(cmd.words, command)
+        edited = _edit_mentions(cmd)
         if edited == _MENTIONS:
             return _MENTIONS
         unread = unread or edited == _BODY_UNREAD
@@ -6431,7 +6467,7 @@ def mention_rule(command):
                       if flag in ("-f", "-F", "--raw-field", "--field")]
             unread = unread or any(flag == "--input" for flag, _ in flags)
             query = " ".join(value for _, name, value in fields if name == "query")
-            written = _query_mentions(query, {name for _, name, _ in fields}, command)
+            written = _query_mentions(fields, cmd)
             if written == _MENTIONS:
                 return _MENTIONS
             unread = unread or written == _BODY_UNREAD
@@ -6446,7 +6482,7 @@ def mention_rule(command):
             bodies = [(value, False, True) for flag, value in flags if flag in ("-b", "--body")]
             unread = unread or any(flag in ("-F", "--body-file", "-e", "--editor") for flag, _ in flags)
         for value, typed, body in bodies:
-            text = _body_text(value, typed, command)
+            text = _body_text(value, typed, cmd)
             if _mentioned(value if text is None else text):
                 return _MENTIONS
             unread = unread or body and text is None

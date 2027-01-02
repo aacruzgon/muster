@@ -1051,6 +1051,40 @@ class GuardShellTest(launch.Base):
                     "$GH pr comment 5 -b '@co''pilot'", """{ c='gh pr comment 5 -b @co""pilot'; }"""):
                 self.assertIn(mentions, self.ra.guard_reason(command, self.tmp.name) or "", command)
 
+    def test_a_body_in_single_quotes_is_read_however_its_words_are_joined(self):
+        """An apostrophe ends the quotes and starts them again (`'it'\''s'`): a `$` or a backtick that
+        stays inside them is text. One that the shell reads still makes the body unreadable."""
+        unread, api = "a comment that can't be read", "gh api repos/o/r/issues/5/comments"
+        query = """gh api graphql -f query='mutation { addComment(input: {body: "%s"}) { x } }'"""
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+            for command in (
+                    r"""gh pr comment 99 --body 'see `foo`, it'\''s fine'""", r"""gh pr comment 99 --body 'costs $5, it'\''s fine'""",
+                    r"""gh pr comment 99 --body='costs $5, it'\''s fine'""", r"""gh pr comment 99 -b'$HOME and `x`, it'\''s'""",
+                    r"""gh pr comment 99 -b 'a $(date)'"'"'s'""", r"""gh pr comment 99 -b $'it\'s $5 `x`'""",
+                    r"""gh pr comment 99 -b 'a $x'' and `y`'""", r"""gh pr close 99 -c 'cost $5, it'\''s'""",
+                    r"""gh pr review 99 -c -b 'it'\''s `x`'""", r"""%s -f body='it'\''s `x` $5'""" % api,
+                    r"""%s --raw-field=body='it'\''s $5'""" % api, query % r"""it'\''s $5, for $x""",
+                    r"""env A=1 timeout 5 gh pr comment 99 -b 'it'\''s $5'""", r"""bash -c 'gh pr comment 99 -b '\''costs $5'\'''""",
+                    r"""bash <<< 'gh pr comment 99 -b '\''costs $5'\'''""",
+                    r"""gh api graphql -f query='mutation($b: String!) { updateIssue(input: {body: $b}) { x } }' -f b='it'\''s $5'"""):
+                self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+            for command in (
+                    'gh pr comment 99 -b "$(cat f)"', 'gh pr comment 99 -b "$B"', "gh pr comment 99 -b $B", "gh pr comment 99 -b `cat f`",
+                    'gh pr comment 99 -b "see `foo`"', "gh pr comment 99 -b $(cat f)", r"gh pr comment 99 -b \$B", r'gh pr comment 99 -b "costs \$5"',
+                    r"""gh pr comment 99 -b 'it'\''s '"$B" """, r"""gh pr comment 99 -b 'it'\''s '$B""", r"""gh pr comment 99 -b "$B"'it'\''s `x`'""",
+                    r"""gh pr comment 99 --body="$B" """, r"""%s -f body="$(cat f)" """ % api, """gh pr comment 99 -b "$B"; echo '$B'""",
+                    """gh pr comment 99 -b '$B' -b "$B\"""",  # the one that gh takes
+                    """bash -c "gh pr comment 99 -b '$B'\"""", """ssh pc "gh pr comment 99 -b 'it is `date`'\"""",
+                    """bash <<< "gh pr comment 99 -b '$B'\"""",
+                    """gh api graphql -f query='query { viewer { login } }' -f query="mutation { addComment(input: {body: \\"$B\\"}) { x } }\"""", 'gh api graphql -f query="mutation { addComment(input: {body: \\"$B\\"}) { x } }"'):
+                self.assertIn("(%s)" % unread, self.ra.guard_reason(command, self.tmp.name) or "", command)
+            # A value that no word of the command ends with can't be judged.
+            self.assertIsNone(self.ra._body_read("$x", self.ra._Command([self.ra._Word("y", "y")])))
+            # What is read is still searched for a mention.
+            for command in (r"""gh pr comment 99 -b 'ask @copilot, it'\''s `x`'""", query % r"""it'\''s @claude for $5""",
+                            r"""gh pr edit 99 -b 'ask @codex, it'\''s $5'"""):
+                self.assertIn("(mentioning a coding agent)", self.ra.guard_reason(command, self.tmp.name) or "", command)
+
     def test_a_comment_mentions_no_coding_agent(self):
         """A mention starts one, and a body that can't be read may hold one."""
         mentions, unread = "mentioning a coding agent", "a comment that can't be read"

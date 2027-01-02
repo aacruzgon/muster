@@ -620,7 +620,7 @@ class BytecodeTest(unittest.TestCase):
                     self.assertEqual(out, "")
 
     def test_missing_module_blocking_hooks_refuse_when_stdin_stays_open(self):
-        # A hook that outlives its host's timeout lets the call run, so the drain must end by itself.
+        # A hook that outlives its host's timeout may let the call run, so the drain must end by itself.
         lonely = os.path.join(self.tmp.name, "lonely-open", "rex-agent")
         os.makedirs(os.path.dirname(lonely))
         shutil.copy2(LAUNCHER, lonely)
