@@ -791,7 +791,7 @@ class GuardShellTest(launch.Base):
                             # A quoted `;` or `|`, and more flags, where a variable names the command.
                             '$GH pr close 5 --comment "superseded; see 6" --delete-branch',
                             '$SUDO -n gh pr close 5 -c "a | b" -d', 'gh pr $X close 5 -c "a && b" -d',
-                            "$GH pr close 5 -dR o/r", "$GH pr close 5 -dc done",
+                            "$GH pr close 5 -dR o/r", "$GH pr close 5 -dc done", "$GH pr close 5 -dcsee-6",
                             "$GH pr --repo o/r --hostname github.com update-branch 5",
                             '$GH pr -R "$(git remote get-url origin | cut -d/ -f2)" update-branch 5',
                             # In a line with a block too.
@@ -813,6 +813,89 @@ class GuardShellTest(launch.Base):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
             self.assertIsNone(self.ra.guard_reason("gh pr update-branch 5", self.tmp.name))
+
+    def test_a_coding_agent_is_assigned_nothing(self):
+        what = "assigning a coding agent"
+
+        def graphql(body, more=""):
+            return "gh api graphql -f query='mutation%s { %s { clientMutationId } }'" % (more, body)
+
+        for command in (
+                "gh issue create -t x --assignee @copilot", "gh issue create -a Copilot -t x", "gh issue new -acopilot",
+                "gh issue create -a=@copilot", "gh issue create --assignee=alice,@copilot",
+                "gh issue create -a alice -a copilot-swe-agent", "gh issue create -wa copilot",
+                "gh issue edit 5 --add-assignee @copilot", "gh issue -R o/r edit 5 --add-assignee 'copilot-swe-agent[bot]'",
+                "gh pr edit 5 --add-assignee=@copilot", "gh pr create -a @copilot", "gh pr new -a claude",
+                "gh issue edit 5 --add-assignee codex", "gh issue edit 5 --add-assignee anthropic-code-agent",
+                "gh issue edit 5 --add-assignee openai-code-agent", "gh issue edit 5 --add-assignee devin-ai-integration",
+                "gh issue edit 5 --add-assignee google-labs-jules", "gh issue edit 5 --add-assignee cursor",
+                "gh issue edit 5 --add-assignee cursoragent", "gh issue edit 5 --add-assignee 'some-new-agent[bot]'",
+                'gh issue edit 5 --add-assignee "$WHO"', 'gh issue create -a "$(cat who)"', "gh issue create -a `cat who`",
+                # REST.
+                "gh api repos/o/r/issues/5/assignees -f 'assignees[]=copilot-swe-agent[bot]'",
+                "gh api -X POST repos/o/r/issues/5/assignees -f assignees[]=Copilot",
+                "gh api repos/o/r/issues -f title=x -f 'assignees[]=alice' -f 'assignees[]=copilot'",
+                "gh api -X PATCH repos/o/r/issues/5 -f assignee=copilot",
+                "gh api -X PATCH repos/o/r/issues/5 --raw-field 'assignees[]=copilot'",
+                "gh api -X PATCH repos/o/r/issues/5 -F 'assignees[]=@who'", "gh api -X PATCH repos/o/r/issues/5 --field assignee=@-",
+                "gh api -X PATCH repos/o/r/issues/5 -f 'assignees[]=$WHO'", """gh api -X PATCH repos/o/r/issues/5 -f 'assignees=["copilot"]'""",
+                "gh api repos/o/r/issues/5/assignees --input body.json", "gh api -X PATCH repos/o/r/issues/5 --input -",
+                "gh api repos/o/r/issues --input b.json", "gh api $R/issues/$N/assignees --input f",
+                "gh api repos/o/r/issues/5/assignees -f 'agent_assignment[base_branch]=main'",
+                'gh api -X PATCH repos/o/r/issues/5 -f "$KEY=copilot"',
+                # GraphQL: by login, by an ID that can't be read, and through a variable.
+                graphql('replaceActorsForAssignable(input: {assignableId: "x", actorLogins: ["copilot-swe-agent"]})'),
+                graphql('replaceActorsForAssignable(input: {assignableId: "x", actorLogins: ["alice", "copilot-swe-agent[bot]"]})'),
+                graphql('replaceActorsForAssignable(input: {assignableId: "x", actorLogins: "Copilot"})'),
+                graphql('replaceActorsForAssignable(input: {assignableId: "x", actorIds: ["BOT_x"]})'),
+                graphql('addAssigneesToAssignable(input: {assignableId: "x", assigneeIds: ["y"]})'),
+                graphql('addAssigneesToAssignable(input: {assignableId: "x", assigneeIds: $ids})', "($ids: [ID!]!)") + " -f 'ids[]=B'",
+                graphql('createIssue(input: {repositoryId: "r", title: "t", agentAssignment: {baseRef: "main"}})'),
+                graphql('createIssue(input: {repositoryId: "r", title: "t", assigneeIds: ["B"]})'),
+                graphql('updatePullRequest(input: {pullRequestId: "p", assigneeIds: ["B"]})'),
+                graphql("updateIssue(input: $in)", "($in: UpdateIssueInput!)") + " -f 'in[assigneeIds][]=x'",
+                graphql("updateIssue(input: $in)", "($in: UpdateIssueInput!)") + " -F 'in[agentAssignment][baseRef]=main'",
+                graphql("replaceActorsForAssignable(input: $in)", "($in: X!)") + " -f 'in[actorLogins][]=copilot-swe-agent'",
+                graphql('replaceActorsForAssignable(input: {assignableId: "x", actorLogins: $l})', "($l: [String!])") + " -f 'l[]=alice'",
+                graphql('replaceActorsForAssignable(input: {assignableId: "x", actorLogins: [$one]})', "($one: String!)") + " -f one=alice",
+                "gh api graphql -f query=\"$(cat <<'E'\nmutation { updateIssue(input: {id: \"x\", assigneeIds: [\"y\"]}) { x } }\nE\n)\""):
+            self.assertEqual(self.ra.merge_rule(command), what, command)
+        for command in (
+                "gh issue create -t x -b y", "gh issue create -a @me", "gh issue create --assignee alice,bob",
+                "gh issue edit 5 --add-assignee alice", "gh issue edit 5 --add-assignee copilot-fan",
+                "gh issue edit 5 --remove-assignee @copilot", "gh issue edit 5 --add-label copilot",
+                "gh issue create -t '-a copilot' -b '--assignee @copilot'", "gh issue create --title '-a copilot'", "gh issue create --body --assignee=copilot",
+                "gh issue list --assignee @copilot", "gh pr list -a copilot", "gh pr edit 5 --add-reviewer @copilot",
+                "gh search issues assignee:copilot",
+                "gh api repos/o/r/issues/5/assignees -f 'assignees[]=alice'",
+                "gh api -X DELETE repos/o/r/issues/5/assignees -f 'assignees[]=copilot'",
+                "gh api -X GET repos/o/r/issues -f assignee=copilot", "gh api 'repos/o/r/issues?assignee=copilot'",
+                "gh api repos/o/r/issues/5/comments --input body.json", "gh api repos/o/r/issues/comments/5 --input b.json",
+                "gh api repos/o/r/issues/5/labels --input l.json", "gh api repos/o/r/issues -f title=x -f body=copilot",
+                graphql('replaceActorsForAssignable(input: {assignableId: "x", actorLogins: ["alice", "bob"]})'),
+                graphql("replaceActorsForAssignable(input: $in)", "($in: X!)") + " -f 'in[actorLogins][]=alice'",
+                graphql('addComment(input: {subjectId: "x", body: "assigneeIds agentAssignment actorIds"})'),
+                graphql('removeAssigneesFromAssignable(input: {assignableId: "x", assigneeIds: ["y"]})'),
+                "gh api graphql -f query='query { repository { issue(number: 1) { assignees { nodes { login } } } } }'"):
+            self.assertIsNone(self.ra.merge_rule(command), command)
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+            said = self.ra.guard_reason("gh issue edit 5 --add-assignee @copilot", self.tmp.name) or ""
+            self.assertIn("(%s)" % what, said)
+            self.assertIn("start no other agents", said)
+            for command in (
+                    "{ c='gh issue edit 5 --add-assignee @copilot'; }", "{ c='gh issue create -a copilot'; }",
+                    "{ c='gh issue create -acopilot'; }", "{ c='gh issue create --assignee=alice,claude'; }",
+                    "{ c='gh api repos/o/r/issues/5/assignees -f assignees[]=copilot-swe-agent[bot]'; }",
+                    "{ c='gh api repos/o/r/issues -f assignee=some-agent[bot]'; }",
+                    "{ c='gh api graphql -f query=mutation{createIssue(input:{agentAssignment:{}}){x}}'; }",
+                    """{ c='gh api graphql -f query=mutation{replaceActorsForAssignable(input:{actorLogins:["copilot-swe-agent"]}){x}}'; }""",
+                    "$GH issue edit 5 --add-assignee @copilot", "gh issue $X 5 --add-assignee claude"):
+                self.assertIn("(%s, in a form" % what, self.ra.guard_reason(command, self.tmp.name) or "", command)
+            for command in ("{ gh issue edit 5 --add-assignee @me; }", "{ rex-agent tell claude hi; ls -a; gh pr view 5; }",
+                            "{ gh issue list; echo ask copilot; }", "$GH issue view 5", "{ ls -a claude; }"):
+                self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
+            self.assertIsNone(self.ra.guard_reason("gh issue edit 5 --add-assignee @copilot", self.tmp.name))
 
     def test_an_http_client_writes_nothing_to_githubs_api(self):
         url = "https://api.github.com/repos/o/r/merges"

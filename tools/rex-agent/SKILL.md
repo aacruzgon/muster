@@ -886,6 +886,13 @@ rex-agent spawn --account work [--require-quota] ...
   `pr close --delete-branch`, `issue develop` (but `--list`), `repo sync`, `edit`, `delete`,
   `rename`, `archive` and `deploy-key add`, `release create`, `edit` and `delete`, `skill publish`
   and `agent-task create`, and a write to GitHub's API by another program (below).
+  So is **handing an issue or a pull request to a hosted coding agent**, which starts it: `gh issue`
+  or `gh pr` `create` and `edit` with `--assignee` or `--add-assignee`, a `gh api` write of
+  `assignees` or `agent_assignment`, and a GraphQL `agentAssignment`, `assigneeIds`, `actorIds` or
+  `actorLogins`. The agents are known by login (Copilot, Claude, Codex, Devin, Jules, Cursor) and
+  any `[bot]`; a login that isn't written out, an ID and an issue's `--input` body are refused, as
+  what can't be read. A person's login passes, and `@me`. Not seen: an agent under another login, a
+  label or a mention in a comment that starts one, and `gh issue create --recover`.
   Workers push their own branch, open a PR, report its number and stop; the
   orchestrator merges. Brief workers in such a repo to do exactly that. Of `gh api`, a read passes,
   whatever the route. A REST call that writes (`-X` or `--method` other than `GET` or `HEAD`, or a

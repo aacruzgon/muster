@@ -5560,13 +5560,18 @@ def _query_passes(query):
     return braces == 0 and brackets == 0
 
 
+def _gh_api_route(path):
+    """PATH, an endpoint of `gh api`, as its route: collapsed, and without host, query and end slashes."""
+    return re.split(r"[?#]", re.sub(r"\Ahttps?://[^/]*", "", _collapsed(path)))[0].strip("/")
+
+
 def _gh_api_writes_a_branch(args):
     """Whether `gh api`, ARGS being its words from `api` on, may move a branch or a tag, merge, or change
     what protects one. A REST call that reads passes, and one that writes only on a route of _API_WRITES.
     A GraphQL call passes only with a query that can be read and asks for no other mutation than
     _HARMLESS_MUTATIONS (_query_passes)."""
     path, method, flags = _gh_api(args)
-    route = re.split(r"[?#]", re.sub(r"\Ahttps?://[^/]*", "", _collapsed(path)))[0].strip("/")
+    route = _gh_api_route(path)
     if route == "graphql":
         for flag, field in flags:
             if flag == "--input":
@@ -5614,6 +5619,81 @@ def _gh_write(args):
             args, "bnR", {"--base", "--branch-repo", "--name", "--repo", "--worktree"}, ("-l", "--list")):
         return None
     return "gh " + " ".join(pos)
+
+
+# Handing an issue or a pull request to a hosted coding agent starts it, and it pushes a branch of its
+# own. The logins it may go by; GitHub lets no other bot be assigned, so any `[bot]` is taken for one.
+_ASSIGNS = "assigning a coding agent"
+_AGENTS = (r"copilot(?:-swe-agent)?|claude|codex|(?:anthropic|openai)-code-agent|devin-ai-integration|"
+           r"google-labs-jules|cursor(?:agent)?")
+_AGENT_LOGIN = re.compile(r"(?i)(?:%s)(?:\[bot\])?|[\w-]+\[bot\]" % _AGENTS)
+# The GraphQL mutations that can say who is assigned.
+_ASSIGNING_MUTATIONS = {"createIssue", "updateIssue", "updatePullRequest", "addAssigneesToAssignable",
+                        "replaceActorsForAssignable"}
+# The routes of `gh api` whose body may name assignees: an issue, its assignees, and the list of them.
+_ASSIGN_ROUTE = re.compile(r"(?:\A|/)issues(?:/[^/]+(?:/assignees)?)?\Z")
+
+
+def _agent_named(value, typed=False):
+    """Whether VALUE, who a command assigns, may be a coding agent: it names one, or it can't be read,
+    since a variable or a substitution is in it, or gh reads it from a file (TYPED, as of `-F k=@FILE`)."""
+    if re.search(r"[$`]", value) or typed and value.startswith("@"):
+        return True
+    return any(_AGENT_LOGIN.fullmatch(login) for login in re.findall(r"[\w-]+(?:\[bot\])?", value))
+
+
+def _gh_assigns(args):
+    """Whether `gh` with ARGS, from the subcommand on, assigns an issue or a pull request to a coding
+    agent."""
+    pos = _positionals(args, {"-R", "--repo", "-H", "--hostname"})[:2]
+    if pos[:1] not in (["issue"], ["pr"]) or pos[1:] not in (["create"], ["new"], ["edit"]):
+        return False
+    flags = _flags(args, "abBFHlmprRtT", {
+        "--assignee", "--add-assignee", "--remove-assignee", "--title", "--body", "--body-file", "--label",
+        "--add-label", "--remove-label", "--milestone", "--project", "--add-project", "--remove-project",
+        "--template", "--repo", "--base", "--head", "--reviewer", "--add-reviewer", "--remove-reviewer",
+        "--recover", "--type", "--parent", "--blocked-by", "--blocking", "--attach"})[1]
+    return any(_agent_named(value) for flag, value in flags if flag in ("-a", "--assignee", "--add-assignee"))
+
+
+def _graphql_assigns(fields):
+    """Whether a GraphQL call with FIELDS, as (flag, name, value), may assign a coding agent: by an ID,
+    which can't be told from a person's, by an agent's login, or by a login that isn't written out."""
+    queries = [value for _, name, value in fields if name == "query"]
+    names = {found[1] for query in queries for found in _GRAPHQL.finditer(query) if found[1]}
+    if not names & _ASSIGNING_MUTATIONS:
+        return False
+    # A variable may hold the whole input, and its fields then name what it holds.
+    used = names | {part for _, name, _ in fields for part in re.findall(r"\w+", name)}
+    if used & {"agentAssignment", "assigneeIds", "actorIds"}:
+        return True
+    if any("actorLogins" in name and _agent_named(value, flag in ("-F", "--field"))
+           for flag, name, value in fields):
+        return True
+    for query in queries:
+        for found in re.finditer(r"\bactorLogins\s*:\s*", query):
+            written = re.compile(r'\[(?:\s|,|"[\w\[\]-]*")*\]|"[\w\[\]-]*"').match(query, found.end())
+            if not written or _agent_named(written[0]):
+                return True
+    return False
+
+
+def _gh_api_assigns(args):
+    """Whether `gh api`, ARGS being its words from `api` on, may assign a coding agent."""
+    path, method, flags = _gh_api(args)
+    route = _gh_api_route(path)
+    fields = [(flag, _collapsed(field).partition("=")[0], field.partition("=")[2])
+              for flag, field in flags if flag in ("-f", "-F", "--raw-field", "--field")]
+    if route == "graphql":
+        return _graphql_assigns(fields)
+    if method in ("GET", "HEAD", "DELETE"):  # a DELETE only takes assignees away
+        return False
+    issue = bool(_ASSIGN_ROUTE.search(route))
+    if issue and any(flag == "--input" for flag, _ in flags):
+        return True
+    return any(name.startswith("agent_assignment") or issue and "$" in name
+               or re.match(r"assignees?(?![\w-])", name) and _agent_named(value, flag in ("-F", "--field"))
+               for flag, name, value in fields)
 
 
 # Programs that send HTTP requests, the start of a URL on GitHub's API, and what in a command says that
@@ -5696,6 +5776,8 @@ def merge_rule(command):
                 return "gh pr merge"
             if pos[:1] == ["api"] and _gh_api_writes_a_branch(args):
                 return "a write through gh api"
+            if pos[:1] == ["api"] and _gh_api_assigns(args) or _gh_assigns(args):
+                return _ASSIGNS
             if _gh_write(args):
                 return _gh_write(args)
         if _github_write(cmd, command):
@@ -6290,7 +6372,7 @@ def beyond_rule(command, cwd):
 
     def gh_write():
         return (has("gh", within=by_name) and (any(has(*pair, within=by_name) for pair in _GH_PAIRS)
-                                               or has("pr", "close", r"-d\w*|--delete-branch", within=by_name))  # `-dR o/r` too
+                                               or has("pr", "close", r"-d\S*|--delete-branch", within=by_name))  # `-dR o/r` too
                 or has("gh") and (any(soon(*pair) for pair in _GH_PAIRS)
                                   or soon("pr", "close") and later("close", "-d|--delete-branch")))
 
@@ -6310,6 +6392,15 @@ def beyond_rule(command, cwd):
         return "rex session rename"
     if has("muster", "--force|--outside") or has("muster", "decision", "answer"):
         return "muster"
+    def agent_write():
+        # A login after --assignee or `assignees[]=`, and the GraphQL names that assign.
+        given = (r"(?<![\w-])(?:--(?:add-)?assignee|-a|assignees?(?:\[\])?=|actorLogins)[ \t=:\[]{0,8}"
+                 r"(?:[^\s;|&]{0,80}?(?<![\w-]))?@?(?:(?:%s)(?![\w-])|[\w-]{1,60}\[bot\])" % _AGENTS)
+        return has("gh") and (re.search(given, text, re.I)
+                              or has("agentAssignment|agent_assignment|assigneeIds|actorIds"))
+
+    if agent_write() and worker_pr_only_repo(cwd):
+        return _ASSIGNS
     if (has("merge-pr") or has("gh", "pr", "merge")
             or has("gh", "api", "merge|merges|merge-upstream|update-branch|refs|contents|protection|rulesets|"
                    + _BRANCH_MUTATIONS)
@@ -6353,6 +6444,12 @@ def _broken_rule(command, cwd):
     what = merge_rule(command)
     if what:
         root = worker_pr_only_repo(cwd)
+        if root and what == _ASSIGNS:
+            return ("rex-agent blocked this command (%s): workers start no other agents, a hosted one "
+                    "neither, and in %s a change comes only by a pull request of your own (%s). Leave the "
+                    "assignment out, or assign a person by a login written out (`gh issue edit N "
+                    "--add-assignee LOGIN`, or `@me`). The orchestrator hands out work."
+                    % (what, root, PR_ONLY_FILE))
         if root:
             allowed = ""
             if what == "a write through gh api":
