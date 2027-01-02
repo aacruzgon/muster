@@ -2387,13 +2387,12 @@ def claim_record(got, name, lease):
             "repeat": got.get("repeat"), "muster_bin": muster_bin()}
 
 
-def muster_release(claim, why, note=None):
-    """Gives back a claim whose worker never started (or, with NOTE, that a retask can't use), with
-    WHY as a progress note: whether it did."""
+def muster_release(claim, why):
+    """Gives back a claim whose worker never started, with WHY as a progress note: whether it did."""
     p = muster(["release", claim["task"], "--note", "-"], agent=claim["agent"],
                task=claim["task"], token=claim["token"],
-               stdin="%s: %s\n" % (note or "rex-agent spawn %s failed before the worker started"
-                                   % claim["agent"], why))
+               stdin="rex-agent spawn %s failed before the worker started: %s\n"
+                     % (claim["agent"], why))
     if p.returncode == 0:
         print("rex-agent: released %s" % claim["task"], file=sys.stderr)
     else:
@@ -3205,6 +3204,7 @@ def muster_turn_report(d, text, held=None):
     body = (text or "").strip()
     if not claim or not body or not same_claim(claim, held):
         return
+    find_hand_claims(d)  # one made in this turn: the report may quote its token
     if len(body) > PUSH_LIMIT:
         body = body[:PUSH_LIMIT] + "\n\n[... cut at %d characters]" % PUSH_LIMIT
     p = muster_as(claim, ["note", claim["task"], "--kind", "report"], stdin=body + "\n",
@@ -3344,7 +3344,8 @@ def muster_release_dead(name, d, found_by):
     note = "rex-agent: worker %s died (its pane or program is gone; found by %s), so its claim is " \
            "given back. Its last report, if any, is in %s.\n" % (name, found_by,
                                                                 os.path.join(d, "result.md"))
-    find_hand_claims(d, lambda text: claim_log(d, text))  # one made since the keeper last looked
+    find_hand_claims(d)  # one made since the keeper last looked
+    settle_claims(d)
     said = []
     if live_claim(d):
         msg = muster_give_back(d, "release", note=note)
@@ -3370,35 +3371,112 @@ def muster_release_dead(name, d, found_by):
 # Only the worker saw the claim's token, but Muster gives it again to the agent that holds the task
 # (`already_yours`, docs/concurrency.md), so each turn the keeper asks which tasks the worker holds
 # and claims, as the worker, those it doesn't know. They are in the run's kept.json (mode 600: it
-# holds their tokens), beside the tasks a worker taken for dead is still to be told of. A claim
-# that the worker closed, blocked or released answers exit 4 and is forgotten. One that nobody works
-# on and whose release got no answer (give_up_claim) is there as `over`: never renewed, and released
-# again at each turn.
+# holds their tokens). A claim that the worker closed, blocked or released answers exit 4 and is
+# forgotten.
+#
+# rex-agent claims tasks under the worker's name too, and such a claim must never be taken for the
+# worker's: nobody works on it once the spawn or retask that made it has failed, was killed or lost
+# the answer, and it would be renewed until the worker ends, with nobody told. So a spawn and a
+# retask write down what they are about to claim (`claiming`) before they claim it, and take that
+# back only when the claim is the worker's own or Muster has refused it. They hold the name's
+# spawn_lock all the while, which the system drops with them: what is still written down once the
+# lock is free is nobody's. The keeper then gives it up (settle_claims): it gets the claim's token,
+# writes it down as `over`, and releases it, again at each turn until Muster answers. Where it can't
+# tell whose a claim is, it gives it up: the worker notices a lost claim (exit 4), and nobody notices
+# one that is kept for no one. So does a claim of the keeper's own, by which it takes one up, whose
+# answer is lost: if the task is then held under another epoch than the list gave (`taking`), the
+# worker had given it back, and who claimed it since can't be told.
 
 KEPT_CLAIMS = "kept.json"
 KEPT_SLACK = 60  # seconds the server's clock may be behind this machine's, as a claim's age is judged
+ANY_TASK = ""  # in `claiming`: the task that `spawn --next` gets, until Muster has said which
+SETTLE_SECONDS = 6  # how long the keeper may hold spawn_lock: less than SPAWN_NAME_SECONDS, the wait
+#                     of a spawn, a retask or a close, which a slow server must not use up
 
 
 def read_kept(d):
+    """What kept.json says: `claims`, by task, with `over` on those nobody works on; `claiming`, the
+    tasks a spawn or retask was about to claim; `given_back`, those a worker taken for dead is still
+    to be told of; `taking`, the epoch of each claim of the worker's that is just being taken up."""
     got = read_json(os.path.join(d, KEPT_CLAIMS), {}) or {}
-    return {"claims": got.get("claims") or {}, "given_back": got.get("given_back") or []}
+    return {"claims": got.get("claims") or {}, "claiming": got.get("claiming") or [],
+            "given_back": got.get("given_back") or [], "taking": got.get("taking") or {}}
+
+
+@contextlib.contextmanager
+def changed_kept(d):
+    """kept.json to be changed, in one write. There is no file while there is nothing in it."""
+    path = os.path.join(d, KEPT_CLAIMS)
+    with claim_lock(d):
+        kept = read_kept(d)
+        yield kept
+        if any(kept.values()):
+            write_atomic(path, json.dumps(kept, indent=2), mode=0o600)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
 
 
 def change_kept(d, task, claim=None, only=None, given_back=None):
     """Records CLAIM as the one kept on TASK, or with none forgets ONLY, the one kept so far.
     A claim given up stays so, whoever else records it: the keeper may just be taking it up.
     GIVEN_BACK says whether the worker is to be told that it lost TASK; None leaves that as it is."""
-    with claim_lock(d):
-        kept = read_kept(d)
+    with changed_kept(d) as kept:
         had = kept["claims"].get(task) or {}
         if claim:
+            kept["taking"].pop(task, None)
             over = had.get("over") and same_claim(had, claim)
             kept["claims"][task] = dict(claim, over=True) if over else claim
+            if claim.get("over"):  # from now on this says that it is nobody's
+                kept["claiming"] = [t for t in kept["claiming"] if t != task]
         elif same_claim(had, only):
             del kept["claims"][task]
         if given_back is not None:
             kept["given_back"] = [t for t in kept["given_back"] if t != task] + [task] * given_back
-        write_atomic(os.path.join(d, KEPT_CLAIMS), json.dumps(kept, indent=2), mode=0o600)
+
+
+def set_claiming(d, task, on=True):
+    """Writes down that a spawn or retask, which holds the name's spawn_lock, is about to claim TASK
+    (ANY_TASK for the top ready one), or that it isn't any more."""
+    if on:
+        os.makedirs(d, exist_ok=True)  # a spawn's: its run has no folder yet
+    with changed_kept(d) as kept:
+        kept["taking"].pop(task, None)
+        kept["claiming"] = [t for t in kept["claiming"] if t != task] + [task] * on
+
+
+def drop_unused_run(d):
+    """Removes the run folder of a spawn that failed, if it was made only for set_claiming and nothing
+    is left to settle. Under the name's spawn_lock."""
+    with contextlib.suppress(OSError):
+        if set(os.listdir(d)) <= {"claim.lock"}:
+            shutil.rmtree(d)
+
+
+def claim_for_worker(d, name, task_id, project, lease):
+    """muster_claim for a spawn or a retask: the claim's record, with the claim written down before it
+    is made. Only a refusal takes that back here: after any other failure it may have been made."""
+    intent = task_id or ANY_TASK
+    set_claiming(d, intent)
+    try:
+        claim = claim_record(muster_claim(name, task_id, project, lease), name, lease)
+    except SystemExit as e:
+        if e.code in (1, 2, 3):
+            set_claiming(d, intent, False)
+        raise
+    if intent == ANY_TASK:
+        with changed_kept(d) as kept:
+            kept["claiming"] = [t for t in kept["claiming"] if t != ANY_TASK] + [claim["task"]]
+    return claim
+
+
+def claim_is_own(d, task):
+    """The claim on TASK is now the worker's own, in muster.json: nothing else is to be done with it."""
+    with changed_kept(d) as kept:
+        kept["claims"].pop(task, None)
+        kept["taking"].pop(task, None)
+        for key in ("claiming", "given_back"):
+            kept[key] = [t for t in kept[key] if t != task]
 
 
 def kept_claims(d):
@@ -3408,19 +3486,31 @@ def kept_claims(d):
 
 
 def holds_claims(d):
-    """Whether the worker holds a task, its own or by hand, as far as rex-agent knows."""
-    return bool(live_claim(d) or kept_claims(d))
+    """Whether the worker holds a task, its own or by hand, as far as rex-agent knows, or may hold one
+    that is to be given up."""
+    return bool(live_claim(d) or kept_claims(d) or read_kept(d)["claiming"])
 
 
-def give_up_claim(d, task, claim, note=None):
+def give_up_claim(d, task, claim, note=None, timeout=60):
     """Releases CLAIM on TASK, which nobody works on any more: the answer. It is recorded as `over`
     first, so that without an answer, or cut off here, the keeper releases it again at its next
-    turn; it would otherwise find the task held, and keep it until the worker ends."""
+    turn."""
     change_kept(d, task, dict(claim, over=True))
-    p = muster_as(claim, ["release", task] + (["--note", "-"] if note else []), stdin=note)
+    p = muster_as(claim, ["release", task] + (["--note", "-"] if note else []), stdin=note,
+                  timeout=timeout)
     if p.returncode in (0, 4):
         change_kept(d, task, only=claim)
     return p
+
+
+def release_unused(d, claim, what, why, again):
+    """Gives up a claim that a spawn or retask made and can't use, with WHAT failed and WHY as a
+    progress note, and says how that went. AGAIN says who tries again if Muster gives no answer."""
+    p = give_up_claim(d, claim["task"], claim, "%s: %s\n" % (what, why))
+    print("rex-agent: " + ("released %s" % claim["task"] if p.returncode == 0 else
+                           "couldn't release %s (%s); %sits lease ends at %s"
+                           % (claim["task"], muster_problem(p), "" if p.returncode == 4 else again,
+                              claim.get("lease_until"))), file=sys.stderr)
 
 
 def renew_hand_claim(d, task, claim):
@@ -3433,63 +3523,141 @@ def renew_hand_claim(d, task, claim):
     return code
 
 
-def find_hand_claims(d, log):
-    """Asks Muster which tasks the worker holds and takes up the claims rex-agent doesn't know: the
-    tasks found, whose leases that renewed, or None when Muster gives no list."""
+def held_tasks(d, log, timeout=30):
+    """[(task, its claim's epoch, when it was claimed)] for the tasks the worker's name holds in any
+    project, or None when Muster gives no list."""
     m = read_json(os.path.join(d, "muster.json")) or {}
-    p = muster(["--json", "list", "--mine", "--status", "in_progress"], agent=m.get("agent"),
-               timeout=30, bin=m.get("muster_bin"), cwd=d)
+    p = muster(["--json", "list", "--mine", "--status", "in_progress"],
+               agent=m.get("agent") or os.path.basename(d), timeout=timeout, bin=m.get("muster_bin"),
+               cwd=d)
     try:
         if p.returncode != 0:
             raise ValueError(muster_problem(p))
-        held = [(t["id"], t["claim"]["epoch"], iso_epoch(t["claim"]["claimed_at"]) or 0)
+        return [(t["id"], t["claim"]["epoch"], iso_epoch(t["claim"]["claimed_at"]) or 0)
                 for t in json.loads(p.stdout)["tasks"]]
     except (ValueError, KeyError, TypeError) as e:
         log("couldn't list the tasks the worker holds (exit %d): %s" % (p.returncode, e))
         return None
-    spawned = (read_json(os.path.join(d, "meta.json"), {}) or {}).get("created") or 0
-    own, kept, found = (live_claim(d) or {}).get("task"), kept_claims(d), set()
+
+
+def take_up_claim(d, task, log, timeout=30):
+    """Claims TASK again as the worker, which renews the claim and gives its token: (its record, or
+    None; muster's exit code)."""
+    m = read_json(os.path.join(d, "muster.json")) or {}
+    agent = m.get("agent") or os.path.basename(d)
+    p = muster(["--json", "claim", task, "--lease", MUSTER_LEASE], agent=agent, timeout=timeout,
+               bin=m.get("muster_bin"))
+    if p.returncode != 0:
+        log("couldn't take up the claim on %s: %s (exit %d)" % (task, muster_problem(p),
+                                                               p.returncode))
+        return None, p.returncode
+    try:
+        return dict(claim_record(json.loads(p.stdout), agent, MUSTER_LEASE),
+                    muster_bin=m.get("muster_bin")), 0
+    except (ValueError, KeyError, TypeError):
+        log("muster claim %s printed no claim" % task)  # never what it printed: the token
+        return None, 9
+
+
+def spawn_time(d):
+    return (read_json(os.path.join(d, "meta.json"), {}) or {}).get("created") or 0
+
+
+def nobodys(d, kept, task, claimed):
+    """Whether the claim on TASK, made at CLAIMED, is one that a spawn or retask wrote down in KEPT.
+    What `spawn --next` got is known only by its age: it was made before this worker was spawned."""
+    return task in kept["claiming"] or \
+        ANY_TASK in kept["claiming"] and claimed <= spawn_time(d) + KEPT_SLACK
+
+
+def find_hand_claims(d, log=None):
+    """Asks Muster which tasks the worker holds and takes up the claims rex-agent doesn't know: (the
+    tasks found, whose leases that renewed; whether every claim the worker made is known now)."""
+    log = log or (lambda text: claim_log(d, text))
+    held = held_tasks(d, log)
+    if held is None:
+        return set(), False
+    # After the list, and `claiming` before the worker's own claim: a retask writes them down in the
+    # other order, so a claim of its own is never seen here with neither.
+    kept = read_kept(d)
+    own, found, known = (live_claim(d) or {}).get("task"), set(), True
+    gone = set(kept["taking"]) - {task for task, _, _ in held}
+    if gone:
+        with changed_kept(d) as now:
+            now["taking"] = {t: e for t, e in now["taking"].items() if t not in gone}
     for task, epoch, claimed in held:
-        if task == own or (kept.get(task) or {}).get("epoch") == epoch:
+        if task == own or nobodys(d, kept, task, claimed) \
+                or (kept["claims"].get(task) or {}).get("epoch") == epoch:
             continue
-        if claimed < spawned - KEPT_SLACK:
+        if claimed < spawn_time(d) - KEPT_SLACK:
             log("%s was claimed before this worker was spawned, under the same name: not kept" % task)
             continue
-        p = muster(["--json", "claim", task, "--lease", MUSTER_LEASE], agent=m["agent"],
-                   timeout=30, bin=m.get("muster_bin"))
-        if p.returncode != 0:
-            log("couldn't take up the claim on %s: %s (exit %d)" % (task, muster_problem(p),
-                                                                   p.returncode))
+        if kept["taking"].get(task, epoch) != epoch:
+            log("%s isn't held by the claim that was being taken up: to be given up" % task)
+            set_claiming(d, task)
             continue
-        try:
-            claim = dict(claim_record(json.loads(p.stdout), m["agent"], MUSTER_LEASE),
-                         muster_bin=m.get("muster_bin"))
-        except (ValueError, KeyError, TypeError):
-            log("muster claim %s printed no claim" % task)  # never what it printed: the token
-            continue
-        if claim["repeat"] != "already_yours":
+        with changed_kept(d) as now:
+            now["taking"][task] = epoch
+        claim, _ = take_up_claim(d, task, log)
+        if not claim:
+            known = False
+        elif claim["repeat"] != "already_yours":
             # The worker gave it back after the list was read: the claim just made is nobody's.
-            log("%s was given back meanwhile: released it again (exit %d)"
-                % (task, give_up_claim(d, task, claim).returncode))
-            continue
-        change_kept(d, task, claim, given_back=False)
-        found.add(task)
-        log("keeping %s, which the worker claimed by hand" % task)
-    return found
+            change_kept(d, task, dict(claim, over=True))
+            log("%s was given back meanwhile: to be released again" % task)
+        else:
+            change_kept(d, task, claim, given_back=False)
+            found.add(task)
+            log("keeping %s, which the worker claimed by hand" % task)
+    return found, known
+
+
+def settle_claims(d, log=None, locked=False):
+    """Gives up the claims nobody works on: those of a spawn or retask that is gone, and those whose
+    release got no answer. While one runs, and after SETTLE_SECONDS, the rest waits for the next
+    turn. LOCKED says that the caller holds the name's spawn_lock."""
+    log = log or (lambda text: claim_log(d, text))
+    waiting = lambda kept: kept["claiming"] or any(c.get("over") for c in kept["claims"].values())
+    if not waiting(read_kept(d)):
+        return
+    with contextlib.nullcontext(True) if locked else spawn_lock(os.path.basename(d)) as idle:
+        if not idle:
+            log("a spawn, retask or close is under way: what it claims is left alone")
+            return
+        end = time.monotonic() + SETTLE_SECONDS
+        left = lambda: end - time.monotonic()
+        kept, own = read_kept(d), (live_claim(d) or {}).get("task")
+        if kept["claiming"]:
+            # Listed under the lock: no retask can claim between the list and what is done with it.
+            held = held_tasks(d, log, timeout=left())
+            if held is None:
+                return
+            unsure = set()
+            for task, _, claimed in held:
+                if task == own or not nobodys(d, kept, task, claimed):
+                    continue
+                claim, code = take_up_claim(d, task, log, timeout=left()) if left() > 0 else (None, 6)
+                if claim:
+                    change_kept(d, task, dict(claim, over=True))
+                elif code not in (2, 3):
+                    unsure.update((task, ANY_TASK))
+            with changed_kept(d) as now:  # what isn't held, or is the worker's own, is done with
+                now["claiming"] = [t for t in now["claiming"] if t in unsure]
+        for task, claim in kept_claims(d).items():
+            if claim.get("over") and left() > 0:
+                log("released %s, which nobody works on: exit %d"
+                    % (task, give_up_claim(d, task, claim, timeout=left()).returncode))
 
 
 def keep_hand_claims(d, log):
-    """Renews the claims the worker made by hand, and releases those given up. False when Muster didn't say which there are."""
-    found = find_hand_claims(d, log)
+    """Renews the claims the worker made by hand, and gives up those nobody works on. False when Muster
+    didn't say which there are."""
+    found, known = find_hand_claims(d, log)
+    settle_claims(d, log)
     for task, claim in kept_claims(d).items():
-        if task in (found or ()):
-            continue
-        if claim.get("over"):
-            log("released %s, which nobody works on, again: exit %d"
-                % (task, give_up_claim(d, task, claim).returncode))
-        else:
+        if task not in found and not claim.get("over"):
             log("renewed %s, claimed by hand: exit %d" % (task, renew_hand_claim(d, task, claim)))
-    return found is not None
+    return known
 
 
 def release_hand_claims(d, note, dead=False):
@@ -4054,8 +4222,11 @@ def _claim_and_spawn(a, session, name, d, task, cwd, agent, label, acct, acct_en
         _IDENT[name] = worker_ident(name, agent, "agy", orchestrator)
     if from_muster:
         # Everything that can refuse the spawn is checked by now: from here a failure releases.
-        got = muster_claim(name, a.task_id, a.project, a.lease or MUSTER_LEASE)
-        claim = claim_record(got, name, a.lease or MUSTER_LEASE)
+        try:
+            claim = claim_for_worker(d, name, a.task_id, a.project, a.lease or MUSTER_LEASE)
+        except SystemExit:
+            drop_unused_run(d)
+            raise
         print("rex-agent: claimed %s as %s until %s" % (claim["task"], name, claim["lease_until"]),
               file=sys.stderr)
     started = []  # set once Rex has opened the worker's pane: from then on the claim is its own
@@ -4065,7 +4236,9 @@ def _claim_and_spawn(a, session, name, d, task, cwd, agent, label, acct, acct_en
     except BaseException as e:
         if claim and not started:
             why = (_last_die[0] if isinstance(e, SystemExit) and _last_die else repr(e))
-            muster_release(claim, why)
+            release_unused(d, claim, "rex-agent spawn %s failed before the worker started" % name, why,
+                           "")
+            drop_unused_run(d)
         raise
     finally:
         release_pool(reservation)
@@ -4307,6 +4480,8 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         out = rex("window", "new", "-s", session, name, "-c", cwd,
                   "--focus=false", "--json", "--", *inner)
     started.append(True)
+    if claim:
+        claim_is_own(d, claim["task"])
     res = json.loads(out.stdout)
     meta["block"] = res["block_ids"][0]
     meta["window"] = res.get("window_id")
@@ -4476,8 +4651,16 @@ def _retask(a, d, extra):
         meta["muster_kind"] = "agy"
         write_json(os.path.join(d, "meta.json"), meta)
     lease = a.lease or MUSTER_LEASE
-    got = muster_claim(name, a.task_id, None, lease)
-    claim = claim_record(got, name, lease)
+    # Whether the worker holds it already: after the claim, Muster's answer no longer tells (one made
+    # here whose answer was lost is `already_yours` too). A claim that an earlier retask left is held
+    # as well, and still written down as nobody's, which only claim_is_own takes back.
+    there = held_tasks(d, lambda text: claim_log(d, text))
+    if there is None:
+        die("couldn't list the tasks %s holds (exit 6, %s): nothing changed" % (name, MUSTER_EXIT[6]),
+            code=6)
+    held_before = a.task_id in [task for task, _, _ in there]
+    claim = claim_record(muster_claim(name, a.task_id, None, lease), name, lease) if held_before else \
+        claim_for_worker(d, name, a.task_id, None, lease)
     try:
         brief = muster_brief(claim["task"], name)
         if in_turn():  # one began while Muster was asked
@@ -4487,24 +4670,22 @@ def _retask(a, d, extra):
         if before:
             claim.update(before_turns=before, previous=(old or {}).get("task"))
     except BaseException as e:
-        if claim["repeat"] != "already_yours":  # not one the worker had claimed itself
+        if not held_before:
             why = _last_die[0] if isinstance(e, SystemExit) and _last_die else repr(e)
-            # As in give_up_claim: the keeper, which runs on, would find this task held and keep it.
-            change_kept(d, claim["task"], dict(claim, over=True))
-            if muster_release(claim, why, "rex-agent retask %s failed" % name):
-                change_kept(d, claim["task"], only=claim)
+            release_unused(d, claim, "rex-agent retask %s failed" % name, why,
+                           "the lease keeper tries again, and ")
         raise
     brief = brief.rstrip("\n") + "\n" + (EXTRA_BRIEF + extra.strip() + "\n" if extra.strip() else "")
     swapped = bool(old and old.get("task") != claim["task"])
 
     set_told_lost(d, claim["task"], False)
-    change_kept(d, claim["task"], given_back=False)  # it holds it again
     if swapped:  # no more notices of losing the task it is taken off
         set_told_lost(d, old["task"])
     if held:  # from here on the keeper releases it, should this process not get to that
         change_kept(d, old["task"], dict(old, over=True))
     with claim_lock(d):
         write_claim(d, claim)
+    claim_is_own(d, claim["task"])
     os.chmod(d, 0o700)  # it holds the claim's token
     # Read again: a `resume` may have moved the worker while Muster was asked.
     meta = read_json(os.path.join(d, "meta.json")) or meta
@@ -10103,6 +10284,7 @@ def codex_turn_muster(d, status, text, held=None):
     if not how:
         muster_turn_report(d, text, held)
         return ""
+    find_hand_claims(d)  # one made in this turn: the message may quote its token
     marker = "DONE" if how == "done" else "BLOCKED"
     retasked = "\n\n[rex-agent] Its final message began with %s, about Muster task %s, which a " \
                "retask has taken it off since: nothing was done." % (marker, held.get("task") or "an "
@@ -10276,7 +10458,9 @@ def finish_codex_turn(d, meta, state, cx_file, turn, newest=True):
 
 
 def cmd_status(a):
-    names = a.names or all_runs()
+    # Not the folder of a spawn that failed as it claimed its task, with only that written in it.
+    names = a.names or [n for n in all_runs() if any(
+        os.path.exists(os.path.join(run_dir(n), x)) for x in ("meta.json", "status.json"))]
     if not a.all and not a.names:
         names = [n for n in names if load_status(run_dir(n)).get("state") not in ("closed",)]
     snaps = [snapshot(n, check_pane=not a.no_check) for n in names]
@@ -10465,7 +10649,7 @@ def revive_release(name, d, a):
         return ""
     own = live_claim(d)
     tasks = ([own["task"]] if own else []) + sorted(kept_claims(d))
-    if muster_release_dead(name, d, "rex-agent revive"):
+    if muster_release_dead(name, d, "rex-agent revive") and tasks:
         return "; its Muster task%s %s given back" % ("s" if len(tasks) > 1 else "", ", ".join(tasks)
                                                       + (" are" if len(tasks) > 1 else " is"))
     return ""
@@ -10495,7 +10679,8 @@ def cmd_revive(a):
     """Restart workers whose pane or program is gone (a Rex server restart kills every shell),
     resuming each one's conversation in a tab with its name."""
     names = a.names or [n for n in all_runs()
-                        if load_status(run_dir(n)).get("state") not in ("closed",)]
+                        if load_status(run_dir(n)).get("state") not in ("closed",)
+                        and os.path.isfile(os.path.join(run_dir(n), "meta.json"))]
     did = 0
     revived = []  # (restarted by this call: counted live for the pools, whose meta.json says gone)
     for name in names:
@@ -10907,6 +11092,15 @@ def codex_stop_turn(meta, d):
 
 def cmd_close(a):
     d = need_run(a.name)
+    with spawn_lock(a.name, wait=SPAWN_NAME_SECONDS) as mine:
+        if not mine and not a.force:
+            die("%s: not closed: a spawn or retask of it is under way, or its lease keeper waits for "
+                "Muster: try again (close --force closes the pane anyway)" % a.name, code=3)
+        _close(a, d, mine)
+
+
+def _close(a, d, locked):
+    """cmd_close, with the name's spawn_lock if LOCKED."""
     meta = read_json(os.path.join(d, "meta.json"))
     if a.done and a.blocked is not None:
         die("--done and --blocked exclude each other")
@@ -10971,6 +11165,9 @@ def cmd_close(a):
     if hdir and "zzz-rex-agent-hooks-" in hdir and os.path.isdir(hdir):
         shutil.rmtree(hdir, ignore_errors=True)
     msg = "closed %s%s" % (a.name, note)
+    if read_json(os.path.join(d, "muster.json")):
+        find_hand_claims(d)  # before the report is noted, which may quote one's token
+        settle_claims(d, locked=locked)
     if live_claim(d):
         # The claim goes with the worker: released with its last report as a note, unless
         # --done closes the task with that report or --blocked blocks it on a person.
@@ -10992,11 +11189,12 @@ def cmd_close(a):
             if report:
                 done += " (its last report is already a report note)"
         msg += "; " + done
-    if read_json(os.path.join(d, "muster.json")):
-        find_hand_claims(d, lambda text: claim_log(d, text))
-        done, failed = release_hand_claims(d, "rex-agent: worker %s was closed, so its claim is "
-                                              "given back.\n" % a.name)
-        msg += "".join("; " + x for x in done + failed)
+    done, failed = release_hand_claims(d, "rex-agent: worker %s was closed, so its claim is given "
+                                          "back.\n" % a.name)
+    msg += "".join("; " + x for x in done + failed)
+    if read_kept(d)["claiming"]:
+        msg += "; couldn't tell whether it still holds a task that a retask was about to claim: look " \
+               "with `muster list --mine --status in_progress` as MUSTER_AGENT=%s" % a.name
     if a.remove_worktree and meta.get("worktree"):
         # Closing the pane and returning a claim can take time. Check again before Git.
         try:
@@ -12910,6 +13108,21 @@ def muster_tokens():
     return [(what, token) for what, token in out if isinstance(token, str) and len(token) >= 16]
 
 
+def know_hand_claims():
+    """Has the files muster_tokens reads hold the tokens of every claim the calling worker made by
+    hand, the latest included: its lease keeper may not have seen that one yet."""
+    d = os.path.realpath(os.environ.get("REX_AGENT_RUN") or "")
+    if not os.environ.get("REX_AGENT_RUN") or not read_json(os.path.join(d, "muster.json")):
+        return  # not a worker, or one that Muster knows no name of
+    try:
+        known = find_hand_claims(d)[1]
+    except OSError:
+        known = False
+    if not known:
+        raise CommentError("Muster didn't say which tasks you hold, so nothing tells whether the text "
+                           "holds the claim token of one: try again")
+
+
 def check_secrets(where, text, tokens):
     """Raises CommentError if `text` holds a secret. It names the kind and the line, never the text.
     A Muster token is found in capitals, and with spaces or line breaks in it, too."""
@@ -13240,6 +13453,7 @@ def comment(a):
         folders, checkout, meta = comment_folders()
         path = a.review if a.review is not None else a.body_file
         text = read_comment_file(path, folders)
+        know_hand_claims()
         tokens = muster_tokens()
         check_secrets(path, text, tokens)
         check_mentions(path, text)
