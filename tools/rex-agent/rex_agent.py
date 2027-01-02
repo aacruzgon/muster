@@ -5929,15 +5929,24 @@ def comment_rule(command, cwd):
     return None
 
 
+def _unnamed(name):
+    """Whether a command's NAME is a variable or a substitution, or ends in one, so that the program it
+    runs can't be told: `$SUDO` and `$(which x)`, not `$HOME/bin/tool`."""
+    return bool(re.search(r"[$`]", name) and re.search(r"[$`]|[)}]$", os.path.basename(name)))
+
+
 def beyond_rule(command, cwd):
-    """The backstop for what the reader may not read (_beyond): there it can't tell which words run,
-    so a guarded command's name anywhere in the line counts. What it names, or None."""
+    """The backstop for where the guard can't tell which words run: a guarded command's name counts
+    anywhere in a line with a form the reader may not read (_beyond), and else anywhere in the words
+    of a command that a variable or a substitution names (_unnamed). What it names, or None."""
     from urllib.parse import unquote
-    if not _beyond(command):
+    searched = command if _beyond(command) else "\n".join(
+        " ".join(words) for words in _segments(command) if _unnamed(words[0]))
+    if not searched:
         return None
     # As written, but for what may only dress a name up: quotes, backslashes and %XX. And once more
     # with a `\n` or a `\t` as the blank that $'...' makes of it.
-    joined = command.replace("\\\n", "")
+    joined = searched.replace("\\\n", "")
     text = unquote(re.sub(r"[\\'\"]", "", joined + "\n" + re.sub(r"\\[nrt]", " ", joined)))
 
     def has(*words):
@@ -6033,9 +6042,10 @@ def _broken_rule(command, cwd):
     what = beyond_rule(command, cwd)
     if what:
         return ("rex-agent blocked this command (%s, in a form it can't read fully): it has a `{ }` "
-                "block, `[[ ]]`, a zsh short form, a glob qualifier or the like, where the guard "
-                "can't tell which words run, and it names something that workers are refused. Write "
-                "it as plain commands without those, and pass text in a file." % what)
+                "block, `[[ ]]`, a zsh short form, a glob qualifier or the like, or a command that a "
+                "variable or a substitution names, where the guard can't tell which words run, and it "
+                "names something that workers are refused. Write it as plain commands without those, "
+                "with the program's name written out, and pass text in a file." % what)
     return None
 
 

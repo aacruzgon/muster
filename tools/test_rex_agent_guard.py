@@ -651,6 +651,21 @@ class GuardShellTest(launch.Base):
             with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
                 self.assertIn("(a merge, in a form", self.ra.guard_reason(command, self.tmp.name) or "", command)
 
+    def test_a_command_named_by_a_variable_takes_no_guarded_name_among_its_words(self):
+        """The guard can't tell what program runs, so the words after it may be a command, flags before it or
+        not. A search for a name through such a program is refused too."""
+        for command in ("$SUDO -n pkill x", '"$SUDO" -n pkill x', "${SUDO[@]} -n pkill x", "$=SUDO -n pkill x",
+                        "sudo $X -n pkill x", "$(which sudo) -n killall x", "`which sudo` -E pkill x",
+                        "sh -c '$S -n pkill x'", "c=eval; $c 'pkill x'", "$(echo pkill) x", "${X:-/usr/bin/pkill} -f y",
+                        "$(which /usr/bin/pkill) -f y", "$RG -n pkill docs"):
+            self.assertIsNotNone(self.ra.guard_reason(command, self.tmp.name), command)
+        for command, what in (("$S -n rex-agent spawn x", "rex-agent spawn"),
+                              ("$S -n muster close p-1 --force", "muster"),
+                              ("$S -n rex session rename x", "rex session rename")):
+            self.assertIsNotNone(self.ra.guard_reason(command, self.tmp.name), what)
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+            self.assertIn("(a merge, in a form", self.ra.guard_reason("$S -n gh pr merge 5", self.tmp.name) or "")
+
     def test_the_backstop_leaves_plain_lines_and_harmless_ones(self):
         for command in (
                 # No such form: the name is only text.
@@ -658,7 +673,10 @@ class GuardShellTest(launch.Base):
                 "echo ${x} pkill", "echo \"${x:-pkill}\" {}", "git stash show stash@{0} pkill", "ls src/{a,b}.rs pkill",
                 "find . -name x -exec grep -l pkill {} \\;", "echo $((1+2)) $(date) pkill", "x=(pkill kill); echo pkill",
                 "ls # it's pkill", "echo $((1+2)) # pkill", "(\n  # pkill\n  ls\n)", "echo \"${x:-a}\" \"pkill\"", "ls > a; echo pkill", "for i in {1..50}; do kill -0 \"$p\" || break; sleep 5; done", "ls >| a pkill",
-                "$RG -n pkill docs", "$X", "echo $X pkill", "echo `date` pkill", "ls src/{a,b} pkill",
+                "$X", "echo $X pkill", "echo `date` pkill", "ls src/{a,b} pkill",
+                # A program written out, if only at the end of a path, and a shell that is read.
+                "$HOME/bin/tool pkill", "$(git rev-parse --show-toplevel)/tools/x pkill", "$SHELL -c 'echo pkill'",
+                "x=$Y echo pkill", "$X -n skills --kill-after 5",
                 "cat <<-EOF\n-EOF\npkill x\nEOF",  # `<<-` is the operator: the closing word is EOF
                 "case $a in b) echo pkill;; esac", "gh api repos/{owner}/{repo}/pulls pkill",
                 # Such a form, with nothing guarded in it.

@@ -827,9 +827,9 @@ rex-agent spawn --account work [--require-quota] ...
   path, another order of the flags, a variable in front. It is no boundary against an agent set on
   getting past it. A shell has too many forms, so one that only an adversary would write is a known
   limit, not a bug. **The known limits**, for every rule below that reads a command: a name that
-  isn't written out, built by a variable (`$K 1`, `c=eval; $c 'pkill x'`), a substitution, a glob
+  isn't written out, built by a variable (`$K 1`), a substitution, a glob
   (`/usr/bin/pkil?`), a brace list in a block or `$'…'` escapes; a keyword spelled in parts
-  (`ca''se`); a name after a variable and a flag (`$SUDO -n pkill x`); an alias from an earlier
+  (`ca''se`); an alias from an earlier
   call or the shell's own files; a command inside a script or `python3 -c`, or run by `docker
   exec`, `csh -c`, `script`, `perl -e`, `awk`, `fd -x` or another program that runs one; one passed
   after a shell's `-c TEXT` for that `TEXT` to run (`sh -c 'eval "$0"' '…'`); text that a
@@ -838,7 +838,10 @@ rex-agent spawn --account work [--require-quota] ...
   `-eoc /dev/stdin`; a `$SHELL` that is `dash` (`$SHELL` is read as `bash` and `zsh`); a kill of
   pids that went through a file or through a shell's `-c TEXT`
   (`pgrep x | zsh -c cat | while read p; do kill $p; done`); text piped into a shell; and a
-  `gh api` write of `git/refs/heads/main`, which the merge rule doesn't read.
+  `gh api` write of `git/refs/heads/main`, which the merge rule doesn't read. **Where a variable or a
+  substitution names the command** (`$SUDO -n pkill x`, `$(which sudo) …`), a guarded name anywhere
+  in that command's words refuses it, flags or not. So it also refuses some that would run nothing
+  guarded, such as `$RG -n pkill docs`: write the program's name out.
 - **Workers can't kill by pattern.** The guard
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
   the worker to `kill <pid>` a pid it recorded. A pid that `pgrep`, `pidof`, `ps` or `lsof` found

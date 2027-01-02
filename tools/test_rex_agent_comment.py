@@ -1093,7 +1093,7 @@ class GuardTest(CommentBase):
             self.assertIsNotNone(self.blocked(command, self.other), command)
         # Where the reader can't tell which words run, a named unlisted repository doesn't help.
         for command in ("ls *(e:'gh pr comment 5 -b hi':)", "{ c='gh pr close 5 -dc bye'; }",
-                        "alias g=gh\ng pr comment 5 -b hi -R acme/widgets",
+                        "alias g=gh\ng pr comment 5 -b hi -R acme/widgets", "$SUDO -n gh pr comment 5 -b hi -R acme/widgets",
                         "{ c='gh api repos/acme/other/issues/5/comments -f body=x'; }",
                         "{ c='rex-agent comment 5 --body-file x'; }"):
             self.assertIn("(a comment on GitHub, in a form", self.blocked(command, self.other) or "", command)
