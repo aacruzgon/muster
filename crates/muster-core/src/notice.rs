@@ -8,6 +8,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, EventId, TaskId};
+use crate::note::readable;
 
 /// What an agent can be told: one set for the holder's kinds and the subscribers', which
 /// grows in `/v1` (docs/versioning.md). Readiness is computed, not an event, so "became
@@ -233,8 +234,9 @@ pub struct HealthChange {
 
 /// What a run's, a decision's or a plan's notice says after its task, such as `pr: ci → audit
 /// (head 3f2a1c9)`: one line, at most [`NoticeDetail::MAX_CHARS`] characters. It can quote what an
-/// agent wrote (a reason, a question, an answer), so runs of whitespace become one space and
-/// other control characters go; longer text ends with `…`, and the whole of it is in the task.
+/// agent wrote (a reason, a question, an answer), so runs of whitespace become one space, other
+/// control characters go, and what wouldn't be seen or turns text round is written out
+/// ([`readable`]); longer text ends with `…`, and the whole of it is in the task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
 pub struct NoticeDetail(String);
@@ -258,8 +260,12 @@ impl NoticeDetail {
                 line.truncate(start);
             }
         }
+        // Before the cut, since a character written out is longer.
+        let mut line = readable(&line).into_owned();
         if line.chars().count() > Self::MAX_CHARS {
             line = line.chars().take(Self::MAX_CHARS - 1).collect();
+            // What joined an emoji to a part that is cut off: read back, it would be written out.
+            line.truncate(line.trim_end_matches(['\u{200d}', '\u{fe0f}']).len());
             line.push('…');
         }
         Self(line)
