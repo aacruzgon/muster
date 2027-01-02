@@ -78,15 +78,19 @@ fn what_has_changed_is_read_from_indexes() {
         let since = Timestamp::now();
         let changed = history::changed_in(project_record(&project), since).unwrap();
         for (index, stmt) in [
-            ("task_status", changed),
-            ("event_task", history::events_of(tasks(1), since).unwrap()),
+            // Of the indexes that begin with the project, whichever SurrealDB takes.
+            ("access: [project:a", changed),
             (
-                "event_task",
+                "index: event_task",
+                history::events_of(tasks(1), since).unwrap(),
+            ),
+            (
+                "index: event_task",
                 history::events_of(tasks(most), since).unwrap(),
             ),
         ] {
             let plan = conn.explain(stmt).await;
-            assert!(plan.contains(&format!("index: {index}")), "{plan}");
+            assert!(plan.contains(index), "{plan}");
             assert!(!plan.contains("TableScan"), "{plan}");
         }
     });

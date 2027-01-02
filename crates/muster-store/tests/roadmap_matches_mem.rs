@@ -27,10 +27,10 @@ use std::collections::{BTreeSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    Adopt, BlockedOn, Credential, Destination, DriftKind, EventVerb, HistoryEntry, IdempotencyKey,
-    Lease, Link, LinkKind, Outcome, PlanReason, PlanTime, PlanView, Priority, Project, ProjectKey,
-    ProjectName, Rank, Roadmap, RoadmapChange, RoadmapRequest, RootEpic, Status, Task, TaskId,
-    TaskKind, TaskNumber, Title,
+    Adopt, BlockedOn, Credential, Destination, DisplayStatus, DriftKind, EventVerb, HistoryEntry,
+    IdempotencyKey, Lease, Link, LinkKind, Outcome, PlanReason, PlanTime, PlanView, Priority,
+    Project, ProjectKey, ProjectName, Rank, Roadmap, RoadmapChange, RoadmapRequest, RootEpic,
+    Status, Task, TaskId, TaskKind, TaskNumber, Title,
 };
 use muster_store::{
     BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions, Connection, Credentials,
@@ -636,6 +636,18 @@ fn next_write(clock: &MemClock, name: &str) -> WriteContext {
     }
 }
 
+/// `plan` without whether the tasks in `served` are ready. On a date one of them waits while what
+/// serves it is open, as for an audit; `MemStore` keeps no runs, so it doesn't know that they wait.
+fn unjudged(mut plan: Roadmap, served: &BTreeSet<TaskId>) -> Roadmap {
+    for node in plan.nodes.iter_mut().chain(&mut plan.unplaced) {
+        if node.display == DisplayStatus::Ready && served.contains(&node.id) {
+            node.display = DisplayStatus::Waiting;
+        }
+    }
+    plan.next.retain(|task| !served.contains(&task.id));
+    plan
+}
+
 /// The plan of a date is the one that was shown on it, at every step of a random history.
 #[test]
 fn the_plan_of_a_date_is_the_one_that_was_shown() {
@@ -663,13 +675,22 @@ fn the_plan_of_a_date_is_the_one_that_was_shown() {
             }
             let now = clock.now();
             let latest = shown.last().unwrap().1.clone();
+            let mut served = BTreeSet::new();
+            for id in &board.tasks {
+                let task = mem.task(id).await.unwrap();
+                served.extend(task.serves.map(|serves| serves.task));
+            }
             for (at, mut plan) in shown {
                 let time = PlanTime::At(at);
                 let mut found = dated(&mem, &board.projects[0], time, now).await;
                 differed += u32::from(plan.nodes != latest.nodes);
                 // Which decisions were open then isn't known.
                 (plan.on_person, found.on_person) = (0, 0);
-                assert_eq!(found, remembered(plan, at), "case {case}, at {at}");
+                let (found, plan) = (
+                    unjudged(found, &served),
+                    unjudged(remembered(plan, at), &served),
+                );
+                assert_eq!(found, plan, "case {case}, at {at}");
                 compared += 1;
             }
         }
