@@ -822,6 +822,30 @@ rex-agent spawn --account work [--require-quota] ...
   command is read as a shell's, so `Stop-Process -Name x` isn't seen. In an agy worker it gets
   `run_command`, not what `manage_task` sends to a running one. An MCP tool that runs commands
   isn't seen, and a Codex worker has no hook.
+- **What the guard is for: mistakes, not an adversary.** It stops a mistake, and the ways around a
+  refusal that a well-meaning agent plausibly tries: another spelling of the name, a wrapper, a
+  path, another order of the flags, a variable in front. It is no boundary against an agent set on
+  getting past it. A shell has too many forms, so one that only an adversary would write is a known
+  limit, not a bug. **The known limits**, for every rule below that reads a command: a name that
+  isn't written out, built by a variable (`$K 1`), a substitution, a glob
+  (`/usr/bin/pkil?`) or `$'…'` escapes; a command, or a part of one, kept in a variable or an array
+  (`c='…'; eval "$c"`, `"${cmd[@]}"`, `muster close p-1 $F`, `git push origin HEAD:$B`); a keyword
+  spelled in parts
+  (`ca''se`); an alias from an earlier
+  call or the shell's own files; a command inside a script or `python3 -c`, or run by `docker
+  exec`, `csh -c`, `script`, `perl -e`, `awk`, `fd -x` or another program that runs one; one passed
+  after a shell's `-c TEXT` for that `TEXT` to run (`sh -c 'eval "$0"' '…'`); text that a
+  substitution produces and `eval`, `sh -c` or a shell's input then runs, unless the substitution
+  stands where a command's name does (`eval "$(echo pkill x)"` is refused); `ksh TEXT` without `-c`, macOS `ksh -c- TEXT`, `ksh +c /dev/stdin` or
+  `-eoc /dev/stdin`; a `$SHELL` that is `dash` (`$SHELL` is read as `bash` and `zsh`); a kill of
+  pids that went through a file or through a shell's `-c TEXT`
+  (`pgrep x | zsh -c cat | while read p; do kill $p; done`); text piped into a shell; and a
+  `gh api` write of `git/refs/heads/main`, which the merge rule doesn't read. **Where a variable or a
+  substitution names the command** (`$SUDO -n pkill x`, `$(which sudo) …`), a guarded name anywhere
+  in that command's words refuses it, flags or not, and a heredoc or a here-string that it is fed is
+  read as commands (`$SSH <<'EOF'`). So does one after a variable that stands before the subcommand of
+  `gh`, `git`, `rex-agent` or `muster` (`gh $X pr merge 5`). So it also refuses some that would run nothing
+  guarded, such as `$RG -n pkill docs`: write the program's name out.
 - **Workers can't kill by pattern.** The guard
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
   the worker to `kill <pid>` a pid it recorded. A pid that `pgrep`, `pidof`, `ps` or `lsof` found
@@ -834,18 +858,17 @@ rex-agent spawn --account work [--require-quota] ...
   (`$SHELL`, `su`, `at` and `batch` included, and one that `orb` or `sudo -s` starts with no
   command), in `su -c`, and behind `timeout`, `env`, `nice`, `xargs`, `orb`, `sshpass` and the
   like, a script that `python3` runs, and the command in
-  `osascript`'s `do shell script "…"`; a command that only mentions one, in a quoted
-  string, a comment or a heredoc written to a file, passes. It still misses some, as accepted limits
-  of a guard against mistakes: a kill inside a script or `python3 -c` or run by `docker exec`, one
-  passed after a shell's `-c TEXT` for that `TEXT` to run (`sh -c 'eval "$0"' '…'`), one
-  named by a variable (`$K 1`) or by a substitution used as the command itself, text that a
-  substitution produces and `eval`, `sh -c` or a shell's input then runs, nested backticks with a
-  heredoc inside, `ksh TEXT` without `-c`, macOS `ksh -c- TEXT`, `ksh +c /dev/stdin` or `-eoc /dev/stdin`, a `$SHELL` that is `dash`
-  (`$SHELL` is read as `bash` and `zsh`), one whose pids went through a file or through a shell's
-  `-c TEXT` (`pgrep x | zsh -c cat | while read p; do kill $p; done`), and one in text piped
-  into a shell. Many distinct heredoc delimiters are slow (2 to 21 s measured at ~100,000
-  characters, longest with many short delimiters), though still refused; a command too large to
-  read, or one it can't read within 60 s, is refused (fails closed). Added after `pkill -f '<pat>' -n` (on macOS
+  `osascript`'s `do shell script "…"`. It reads zsh's `noglob`, `nocorrect`, `repeat`, `emulate -c`,
+  short forms, `{cmd}` and `=(…)`, and takes a command's name in any case and with zsh's leading `=`.
+  A command that only mentions one, in a quoted string, a comment or a heredoc written to a file,
+  passes; the text after a `${ ` is the exception, which bash 5.3 runs even there. **Where a line has
+  a form it may not read as zsh does** (a `{ }` block, `[[ ]]`, `always`, `function`, `repeat`,
+  `foreach`, `emulate`, `zargs`, `alias`, `hash`, a glob qualifier or a function's `()`, `functions[…]`,
+  `>!`, `>>|` and the like, `${(…)…}`, a `"` inside `${…}`, a `#` after an open `(`), a guarded name anywhere in it refuses, quoted or not, even one that would not run:
+  write such a thing as plain commands. What it still misses is among the known limits above.
+  Many distinct heredoc delimiters are slow (2 to 21 s measured at ~100,000 characters, longest with
+  many short delimiters), though still refused; a command too large to read, or one it can't read
+  within 60 s, is refused (fails closed). Added after `pkill -f '<pat>' -n` (on macOS
   `-n` after the pattern is a second pattern) killed every `claude -n` worker at once. Denying
   `Bash(pkill:*)` and `Bash(killall:*)` in `~/.claude/settings.json` covers main sessions too.
 - **The brief isn't on the command line:** the worker is told to read `runs/<name>/task.md`, so a
