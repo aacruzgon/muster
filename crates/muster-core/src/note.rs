@@ -1,6 +1,7 @@
 //! Notes on a task.
 
 use core::fmt;
+use std::borrow::Cow;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -165,13 +166,73 @@ pub fn quoted(text: &str) -> impl Iterator<Item = String> {
 pub fn written_out(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if shows(c) {
-            out.push(c);
-        } else {
-            out.extend(c.escape_unicode());
-        }
+        push(&mut out, c, shows(c));
     }
     out
+}
+
+/// `text` of an ordinary note, for a person or an agent to read: as [`written_out`], but what
+/// agents write every day and nobody can hide in stays as it is. That is a line's end (`\n` or
+/// `\r\n`), a tab, a space of another width, and the selector and the joiners inside an emoji.
+#[must_use]
+pub fn readable(text: &str) -> Cow<'_, str> {
+    if text
+        .bytes()
+        .all(|b| matches!(b, b' '..=b'~' | b'\n' | b'\t'))
+    {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let (mut before, mut last) = (None, None);
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        let next = rest.peek().copied();
+        let stays = match c {
+            '\n' | '\t' => true,
+            '\r' => next == Some('\n'),
+            SELECTOR => {
+                let key = matches!(last, Some('0'..='9' | '#' | '*')) && next == Some('\u{20e3}');
+                key || last.is_some_and(is_picture)
+            }
+            '\u{200d}' => {
+                let whole = if last == Some(SELECTOR) { before } else { last };
+                whole.is_some_and(is_picture) && next.is_some_and(is_picture)
+            }
+            _ => shows(c) || is_space(c),
+        };
+        push(&mut out, c, stays);
+        (before, last) = (last, Some(c));
+    }
+    Cow::Owned(out)
+}
+
+/// Adds `c` to `out`, as it is or written out.
+fn push(out: &mut String, c: char, as_it_is: bool) {
+    if as_it_is {
+        out.push(c);
+    } else {
+        out.extend(c.escape_unicode());
+    }
+}
+
+/// What makes the character before it an emoji.
+const SELECTOR: char = '\u{fe0f}';
+
+/// Whether `c` may be a part of an emoji that more parts follow: a symbol or a pictograph.
+const fn is_picture(c: char) -> bool {
+    matches!(c,
+        '\u{a9}' | '\u{ae}' | '\u{203c}' | '\u{2049}' | '\u{2122}' | '\u{2139}'
+        | '\u{2194}'..='\u{21aa}' | '\u{231a}'..='\u{23ff}' | '\u{24c2}'
+        | '\u{25aa}'..='\u{27bf}' | '\u{2934}' | '\u{2935}' | '\u{2b05}'..='\u{2b55}'
+        | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}' | '\u{1f000}'..='\u{1faff}')
+}
+
+/// Whether `c` is a space that isn't the ordinary one and ends no line.
+const fn is_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
 }
 
 /// Whether a character shows as itself: not a control, a format character (a change of
@@ -184,7 +245,8 @@ fn shows(c: char) -> bool {
     // Fillers, selectors and blanks that count as letters, marks or symbols.
     let blank = matches!(c,
         '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{1d159}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{13441}'
+        | '\u{13442}' | '\u{16fe4}' | '\u{1d159}' | '\u{1da7f}' | '\u{1da80}'
         | '\u{e0100}'..='\u{e01ef}');
     // After another character, a mark that combines with it is left as it is.
     !blank && ['a', c].iter().collect::<String>().escape_debug().count() == 2
@@ -290,12 +352,54 @@ mod tests {
             '\u{fe0f}',
             '\u{feff}',
             '\u{ffa0}',
+            '\u{13441}',
+            '\u{13442}',
+            '\u{16fe4}',
             '\u{1d173}',
+            '\u{1da7f}',
+            '\u{1da80}',
             '\u{e0041}',
             '\u{e0100}',
         ] {
             let want = format!("> a\\u{{{:x}}}b", u32::from(c));
             assert_eq!(lines(&format!("a{c}b")), [want]);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_notes_text_keeps_its_lines_and_emoji_and_hides_nothing() {
+        for same in [
+            "fn main() {\n\tx\r\n}\n",
+            "It's \"fine\" \\o/ — ñ, e\u{301}, 中文,\u{3000}10\u{a0}ms",
+            // A warning sign, a key, a family, a coder with a skin tone, a flag on its mast.
+            "\u{26a0}\u{fe0f} 1\u{fe0f}\u{20e3} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb} \u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+        ] {
+            assert_eq!(readable(same), same);
+        }
+        assert!(matches!(readable("a\n\tb"), Cow::Borrowed(_)));
+        // What a terminal acts on, and a return with no line's end after it.
+        assert_eq!(
+            readable("\u{1b}[2Ja\rb\u{7f}\u{9b}\u{2028}\r\n"),
+            "\\u{1b}[2Ja\\u{d}b\\u{7f}\\u{9b}\\u{2028}\r\n"
+        );
+        // What turns text round or isn't seen, and an emoji's parts where there is no emoji.
+        for (text, want) in [
+            ("a\u{202e}b\u{2066}", "a\\u{202e}b\\u{2066}"),
+            (
+                "a\u{200b}b\u{feff}\u{2800}",
+                "a\\u{200b}b\\u{feff}\\u{2800}",
+            ),
+            ("a\u{e0041}\u{13441}", "a\\u{e0041}\\u{13441}"),
+            ("a\u{200d}b\u{fe0f}", "a\\u{200d}b\\u{fe0f}"),
+            ("1\u{fe0f}2", "1\\u{fe0f}2"),
+            (
+                "\u{26a0}\u{fe0f}\u{fe0f}\u{200d}",
+                "\u{26a0}\u{fe0f}\\u{fe0f}\\u{200d}",
+            ),
+            ("\u{1f468}\u{200d}x", "\u{1f468}\\u{200d}x"),
+        ] {
+            assert_eq!(readable(text), want);
         }
     }
 }

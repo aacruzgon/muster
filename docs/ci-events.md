@@ -392,7 +392,7 @@ A review is one note: its verdict, the commit it was made on, its text, and each
 | Search | The task, as for any note. A hit never shows a note's text |
 | The history and the stream | The kind and the reporter's name, as for every note |
 | Exports and backups | The whole text, since a restore has to be complete |
-| `muster show ID --notes --outside` | The text, each line quoted, with control and invisible characters written out. Only a person gets it. `musterd` decides by [the `person` rule](procedures.md#security) that decisions have: an agent named `human`, with no launcher. So the orchestrator is refused as well, under its own name. The CLI refuses it too while `MUSTER_TASK` or `MUSTER_TOKEN` is set, and the guard hook refuses it to workers. That stops a mistake, not a hostile agent |
+| `muster show ID --notes --outside` | The text, each line quoted, with control and invisible characters written out, or with `--json` as it was written. Only a person gets it. `musterd` decides by [the `person` rule](procedures.md#security) that decisions have: an agent named `human`, with no launcher. So the orchestrator is refused as well, under its own name. The CLI refuses it too while `MUSTER_TASK` or `MUSTER_TOKEN` is set, and the guard hook refuses it to workers. That stops a mistake, not a hostile agent |
 | The UI | The link and the length. The text comes at a key press, which the UI asks for as the person, with the same characters written out |
 
 ### Who is told of a comment

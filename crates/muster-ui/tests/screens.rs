@@ -719,6 +719,39 @@ fn hostile_text_in_paths_and_addresses_reaches_no_cell() {
     }
 }
 
+/// A note of any kind has what hides in it written out, in its task's view and on the strip of
+/// the agent that wrote it. One from outside shows its length alone.
+#[test]
+fn hidden_characters_in_a_note_of_any_kind_are_seen() {
+    for kind in muster_core::NoteKind::ALL {
+        let outside = kind == muster_core::NoteKind::Outside;
+        let mut s = fixture("task-view");
+        let note = &mut s.details[0].notes.as_mut().unwrap()[0];
+        note.kind = serde_json::from_value(serde_json::to_value(kind).unwrap()).unwrap();
+        note.body = "zebra\u{202e}finch &#x200b;".to_owned();
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let mut canvas = Canvas::new(120, 200, Theme::new(Mode::Light), Pixels::Drawn);
+        let id = "mus-88".parse().unwrap();
+        screens::detail::draw(&model, &mut canvas, Screen::Overview, &id, 0);
+        let page = lines(&canvas.finish());
+        let seen = page.contains("zebra\\u{202e}finch \\u{200b}");
+        assert_eq!(seen, !outside, "{kind:?}: {page}");
+
+        let s = fixture_with(|v| {
+            notes_of(v, "mus-91").push(serde_json::json!({
+                "task": "mus-91", "author": "debian:k12-agents", "kind": kind,
+                "body": "zebra\u{202e}", "created_at": "2026-12-08T17:36:08.000000000Z"
+            }));
+        });
+        let page = text(&s, Screen::Overview, 330, 100);
+        assert_eq!(
+            page.contains("zebra\\u{202e}"),
+            !outside,
+            "{kind:?}: {page}"
+        );
+    }
+}
+
 /// A 4 MiB report of addresses and paths, laid out in the vivid style through the
 /// live view's layout, takes about the time its text takes; the next frame only
 /// paints.
