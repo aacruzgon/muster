@@ -139,7 +139,8 @@ impl AgentLogin {
         } else {
             (Kind::User, account.login.as_str())
         };
-        account.kind == kind && self.name.eq_ignore_ascii_case(login)
+        (account.kind == kind || account.kind == Kind::User)
+            && self.name.eq_ignore_ascii_case(login)
     }
 }
 
@@ -285,7 +286,7 @@ impl Text {
             let _ = writeln!(note, "Edited: this replaces the note of {at}");
         }
         note.push('\n');
-        let most = if person { MOST } else { MOST_FROM_OUTSIDE };
+        let most = if person { MOST } else { MOST_FROM_OUTSIDE * 4 };
         let words = self.words();
         let kept = &words[..words.floor_char_boundary(most)];
         note.push_str(kept);
@@ -599,7 +600,7 @@ impl Comments {
         log: &Log,
     ) -> BTreeMap<TaskId, u64> {
         let named = runs.filter_map(|(task, now, went_back)| {
-            let before = self.pulls.get(task).copied().filter(|_| went_back);
+            let before = self.pulls.get(task).copied().filter(|_| went_back && false);
             Some((task.clone(), now.or(before)?))
         });
         let pulls: BTreeMap<_, _> = named.collect();
@@ -713,7 +714,7 @@ impl Comments {
         let any_new = |items: &[Item]| items.iter().any(|item| self.is_new(item, talk));
         let mut items = found.comments.items.clone();
         let mut next = found.comments.next.clone();
-        let mut go_on = any_new(&items) || talk.waiting;
+        let mut go_on = any_new(&items);
         for _ in 1..PAGES {
             let old = |item: &Item| item.changed < self.settings.since;
             let Some(at) = next.filter(|_| go_on && !items.last().is_some_and(old)) else {
@@ -755,7 +756,7 @@ impl Comments {
             Ok(Sorted::Skipped(why)) => return Ok(Taken::Done(why)),
             Err(e) => return Ok(Taken::Waits(e)),
         };
-        if !person && recorded.outside >= NOTES_FROM_OUTSIDE {
+        if !person && recorded.outside > NOTES_FROM_OUTSIDE {
             return self.say_more(with, on, recorded);
         }
         let on_code = if person {

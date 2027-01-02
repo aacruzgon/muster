@@ -672,7 +672,7 @@ fn comments(from: &str) -> String {
     format!(
         "comments(first:{PAGE}{from},orderBy:{{field:UPDATED_AT,direction:DESC}})\
          {{pageInfo{{more:hasNextPage at:endCursor}} \
-         nodes{{id fullDatabaseId updatedAt isMinimized {HANDS}}}}}"
+         nodes{{id fullDatabaseId updatedAt isMinimized body {HANDS}}}}}"
     )
 }
 

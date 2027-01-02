@@ -730,8 +730,7 @@ fn rungs(
     let claimed = task.claim_epoch.get() > 0 || !claims.is_empty();
     let first_claim = claims.first().map(|c| c.from);
     // What people write on the pull request is no work on the task, a stranger's or the owner's.
-    let relayed =
-        |n: &NoteView| matches!(n.kind.known(), Some(NoteKind::Comment | NoteKind::Outside));
+    let relayed = |n: &NoteView| matches!(n.kind.known(), Some(NoteKind::Outside));
     let worked = notes
         .iter()
         .any(|n| !relayed(n) && first_claim.is_some_and(|at| n.created_at >= at))
