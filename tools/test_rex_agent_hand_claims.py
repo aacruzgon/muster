@@ -263,6 +263,85 @@ class EndedByTheWorkerTest(Base):
         self.assertEqual([c[3] for c in self.muster.of("renew", "p-2")], [again])
 
 
+class GivenUpTest(Base):
+    """A claim that nobody works on, whose release got no answer: released again at each turn of the
+    keeper, and never renewed, or it would be held until the worker ends."""
+
+    def test_one_given_up_as_the_keeper_looks_is_released_later(self):
+        self.worker("claim", "p-2")
+
+        def meanwhile():
+            self.worker("release", "p-2")
+            self.muster.down = {"release"}
+
+        self.muster.after_list = meanwhile
+        self.turn()
+        self.assertEqual(self.holder("p-2"), NAME)
+        self.assertFalse(self.turn())
+        self.assertEqual(self.muster.leases, [("renew", "p-1", "15m")])
+        self.assertEqual(self.holder("p-2"), NAME)
+        self.muster.down = set()
+        self.assertFalse(self.turn())
+        self.assertEqual(self.muster.leases, [("renew", "p-1", "15m")])
+        self.assertEqual((self.holder("p-2"), self.kept()), (None, []))
+
+    def test_it_isnt_told_to_the_worker_as_one_it_claimed(self):
+        self.muster.down = {"release"}
+        self.worker_gives_up("p-2")
+        self.end_own_task()
+        self.liveness = "dead"
+        self.turn()
+        self.muster.down = set()
+        self.assertTrue(self.turn())
+        self.assertEqual(self.holder("p-2"), None)
+        self.assertEqual(self.hook("prompt"), "")
+
+    def worker_gives_up(self, tid):
+        claim = self.ra.claim_record(self.worker("claim", tid), NAME, "15m")
+        self.assertEqual(self.ra.give_up_claim(self.d, tid, claim).returncode, 6)
+
+
+class RetaskTest(retask.Base):
+    def setUp(self):
+        super().setUp()
+        self.fake = Muster(time.time)
+        del self.fake.tasks["q-3"]
+        self.fake.tasks["p-1"]["holder"] = retask.NAME
+        patch = mock.patch.object(self.ra, "muster", self.fake)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def turns(self, n):
+        self.keeper = os.getpid()
+        self.fake.leases = []
+        for _ in range(n):
+            self.assertFalse(self.ra.lease_keep_once(self.d, retask.NAME, lambda text: None))
+        return [x for x in self.fake.leases if x[1] == "p-1"]
+
+    def test_the_old_task_isnt_kept_when_its_release_got_no_answer(self):
+        self.fake.down = {"release"}
+        got, code, err = self.retask(release=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("couldn't release", got["previous"]["claim"])
+        self.assertEqual(self.turns(2), [])
+        self.assertEqual(self.fake.tasks["p-1"]["holder"], retask.NAME)
+        self.fake.down = set()
+        self.assertEqual(self.turns(1), [])
+        self.assertEqual(self.fake.tasks["p-1"]["holder"], None)
+
+    def test_nor_when_the_retask_was_cut_off_before_the_release(self):
+        with mock.patch.object(self.ra, "deliver", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.retask(release=True)
+        self.assertEqual(self.turns(1), [])
+        self.assertEqual(self.fake.tasks["p-1"]["holder"], None)
+        self.assertEqual(self.fake.tasks["p-2"]["holder"], retask.NAME)
+
+    def test_a_release_that_went_through_leaves_nothing_to_do(self):
+        self.assertEqual(self.retask(release=True)[1], 0)
+        self.assertEqual(self.ra.read_kept(self.d)["claims"], {})
+
+
 class DeadWorkerTest(Base):
     def test_it_gives_back_every_claim_after_two_looks(self):
         self.worker("claim", "p-2")
@@ -298,6 +377,37 @@ class DeadWorkerTest(Base):
             self.assertFalse(self.turn())
         self.assertEqual(self.holder("p-2"), NAME)
         self.assertTrue(self.turn())
+
+    def test_a_resume_prompt_or_turns_end_between_two_dead_looks_starts_over(self):
+        self.end_own_task()
+        self.worker("claim", "p-2")
+        for alive in (lambda: self.ra.muster_renew(self.d, "resume", even_ended=True),
+                      lambda: self.hook("prompt"),
+                      lambda: self.ra.muster_turn_report(self.d, "done")):
+            self.liveness = "dead"
+            self.assertFalse(self.turn())
+            alive()
+            self.assertFalse(self.turn(120), "given back on the first dead look since")
+            self.assertEqual(self.holder("p-2"), NAME)
+            alive()
+
+    def test_a_worker_in_a_turn_that_holds_nothing_is_gone_after_two_looks(self):
+        self.end_own_task()
+        self.liveness = "dead"
+        self.assertFalse(self.turn())
+        self.assertEqual(self.ra.load_status(self.d)["state"], "working")
+        self.assertTrue(self.turn())
+        self.assertEqual(self.ra.load_status(self.d)["state"], "exited")
+
+    def test_a_second_give_back_at_the_same_moment_leaves_the_worker_told(self):
+        # `status` and the keeper each read the claim before either gave it back.
+        self.worker("claim", "p-2")
+        self.turn()
+        both = self.ra.kept_claims(self.d)
+        with mock.patch.object(self.ra, "kept_claims", lambda d: dict(both)):
+            self.assertEqual(len(self.ra.release_hand_claims(self.d, "note", dead=True)[0]), 1)
+            self.assertEqual(self.ra.release_hand_claims(self.d, "note", dead=True), ([], []))
+        self.assertIn("You no longer hold p-2", self.ra.claim_news(self.d))
 
     def test_nothing_is_renewed_or_given_back_while_rex_cant_be_asked(self):
         self.worker("claim", "p-2")
@@ -386,6 +496,78 @@ class CloseTest(Base):
         self.end_own_task()
         self.muster.down = {"release"}
         self.assertIn("couldn't release Muster task p-2", self.close())
+
+
+class LeaseNoticeTest(Base):
+    def tell(self, *lines):
+        """`rex-agent tell` of a push from musterd: the text that reached the worker."""
+        sent = []
+        self.ra.tell_notices(NAME, "\n".join("[muster #%d] %s" % (i + 1, l)
+                                             for i, l in enumerate(lines)),
+                             lambda text: sent.append(text) or "sent")
+        return "\n".join(sent)
+
+    def setUp(self):
+        super().setUp()
+        self.worker("claim", "p-2")
+        self.turn()
+        self.muster.calls = []
+
+    def test_one_about_a_claim_made_by_hand_is_answered_by_renewing_it(self):
+        self.assertEqual(self.tell("p-2: the claim expired"), "")
+        self.assertEqual((len(self.muster.of("renew", "p-2")), self.muster.of("renew", "p-1")),
+                         (1, []))
+
+    def test_each_task_of_one_push_is_renewed(self):
+        self.assertEqual(self.tell("p-1: the lease ends in 4m", "p-2: the lease ends in 4m"), "")
+        self.assertEqual([len(self.muster.of("renew", t)) for t in ("p-1", "p-2")], [1, 1])
+
+    def test_only_what_was_renewed_is_answered(self):
+        self.muster.tasks["p-2"].update(holder="another", token="theirs")
+        said = self.tell("p-1: the lease ends in 4m", "p-2: the claim expired")
+        self.assertEqual(said, "[muster #2] p-2: the claim expired")
+        self.liveness = "dead"
+        self.assertIn("p-1", self.tell(*["p-9: the lease ends in 4m"] * 2,
+                                       "p-1: the lease ends in 4m"))
+
+    def test_a_claim_nobody_works_on_isnt_renewed_for_a_notice(self):
+        claim = self.ra.kept_claims(self.d)["p-2"]
+        self.muster.down = {"release"}
+        self.ra.give_up_claim(self.d, "p-2", claim)
+        self.tell("p-2: the lease ends in 4m")
+        self.assertEqual(self.muster.of("renew", "p-2"), [])
+
+
+class FanoutTest(Base):
+    def next(self):
+        f = {"options": {"skip_label": [], "label": [], "spawn": []}, "workers": [], "skip": [],
+             "failed": {}}
+        with mock.patch.object(self.ra, "fanout_ready", lambda f: [{"id": "p-2"}, {"id": "q-3"}]), \
+                mock.patch.object(self.ra, "fanout_restored", lambda f, t: 0):
+            return self.ra.fanout_next(f)[0]["id"]
+
+    def test_a_task_a_worker_claimed_by_hand_isnt_handed_out_while_its_lease_lapsed(self):
+        self.worker("claim", "p-2")
+        self.turn()
+        self.assertEqual(self.next(), "q-3")
+        self.muster.down = {"release"}
+        self.ra.give_up_claim(self.d, "p-2", self.ra.kept_claims(self.d)["p-2"])
+        self.assertEqual(self.next(), "p-2", "nobody works on it")
+
+
+class TokenTest(Base):
+    def test_a_kept_claims_token_is_one_that_no_comment_may_hold(self):
+        self.worker("claim", "p-2")
+        self.turn()
+        token = self.muster.tasks["p-2"]["token"]
+        # Never the user's own token files, nor this process's own claim.
+        with mock.patch.object(self.ra, "_real_home", lambda: self.tmp.name), \
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.tmp.name}):
+            os.environ.pop("MUSTER_TOKEN", None)
+            self.assertTrue(any(t == token for _, t in self.ra.muster_tokens()))
+            self.ra.write_atomic(os.path.join(self.d, self.ra.KEPT_CLAIMS), "{")
+            with self.assertRaises(self.ra.CommentError):
+                self.ra.muster_tokens()
 
 
 class ListCallTest(launch.Base):
