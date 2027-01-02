@@ -6321,30 +6321,57 @@ def _body_read(value, command):
     return value if not re.search(r"[$`]", value) or "'%s'" % value in command else None
 
 
-def _edit_mentions(seg):
-    """Whether SEG writes a mention of a coding agent into the body of an issue or a pull request that
-    it edits. A body from a file is not read: that is how a worker writes its pull request's."""
+def _body_text(value, typed, command):
+    """The text of the body that VALUE gives in COMMAND, or None where it can't be read (_body_read),
+    where gh reads `@FILE` (TYPED, as of `-F`), and where it is empty or `{}`: where xargs puts what it
+    reads."""
+    if value in ("", "{}") or typed and value.startswith("@"):
+        return None
+    return _body_read(value, command)
+
+
+def _edit_mentions(seg, command):
+    """What SEG, of COMMAND, writes into the body of an issue or a pull request that it edits:
+    _MENTIONS for a mention of a coding agent, _BODY_UNREAD for a GraphQL body that can't be read, else
+    None. A body that `gh pr edit` or a REST call takes from a file or a variable is not read: that is
+    how a worker writes its pull request's."""
     if os.path.basename(seg[0]) != "gh":
-        return False
+        return None
     args = _gh_words(seg[1:])
     if args[:1] == ["api"]:
         path, method, flags = _gh_api(args)
-        return (method not in ("GET", "HEAD", "DELETE") and bool(re.search(r"(?:\A|/)(?:issues|pulls)/[^/]+\Z", _gh_api_route(path)))
-                and any(flag in ("-f", "-F", "--raw-field", "--field") and field.startswith("body=")
-                        and _MENTION.search(field) for flag, field in flags))
+        route = _gh_api_route(path)
+        fields = [(flag, *field.partition("=")[::2]) for flag, field in flags
+                  if flag in ("-f", "-F", "--raw-field", "--field")]
+        if route == "graphql":
+            query = " ".join(value for _, name, value in fields if name == "query")
+            if not re.search(r"\bupdate(?:Issue|PullRequest)\b", query):
+                return None
+            if any(_MENTION.search(value) for _, _, value in fields):
+                return _MENTIONS
+            held = set(re.findall(r"\bbody\s*:\s*\$(\w+)", query))  # the variables that hold a body
+            unread = any(("body" in name or name in held)
+                         and _body_text(value, flag in ("-F", "--field"), command) is None
+                         for flag, name, value in fields if name != "query")
+            return _BODY_UNREAD if unread else None
+        edits = method not in ("GET", "HEAD", "DELETE") and re.search(r"(?:\A|/)(?:issues|pulls)/[^/]+\Z", route)
+        written = any(name == "body" and _MENTION.search(value) for _, name, value in fields)
+        return _MENTIONS if edits and written else None
     words, flags = _flags(args, "bFtBmR", {"--body", "--body-file", "--title", "--base", "--milestone", "--repo"})
-    return words[1:2] == ["edit"] and words[:1] in (["pr"], ["issue"]) and any(
-        flag in ("-b", "--body") and _MENTION.search(value) for flag, value in flags)
+    written = any(flag in ("-b", "--body") and _MENTION.search(value) for flag, value in flags)
+    return _MENTIONS if written and words[1:2] == ["edit"] and words[:1] in (["pr"], ["issue"]) else None
 
 
 def mention_rule(command):
     """Whether COMMAND posts a comment or a review on GitHub that mentions a coding agent, which starts
-    it, or writes one into an edited body (_MENTIONS), or posts one whose body can't be read
-    (_BODY_UNREAD). None if neither."""
+    it, or writes one into an edited body (_MENTIONS), or posts one, or edits a body by GraphQL, with
+    a body that can't be read (_BODY_UNREAD). None if neither."""
     unread = False
     for cmd in _commands(command):
-        if _edit_mentions(cmd.words):
+        edited = _edit_mentions(cmd.words, command)
+        if edited == _MENTIONS:
             return _MENTIONS
+        unread = unread or edited == _BODY_UNREAD
         found = gh_comment(cmd.words)
         if not found:
             continue
@@ -6369,9 +6396,7 @@ def mention_rule(command):
             bodies = [(value, False, True) for flag, value in flags if flag in ("-b", "--body")]
             unread = unread or any(flag in ("-F", "--body-file", "-e", "--editor") for flag, _ in flags)
         for value, typed, body in bodies:
-            # An empty one or `{}` is where xargs puts what it reads.
-            empty = value in ("", "{}")
-            text = None if empty or typed and value.startswith("@") else _body_read(value, command)
+            text = _body_text(value, typed, command)
             if _MENTION.search(value if text is None else text):
                 return _MENTIONS
             unread = unread or body and text is None
@@ -6485,7 +6510,7 @@ def beyond_rule(command, cwd):
         return _ASSIGNS
     if (has("gh", "comment|review|comments|replies|reviews|graphql|--comment")
             or has("gh", "close|reopen", r"-[a-z]*c\w*") or has("gh", "edit", "-b|--body")
-            or has("gh", "api", "body")) and _MENTION.search(text) and worker_pr_only_repo(cwd):
+            or has("gh", "api", "body(?==)")) and _MENTION.search(text) and worker_pr_only_repo(cwd):
         return _MENTIONS
     if (has("merge-pr") or has("gh", "pr", "merge")
             or has("gh", "api", "merge|merges|merge-upstream|update-branch|refs|contents|protection|rulesets|"
@@ -6561,7 +6586,8 @@ def _broken_rule(command, cwd):
         return ("rex-agent blocked this command (%s): a mention such as @copilot starts a coding agent, "
                 "and workers start none. %s" % (what, "Write the name without the `@`, in code too."
                 if what == _MENTIONS else "A file, a variable or the editor may hold one: post with "
-                "`rex-agent comment`, or write the body in the command."))
+                "`rex-agent comment`, or write the body in the command. A pull request's own body goes "
+                "in with `gh pr edit --body-file`."))
     what = persons_decision(command)
     if what:
         return ("rex-agent blocked this command (decision %s): only the user answers a decision "

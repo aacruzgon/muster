@@ -924,6 +924,8 @@ class GuardShellTest(launch.Base):
         """A mention starts one, and a body that can't be read may hold one."""
         mentions, unread = "mentioning a coding agent", "a comment that can't be read"
         api = "gh api repos/o/r/issues/5/comments"
+        edit = "gh api graphql -f query='mutation($b: String!) { updateIssue(input: {body: $b}) { x } }'"
+        whole = "gh api graphql -f query='mutation($in: X!) { updatePullRequest(input: $in) { x } }'"
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
             for command, what in (
                     ("gh pr comment 5 --body '@copilot fix it'", mentions), ("gh pr comment 5 -b 'please, @Copilot.'", mentions),
@@ -955,6 +957,13 @@ class GuardShellTest(launch.Base):
                     ("gh api -X PATCH repos/o/r/issues/5 -f body='@copilot'", mentions),
                     ("gh api repos/o/r/issues/5 -f body='@copilot'", mentions),
                     ("gh api -X PATCH repos/o/r/pulls/5 -F body='_@cursor_'", mentions),
+                    ("""gh api graphql -f query='mutation { updateIssue(input: {id: "x", body: "@copilot"}) { x } }'""", mentions),
+                    ("gh api graphql -f query='mutation($b: String!) { updatePullRequest(input: {body: $b}) { x } }' -f b='@claude'", mentions),
+                    # By GraphQL, a body that can't be read is refused, and a whole input is read.
+                    (edit + ' -f b="$B"', unread), (edit + " -F b=@f", unread), (edit + " -f b={}", unread),
+                    (edit + " -f b=", unread), (edit + ' -f b="$(cat f)"', unread),
+                    (whole + " -f 'in[body]=@copilot'", mentions), (whole + " -f 'in[body]='", unread),
+                    (whole + ' -f in[body]="$B"', unread),
                     ("gh pr comment 5 -b ''", unread), ("%s -f body={}" % api, unread), ('gh pr close 5 -c ""', unread),
                     # Where xargs puts what it reads.
                     ("echo x | xargs -I{} gh pr comment 5 -b {}", unread), ("echo x | xargs gh pr comment 5 -b", unread),
@@ -981,6 +990,10 @@ class GuardShellTest(launch.Base):
                     "gh pr review 5 --approve", "gh pr close 5", "gh pr create -t x -b '@copilot'", "gh issue create -t x -b '@claude'",
                     "%s --jq '.[].body'" % api, "gh api -X DELETE repos/o/r/issues/comments/7",
                     """gh api graphql -f query='mutation($t: ID!) { resolveReviewThread(input: {threadId: $t}) { x } }' -f t=\"$T\"""",
+                    """gh api graphql -f query='mutation { updateIssue(input: {id: "x", body: "copilot"}) { x } }'""",
+                    edit + " -f b=done", whole + " -f 'in[title]=t'",
+                    """gh api graphql -f query='mutation { createIssue(input: {title: "t", body: "@copilot"}) { x } }'""",
+                    "gh api graphql -f query='mutation($id: ID!) { updatePullRequest(input: {pullRequestId: $id}) { x } }' -f id=\"$ID\"",
                     "git commit -m '@copilot'"):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
             for command in ("{ c='gh pr comment 5 -b @copilot'; }", "$GH pr comment 5 -b '@copilot'",
@@ -988,7 +1001,7 @@ class GuardShellTest(launch.Base):
                             "$GH issue edit 5 -b '@claude'", "{ c='gh api -X PATCH repos/o/r/issues/5 -f body=@copilot'; }"):
                 self.assertIn("(%s, in a form" % mentions, self.ra.guard_reason(command, self.tmp.name) or "", command)
             for command in ("{ gh pr view 5; echo @copilot; }", "$GH pr comment 5 -b 'copilot'",
-                            "{ gh pr edit 5 --add-reviewer @copilot; }"):
+                            "{ gh pr edit 5 --add-reviewer @copilot; }", "{ gh api repos/o/r/issues/5 --jq .body | rg '@claude'; }"):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
             self.assertIsNone(self.ra.guard_reason("gh pr comment 5 -b '@copilot'", self.tmp.name))
