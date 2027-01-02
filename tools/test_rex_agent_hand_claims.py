@@ -296,6 +296,24 @@ class GivenUpTest(Base):
         self.assertEqual(self.holder("p-2"), None)
         self.assertEqual(self.hook("prompt"), "")
 
+    def test_it_stays_given_up_when_the_keeper_was_taking_it_up_meanwhile(self):
+        # A retask fails after the keeper has claimed the task, before it writes that down.
+        self.worker("claim", "p-2")
+        record = self.ra.claim_record
+
+        def given_up_first(*a):
+            claim = record(*a)
+            self.muster.down = {"release"}
+            self.ra.give_up_claim(self.d, "p-2", claim)
+            return claim
+
+        with mock.patch.object(self.ra, "claim_record", given_up_first):
+            self.turn()
+        self.muster.down = set()
+        self.turn()
+        self.assertEqual(self.muster.leases, [("renew", "p-1", "15m")])
+        self.assertEqual(self.holder("p-2"), None)
+
     def worker_gives_up(self, tid):
         claim = self.ra.claim_record(self.worker("claim", tid), NAME, "15m")
         self.assertEqual(self.ra.give_up_claim(self.d, tid, claim).returncode, 6)
@@ -336,6 +354,30 @@ class RetaskTest(retask.Base):
         self.assertEqual(self.turns(1), [])
         self.assertEqual(self.fake.tasks["p-1"]["holder"], None)
         self.assertEqual(self.fake.tasks["p-2"]["holder"], retask.NAME)
+
+    def test_nor_is_the_new_task_when_the_retask_failed_and_its_release_got_no_answer(self):
+        # One outage stops both the brief and the release of the claim just made.
+        fake = self.fake
+
+        def muster(args, **kw):
+            p = fake(args, **kw)
+            if "claim" in args:
+                fake.down = {"show", "release"}
+            return p
+
+        with mock.patch.object(self.ra, "muster", muster):
+            self.assertNotEqual(self.retask(release=True)[1], 0)
+        self.assertEqual(fake.tasks["p-2"]["holder"], retask.NAME)
+        fake.down = set()
+        self.turns(2)
+        self.assertEqual([x for x in fake.leases if x[1] == "p-2"], [])
+        self.assertEqual(fake.tasks["p-2"]["holder"], None)
+        self.assertEqual(fake.tasks["p-1"]["holder"], retask.NAME)
+
+    def test_a_task_given_back_that_it_is_retasked_to_isnt_said_to_be_lost(self):
+        self.ra.change_kept(self.d, "p-2", given_back=True)
+        self.assertEqual(self.retask(release=True)[1], 0)
+        self.assertEqual(self.ra.claim_news(self.d), "")
 
     def test_a_release_that_went_through_leaves_nothing_to_do(self):
         self.assertEqual(self.retask(release=True)[1], 0)
@@ -527,6 +569,15 @@ class LeaseNoticeTest(Base):
         self.assertEqual((len(self.muster.of("renew", "p-2")), self.muster.of("renew", "p-1")),
                          (1, []))
 
+    def test_the_look_it_takes_starts_the_dead_looks_over(self):
+        self.liveness = "dead"
+        self.turn()
+        self.liveness = "alive"
+        self.tell("p-2: the claim expired")
+        self.liveness = "dead"
+        self.assertFalse(self.turn(120))
+        self.assertEqual(self.holder("p-2"), NAME)
+
     def test_each_task_of_one_push_is_renewed(self):
         self.assertEqual(self.tell("p-1: the lease ends in 4m", "p-2: the lease ends in 4m"), "")
         self.assertEqual([len(self.muster.of("renew", t)) for t in ("p-1", "p-2")], [1, 1])
@@ -577,6 +628,15 @@ class TokenTest(Base):
             self.ra.write_atomic(os.path.join(self.d, self.ra.KEPT_CLAIMS), "{")
             with self.assertRaises(self.ra.CommentError):
                 self.ra.muster_tokens()
+
+
+    def test_it_is_cut_out_of_a_report(self):
+        self.worker("claim", "p-2")
+        token = self.muster.tasks["p-2"]["token"] = "4c" * 32
+        self.turn()
+        self.ra.muster_turn_report(self.d, "I hold token-one and %s." % token)
+        [(_, _, _, _, note)] = self.muster.of("note", "p-1")
+        self.assertEqual(note, "I hold [MUSTER_TOKEN] and [MUSTER_TOKEN].\n")
 
 
 class ListCallTest(launch.Base):
