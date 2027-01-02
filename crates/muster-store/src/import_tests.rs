@@ -114,6 +114,36 @@ fn a_plan_checks_the_root_and_drops_a_rank_with_no_parent() {
     );
 }
 
+/// Two notes of one source on a task are refused at the second's line. The same source on another
+/// task, and notes with none, are not.
+#[test]
+fn a_repeated_source_is_refused_at_its_line() {
+    let note = |task: &str, source: Option<&str>| muster_core::Note {
+        task: task.parse().unwrap(),
+        author: "mac:a".parse().unwrap(),
+        kind: muster_core::NoteKind::Comment,
+        body: "text".into(),
+        created_at: Timestamp::now(),
+        source: source.map(|s| s.parse().unwrap()),
+    };
+    let mut file = file("a", 2);
+    file.notes.push((4, note("a-1", Some("s"))));
+    file.notes.push((5, note("a-2", Some("s"))));
+    file.notes.push((6, note("a-1", None)));
+    file.notes.push((7, note("a-1", None)));
+    assert!(file.plan(&Existing::default()).is_ok());
+    file.notes.push((8, note("a-1", Some("s"))));
+    let refused = file.plan(&Existing::default()).unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            StoreError::Import { line: 8, source: ImportError::RepeatedSource(id) }
+                if id.to_string() == "a-1"
+        ),
+        "{refused:?}"
+    );
+}
+
 /// The rows of a batch take several times its tasks' memory, so a batch ends at about a
 /// mebibyte. One task always fits, and none is lost.
 #[test]

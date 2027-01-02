@@ -1145,10 +1145,14 @@ impl Fx {
     }
 
     async fn note(&mut self, who: &str, task: &TaskId) {
+        self.note_of(NoteKind::Progress, who, task, "hello").await;
+    }
+
+    async fn note_of(&mut self, kind: NoteKind, who: &str, task: &TaskId, body: &str) {
         let ctx = self.ctx(who);
         let _ = self
             .mem
-            .add_note(&ctx, task, NoteKind::Progress, "hello".into(), None, &rsp)
+            .add_note(&ctx, task, kind, body.into(), None, &rsp)
             .await
             .unwrap();
     }
@@ -1248,6 +1252,43 @@ async fn the_holder_and_subscribers_are_told_once_each() {
         [(NoticeKind::Claimed, task.to_string())]
     );
     assert!(fx.inbox("mac:web").await.is_empty(), "expected nothing");
+}
+
+/// A person's comment on the pull request reaches the holder as `note_added`, and who names
+/// `comment` as that; one from outside isn't told to the holder. No notice holds a word of
+/// either, or who wrote it: each is compared whole.
+#[tokio::test]
+async fn a_comment_is_told_by_what_kind_of_note_it_is() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let task = fx.task().await;
+    fx.watch("mac:orch", Some("uwb"), &[NoticeKind::Comment])
+        .await;
+    let _ = fx.claim("mac:w1", &task).await;
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for kind in [NoteKind::Comment, NoteKind::Outside] {
+        fx.note_of(kind, "pc:stranger", &task, "zebrafinch").await;
+    }
+    let lines = |notices: &[Notice]| -> Vec<String> {
+        for notice in notices {
+            let whole = serde_json::to_string(&crate::inbox::view(notice)).unwrap();
+            assert!(!whole.contains("zebrafinch"), "{whole}");
+            assert!(!whole.contains("stranger"), "{whole}");
+        }
+        notices.iter().map(muster_core::summary).collect()
+    };
+    assert_eq!(
+        lines(&fx.settle("mac:orch", 2).await),
+        [
+            format!("{task}: a person commented on the pull request"),
+            format!("{task}: somebody from outside commented, for a person to read"),
+        ]
+    );
+    assert_eq!(
+        lines(&fx.inbox("mac:w1").await),
+        [format!("{task}: another agent added a note")]
+    );
 }
 
 /// Closing a task's last blocker makes it ready: a `ready` naming the close's event.

@@ -89,11 +89,11 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(
             report.applied,
-            (1..=22).map(SchemaVersion).collect::<Vec<_>>()
+            (1..=23).map(SchemaVersion).collect::<Vec<_>>()
         );
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, []);
-        assert_eq!(report.before, Some(SchemaVersion(22)));
+        assert_eq!(report.before, Some(SchemaVersion(23)));
 
         // The files themselves, a second time, through root, into the STRICT database.
         let initial = server.sql(MIGRATIONS[0].text()).await.unwrap();
@@ -148,7 +148,8 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
                 "0019_agent_orchestrator",
                 "0020_roadmap",
                 "0021_event_archive_later",
-                "0022_note_source"
+                "0022_note_source",
+                "0023_outside_withheld"
             ])
         );
 
@@ -192,7 +193,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
         };
         // A newer binary's migration, recorded.
         server
-            .sql("CREATE schema_migration:23 SET name = '0023_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:24 SET name = '0024_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
@@ -200,8 +201,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 e,
                 MigrateError::DatabaseNewer {
-                    database: SchemaVersion(23),
-                    binary: SchemaVersion(22),
+                    database: SchemaVersion(24),
+                    binary: SchemaVersion(23),
                 }
             ),
             "{e:?}"
@@ -218,8 +219,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::Newer {
-                    database: SchemaVersion(23),
-                    binary: SchemaVersion(22)
+                    database: SchemaVersion(24),
+                    binary: SchemaVersion(23)
                 })
             ),
             "{source:?}"
@@ -244,7 +245,7 @@ fn an_unmigrated_database_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::NotMigrated {
-                    binary: SchemaVersion(22)
+                    binary: SchemaVersion(23)
                 })
             ),
             "{source:?}"
@@ -302,7 +303,7 @@ fn a_wrong_schema_version_is_told_from_a_transient_failure() {
         let _ = migrate::migrate(&admin).await.unwrap();
         assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
         server
-            .sql("CREATE schema_migration:23 SET name = '0023_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:24 SET name = '0024_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = SurrealStore::open(as_user(&server, &musterd))
@@ -872,6 +873,58 @@ fn the_note_source_migration_widens_three_sets_and_keeps_every_row() {
             ]
         );
         assert_eq!(notes[4].source.as_ref().unwrap().as_str().len(), 300);
+    });
+}
+
+/// `0023_outside_withheld.surql` over rows of schema 22, a note from outside among them: it sends
+/// nothing, and every row and every definition is as it was. Once it is recorded, a binary that
+/// carries only the migrations before it is refused the database: that one would show the note's
+/// text to every agent.
+#[test]
+fn the_outside_text_migration_changes_nothing_and_refuses_the_binary_before_it() {
+    run(|| async {
+        let Some((server, admin)) = server().await else {
+            return;
+        };
+        let options = migrate::MigrateOptions::default();
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..22], options)
+            .await
+            .unwrap();
+        server.sql(NOTES_BEFORE_SOURCES).await.unwrap();
+        server
+            .sql(
+                "CREATE note:o SET task = task:['app', 1], author = 'pc:ci-reporter', \
+                   kind = 'outside', body = 'from a stranger', created_at = time::now(), \
+                   task_rev = 4, task_seq = 0, source = 'a link'",
+            )
+            .await
+            .unwrap();
+        let rows = "SELECT * FROM project, task, note, subscription, notice";
+        let before = server.sql(rows).await.unwrap()[0].clone();
+        assert_eq!(before.as_array().unwrap().len(), 8);
+        let schema = migrate::read_schema(&admin).await.unwrap();
+
+        assert_eq!(MIGRATIONS[22].requests(), [""; 0]);
+        let report = migrate::migrate_with(&admin, &MIGRATIONS[..23], options)
+            .await
+            .unwrap();
+        assert_eq!(report.applied, [SchemaVersion(23)]);
+        assert_eq!(server.sql(rows).await.unwrap()[0], before);
+        assert_eq!(migrate::read_schema(&admin).await.unwrap(), schema);
+
+        let e = migrate::migrate_with(&admin, &MIGRATIONS[..22], options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                e,
+                MigrateError::DatabaseNewer {
+                    database: SchemaVersion(23),
+                    binary: SchemaVersion(22),
+                }
+            ),
+            "{e:?}"
+        );
     });
 }
 

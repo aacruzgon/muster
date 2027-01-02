@@ -335,6 +335,37 @@ fn a_notes_source_is_optional_and_checked_at_the_boundary() {
     assert_eq!(view["source"], "s");
 }
 
+/// The text of a note from outside is withheld unless the answer asks for the whole note: in its
+/// place there is its length, and `withheld` says so. Every other kind keeps its text.
+#[test]
+fn a_note_from_outside_is_shown_without_its_text() {
+    for kind in muster_core::NoteKind::ALL {
+        let note = muster_core::Note {
+            task: "uwb-1".parse().unwrap(),
+            author: "pc:ci-reporter".parse().unwrap(),
+            kind,
+            body: "ñandú\n".into(),
+            created_at: t0(),
+            source: Some("s".parse().unwrap()),
+        };
+        let whole = NoteView::whole(&note);
+        assert_eq!((whole.body.as_str(), whole.withheld), ("ñandú\n", false));
+        let shown = NoteView::from(&note);
+        if kind == muster_core::NoteKind::Outside {
+            let line = "Withheld: 6 characters from outside, for a person to read.";
+            assert_eq!((shown.body.as_str(), shown.withheld), (line, true));
+            let rest = NoteView {
+                body: whole.body.clone(),
+                withheld: false,
+                ..shown
+            };
+            assert_eq!(rest, whole, "only the text differs");
+        } else {
+            assert_eq!(shown, whole, "{kind:?}");
+        }
+    }
+}
+
 #[test]
 fn a_bad_project_name_is_refused_at_the_boundary() {
     let body = |name: &str| {

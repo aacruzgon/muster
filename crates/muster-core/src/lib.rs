@@ -28,7 +28,7 @@ mod subscription;
 mod task;
 mod task_text;
 
-pub use agent::{Agent, AgentKind};
+pub use agent::{Agent, AgentKind, is_person};
 pub use brief::{Brief, BriefNeighbour, BriefNote, BriefPlace};
 pub use display::DisplayStatus;
 pub use error::{ExitCode, UnknownExitCode};
@@ -55,7 +55,7 @@ pub use machine::{
     GpuReading, MachineReading, MachineReadingError, MachineSample, MachineState, MemoryLevel,
     Strain, assess_machine,
 };
-pub use note::{Note, NoteKind, NoteSource, NoteSourceError};
+pub use note::{Note, NoteKind, NoteSource, NoteSourceError, quoted, withheld_text, written_out};
 pub use notice::{
     HealthChange, HealthLevel, HolderOnly, INBOX_PAGE, InboxWait, InboxWaitError, NewNotice,
     Notice, NoticeDetail, NoticeKind, NoticeNumber, NoticeShape, PushTarget, PushTargetError,
@@ -64,7 +64,7 @@ pub use notice::{
 pub use notify::{
     EventFacts, PushBatch, deferral_source, event_notices, event_source, lease_expiring,
     lease_source, lease_warning_due, ready_notices, revision_source, snapshot_blocked_on,
-    snapshot_holder, subscribers, summary,
+    snapshot_holder, snapshot_note_kind, subscribers, summary,
 };
 pub use procedure::*;
 pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};

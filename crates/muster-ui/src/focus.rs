@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
 use muster_api::{AgentView, Growing, LinkView, NoteView, TaskDetail, TaskView};
-use muster_core::{AgentId, LinkKind, NoteKind, Revision, TaskId};
+use muster_core::{AgentId, LinkKind, NoteKind, Revision, TaskId, withheld_text, written_out};
 use serde::{Deserialize, Serialize};
 
 use crate::snapshot::{Answer, Dossiers, Snapshot};
@@ -28,6 +28,32 @@ pub enum Focus {
     Agent(AgentId),
     /// Everything that needs you, which the overview may have no room for. The poll has it all.
     NeedsYou,
+    /// What people from outside wrote on a task's pull request. Its text is in no snapshot: the
+    /// live view reads it as you, when you ask, and keeps it only while this is open.
+    Outside(TaskId),
+}
+
+/// Whether `n` is what somebody from outside wrote, which `musterd` withholds.
+pub fn is_outside(n: &NoteView) -> bool {
+    n.kind.known() == Some(&NoteKind::Outside)
+}
+
+/// What a screen says of a note from outside: its length and where it was written, never its
+/// text, whatever the server sent. None for any other note.
+pub fn outside_line(n: &NoteView) -> Option<String> {
+    if !is_outside(n) {
+        return None;
+    }
+    let mut line = if n.withheld {
+        written_out(&n.body)
+    } else {
+        withheld_text(n.body.chars().count() as u64)
+    };
+    if let Some(source) = &n.source {
+        line.push(' ');
+        line.push_str(&written_out(source.as_str()));
+    }
+    Some(line)
 }
 
 impl Focus {
@@ -37,6 +63,7 @@ impl Focus {
             Self::Task(id) => format!("@{id}"),
             Self::Agent(id) => format!("@agent/{id}"),
             Self::NeedsYou => "@needs-you".to_owned(),
+            Self::Outside(id) => format!("@{id}/outside"),
         }
     }
 }
@@ -315,7 +342,7 @@ pub fn wanted(snapshot: &Snapshot, focus: &Focus, now: Timestamp) -> Vec<(TaskId
                 push(t);
             }
         }
-        Focus::NeedsYou => {}
+        Focus::NeedsYou | Focus::Outside(_) => {}
     }
     out
 }

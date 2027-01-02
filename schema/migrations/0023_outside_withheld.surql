@@ -1,0 +1,7 @@
+-- Nothing in the schema changes here, and no request is sent: only this file's number is recorded
+-- (docs/data-model.md, "The outside text migration"; docs/versioning.md, "Schema migrations").
+--
+-- The musterd that brings it is the first to withhold the text of an `outside` note, what somebody
+-- who can't write to the repository wrote on a pull request. The one that brought schema 22 would
+-- give that text to every agent that reads the task. A musterd refuses a database that records a
+-- migration it doesn't know, so once this one is recorded, nobody can go back to that build on it.

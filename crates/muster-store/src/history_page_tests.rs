@@ -82,8 +82,9 @@ fn history_pages_are_index_range_scans_from_the_cursor() {
     });
 }
 
-/// The look for a note of one source seeks `note_source` by both of its fields, and a task's
-/// notes are still read from `note_task`, which has their order.
+/// The look for a note of one source seeks `note_source` by both of its fields, so it reads one
+/// entry however many tasks have a note of that source, and a task's notes are read from
+/// `note_task`, never from the other.
 #[test]
 fn a_notes_source_is_sought_in_its_own_index() {
     run(|| async {
@@ -99,14 +100,20 @@ fn a_notes_source_is_sought_in_its_own_index() {
             .unwrap();
         let conn = raw_conn(&editor);
         let id: TaskId = "uwb-1".parse().unwrap();
-        for (sql, index) in [(NOTE_OF_SOURCE, "note_source"), (NOTES, "note_task")] {
+        for (sql, seek) in [
+            (
+                NOTE_OF_SOURCE,
+                "index: note_source, access: ['s', task:['uwb', 1]]",
+            ),
+            (NOTES, "index: note_task,"),
+        ] {
             let stmt = Stmt::new(sql)
                 .bind(ID, task_record(&id))
                 .bind(SOURCE, "s".to_owned());
             let plan = conn.explain(stmt).await;
             let scan = plan.lines().last().unwrap_or_default();
             assert!(
-                scan.contains("IndexScan") && scan.contains(index),
+                scan.contains("IndexScan") && scan.contains(seek),
                 "{sql}:\n{plan}"
             );
         }

@@ -42,8 +42,7 @@ impl From<DecisionAddressee> for String {
 impl DecisionAddressee {
     /// Whether the caller may answer this question.
     pub fn may_answer(&self, caller: &AgentId, launcher: Option<&str>) -> bool {
-        (caller.name() == "human" && launcher.is_none())
-            || matches!(self, Self::Agent(agent) if agent == caller)
+        crate::is_person(caller, launcher) || matches!(self, Self::Agent(agent) if agent == caller)
     }
 }
 
