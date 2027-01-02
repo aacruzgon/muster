@@ -1714,9 +1714,8 @@ fn comments_are_read_every_2_minutes_at_whatever_step_the_run_is() {
 
 #[test]
 fn a_closed_pull_requests_comments_and_a_forks_are_left_alone() {
-    for change in [(|p: &mut Pull| p.open = false) as fn(&mut Pull), |p| {
-        p.fork = true
-    }] {
+    let changes: [fn(&mut Pull); 2] = [|p| p.fork = true, |p| p.open = false];
+    for change in changes {
         relaying(|world, _, _, watcher| {
             world.pull(change);
             watcher.turn().unwrap();
