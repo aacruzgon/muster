@@ -55,7 +55,9 @@ pub use machine::{
     GpuReading, MachineReading, MachineReadingError, MachineSample, MachineState, MemoryLevel,
     Strain, assess_machine,
 };
-pub use note::{Note, NoteKind, NoteSource, NoteSourceError, quoted, withheld_text, written_out};
+pub use note::{
+    Note, NoteKind, NoteSource, NoteSourceError, quoted, readable, withheld_text, written_out,
+};
 pub use notice::{
     HealthChange, HealthLevel, HolderOnly, INBOX_PAGE, InboxWait, InboxWaitError, NewNotice,
     Notice, NoticeDetail, NoticeKind, NoticeNumber, NoticeShape, PushTarget, PushTargetError,

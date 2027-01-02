@@ -5,6 +5,10 @@
 //! A value of a set that grew since this CLI was built (a status, a kind, a verb) is
 //! shown by its name, marked `(unknown)` ([`muster_api::Growing`]).
 //!
+//! Text that agents and people wrote at length (a note, a report, a body, a decision) may hold
+//! what somebody pasted into it, so the characters that a terminal acts on or that aren't seen
+//! are written out ([`muster_core::readable`]). `--json` gives the text as it was written.
+//!
 //! Times are `musterd`'s, in UTC, as RFC 3339. Nothing here prints a claim token except
 //! `claimed`, which is the one place the docs have a command print it.
 
@@ -18,7 +22,7 @@ use muster_api::{
 };
 use muster_core::{
     ClaimEnd, ClaimMode, NoteKind, RenewMode, Repeat, SearchField, Status, TaskId, quoted,
-    written_out,
+    readable, written_out,
 };
 
 /// The longest status name, `in_progress`, so lists line up.
@@ -227,7 +231,7 @@ fn section(out: &mut dyn Write, title: &str, text: &str) -> io::Result<()> {
     if !title.is_empty() {
         writeln!(out, "{title}")?;
     }
-    for l in text.lines() {
+    for l in readable(text).lines() {
         writeln!(out, "  {l}")?;
     }
     Ok(())
@@ -252,7 +256,9 @@ fn note_block(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {
             return quoted(&n.body).try_for_each(|l| writeln!(out, "    {l}"));
         }
     }
-    n.body.lines().try_for_each(|l| writeln!(out, "    {l}"))
+    readable(&n.body)
+        .lines()
+        .try_for_each(|l| writeln!(out, "    {l}"))
 }
 
 fn event_line(out: &mut dyn Write, e: &HistoryView) -> io::Result<()> {
@@ -338,7 +344,7 @@ fn decision_block(out: &mut dyn Write, d: &DecisionView) -> io::Result<()> {
         d.at
     )?;
     // Marked, so no line of the question passes for the answer's.
-    d.question
+    readable(&d.question)
         .lines()
         .try_for_each(|l| writeln!(out, "    > {l}"))?;
     if !d.options.is_empty() {
@@ -354,7 +360,9 @@ fn decision_block(out: &mut dyn Write, d: &DecisionView) -> io::Result<()> {
             let by = by.as_ref().map(ToString::to_string).unwrap_or_default();
             let at = at.map(|t| t.to_string()).unwrap_or_default();
             writeln!(out, "    answered by {by} at {at}:")?;
-            answer.lines().try_for_each(|l| writeln!(out, "      {l}"))
+            readable(answer)
+                .lines()
+                .try_for_each(|l| writeln!(out, "      {l}"))
         }
         _ => writeln!(out, "    open"),
     }
