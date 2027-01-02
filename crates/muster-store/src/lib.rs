@@ -1467,7 +1467,8 @@ pub trait Store: Send + Sync {
     }
 
     /// The claims that nobody seems to keep at `now`, in key order
-    /// ([`muster_core::is_stale_claim`]).
+    /// ([`muster_core::is_stale_claim`]), each judged by its own lease, or by `default_lease` if
+    /// its length isn't recorded.
     ///
     /// Stores without agent records return `None`.
     fn stale_claims(

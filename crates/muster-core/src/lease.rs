@@ -5,6 +5,7 @@ use core::fmt;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::agent::Agent;
 use crate::ids::{AgentId, ClaimToken};
 use crate::lifecycle::{Action, ClaimMode, RuleViolation, transition};
 use crate::readiness::{NotReady, Readiness, ReadinessFacts, SpawnRound, assess};
@@ -760,7 +761,10 @@ pub fn decide_expire_all(task: &Task) -> ExpiryDecision {
 }
 
 /// Whether nobody seems to keep a claim at `now`, for `muster doctor`: its holder is `retired`,
-/// was never seen (`last_seen` is none), or was last seen longer than `lease` ago.
+/// was never seen (`last_seen` is none), or was last seen longer ago than the claim's own `lease`
+/// lasts. A holder with a long lease renews it rarely, so a shorter silence says nothing. A
+/// renewal doesn't move a `last_seen` of less than [`Agent::LAST_SEEN_EVERY`] ago, so that much
+/// is allowed besides: a claim whose holder renewed it isn't called stale while that lease runs.
 #[must_use]
 pub fn is_stale_claim(
     lease: SignedDuration,
@@ -768,7 +772,8 @@ pub fn is_stale_claim(
     retired: bool,
     now: Timestamp,
 ) -> bool {
-    retired || last_seen.is_none_or(|seen| now.duration_since(seen) > lease)
+    let most = lease + Agent::LAST_SEEN_EVERY;
+    retired || last_seen.is_none_or(|seen| now.duration_since(seen) > most)
 }
 
 /// Applies the spawned-round rule to an expiration or expire-all decision.

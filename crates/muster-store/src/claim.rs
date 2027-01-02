@@ -242,23 +242,26 @@ pub(crate) async fn release(
         .await
 }
 
-/// When the holder of a claim was last seen, and whether it is retired; neither for an agent
-/// that isn't recorded.
+/// The length of a claim's lease, if it is recorded, when its holder was last seen, and whether
+/// that is retired; neither of these for an agent that isn't recorded.
 #[derive(Deserialize)]
 struct HolderRow {
+    lease: Option<Lease>,
     last_seen: Option<Timestamp>,
     retired_at: Option<Timestamp>,
 }
 
-/// The claims that [`is_stale_claim`] calls stale at `now`, in key order. Joins the active claims
-/// to their holders by the agent record's compound key.
+/// The claims that [`is_stale_claim`] calls stale at `now`, in key order, each by its own lease,
+/// or by `default_lease` if it was made before lengths were recorded. Joins the active claims to
+/// their holders by the agent record's compound key.
 pub(crate) async fn stale_claims(
     store: &SurrealStore,
     now: Timestamp,
     default_lease: SignedDuration,
 ) -> StoreResult<Vec<TaskId>> {
-    const HOLDERS: &str = "SELECT key, holder.last_seen AS last_seen, \
+    const HOLDERS: &str = "SELECT key, lease, holder.last_seen AS last_seen, \
         holder.retired_at AS retired_at FROM (SELECT record::id(id) AS key, \
+        claim.lease AS lease, \
         type::record('agent', string::split(claim.agent, ':')) AS holder \
         FROM task WHERE status = 'in_progress') ORDER BY key";
     store
@@ -271,8 +274,9 @@ pub(crate) async fn stale_claims(
                     let id = key_of(&row)?;
                     let holder: HolderRow =
                         serde_json::from_value(row).map_err(ClaimFailure::Holder)?;
+                    let lease = holder.lease.map_or(default_lease, Lease::get);
                     let retired = holder.retired_at.is_some();
-                    if is_stale_claim(default_lease, holder.last_seen, retired, now) {
+                    if is_stale_claim(lease, holder.last_seen, retired, now) {
                         stale.push(id);
                     }
                 }
