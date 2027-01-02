@@ -903,7 +903,7 @@ fn the_outside_text_migration_changes_nothing_and_refuses_the_binary_before_it()
         assert_eq!(before.as_array().unwrap().len(), 8);
         let schema = migrate::read_schema(&admin).await.unwrap();
 
-        assert!(MIGRATIONS[22].requests().is_empty());
+        assert_eq!(MIGRATIONS[22].requests(), [""; 0]);
         let report = migrate::migrate_with(&admin, &MIGRATIONS[..23], options)
             .await
             .unwrap();
