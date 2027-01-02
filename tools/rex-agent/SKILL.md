@@ -922,8 +922,9 @@ rex-agent spawn --account work [--require-quota] ...
   Workers push their own branch, open a PR, report its number and stop; the
   orchestrator merges. Brief workers in such a repo to do exactly that. A worker with no folder to
   go by (its run's `meta.json` unread and the call's `cwd` gone) is taken to be in one. Of `gh api`,
-  a read passes, whatever the route. A REST call that writes (`-X` or `--method` other than `GET` or `HEAD`, or a
-  field or `--input` with no method) passes only to `issues` and `pulls` (never a merge or an
+  a read passes, whatever the route. A REST call that writes (`-X` or `--method` other than `GET`
+  or `HEAD`, or a field or `--input` with no method) passes only to `issues` and `pulls` (never a
+  merge or an
   `update-branch`) with their comments, labels, reviews and reactions, to `statuses`, `labels` and a
   commit's comments, to a rerun or cancel of a run, and to gists, notifications and `markdown`. The
   route must be written out, but for a variable that stands for `OWNER/NAME`, for
