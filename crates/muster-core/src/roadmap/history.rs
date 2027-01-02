@@ -210,6 +210,7 @@ impl PlanEvent {
             EventVerb::Placed => {
                 if moves && self.root().is_none() {
                     task.parent.clone_from(&was.parent);
+                    task.rank.clone_from(&was.rank);
                 }
             }
             EventVerb::Linked => match self.after.link_to(&self.task) {
@@ -378,11 +379,8 @@ fn with_changes(
     let added = |epic: &TaskId| {
         let before = counted(&was, epic);
         let new = counted(&is, epic).into_iter();
-        new.filter(|id| {
-            (!before.contains(id) || !id.project.as_str().is_empty())
-                && !history.unread.contains(*id)
-        })
-        .count()
+        new.filter(|id| !before.contains(id) && !history.unread.contains(*id))
+            .count()
     };
     for node in found.nodes.iter_mut().chain(&mut found.unplaced) {
         if let Some(progress) = &mut node.progress {

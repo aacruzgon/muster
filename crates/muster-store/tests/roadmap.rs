@@ -508,6 +508,7 @@ async fn measure_dates(server: &ScratchServer, store: &SurrealStore) {
 /// N4's: 10,000 tasks of which 500 are open, a third of the closed ones audits, all but those
 /// under 46 epics. A measurement, not a check: run it by hand, once.
 #[test]
+#[ignore = "a measurement at N4's scale, run by hand"]
 fn measure_a_plan_at_n4s_scale() {
     run(|| async {
         let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
@@ -591,7 +592,6 @@ fn measure_a_plan_at_n4s_scale() {
         let changes = vec![under(&id(9600), &id(8))];
         let _ = fresh(change(&store, changes).await.unwrap());
         eprintln!("one move: {:?}", begun.elapsed());
-        panic!("to print the measurement");
     });
 }
 
