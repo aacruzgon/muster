@@ -1,0 +1,44 @@
+{
+  "_handmade": "By hand from the fields that the reporter asks for: no real comment, login or repository.",
+  "data": {
+    "node": {
+      "id": "PRR_789",
+      "fullDatabaseId": "789",
+      "updatedAt": "2026-12-30T09:00:00Z",
+      "isMinimized": false,
+      "createdAt": "2026-12-29T22:00:00Z",
+      "lastEditedAt": null,
+      "author": {
+        "__typename": "User",
+        "login": "owner"
+      },
+      "editor": null,
+      "state": "CHANGES_REQUESTED",
+      "submittedAt": "2026-12-29T22:30:00Z",
+      "body": "Two things.",
+      "commit": {
+        "oid": "1111111111111111111111111111111111111111"
+      },
+      "comments": {
+        "totalCount": 4,
+        "nodes": [
+          {
+            "fullDatabaseId": "790",
+            "isMinimized": false,
+            "path": "src/a.rs",
+            "line": null,
+            "originalLine": 12,
+            "body": "Why?",
+            "createdAt": "2026-12-29T22:00:00Z",
+            "lastEditedAt": null,
+            "author": {
+              "__typename": "User",
+              "login": "owner"
+            },
+            "editor": null
+          }
+        ]
+      }
+    }
+  }
+}

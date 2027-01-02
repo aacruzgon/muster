@@ -19,6 +19,9 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use super::comments::{
+    Account, Hands, Item, Kind, List, Listed, OnCode, Page, Place, Text, Verdict, is_login,
+};
 use super::judge::{Conclusion, Job, WorkflowRun};
 use crate::config::{ConfigError, read_token_file};
 
@@ -40,6 +43,10 @@ const PAGES: usize = 10;
 /// How many pull requests one query asks for.
 const PULLS: usize = 50;
 
+/// The same with their comments and reviews. GitHub answers no query for over 500,000 items, and
+/// counts a hundred comments on the code for each of a hundred reviews.
+const PULLS_WITH_COMMENTS: usize = 10;
+
 /// How long to wait when GitHub says to slow down and not for how long.
 const SLOW_DOWN: Duration = Duration::from_mins(1);
 
@@ -52,6 +59,14 @@ pub(super) const EVENTS: [&str; 3] = [
     "com.github.pull_request.check_suite.status.changed.v1",
     "com.github.pull_request.head.changed.v1",
     "com.github.pull_request.state.changed.v1",
+];
+
+/// The same with the comments, which a submitted review is one of.
+pub(super) const EVENTS_WITH_REVIEWS: [&str; 4] = [
+    EVENTS[0],
+    EVENTS[1],
+    "com.github.pull_request.review.submitted.v1",
+    EVENTS[2],
 ];
 
 /// A repository on GitHub: `owner/name`, both of the characters GitHub gives one, so it can stand
@@ -97,9 +112,14 @@ impl core::fmt::Display for Repository {
 }
 
 impl Repository {
+    /// The address that those of its pull requests begin with.
+    pub(super) fn pulls(&self) -> String {
+        format!("https://{HOST}/{self}/pull")
+    }
+
     /// The address of its pull request `number`, as an event subscription names it.
     fn pull(&self, number: u64) -> String {
-        format!("https://{HOST}/{self}/pull/{number}")
+        format!("{}/{number}", self.pulls())
     }
 }
 
@@ -242,6 +262,17 @@ pub(super) trait Forge {
     fn jobs(&self, run: u64, attempts: Attempts) -> Result<Vec<Job>, GithubError>;
     /// Ends this account's subscription to [`EVENTS`] of the pull request, if there is one.
     fn unsubscribe(&self, pull: u64) -> Result<(), GithubError>;
+    /// Those of the pull requests that there are, with their comments and reviews.
+    fn talks(&self, numbers: &[u64]) -> Result<BTreeMap<u64, Listed>, GithubError>;
+    /// The page of a pull request's list that begins at `at`.
+    fn older(&self, pull: u64, list: List, at: &str) -> Result<Page, GithubError>;
+    /// A comment or a review with its text and at most `on_code` of its comments on the code;
+    /// nothing if it is gone.
+    fn text(&self, item: &Item, on_code: usize) -> Result<Option<Text>, GithubError>;
+    /// Whether the account may write to the repository.
+    fn writes(&self, login: &str) -> Result<bool, GithubError>;
+    /// Whether GitHub has no such comment or review any more.
+    fn is_gone(&self, pull: u64, place: Place) -> Result<bool, GithubError>;
 }
 
 /// `gh`, for one repository.
@@ -254,6 +285,8 @@ pub(super) struct Gh {
     config: PathBuf,
     /// Set when the reporter ends, so a call ends too.
     stop: Arc<AtomicBool>,
+    /// The kinds of event that a stream is for.
+    events: &'static [&'static str],
 }
 
 /// An answer of GitHub's: its status, the headers that say to wait, and its body.
@@ -279,7 +312,14 @@ impl Gh {
             token,
             config,
             stop,
+            events: &EVENTS,
         }
+    }
+
+    /// Has a submitted review wake the reporter too.
+    pub(super) const fn with_reviews(mut self) -> Self {
+        self.events = &EVENTS_WITH_REVIEWS;
+        self
     }
 
     pub(super) const fn repository(&self) -> &Repository {
@@ -318,7 +358,7 @@ impl Gh {
             .command()
             .args(["event", "listen", "--follow", "--resource"])
             .arg(self.repository.pull(pull))
-            .args(["--event", &EVENTS.join(",")])
+            .args(["--event", &self.events.join(",")])
             .stdout(writer.try_clone()?)
             .stderr(writer)
             .spawn()?;
@@ -381,6 +421,23 @@ impl Gh {
         body_of(what, self.ask(args)?)
     }
 
+    /// GitHub's answer to a GraphQL query about the repository, with `more` of its variables.
+    fn query(
+        &self,
+        what: &'static str,
+        query: &str,
+        more: &[&str],
+    ) -> Result<Vec<u8>, GithubError> {
+        let query = format!("query={query}");
+        let owner = format!("owner={}", self.repository.owner);
+        let name = format!("name={}", self.repository.name);
+        let mut args = vec!["graphql", "-f", &query, "-f", &owner, "-f", &name];
+        for variable in more {
+            args.extend(["-f", *variable]);
+        }
+        self.body(what, &args)
+    }
+
     /// Every item of a list, whose pages `list` reads.
     fn pages<P: DeserializeOwned, T>(
         &self,
@@ -415,13 +472,7 @@ impl Forge for Gh {
             numbers.chunks(PULLS).collect()
         };
         for chunk in chunks {
-            let query = format!("query={}", query(chunk));
-            let owner = format!("owner={}", self.repository.owner);
-            let name = format!("name={}", self.repository.name);
-            let body = self.body(
-                "the pull requests",
-                &["graphql", "-f", &query, "-f", &owner, "-f", &name],
-            )?;
+            let body = self.query("the pull requests", &query(chunk, ""), &[])?;
             found.extend(read_pulls(&body)?);
         }
         Ok(found)
@@ -469,6 +520,58 @@ impl Forge for Gh {
             self.body(what, &["--method", "DELETE", &path])?;
         }
         Ok(())
+    }
+
+    fn talks(&self, numbers: &[u64]) -> Result<BTreeMap<u64, Listed>, GithubError> {
+        let lists = format!("{} {}", comments(""), reviews(""));
+        let mut found = BTreeMap::new();
+        for chunk in numbers.chunks(PULLS_WITH_COMMENTS) {
+            let body = self.query(COMMENTS, &query(chunk, &lists), &[])?;
+            found.extend(read_talks(&body)?);
+        }
+        Ok(found)
+    }
+
+    fn older(&self, pull: u64, list: List, at: &str) -> Result<Page, GithubError> {
+        let of = match list {
+            List::Comments => comments(",after:$at"),
+            List::Reviews => reviews(",before:$at"),
+        };
+        let query = format!(
+            "query($owner:String!,$name:String!,$at:String!){{repository(owner:$owner,name:$name)\
+             {{id p{pull}:pullRequest(number:{pull}){{{of}}}}} {LIMIT}}}"
+        );
+        read_older(&self.query(COMMENTS, &query, &[&format!("at={at}")])?)
+    }
+
+    fn text(&self, item: &Item, on_code: usize) -> Result<Option<Text>, GithubError> {
+        let id = format!("id={}", item.node);
+        let query = format!("query={}", text_query(on_code));
+        let body = self.body(A_COMMENT, &["graphql", "-f", &query, "-f", &id])?;
+        read_text(&body, item.place)
+    }
+
+    fn writes(&self, login: &str) -> Result<bool, GithubError> {
+        // Nothing else goes into an address. GitHub gives no person another login.
+        if !is_login(login) {
+            return Ok(false);
+        }
+        let what = "what an account may do";
+        let path = format!("repos/{}/collaborators/{login}/permission", self.repository);
+        let answer: Permission = read(what, &self.body(what, &[&path])?)?;
+        Ok(matches!(answer.permission.as_str(), "admin" | "write"))
+    }
+
+    fn is_gone(&self, pull: u64, place: Place) -> Result<bool, GithubError> {
+        let of = match place {
+            Place::Comment(id) => format!("issues/comments/{id}"),
+            Place::Review(id) => format!("pulls/{pull}/reviews/{id}"),
+        };
+        let answer = self.ask(&[&format!("repos/{}/{of}", self.repository)])?;
+        if answer.status == 404 {
+            return Ok(true);
+        }
+        body_of(A_COMMENT, answer).map(|_| false)
     }
 }
 
@@ -554,8 +657,48 @@ fn read<T: DeserializeOwned>(what: &'static str, body: &[u8]) -> Result<T, Githu
     serde_json::from_slice(body).map_err(|source| GithubError::Unreadable { what, source })
 }
 
-/// One query for all of `numbers`, each under a name of its own.
-fn query(numbers: &[u64]) -> String {
+/// What is read, for an error that names it.
+const COMMENTS: &str = "the pull requests' comments";
+const A_COMMENT: &str = "a comment";
+
+/// What a query asks of its own cost, to learn when the limit is renewed if that is spent.
+const LIMIT: &str = "rateLimit{cost remaining resetAt}";
+
+/// Who wrote a text and who changed it last, and when.
+const HANDS: &str = "createdAt lastEditedAt author{__typename login} editor{__typename login}";
+
+/// A page of a pull request's comments, those changed last first. `from` says where it begins.
+fn comments(from: &str) -> String {
+    format!(
+        "comments(first:{PAGE}{from},orderBy:{{field:UPDATED_AT,direction:DESC}})\
+         {{pageInfo{{more:hasNextPage at:endCursor}} \
+         nodes{{id fullDatabaseId updatedAt isMinimized {HANDS}}}}}"
+    )
+}
+
+/// A page of its reviews, from the newest back.
+fn reviews(from: &str) -> String {
+    format!(
+        "reviews(last:{PAGE}{from}){{pageInfo{{more:hasPreviousPage at:startCursor}} \
+         nodes{{id fullDatabaseId updatedAt isMinimized state submittedAt {HANDS} \
+         comments(first:{PAGE}){{totalCount nodes{{fullDatabaseId isMinimized {HANDS}}}}}}}}}"
+    )
+}
+
+/// One comment or review by its name in GraphQL, `$id`, with its text and the first `on_code` of
+/// its comments on the code.
+fn text_query(on_code: usize) -> String {
+    format!(
+        "query($id:ID!){{node(id:$id){{\
+         ...on IssueComment{{id fullDatabaseId updatedAt isMinimized body {HANDS}}} \
+         ...on PullRequestReview{{id fullDatabaseId updatedAt isMinimized body state submittedAt \
+         commit{{oid}} {HANDS} comments(first:{on_code}){{totalCount \
+         nodes{{fullDatabaseId isMinimized path line originalLine body {HANDS}}}}}}}}} {LIMIT}}}"
+    )
+}
+
+/// One query for all of `numbers`, each under a name of its own, and of each `lists` too.
+fn query(numbers: &[u64], lists: &str) -> String {
     let mut query =
         "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id".to_owned();
     for n in numbers {
@@ -563,10 +706,10 @@ fn query(numbers: &[u64]) -> String {
         let _ = write!(
             query,
             " p{n}:pullRequest(number:{n}){{number state isDraft isCrossRepository mergeable \
-             headRefName headRefOid}}"
+             headRefName headRefOid {lists}}}"
         );
     }
-    query.push_str("} rateLimit{cost remaining resetAt}}");
+    let _ = write!(query, "}} {LIMIT}}}");
     query
 }
 
@@ -583,6 +726,8 @@ struct Queried {
 struct QueriedData {
     #[serde(default)]
     repository: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    node: Option<serde_json::Value>,
     #[serde(default)]
     rate_limit: Option<RateLimit>,
 }
@@ -611,10 +756,88 @@ struct PullNode {
     head_ref_oid: String,
 }
 
-/// The pull requests in the query's answer. One that GitHub doesn't have is left out; any other
-/// error in it, and nothing is known.
+impl From<PullNode> for Pull {
+    fn from(node: PullNode) -> Self {
+        Self {
+            open: node.state == "OPEN",
+            draft: node.is_draft,
+            fork: node.is_cross_repository,
+            mergeable: match node.mergeable.as_str() {
+                "MERGEABLE" => Mergeable::Yes,
+                "CONFLICTING" => Mergeable::Conflicting,
+                _ => Mergeable::Unknown,
+            },
+            branch: node.head_ref_name,
+            head: node.head_ref_oid,
+        }
+    }
+}
+
+/// The pull requests in the query's answer. One that GitHub doesn't have is left out.
 fn read_pulls(body: &[u8]) -> Result<BTreeMap<u64, Pull>, GithubError> {
-    let what = "the pull requests";
+    let nodes: Vec<PullNode> = read_nodes("the pull requests", body)?;
+    Ok(nodes.into_iter().map(|n| (n.number, n.into())).collect())
+}
+
+/// The same, each with its comments and reviews.
+fn read_talks(body: &[u8]) -> Result<BTreeMap<u64, Listed>, GithubError> {
+    let nodes: Vec<TalkNode> = read_nodes(COMMENTS, body)?;
+    let listed = |node: TalkNode| {
+        let number = node.pull.number;
+        let on = Listed {
+            pull: node.pull.into(),
+            comments: node.comments.into(),
+            reviews: node.reviews.into(),
+        };
+        (number, on)
+    };
+    Ok(nodes.into_iter().map(listed).collect())
+}
+
+/// The one page in the answer. A pull request that is gone has none.
+fn read_older(body: &[u8]) -> Result<Page, GithubError> {
+    let nodes: Vec<OlderNode> = read_nodes(COMMENTS, body)?;
+    let page = |node: OlderNode| match node {
+        OlderNode::Comments { comments } => comments.into(),
+        OlderNode::Reviews { reviews } => reviews.into(),
+    };
+    Ok(nodes.into_iter().next().map(page).unwrap_or_default())
+}
+
+/// The comment or review in the answer, if GitHub still has it.
+fn read_text(body: &[u8], place: Place) -> Result<Option<Text>, GithubError> {
+    let Some(node) = answered(A_COMMENT, body)?.node else {
+        return Ok(None);
+    };
+    let unreadable = |source| GithubError::Unreadable {
+        what: A_COMMENT,
+        source,
+    };
+    let text = match place {
+        Place::Comment(_) => serde_json::from_value::<CommentNode>(node)
+            .map_err(unreadable)?
+            .into(),
+        Place::Review(_) => serde_json::from_value::<ReviewNode>(node)
+            .map_err(unreadable)?
+            .into(),
+    };
+    Ok(Some(text))
+}
+
+/// The pull requests in the answer to a query for them, as far as `T` reads them.
+fn read_nodes<T: DeserializeOwned>(what: &'static str, body: &[u8]) -> Result<Vec<T>, GithubError> {
+    let nodes = answered(what, body)?.repository.ok_or(GithubError::Query)?;
+    nodes
+        .into_iter()
+        .filter(|(name, node)| name != "id" && !node.is_null())
+        .map(|(_, node)| serde_json::from_value(node))
+        .collect::<Result<_, _>>()
+        .map_err(|source| GithubError::Unreadable { what, source })
+}
+
+/// What a query's answer holds. That GitHub doesn't have something is no error; any other error in
+/// it, and nothing is known.
+fn answered(what: &'static str, body: &[u8]) -> Result<QueriedData, GithubError> {
     let answer: Queried = read(what, body)?;
     let is = |e: &QueryError, kind: &str| e.kind.as_deref() == Some(kind);
     if answer.errors.iter().any(|e| is(e, "RATE_LIMITED")) {
@@ -626,31 +849,239 @@ fn read_pulls(body: &[u8]) -> Result<BTreeMap<u64, Pull>, GithubError> {
     if !answer.errors.iter().all(|e| is(e, "NOT_FOUND")) {
         return Err(GithubError::Query);
     }
-    let nodes = answer
-        .data
-        .and_then(|d| d.repository)
-        .ok_or(GithubError::Query)?;
-    let mut pulls = BTreeMap::new();
-    for (_, node) in nodes.into_iter().filter(|(k, v)| k != "id" && !v.is_null()) {
-        let node: PullNode = serde_json::from_value(node)
-            .map_err(|source| GithubError::Unreadable { what, source })?;
-        pulls.insert(
-            node.number,
-            Pull {
-                open: node.state == "OPEN",
-                draft: node.is_draft,
-                fork: node.is_cross_repository,
-                mergeable: match node.mergeable.as_str() {
-                    "MERGEABLE" => Mergeable::Yes,
-                    "CONFLICTING" => Mergeable::Conflicting,
-                    _ => Mergeable::Unknown,
-                },
-                branch: node.head_ref_name,
-                head: node.head_ref_oid,
-            },
-        );
+    answer.data.ok_or(GithubError::Query)
+}
+
+/// A pull request with its lists.
+#[derive(Deserialize)]
+struct TalkNode {
+    #[serde(flatten)]
+    pull: PullNode,
+    comments: Nodes<CommentNode>,
+    reviews: Nodes<ReviewNode>,
+}
+
+/// One more page of one of its lists.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OlderNode {
+    Comments { comments: Nodes<CommentNode> },
+    Reviews { reviews: Nodes<ReviewNode> },
+}
+
+/// A page of a list. GitHub may leave out an item that it can't show.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Nodes<T> {
+    page_info: PageInfo,
+    nodes: Vec<Option<T>>,
+}
+
+#[derive(Deserialize)]
+struct PageInfo {
+    more: bool,
+    at: Option<String>,
+}
+
+impl<T: Into<Text>> From<Nodes<T>> for Page {
+    fn from(page: Nodes<T>) -> Self {
+        let item = |node: T| node.into().item;
+        Self {
+            items: page.nodes.into_iter().flatten().map(item).collect(),
+            next: page.page_info.at.filter(|_| page.page_info.more),
+        }
     }
-    Ok(pulls)
+}
+
+/// A number of GitHub's, which it gives as text where it may be too large for a GraphQL `Int`.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(try_from = "Number")]
+struct Id(u64);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Number {
+    Text(String),
+    Plain(u64),
+}
+
+impl TryFrom<Number> for Id {
+    type Error = core::num::ParseIntError;
+
+    fn try_from(number: Number) -> Result<Self, Self::Error> {
+        match number {
+            Number::Text(text) => text.parse().map(Self),
+            Number::Plain(number) => Ok(Self(number)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AccountNode {
+    #[serde(rename = "__typename")]
+    kind: String,
+    login: String,
+}
+
+impl From<AccountNode> for Account {
+    fn from(node: AccountNode) -> Self {
+        Self {
+            kind: match node.kind.as_str() {
+                "User" => Kind::User,
+                "Bot" => Kind::Bot,
+                _ => Kind::Other,
+            },
+            login: node.login,
+        }
+    }
+}
+
+/// [`HANDS`].
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HandsNode {
+    created_at: Timestamp,
+    last_edited_at: Option<Timestamp>,
+    author: Option<AccountNode>,
+    editor: Option<AccountNode>,
+}
+
+impl From<HandsNode> for Hands {
+    fn from(node: HandsNode) -> Self {
+        Self {
+            author: node.author.map(Into::into),
+            written: node.created_at,
+            edited: node.last_edited_at,
+            editor: node.editor.map(Into::into),
+        }
+    }
+}
+
+/// A comment on the conversation. Only the query for one has its text.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentNode {
+    id: String,
+    full_database_id: Id,
+    updated_at: Timestamp,
+    is_minimized: bool,
+    #[serde(default)]
+    body: String,
+    #[serde(flatten)]
+    hands: HandsNode,
+}
+
+impl From<CommentNode> for Text {
+    fn from(node: CommentNode) -> Self {
+        Self {
+            item: Item {
+                place: Place::Comment(node.full_database_id.0),
+                node: node.id,
+                changed: node.updated_at,
+                left_out: node.is_minimized,
+                own: node.hands.into(),
+                on_code: Vec::new(),
+            },
+            body: node.body,
+            review: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewNode {
+    id: String,
+    full_database_id: Id,
+    updated_at: Timestamp,
+    is_minimized: bool,
+    state: String,
+    /// None while its author still writes it.
+    submitted_at: Option<Timestamp>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    commit: Option<CommitNode>,
+    comments: OnCodeNodes,
+    #[serde(flatten)]
+    hands: HandsNode,
+}
+
+#[derive(Deserialize)]
+struct CommitNode {
+    oid: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OnCodeNodes {
+    total_count: usize,
+    nodes: Vec<Option<OnCodeNode>>,
+}
+
+/// A comment on the code. One that was made on a line which has gone since has only the original
+/// one.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OnCodeNode {
+    full_database_id: Id,
+    is_minimized: bool,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    line: Option<u64>,
+    #[serde(default)]
+    original_line: Option<u64>,
+    #[serde(default)]
+    body: String,
+    #[serde(flatten)]
+    hands: HandsNode,
+}
+
+impl From<ReviewNode> for Text {
+    fn from(node: ReviewNode) -> Self {
+        let more = node
+            .comments
+            .total_count
+            .saturating_sub(node.comments.nodes.len());
+        let mut own = Hands::from(node.hands);
+        own.written = node.submitted_at.unwrap_or(own.written);
+        let (mut hands, mut on_code) = (Vec::new(), Vec::new());
+        let seen = node.comments.nodes.into_iter().flatten();
+        for on in seen.filter(|on| !on.is_minimized) {
+            hands.push(on.hands.into());
+            on_code.push(OnCode {
+                id: on.full_database_id.0,
+                path: on.path,
+                line: on.line.or(on.original_line),
+                body: on.body,
+            });
+        }
+        Self {
+            item: Item {
+                place: Place::Review(node.full_database_id.0),
+                node: node.id,
+                changed: node.updated_at,
+                left_out: node.is_minimized
+                    || node.submitted_at.is_none()
+                    || node.state == "PENDING",
+                own,
+                on_code: hands,
+            },
+            body: node.body,
+            review: Some(Verdict {
+                state: node.state,
+                commit: node.commit.map(|commit| commit.oid),
+                on_code,
+                more,
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Permission {
+    permission: String,
 }
 
 #[derive(Deserialize)]
@@ -739,12 +1170,12 @@ struct Subscription {
 
 impl Subscription {
     /// Whether it is the one a stream of [`Gh::listen`] makes for the pull request at
-    /// `resource`: that resource and exactly [`EVENTS`], so another agent's is never ended. Its
-    /// id goes into an address, so it has to look like one.
+    /// `resource`: that resource and exactly [`EVENTS`], or [`EVENTS_WITH_REVIEWS`], so another
+    /// agent's is never ended. Its id goes into an address, so it has to look like one.
     fn is(&self, resource: &str) -> bool {
         let mut types: Vec<&str> = self.event_types.iter().map(String::as_str).collect();
         types.sort_unstable();
-        types == EVENTS
+        (types == EVENTS || types == EVENTS_WITH_REVIEWS)
             && self.resource_url.eq_ignore_ascii_case(resource)
             && !self.id.is_empty()
             && self

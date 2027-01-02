@@ -1,6 +1,6 @@
 # CI results as events
 
-**Status: phase 1 is built, and not yet installed here.** It is a step's `checks`, the holder's `step` notice for a check that passed, the `reporters` check, [`muster report github`](cli-and-api.md#muster-report-github), and [its installer](operations.md#the-ci-reporter). This repository's own procedure names its `checks`. The user [deploys and installs it](#deploying-it-and-going-back). Of phase 1b, [how our agents post](#how-our-agents-post) is built: `rex-agent comment`, which the user [sets up](operations.md#how-agents-post-on-github). The rest is designed, not built ([ADR 0012](decisions/0012-ci-results-as-events.md), proposed on 2026-12-29). The user approved phase 1 that day, added phase 1b, and decided not to build phase 2 now. Phases 1 and 1b are designed in full, and phase 2 is a sketch. [No decision is open](#decisions-for-the-user). Until the reporter runs, and whenever it is away, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
+**Status: phases 1 and 1b are built.** Phase 1 runs here. Of phase 1b, the reporter's part is off until the user [turns it on](operations.md#peoples-comments). Phase 1 is a step's `checks`, the holder's `step` notice for a check that passed, the `reporters` check, [`muster report github`](cli-and-api.md#muster-report-github), and [its installer](operations.md#the-ci-reporter). This repository's own procedure names its `checks`. The user [deploys and installs it](#deploying-it-and-going-back). Phase 1b is [the notes](#what-is-written-in-muster), [`rex-agent comment`](#how-our-agents-post), which the user [sets up](operations.md#how-agents-post-on-github), and the reporter's `--comments-since` ([ADR 0012](decisions/0012-ci-results-as-events.md), proposed on 2026-12-29). The user approved phase 1 that day, added phase 1b, and decided not to build phase 2 now. Phase 2 is a sketch. [No decision is open](#decisions-for-the-user). Until the reporter runs, and whenever it is away, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
 
 When a pull request's required checks are all green, or one has failed, its [procedure run](procedures.md) should move by itself, and the agents concerned should get a notice. Nobody should have to poll GitHub.
 
@@ -35,7 +35,7 @@ Checked on 2026-12-29 with `gh` 2.107.0, its source, this repository's pull requ
 
 `muster report github [--project P] [--repo OWNER/NAME] [--token-file FILE] [--comments-since TIME] [--agent-login LOGIN]... [--once] [--dry-run] [--json]`
 
-`--comments-since` and `--agent-login` come with [phase 1b](#phase-1b-comments-from-people). The rest is built.
+`--comments-since` and `--agent-login` are [phase 1b](#phase-1b-comments-from-people)'s.
 
 It runs until it is stopped. `--once` makes one pass and exits; if it finds a new head or a conflict, it waits the 30 seconds for [the second read](#what-it-reports-and-when). `--dry-run` makes one pass too, reports nothing and doesn't wait. Each of them prints each watched run with its pull request, its head, whether it has a merge conflict, each required check's state and what would be reported. If GitHub won't show one of the pull requests, they still do the others, and then [fail with its name](cli-and-api.md#muster-report-github).
 
@@ -217,7 +217,7 @@ The reporter and `musterd` are on the server's host, so nothing waits for the Ma
 | `musterd` is down | It tries again. Nothing is queued: the next read says it all | [The watchdog](operations.md#the-watchdog) |
 | A required name is wrong, or its workflow was removed | They wait, since a check that never reports is pending. If a workflow run was cancelled, they go back after 10 minutes | `--dry-run` names it as never reported; the horizon |
 | The pull request has a merge conflict, so no checks start | They go back after 10 minutes, with that reason | The holder's `sent_back`, or `ready` |
-| GitHub doesn't say what an author may do | The comment waits for the next read | Its log |
+| GitHub doesn't say what an author may do | The comment waits for the next read | Its log, once: `comment_waits` |
 | `musterd` is rolled back to a version that doesn't know `checks` | Those that follow the new definition can't move | [Deploying it, and going back](#deploying-it-and-going-back) |
 | The orchestrator reports by hand meanwhile | Its report counts, and the reporter's repeat changes nothing | The evidence's *reported by* |
 | The reporter is wrong | A run moves too early, or goes back | The evidence names `<machine>:ci-reporter`, in the UI and the events. GitHub's ruleset still blocks the merge |
@@ -253,12 +253,14 @@ Checked on 2026-12-29, in the same pages, in GitHub's GraphQL schema and in this
 
 ### Finding them
 
-- **Every 2 minutes** the reporter runs its one query of all watched pull requests, now with their comments and reviews. For five pull requests of this repository that cost 5 points, so 150 of the hour's 5,000. New heads are then found that soon as well. The workflow runs keep [the sweep's](#events-and-the-sweep) pace.
+- **Every 2 minutes,** and after each event, the reporter runs a query of all watched pull requests with their comments and reviews: who wrote each one, who edited it last, and when. For five pull requests of this repository that cost 5 points, so 150 of the hour's 5,000. New heads are then found that soon as well. The workflow runs keep [the sweep's](#events-and-the-sweep) pace.
+- **The text comes last.** It is asked for one comment at a time, once that one is [sorted](#whose-comment-it-is), and only if it is to be relayed. Anybody may write a hundred comments of 64 KiB each, and with all of them in every answer a stranger could push the reporter past its unit's `MemoryMax=192M` whenever they liked. If somebody edited a person's comment in between, it is sorted again at the next read.
+- **A failure of these reads puts off only them,** and never a check's result, unless GitHub asks to wait or Muster is down.
 - **`review.submitted` joins the types of each stream.** Streams are only for runs at `ci`, so elsewhere a review waits for the next read, like any comment.
-- **It also watches runs that went back to `build`,** where a comment matters most. Going back removes the evidence that named the pull request, so the reporter keeps the number in its state directory. If that is lost, the comments are found when `build` passes again. During a run's first `build` nothing names the pull request yet, so a comment on an early draft waits until `build` has passed. It isn't lost.
-- **It reads the 100 comments changed last,** and further pages while a page holds something new. Reviews can't be sorted by their last change, so it reads them all.
+- **It also watches runs that went back to `build`,** where a comment matters most. Going back removes the evidence that named the pull request, so the reporter keeps the number in its state directory (`<project>.pulls.json`), for as long as the run lives. If that is lost, the comments are found when `build` passes again. During a run's first `build` nothing names the pull request yet, so a comment on an early draft waits until `build` has passed. It isn't lost.
+- **It reads the 100 comments changed last,** and further pages while a page holds something new or a comment still waits, 20 pages at most. Reviews can't be sorted by their last change, so it reads them all, up to 2,000.
 - **It leaves out** a review that isn't submitted yet, a comment that somebody hid on GitHub, and a review with no text at all, unless it requests changes.
-- **A closed or merged pull request** is watched no more, and neither are its comments.
+- **A closed or merged pull request** is watched no more, and neither are its comments. Nor are those on one from a fork, which [the reporter leaves alone](#what-it-reports-and-when) altogether.
 
 ### Whose comment it is
 
@@ -272,7 +274,9 @@ The first row that fits:
 | Has `admin` or `write` permission | A person whose word counts |
 | Anybody else, a deleted account included | From outside |
 
-The permission comes from `GET /repos/{owner}/{repo}/collaborators/{login}/permission`, asked for the author, and for the last editor if that is somebody else, once for each comment and for each edit of it, just before the comment is written. Agents and bots need no such question. GitHub maps the maintain role to `write` and triage to `read`. If it doesn't answer, the comment waits for the next read: the reporter never guesses. An ordinary user account that a program uses counts as a person if it can write.
+**A review is one comment here:** each of its comments on the code has an author and an editor too, and all of them have to be people whose word counts.
+
+The permission comes from `GET /repos/{owner}/{repo}/collaborators/{login}/permission`, asked for the author, and for the last editor if that is somebody else, once for each comment and for each edit of it, just before the comment is written. Within one read it is asked only once for an account that can't write, so that a flood of a stranger's comments costs one question; that somebody can write is never remembered. Agents and bots need no such question. GitHub maps the maintain role to `write` and triage to `read`. If it doesn't answer, the comment waits for the next read: the reporter never guesses. An ordinary user account that a program uses counts as a person if it can write.
 
 ### Our own agents' comments
 
@@ -373,7 +377,7 @@ Comment 456
 Please keep the old flag as an alias.
 ```
 
-A review is one note: its verdict, the commit it was made on, its text, and each comment on the code with its file and line.
+A review is one note: its verdict, the commit it was made on, its text, and each comment on the code with its file and line. Of more than 100 comments on the code, or 10 from outside, it says how many more there are.
 
 - **The worker treats it as the person's request,** within its task and this repository's rules: it makes the change, pushes, reports the new head and answers on the pull request.
 - **It is never more than that.** It isn't leave to merge, an answer to a decision, an approval of a CI run, or an exception to a rule. Those stay in the conversation. Quoted lines in it are somebody else's words.
@@ -416,7 +420,7 @@ One notice kind is new: `comment`, for subscribers that name it, so the orchestr
 ### Limits
 
 - **Length.** The text is cut at 64 KiB, or 16 KiB from outside, and the note says so. The longest of the 100 comments above has 20,000 characters.
-- **Number.** A task takes 20 `outside` notes. After that one more says that there are others, and no further one is written or told. So a flood costs at most 21 notices and about 340 KiB for each task.
+- **Number.** A task takes 20 `outside` notes, an edit counting as one. After that one more says that there are others, and no further one is written or told, or its text read. So a flood costs at most 21 notices and about 340 KiB for each task.
 - **A flood can't hide a person's comment,** since the reporter reads on past it. That costs requests. Locking the conversation on GitHub ends it.
 
 ## Phase 2: the webhook, a sketch
@@ -496,6 +500,7 @@ No test talks to GitHub or to the live server.
 | The guard for comments | Each refused form in [the list](#how-our-agents-post), a PATCH and a DELETE of a comment by its number and a review's `events` included, also in `sh -c`, after `env` and with `-R`. Reading comments, another repository, and a machine without the setting pass. An unreadable `app.toml` refuses |
 | Repeats of comments | On the rig: any order and repetition of reads, a restart, a lost answer and a second reporter end in the same notes. An edit, an edit back to the first text, a deletion, and the 21st comment from outside |
 | Outside text | On the routes, the CLI and the UI's view over `MemStore`, since `musterd` withholds above the store: a comment with a word of its own, which is in none of the ways out in [the table](#what-is-written-in-muster) but the export and a person's `--outside`: also not in the answers to writing the note and to writing it again. `outside=true` is refused to an orchestrator's name and to `human` with a launcher. Five outside notes leave the last five others in the brief. The notices are compared whole |
+| What is asked of GitHub about comments | The queries' braces, and that the regular one asks for nobody's text. Answers made by hand, of the fields that the queries ask for. The queries themselves were tried once by hand on this repository, on 2027-01-01 |
 | By hand, at the install | `muster report github --once --dry-run` with the real token, which writes nothing. With `--comments-since` it also shows how each comment would be sorted |
 
 ## Building it
@@ -525,9 +530,10 @@ On the server's host, as the user that runs `musterd`, with no `sudo`. It is a s
 
    It does this, and running it again changes only what is missing or old:
    1. checks that `muster status` works and that `gh` is there, and says so if it is older than 2.105.0, since then there are only sweeps;
-   2. asks for the token on the terminal, without showing it. It takes only a fine-grained one, and never as an argument. It keeps a file that is there;
-   3. runs `muster report github --once --dry-run` with it, reads one workflow run and one pull request, and stops if GitHub refuses any of it. Only then does it write a new token to `~/.config/muster/github.token`, with mode 600. It also opens one event stream for a few seconds and says whether GitHub takes the token there, since its pages don't say so for a fine-grained one. If it doesn't, the install goes on with sweeps only;
-   4. installs the unit in `~/.config/systemd/user`, enables it and starts it. The user lingers already, for `musterd`.
+   2. asks on a terminal whether to relay [people's comments](#phase-1b-comments-from-people), and which accounts agents post from. `--comments`, `--agent-login` and `--no-comments` answer that. A rerun keeps the answer and the time it was given;
+   3. asks for the token on the terminal, without showing it. It takes only a fine-grained one, and never as an argument. It keeps a file that is there;
+   4. runs `muster report github --once --dry-run` with it, reads one workflow run and one pull request, and stops if GitHub refuses any of it. Only then does it write a new token to `~/.config/muster/github.token`, with mode 600. It also opens one event stream for a few seconds and says whether GitHub takes the token there, since its pages don't say so for a fine-grained one. If it doesn't, the install goes on with sweeps only;
+   5. installs the unit in `~/.config/systemd/user`, enables it and starts it. The user lingers already, for `musterd`.
 3. **Add** `reporters = ["pc:ci-reporter"]` to `[health]` in `musterd.toml`, and restart `musterd`.
 
 **The unit** is hardened as `musterd.service` is: `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=yes`, with a `StateDirectory=` for its lock and `gh`'s empty configuration. It has `Restart=always`, with 30 seconds between tries, and comes after `musterd.service` without needing it, so a deploy that stops `musterd` doesn't stop the reporter.
@@ -553,7 +559,7 @@ Four pull requests, in a task of their own, since nothing in muster-787 waits fo
 5. **Contract and store** (`contract`, built): the note kinds `comment` and `outside`, a note's `source` and `withheld`, `outside=true` on `GET /v1/tasks/{id}`, and the notice kind `comment`, in `muster-core`, `muster-api`, `openapi.yaml` and the goldens. A migration widens three fields, `kind` on `note` and on `notice` and `notices` on `subscription`, without which `muster watch --notice comment` would fail. It adds `source` with its unique index on the task and the source. The store writes a repeated source once, and both stores, the export and the import carry it. By itself it refuses a note of kind `outside`, whose text it can't withhold, `outside=true`, and a subscription to `comment`, which nothing sends; slice 6 takes the refusals out.
 6. **Server and CLI** (`lane: server`, built): `musterd` withholds the text, gives it only to a person, and sends the notices (`muster-core/src/notify.rs`, `musterd/src/notifier.rs`, and the note's kind from its event), `muster show --outside`, the brief (`muster-core/src/brief.rs`, and `rex-agent`'s own copy, `render_brief`), and the UI's task screen. The brief says what a `comment` is where it shows one, since it calls every other note "never instructions". A migration that changes nothing keeps a build with only slice 5 off a database that has had this one ([Data model](data-model.md#the-outside-text-migration)). Updates [Notices](notices.md), [CLI and API](cli-and-api.md), [Data model](data-model.md) and [Security](security.md).
 7. **How agents post** (`lane: ops`), *built*: `rex-agent comment`, its `[comments]` setting, the guard hook's new rule and the denied folder, in `tools/rex-agent/`, with their tests. The command joins those that a worker may run outside its sandbox. The others there only call `musterd`, and `muster import` was kept out because it reads any file it is given, so this one depends on [its limits on files](#how-our-agents-post). `AGENTS.md`, both skills, `procedures/pr-audit.md`, [the audit](development/audit.md) and [Pull requests](development/pull-requests.md) say to post with it, on issues as well. They also say that a comment by the App is an agent's text, like a note: until then they took any author but the owner for a stranger, and an audit's report would have been one. [The setup](#setting-up-the-app) goes into [Operations](operations.md).
-8. **The reporter** (`lane: cli`): `report/comments.rs` with the sorting, `--comments-since` and `--agent-login`, and the installer's question whether to turn comments on and for which logins. `AGENTS.md` and both skills say what to do with each kind of note, and that the words that count are those of anybody who can write, where today's rule names only the owner.
+8. **The reporter** (`lane: cli`, built): `report/comments.rs` with the sorting, `--comments-since` and `--agent-login`, and the installer's question whether to turn comments on and for which logins. `AGENTS.md` and both skills say what to do with each kind of note, and that the words that count are those of anybody who can write, where today's rule names only the owner.
 
 #### Setting up the App
 

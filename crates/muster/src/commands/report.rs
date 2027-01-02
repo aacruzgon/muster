@@ -5,6 +5,7 @@
 //! - `judge` says what a pull request's checks come to, as a pure function.
 //! - `github` reads GitHub through `gh`, and holds the token.
 //! - `streams` keeps `gh event listen` running for a few pull requests.
+//! - `comments` relays what people write on the pull requests, if it is told to.
 //!
 //! This file puts them together: the loop, the thread that waits at the reporter's inbox, the
 //! requests to `musterd`, the lock and the log. One channel brings every [`Wake`] to the loop.
@@ -26,15 +27,16 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use muster_api::{
-    Growing, HistoryView, InboxPage, InboxPosition, MarkReadBody, ProcedureView, RepoView,
-    ReportStepBody, RunList, RunSummary, SubscribeBody, SubscriptionList, SubscriptionView,
-    TaskView,
+    Growing, HistoryView, InboxPage, InboxPosition, MarkReadBody, NoteBody, NoteView,
+    ProcedureView, RepoView, ReportStepBody, RunList, RunSummary, SubscribeBody, SubscriptionList,
+    SubscriptionView, TaskView,
 };
 use muster_core::{ExitCode, InboxWait, NoticeKind, NoticeNumber, ProjectKey, TaskId};
 use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
+use self::comments::{Comments, ShownComment};
 use self::github::{Gh, GithubError, Repository, Token, TokenError};
 use self::streams::Streams;
 use self::watcher::{Mode, Muster, Parts, Shown, TurnError, Unread, Watcher};
@@ -45,6 +47,7 @@ use crate::cli::{ReportCommand, ReportGithubArgs};
 use crate::client::{Client, Reads};
 use crate::error::CliError;
 
+pub mod comments;
 pub mod github;
 mod judge;
 mod streams;
@@ -397,7 +400,17 @@ pub fn execute(
         never: args.dry_run,
         ..Presence::default()
     });
-    let gh = Gh::new(around.gh, repository, token, config, Arc::clone(&stop));
+    let mode = if args.dry_run {
+        Mode::Say
+    } else {
+        Mode::Report
+    };
+    let kept = state.join(format!("{project}.pulls.json"));
+    let comments = relayed(args, &repository, kept, mode);
+    let mut gh = Gh::new(around.gh, repository, token, config, Arc::clone(&stop));
+    if comments.is_some() {
+        gh = gh.with_reviews();
+    }
     let server = Server {
         passive: ctx.client.waiting(Duration::ZERO),
         working: ctx
@@ -413,22 +426,19 @@ pub fn execute(
         muster: &server,
         github: &gh,
         repository: gh.repository().to_string(),
-        mode: if args.dry_run {
-            Mode::Say
-        } else {
-            Mode::Report
-        },
+        mode,
         clock: &*clock,
         log: &log,
         presence: &presence,
         streams,
+        comments,
     });
     if once {
-        let (runs, read) = read_once(&mut watcher, &*clock, &inbox, args.dry_run);
+        let (found, read) = read_once(&mut watcher, &*clock, &inbox, args.dry_run);
         // What was reported stays reported, so it is printed whatever failed after it. With
         // nothing but a failure there is nothing to print, not even that no run waits.
-        if !runs.is_empty() || read.is_ok() {
-            print(ctx.output, host, gh.repository(), args.dry_run, &runs)?;
+        if !found.is_empty() || read.is_ok() {
+            print(ctx.output, host, gh.repository(), args.dry_run, &found)?;
         }
         return read;
     }
@@ -450,6 +460,23 @@ pub fn execute(
     stop.store(true, Ordering::SeqCst);
     log.say(json!({"event": "stopped"}));
     Ok(())
+}
+
+/// The comments to relay, if the command says to.
+fn relayed(
+    args: &ReportGithubArgs,
+    repository: &Repository,
+    kept: PathBuf,
+    mode: Mode,
+) -> Option<Comments> {
+    let settings = comments::Settings {
+        since: args.comments_since?,
+        agents: args.agent_logins.clone(),
+        pulls: repository.pulls(),
+        kept,
+        mode,
+    };
+    Some(Comments::new(settings))
 }
 
 /// Reads and reports until it is told to stop.
@@ -486,7 +513,7 @@ fn read_once<M: Muster, G: github::Forge>(
     clock: &dyn Clock,
     wakes: &Receiver<Wake>,
     dry_run: bool,
-) -> (Vec<Shown>, Result<(), CliError>) {
+) -> (Found, Result<(), CliError>) {
     let mut found = BTreeMap::new();
     let read = read_into(&mut found, watcher, clock, wakes, dry_run).and_then(|()| {
         let unread = watcher.take_unread();
@@ -496,7 +523,11 @@ fn read_once<M: Muster, G: github::Forge>(
             Err(ReportError::Unread(unread).into())
         }
     });
-    (found.into_values().collect(), read)
+    let found = Found {
+        runs: found.into_values().collect(),
+        comments: watcher.shown_comments(),
+    };
+    (found, read)
 }
 
 /// [`read_once`], up to the first failure that is about more than one pull request.
@@ -532,20 +563,37 @@ fn read_into<M: Muster, G: github::Forge>(
     Ok(())
 }
 
+/// What `--once` and `--dry-run` found.
+struct Found {
+    runs: Vec<Shown>,
+    /// The new comments, if they are relayed.
+    comments: Option<Vec<ShownComment>>,
+}
+
+impl Found {
+    fn is_empty(&self) -> bool {
+        self.runs.is_empty() && self.comments.as_ref().is_none_or(Vec::is_empty)
+    }
+}
+
 /// Prints what `--once` and `--dry-run` found.
 fn print(
     output: Output,
     host: &mut Host<'_>,
     repository: &Repository,
     dry_run: bool,
-    runs: &[Shown],
+    found: &Found,
 ) -> Result<(), CliError> {
-    let document = json!({
+    let runs = &found.runs;
+    let mut document = json!({
         "repository": repository.to_string(), "dry_run": dry_run, "runs": runs,
     });
+    if let Some(comments) = &found.comments {
+        document["comments"] = json!(comments);
+    }
     host.emit(output, &document, |out| {
         if runs.is_empty() {
-            return writeln!(out, "no run waits for {repository}");
+            writeln!(out, "no run waits for {repository}")?;
         }
         for run in runs {
             writeln!(
@@ -562,6 +610,20 @@ fn print(
                 Some(detail) => writeln!(out, " ({detail})")?,
                 None => writeln!(out)?,
             }
+        }
+        let comments = found.comments.iter().flatten();
+        for ShownComment {
+            task,
+            pull_request,
+            comment,
+            at,
+            sorted,
+        } in comments
+        {
+            writeln!(
+                out,
+                "{task}, pull request #{pull_request}: {comment} of {at}: {sorted}"
+            )?;
         }
         Ok(())
     })
@@ -707,6 +769,17 @@ impl Muster for Server {
     fn is_subscribed(&self) -> Result<bool, CliError> {
         let list: SubscriptionList = self.client().read("/subscriptions", &[])?;
         Ok(brings_steps(&list, &self.project))
+    }
+
+    fn notes(&self, id: &TaskId) -> Result<Vec<NoteView>, CliError> {
+        let detail = self.client().task_detail(id, true, false)?;
+        Ok(detail.notes.unwrap_or_default())
+    }
+
+    fn note(&self, id: &TaskId, note: &NoteBody) -> Result<(), CliError> {
+        let path = shared::task_path(id, "/notes");
+        let _: NoteView = self.working.write(muster_api::Method::Post, &path, note)?;
+        Ok(())
     }
 }
 

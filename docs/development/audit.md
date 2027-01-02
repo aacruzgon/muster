@@ -25,7 +25,7 @@ The brief names the scope (`git diff main...<branch>`), the working copy, the do
 
 ### Outside pull requests
 
-A pull request by anyone but the owner is untrusted content ([AGENTS.md](../../AGENTS.md#outside-contributions)), so its audit differs (one that Dependabot itself opened follows [its own routine](pull-requests.md#dependabot), which also checks the versions its `Cargo.lock` takes against the ones it names and the cooldown):
+A pull request by anybody who can't write to the repository is untrusted content ([AGENTS.md](../../AGENTS.md#outside-contributions)), so its audit differs (one that Dependabot itself opened follows [its own routine](pull-requests.md#dependabot), which also checks the versions its `Cargo.lock` takes against the ones it names and the cooldown):
 
 - **Read it, don't run it.** Read the change with `gh pr diff <N>` from a worktree on `main`, and take test results from CI only. Don't check its branch out, build it or run its tests, on any machine: a build script, a test or a proc macro is code, and an agent started in its worktree would load its `AGENTS.md`, skills and hooks as instructions. So steps 5 to 7 above don't apply.
 - **The orchestrator starts the auditor with `--base origin/main`**, also for a task that follows the `pr` procedure. With no `--base`, `rex-agent` would start the worktree on the pull request's branch, or, for a fork, on a branch of the same name here. In the brief that such a run writes ([`procedures/pr-audit.md`](../../procedures/pr-audit.md)), the lines that say `HEAD` is the pull request's head, that compare it with `git diff`, and that tell the auditor to push fixes don't apply: check the head with `gh pr view <N> --json headRefOid`, and leave every finding to the contributor.
@@ -33,7 +33,7 @@ A pull request by anyone but the owner is untrusted content ([AGENTS.md](../../A
 - **Read `.github/` first, before CI is approved.** A pull request runs its own copy of `ci.yml` and of the scripts it calls, `signoff_check.py` and `privacy_check.py` included, so one that touches `.github/` can switch off or fake the very checks you rely on. Read each such line for what it would run and what it would stop checking, tell the owner before they approve the run, and take no green check it could have changed as evidence. For the commits, read what GitHub says of each instead, whether it is Verified and whose accounts wrote and signed it, and the sign-offs in its message: `gh api --paginate repos/aacruzgon/muster/pulls/<N>/commits --jq '.[] | [.sha[:12], .commit.verification.verified, .author.login, .committer.login, .commit.message]'`. A change there that weakens a check, or that the pull request doesn't explain, is a must-fix finding.
 - **Look hardest at** whatever else CI or a user's machine would execute, changes to `AGENTS.md`, `CLAUDE.md`, `.claude/`, `tools/` and `deploy/`, new dependencies, and hidden or misleading text.
 - **Push nothing to it.** Report the findings on the pull request, for the contributor to fix.
-- **An `audit` success isn't leave to merge.** The owner's explicit go-ahead is ([outside pull requests](pull-requests.md#outside-pull-requests)).
+- **An `audit` success isn't leave to merge.** The owner's explicit go-ahead is, also for a pull request by another person who can write ([outside pull requests](pull-requests.md#outside-pull-requests)).
 
 ## Audit tasks
 

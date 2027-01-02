@@ -213,7 +213,7 @@ From the review of Rex 1.1.0's previews (2026-12-25, [#998](https://github.com/a
 
 From the user's decision of 2026-12-29:
 
-- **CI results as events** ([the design](ci-events.md), [ADR 0012](decisions/0012-ci-results-as-events.md)): `muster report github` reports each pull request's CI result to its run, so nobody polls GitHub (muster-787, built). Then it relays people's comments on a pull request to the agent that works on it ([phase 1b](ci-events.md#phase-1b-comments-from-people)). A webhook listener outside `musterd` is only sketched, and not built unless the reporter falls short (muster-788).
+- **CI results as events** ([the design](ci-events.md), [ADR 0012](decisions/0012-ci-results-as-events.md)): `muster report github` reports each pull request's CI result to its run, so nobody polls GitHub (muster-787, built). It also relays people's comments on a pull request to the agent that works on it ([phase 1b](ci-events.md#phase-1b-comments-from-people), muster-793, built). A webhook listener outside `musterd` is only sketched, and not built unless the reporter falls short (muster-788).
 
 From the user's request of 2026-12-30:
 

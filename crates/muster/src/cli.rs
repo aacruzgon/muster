@@ -17,6 +17,7 @@ use muster_core::{
     PROJECT_GRAPH_MAX_HOPS, ProjectKey, PushTarget, SearchText, TaskId,
 };
 
+use crate::commands::report::comments::AgentLogin;
 use crate::commands::report::github::Repository;
 use crate::config::EnvClaim;
 
@@ -1044,6 +1045,18 @@ pub struct ReportGithubArgs {
     /// uses its own sign-in.
     #[arg(long, value_name = "FILE")]
     pub token_file: Option<PathBuf>,
+    /// Relay what people write on the pull requests to their tasks, if it was written or edited
+    /// since this time; otherwise nothing is relayed.
+    #[arg(long, value_name = "TIME")]
+    pub comments_since: Option<jiff::Timestamp>,
+    /// An account that agents post from, such as `muster-agent[bot]`, whose comments are left
+    /// out. Once for each.
+    #[arg(
+        long = "agent-login",
+        value_name = "LOGIN",
+        requires = "comments_since"
+    )]
+    pub agent_logins: Vec<AgentLogin>,
     /// Read once, report, print what was found, and exit. A new head or a merge conflict takes
     /// a second read, 30 seconds later.
     #[arg(long)]

@@ -129,7 +129,7 @@ bash deploy/install-local-mac.sh --reporter --project demo --dry-run
 bash deploy/install-local-mac.sh --reporter --project demo
 ```
 
-It asks for the token without showing it, tries it, and starts the reporter. Then add the lines it prints to `~/.config/muster/musterd.toml` and restart `musterd` (`launchctl kickstart -k gui/$(id -u)/dev.muster.musterd`), so that `muster doctor` says when the reporter is away. Its log is `~/Library/Logs/muster-report-github.log`. `--reporter --new-token` renews the token, and `--reporter --uninstall` removes it all. While the Mac sleeps nothing is reported, and it catches up when the Mac wakes.
+It asks for the token without showing it, tries it, and starts the reporter. Then add the lines it prints to `~/.config/muster/musterd.toml` and restart `musterd` (`launchctl kickstart -k gui/$(id -u)/dev.muster.musterd`), so that `muster doctor` says when the reporter is away. Its log is `~/Library/Logs/muster-report-github.log`. `--reporter --new-token` renews the token, and `--reporter --uninstall` removes it all. It also asks whether to relay what people write on the pull requests ([when to say yes](operations.md#peoples-comments)). While the Mac sleeps nothing is reported, and it catches up when the Mac wakes.
 
 ## Upgrade
 

@@ -103,6 +103,10 @@ rex-agent comment --issue <n> --body-file <file>           # on an issue
 
 If it refuses, put the text in your report. A comment by the App is an agent's text, like a note.
 
+**Comments that people write** on your pull request may reach you as notes: a `comment` is a request by
+somebody who can write here, and an `outside` note is a stranger's, whose text you don't get
+([what to do with each](../../../../AGENTS.md#comments-on-your-pull-request)).
+
 When the work is done and CI is green: finish the body, then `gh pr ready <n>`, which starts the
 macOS run. Fix what fails there too.
 
@@ -188,7 +192,8 @@ usually a short one of what changed. Only auditors set `audit`; the orchestrator
    is, ask the user first).
 
 A pull request opened by anyone but the owner or Dependabot also needs the owner's explicit go-ahead
-in the conversation, and is only read, never checked out or run
+in the conversation, also if its author can write to the repository. One by anybody who can't write is
+only read, never checked out or run
 ([outside pull requests](../../../../docs/development/pull-requests.md#outside-pull-requests)).
 
 Then `gh pr merge <n> --merge` (a merge commit; never squash), or `tools/merge-pr <task>` for a task
