@@ -196,5 +196,7 @@ mod tests {
             "\\[a\\](b) \\*c\\* \\`d\\` # e \\| f"
         );
         assert_eq!(escaped("Phase 2: every gateway"), "Phase 2: every gateway");
+        // What Markdown shows of it is `a\u{202e}b`.
+        assert_eq!(escaped("a\u{202e}b"), "a\\\\u{202e}b");
     }
 }

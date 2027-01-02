@@ -16,7 +16,8 @@ use muster_api::{
 use muster_core::{DisplayStatus, ProjectName, RepoRemote, TaskKind};
 
 use super::Context;
-use super::shared::{self, CommandError, Host, format, repo};
+use super::shared::format::{self, one_line};
+use super::shared::{self, CommandError, Host, repo};
 use crate::cli::{DisplayArg, ProjectCommand};
 use crate::error::CliError;
 
@@ -130,7 +131,7 @@ fn lines(out: &mut dyn Write, graph: &ProjectGraph) -> io::Result<()> {
             "{}  {}{by}{holds}  {}",
             t.id,
             t.display,
-            t.title.as_str()
+            one_line(t.title.as_str())
         )?;
     }
     for t in graph.tasks.iter().filter(|t| is_epic(t)) {
@@ -138,7 +139,12 @@ fn lines(out: &mut dyn Write, graph: &ProjectGraph) -> io::Result<()> {
             || "not counted".to_owned(),
             |s| format!("{} of {} closed", s.closed, s.total),
         );
-        writeln!(out, "{}  epic, {done}  {}", t.id, t.title.as_str())?;
+        writeln!(
+            out,
+            "{}  epic, {done}  {}",
+            t.id,
+            one_line(t.title.as_str())
+        )?;
     }
     let closed = graph.tasks.iter().filter(|t| !is_epic(t) && is_closed(t));
     match closed.count() {

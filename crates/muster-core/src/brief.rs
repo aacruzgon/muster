@@ -93,7 +93,8 @@ impl Brief {
 
     /// The brief as Markdown. The task's own text (body, criteria, hints, notes) is
     /// fenced, or listed one item to a line, so nothing in it can end the brief's own
-    /// sections early.
+    /// sections early. In all of it, and in the titles, characters that can't be seen are
+    /// written out ([`readable`]), so it holds nothing that a person who looks at it misses.
     #[must_use]
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -228,8 +229,7 @@ impl Brief {
 
     /// The last [`Brief::LAST_NOTES`] notes, oldest first, marked as data, and what a `comment`
     /// among them is. Of the notes from outside only how many there are: they are left out
-    /// before the last ones are taken, so they can't push the others out. Characters that can't be
-    /// seen are written out, so a note holds nothing that a person who looks at it misses.
+    /// before the last ones are taken, so they can't push the others out.
     fn last_notes(&self, out: &mut String) -> core::fmt::Result {
         let id = &self.id;
         let (outside, all): (Vec<&BriefNote>, Vec<&BriefNote>) = self
@@ -269,7 +269,7 @@ impl Brief {
                     note.created_at
                 )?;
                 writeln!(out)?;
-                fenced(out, &readable(&note.body))?;
+                fenced(out, &note.body)?;
             }
         }
         if !outside.is_empty() {
@@ -364,12 +364,10 @@ fn ids(ids: &[TaskId]) -> String {
     }
 }
 
-/// `text` with each line break a space, for a heading.
+/// `text`, [`readable`] and with each line break a space, for a heading.
 fn one_line(text: &str) -> String {
-    text.split(['\r', '\n'])
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let lines = text.split(['\r', '\n']).filter(|l| !l.is_empty());
+    readable(&lines.collect::<Vec<_>>().join(" ")).into_owned()
 }
 
 /// A note kind's wire name.
@@ -384,9 +382,10 @@ const fn note_kind(kind: NoteKind) -> &'static str {
     }
 }
 
-/// `text` in a fence of backticks longer than any run of backticks in it, so the text
-/// can't close the fence.
+/// `text`, [`readable`], in a fence of backticks longer than any run of backticks in it, so the
+/// text can't close the fence.
 fn fenced(out: &mut String, text: &str) -> core::fmt::Result {
+    let text = readable(text);
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
     writeln!(out, "{fence}text")?;
@@ -394,12 +393,13 @@ fn fenced(out: &mut String, text: &str) -> core::fmt::Result {
     writeln!(out, "{fence}")
 }
 
-/// One list item a line; an item's later lines are indented under its first. A line ends
-/// at `\n`, `\r\n` or a lone `\r`, as in Markdown, so a lone `\r` can't start a line of
-/// its own at the left margin.
+/// One list item a line, [`readable`]; an item's later lines are indented under its first. A
+/// line ends at `\n`, `\r\n` or a lone `\r`, as in Markdown, so a lone `\r` can't start a line
+/// of its own at the left margin.
 fn items(out: &mut String, items: &[String]) -> core::fmt::Result {
     for item in items {
         let item = item.replace("\r\n", "\n").replace('\r', "\n");
+        let item = readable(&item);
         let mut lines = item.trim_end_matches('\n').split('\n');
         writeln!(out, "- {}", lines.next().unwrap_or_default())?;
         for line in lines {
@@ -716,6 +716,44 @@ mod tests {
         let text = b.render();
         let want = "```text\none\\u{202e}two\\u{e0041}\n\tthree\\u{1b}[2J\n```\n";
         assert_eq!(text.matches(want).count(), 2, "{text}");
+    }
+
+    /// The same goes for everything else that the brief takes from Muster.
+    #[test]
+    fn hidden_characters_in_the_tasks_own_text_are_written_out() {
+        let raw = |name: &str| format!("{name} \u{1b}[2Ja\u{202e}b\u{200b}c \u{26a0}\u{fe0f}");
+        let mut b = brief();
+        b.title = Title::new(raw("title")).unwrap();
+        b.body = format!("{}\n\tx\ry", raw("body"));
+        b.acceptance = vec![raw("criterion")];
+        b.files = vec![raw("file")];
+        let mut p = place();
+        p.path = vec![named("uwb-3", &raw("above"))];
+        for (beside, name) in [(&mut p.before, "before"), (&mut p.after, "after")] {
+            beside.as_mut().unwrap().task = named("uwb-4", &raw(name));
+        }
+        p.gate = vec![raw("gate")];
+        b.place = Some(p);
+        let text = b.render();
+        let names = [
+            "title",
+            "body",
+            "criterion",
+            "file",
+            "above",
+            "before",
+            "after",
+            "gate",
+        ];
+        let want =
+            |name: &str| format!("{name} \\u{{1b}}[2Ja\\u{{202e}}b\\u{{200b}}c \u{26a0}\u{fe0f}");
+        let as_they_were: Vec<&str> = names
+            .into_iter()
+            .filter(|name| !text.contains(&want(name)))
+            .collect();
+        assert_eq!(as_they_were, [""; 0], "{text:?}");
+        // A tab and a line's end stay; a return alone, which would write over its line, doesn't.
+        assert!(text.contains("\n\tx\\u{d}y\n```\n"), "{text:?}");
     }
 
     /// Of the notes from outside, how many there are and nothing else, whatever their bodies

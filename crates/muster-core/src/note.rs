@@ -171,9 +171,10 @@ pub fn written_out(text: &str) -> String {
     out
 }
 
-/// `text` of an ordinary note, for a person or an agent to read: as [`written_out`], but what
-/// agents write every day and nobody can hide in stays as it is. That is a line's end (`\n` or
-/// `\r\n`), a tab, a space of another width, and the selector and the joiners inside an emoji.
+/// `text` of a task or of an ordinary note, for a person or an agent to read: as
+/// [`written_out`], but what agents write every day and nobody can hide in stays as it is. That
+/// is a line's end (`\n` or `\r\n`), a tab, a space of another width, and the selector and the
+/// joiners inside an emoji.
 #[must_use]
 pub fn readable(text: &str) -> Cow<'_, str> {
     if text
@@ -218,13 +219,15 @@ fn push(out: &mut String, c: char, as_it_is: bool) {
 /// What makes the character before it an emoji.
 const SELECTOR: char = '\u{fe0f}';
 
-/// Whether `c` may be a part of an emoji that more parts follow: a symbol or a pictograph.
-const fn is_picture(c: char) -> bool {
-    matches!(c,
+/// Whether `c` may be a part of an emoji that more parts follow: a symbol or a pictograph that
+/// shows, since the ranges hold characters that aren't assigned.
+fn is_picture(c: char) -> bool {
+    let in_range = matches!(c,
         '\u{a9}' | '\u{ae}' | '\u{203c}' | '\u{2049}' | '\u{2122}' | '\u{2139}'
         | '\u{2194}'..='\u{21aa}' | '\u{231a}'..='\u{23ff}' | '\u{24c2}'
         | '\u{25aa}'..='\u{27bf}' | '\u{2934}' | '\u{2935}' | '\u{2b05}'..='\u{2b55}'
-        | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}' | '\u{1f000}'..='\u{1faff}')
+        | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}' | '\u{1f000}'..='\u{1faff}');
+    in_range && shows(c)
 }
 
 /// Whether `c` is a space that isn't the ordinary one and ends no line.
@@ -398,6 +401,11 @@ mod tests {
                 "\u{26a0}\u{fe0f}\\u{fe0f}\\u{200d}",
             ),
             ("\u{1f468}\u{200d}x", "\u{1f468}\\u{200d}x"),
+            // No emoji either: the ranges of pictures hold characters that aren't assigned.
+            (
+                "\u{1f0c0}\u{fe0f} \u{1f468}\u{200d}\u{1f0c0}",
+                "\\u{1f0c0}\\u{fe0f} \u{1f468}\\u{200d}\\u{1f0c0}",
+            ),
         ] {
             assert_eq!(readable(text), want);
         }

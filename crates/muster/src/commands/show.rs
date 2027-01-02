@@ -383,6 +383,44 @@ mod tests {
         assert!(closed.out().contains(&report), "{}", closed.out());
     }
 
+    /// A task's title is in most of what the CLI prints for a person.
+    #[test]
+    fn no_command_prints_what_a_terminal_acts_on_from_a_task() {
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        let title = format!("zebrafinch {HIDDEN}");
+        let mut create = vec!["--project", "uwb", "create", &title, "--body", HIDDEN];
+        create.extend(["--acceptance", HIDDEN, "--file", HIDDEN]);
+        let created = rig.run(&create);
+        rig.run(&create).out();
+        rig.run(&["link", "uwb-1", "blocks", "uwb-2"]).out();
+        let block = ["block", "uwb-2", "--on", "person", "--reason", HIDDEN];
+        let mut printed = vec![
+            ("create", created.out().to_owned()),
+            ("block", rig.run(&block).out().to_owned()),
+        ];
+        for args in [
+            &["show", "uwb-1"][..],
+            &["show", "uwb-2"],
+            &["show", "uwb-1", "--brief"],
+            &["--project", "uwb", "ready"],
+            &["--project", "uwb", "list"],
+            &["--project", "uwb", "search", "zebrafinch"],
+            &["graph", "uwb-1"],
+            &["project", "graph", "uwb"],
+        ] {
+            let how = args[args.len() - 1];
+            printed.push((how, rig.run(args).out().to_owned()));
+        }
+        let acts = |c: char| {
+            (c.is_control() && c != '\n' && c != '\t') || "\u{202e}\u{200b}\u{13441}".contains(c)
+        };
+        let hides_or_misses =
+            |text: &str| text.contains(acts) || !text.contains("zebrafinch a\\u{1b}[2Jb");
+        printed.retain(|(_, text)| hides_or_misses(text));
+        assert!(printed.is_empty(), "{printed:#?}");
+    }
+
     /// `--json` is for a program, which gets each text as it was written, one from outside too.
     #[test]
     fn json_gives_a_notes_text_as_it_was_written() {
