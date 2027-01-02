@@ -6330,6 +6330,29 @@ def _body_text(value, typed, command):
     return _body_read(value, command)
 
 
+def _unescaped(text):
+    """TEXT with the escapes of a GraphQL string read as far as a mention depends on it: `\\uXXXX` or
+    `\\u{X}` as its character, and any other, `\\n` among them, as a blank."""
+    def read(found):
+        code = found[1] or found[2]
+        return chr(min(int(code, 16), 0x10FFFF)) if code else " "
+    return re.sub(r"\\(?:u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|.)", read, text, flags=re.S)
+
+
+def _query_mentions(query, named, command):
+    """What QUERY, the GraphQL document of COMMAND, writes into a body itself: _MENTIONS for a mention of
+    a coding agent, _BODY_UNREAD for a body that the shell fills in (`body: "$B"` in double quotes), else
+    None. NAMED are the fields that the call gives for its variables."""
+    if _MENTION.search(_unescaped(query)):  # `"Done.\n@x"`: the n is no letter before the @
+        return _MENTIONS
+    if _body_read(query, command) is not None:
+        return None
+    for found in re.finditer(r'\bbody\s*:\s*(?:\$\{?(\w+)|"""(?:(?!""").)*"""|"(?:\\.|[^"\\])*")', query, re.S):
+        if found[1] not in named if found[1] else re.search(r"[$`]", found[0]):
+            return _BODY_UNREAD
+    return None
+
+
 def _edit_mentions(seg, command):
     """What SEG, of COMMAND, writes into the body of an issue or a pull request that it edits:
     _MENTIONS for a mention of a coding agent, _BODY_UNREAD for a GraphQL body that can't be read, else
@@ -6347,13 +6370,14 @@ def _edit_mentions(seg, command):
             query = " ".join(value for _, name, value in fields if name == "query")
             if not re.search(r"\bupdate(?:Issue|PullRequest)\b", query):
                 return None
-            if any(_MENTION.search(value) for _, _, value in fields):
+            written = _query_mentions(query, {name for _, name, _ in fields}, command)
+            if written == _MENTIONS or any(_MENTION.search(value) for _, _, value in fields):
                 return _MENTIONS
             held = set(re.findall(r"\bbody\s*:\s*\$(\w+)", query))  # the variables that hold a body
             unread = any(("body" in name or name in held)
                          and _body_text(value, flag in ("-F", "--field"), command) is None
                          for flag, name, value in fields if name != "query")
-            return _BODY_UNREAD if unread else None
+            return _BODY_UNREAD if unread or written else None
         edits = method not in ("GET", "HEAD", "DELETE") and re.search(r"(?:\A|/)(?:issues|pulls)/[^/]+\Z", route)
         written = any(name == "body" and _MENTION.search(value) for _, name, value in fields)
         return _MENTIONS if edits and written else None
@@ -6383,8 +6407,10 @@ def mention_rule(command):
                       if flag in ("-f", "-F", "--raw-field", "--field")]
             unread = unread or any(flag == "--input" for flag, _ in flags)
             query = " ".join(value for _, name, value in fields if name == "query")
-            if _MENTION.search(query):
+            written = _query_mentions(query, {name for _, name, _ in fields}, command)
+            if written == _MENTIONS:
                 return _MENTIONS
+            unread = unread or written == _BODY_UNREAD
             held = set(re.findall(r"\bbody\s*:\s*\$(\w+)", query))  # the variables that hold a body
             bodies = [(value, flag in ("-F", "--field"), "body" in name.lower() or name in held)
                       for flag, name, value in fields if name != "query"]
@@ -6510,7 +6536,7 @@ def beyond_rule(command, cwd):
         return _ASSIGNS
     if (has("gh", "comment|review|comments|replies|reviews|graphql|--comment")
             or has("gh", "close|reopen", r"-[a-z]*c\w*") or has("gh", "edit", "-b|--body")
-            or has("gh", "api", "body(?==)")) and _MENTION.search(text) and worker_pr_only_repo(cwd):
+            or has("gh", "api", "(?:-f)?body(?==)")) and _MENTION.search(text) and worker_pr_only_repo(cwd):
         return _MENTIONS
     if (has("merge-pr") or has("gh", "pr", "merge")
             or has("gh", "api", "merge|merges|merge-upstream|update-branch|refs|contents|protection|rulesets|"

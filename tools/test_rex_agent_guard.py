@@ -959,6 +959,25 @@ class GuardShellTest(launch.Base):
                     ("gh api -X PATCH repos/o/r/pulls/5 -F body='_@cursor_'", mentions),
                     ("""gh api graphql -f query='mutation { updateIssue(input: {id: "x", body: "@copilot"}) { x } }'""", mentions),
                     ("gh api graphql -f query='mutation($b: String!) { updatePullRequest(input: {body: $b}) { x } }' -f b='@claude'", mentions),
+                    # A mention that starts a line of a GraphQL string, and a body that the shell fills in.
+                    (r"""gh api graphql -f query='mutation { addComment(input: {body: "Done.\n@copilot fix"}) { x } }'""", mentions),
+                    (r"""gh api graphql -f query='mutation { updateIssue(input: {body: "Done.\n\n@copilot fix"}) { x } }'""", mentions),
+                    (r'gh api graphql -f query="mutation { addComment(input: {body: \"$B\"}) { x } }"', unread),
+                    (r'gh api graphql -f query="mutation { updateIssue(input: {body: \"$B\"}) { x } }"', unread),
+                    ('gh api graphql -f query="mutation { updateIssue(input: {body: $B}) { x } }"', unread),
+                    (r"""gh api graphql -f query='mutation { addComment(input: {body: "\u0040copilot"}) { x } }'""", mentions),
+                    (r"""gh api graphql -f query='mutation { addComment(input: {body: "Done.\u000A@copilot"}) { x } }'""", mentions),
+                    (r"""gh api graphql -f query='mutation { addComment(input: {body: "Done.\u{a}@copilot"}) { x } }'""", mentions),
+                    (r"""gh api graphql -f query='mutation { addComment(input: {body: "\u{40}copilot"}) { x } }'""", mentions),
+                    # The same in a shell string that makes a real newline, by `gh` and by REST.
+                    (r"gh pr comment 5 -b $'Done.\n@copilot fix'", mentions),
+                    (r"gh api repos/o/r/issues/5/comments -f body=$'Done.\n@copilot fix'", mentions),
+                    (r"gh api repos/o/r/issues/5/comments --raw-field body=$'Done.\n@copilot'", mentions),
+                    (r"gh api -X PATCH repos/o/r/pulls/5 -f body=$'Done.\n@copilot'", mentions),
+                    # JSON written inline for `--input` isn't read at all.
+                    (r"""gh api repos/o/r/issues/5/comments --input - <<<'{"body": "Done.\n@copilot"}'""", unread),
+                    (r"""gh api graphql --input - <<<'{"query": "mutation { addComment(input: {body: \"Done.\n@copilot\"}) { x } }"}'""",
+                     "a write through gh api"),
                     # By GraphQL, a body that can't be read is refused, and a whole input is read.
                     (edit + ' -f b="$B"', unread), (edit + " -F b=@f", unread), (edit + " -f b={}", unread),
                     (edit + " -f b=", unread), (edit + ' -f b="$(cat f)"', unread),
@@ -991,6 +1010,12 @@ class GuardShellTest(launch.Base):
                     "%s --jq '.[].body'" % api, "gh api -X DELETE repos/o/r/issues/comments/7",
                     """gh api graphql -f query='mutation($t: ID!) { resolveReviewThread(input: {threadId: $t}) { x } }' -f t=\"$T\"""",
                     """gh api graphql -f query='mutation { updateIssue(input: {id: "x", body: "copilot"}) { x } }'""",
+                    r'gh api graphql -f query="mutation { updateIssue(input: {id: \"$ID\", body: \"done\"}) { issue { body } } }"',
+                    r'gh api graphql -f query="mutation(\$b: String!) { updateIssue(input: {body: \$b}) { x } }" -f b=done',
+                    """gh api graphql -f query='mutation { addComment(input: {body: "costs $5"}) { x } }'""",
+                    # Backslashes that stay text: GitHub shows `\n@x` as written, no mention.
+                    r"""gh api graphql -f query='mutation { addComment(input: {body: "a\\n@copilot"}) { x } }'""",
+                    r"gh api repos/o/r/issues/5/comments -f body='Done.\n@copilot'", r"gh pr comment 5 -b 'Done.\n@copilot'",
                     edit + " -f b=done", whole + " -f 'in[title]=t'",
                     """gh api graphql -f query='mutation { createIssue(input: {title: "t", body: "@copilot"}) { x } }'""",
                     "gh api graphql -f query='mutation($id: ID!) { updatePullRequest(input: {pullRequestId: $id}) { x } }' -f id=\"$ID\"",
@@ -998,7 +1023,7 @@ class GuardShellTest(launch.Base):
                 self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
             for command in ("{ c='gh pr comment 5 -b @copilot'; }", "$GH pr comment 5 -b '@copilot'",
                             "{ c='gh issue close 5 -c @claude'; }", "{ c='gh pr edit 5 --body @copilot'; }",
-                            "$GH issue edit 5 -b '@claude'", "{ c='gh api -X PATCH repos/o/r/issues/5 -f body=@copilot'; }"):
+                            "$GH issue edit 5 -b '@claude'", "$GH api -X PATCH repos/o/r/issues/5 -fbody=@copilot", "{ c='gh api -X PATCH repos/o/r/issues/5 -f body=@copilot'; }"):
                 self.assertIn("(%s, in a form" % mentions, self.ra.guard_reason(command, self.tmp.name) or "", command)
             for command in ("{ gh pr view 5; echo @copilot; }", "$GH pr comment 5 -b 'copilot'",
                             "{ gh pr edit 5 --add-reviewer @copilot; }", "{ gh api repos/o/r/issues/5 --jq .body | rg '@claude'; }"):
