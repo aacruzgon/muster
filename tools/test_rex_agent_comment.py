@@ -881,6 +881,27 @@ class WhatMayBePublishedTest(CommentBase):
                 self.write(os.path.join(self.wt, "review.json"), text)
                 self.assertNotIn(secret[:24], self.refused(what, "5", "--review", "review.json"))
 
+    def test_a_claim_made_by_hand_a_moment_ago_counts_too(self):
+        # The worker's lease keeper hasn't seen it, so Muster is asked; without an answer, no post.
+        self.write(os.path.join(self.run_folder, "muster.json"),
+                   json.dumps({"agent": "w1", "task": "p-1", "token": "9e" * 32}), 0o600)
+        self.write(self.body, "I hold %s.\n" % ("4c" * 32))
+        answers = {"list": {"tasks": [{"id": "p-2", "claim": {
+            "epoch": 1, "claimed_at": "2099-01-01T00:00:00Z"}}]}, "claim": {
+            "task": "p-2", "token": "4c" * 32, "epoch": 1, "repeat": "already_yours"}}
+        up = False
+
+        def muster(args, **kw):
+            return subprocess.CompletedProcess(args, 0 if up else 6,
+                                               json.dumps(answers[args[1]]) if up else "", "")
+
+        with mock.patch.object(self.ra, "muster", muster):
+            self.refused("Muster didn't say which tasks you hold", "5", "--body-file", "body.md")
+            up = True
+            self.assertNotIn("4c4c", self.refused("a claim token", "5", "--body-file", "body.md"))
+            self.write(self.body, "All checks pass.\n")
+            self.assertEqual(self.comment("5", "--body-file", "body.md")[0], 0)
+
     def test_prose_about_secrets_passes(self):
         self.write(self.body, "It refuses `ghp_`, `github_pat_`, `sk-` and `ghs_abc`, a task-list-of-many-"
                               "words-with-dashes, " + "a" * 64 + " and commit " + "0123456789" * 4 + ".\n")

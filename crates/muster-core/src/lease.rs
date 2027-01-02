@@ -762,7 +762,7 @@ pub fn decide_expire_all(task: &Task) -> ExpiryDecision {
 
 /// Whether nobody seems to keep a claim at `now`, for `muster doctor`: its holder is `retired`,
 /// was never seen (`last_seen` is none), or was last seen longer ago than the claim's own `lease`
-/// lasts. A holder with a long lease renews it rarely, so a shorter silence says nothing. A
+/// lasts. A holder with a long lease may renew it rarely, so a shorter silence says nothing. A
 /// renewal doesn't move a `last_seen` of less than [`Agent::LAST_SEEN_EVERY`] ago, so that much
 /// is allowed besides: a claim whose holder renewed it isn't called stale while that lease runs.
 #[must_use]
