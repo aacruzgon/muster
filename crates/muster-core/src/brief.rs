@@ -269,8 +269,7 @@ impl Brief {
                     note.created_at
                 )?;
                 writeln!(out)?;
-                let _ = readable(&note.body);
-                fenced(out, &note.body)?;
+                fenced(out, &readable(&note.body))?;
             }
         }
         if !outside.is_empty() {

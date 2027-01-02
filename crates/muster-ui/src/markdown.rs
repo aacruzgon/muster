@@ -154,7 +154,7 @@ impl Line {
 pub fn render(text: &str, room: u16, style: Style) -> Vec<Line> {
     let mut w = Writer::new(room, style);
     for event in Parser::new_ext(&shallow(text), options()) {
-        w.event(event);
+        w.event(seen(event));
     }
     w.finish()
 }

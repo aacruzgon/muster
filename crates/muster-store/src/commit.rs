@@ -449,7 +449,7 @@ impl Commit {
             place,
             EventVerb::NoteAdded,
             None,
-            Some(json!({"kind": kind, "author": author, "body": body})),
+            Some(json!({"kind": kind, "author": author})),
         )
         .await
     }

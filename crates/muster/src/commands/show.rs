@@ -36,7 +36,7 @@ pub(super) fn execute(ctx: &Context, args: &ShowArgs, host: &mut Host<'_>) -> Re
         return Err(CommandError::BriefIsText.into());
     }
     // Every page of them: the brief shows the newest notes, and `show` all it was asked for.
-    let mut detail = if args.outside {
+    let detail = if args.outside {
         if ctx.env_claim().is_set() {
             return Err(CliError::command(ExitCode::BadInput, ForAPerson));
         }
@@ -45,11 +45,6 @@ pub(super) fn execute(ctx: &Context, args: &ShowArgs, host: &mut Host<'_>) -> Re
         let notes = args.notes || args.brief;
         ctx.client.task_detail(&args.id, notes, args.events)?
     };
-    if ctx.output == Output::Json {
-        for n in detail.notes.iter_mut().flatten() {
-            n.body = muster_core::written_out(&n.body);
-        }
-    }
     if args.brief {
         let text = brief(detail).render();
         return host.emit(Output::Human, &(), |out| out.write_all(text.as_bytes()));
