@@ -238,8 +238,18 @@ impl Options {
             // On a past day the row may have been in none, and is in one now.
             let was = row.zip(then.as_ref());
             let was = was.filter(|(id, then)| then.epic(id).is_none());
-            let instead = was.map(|(id, _)| {
-                format!("{id} was in no phase then: this is {top}, the epic it is in now")
+            let instead = was.map(|(id, then)| {
+                // One that was cut doesn't say what the day had.
+                let was = if then.view.truncated {
+                    "has no phase in what was read of that day"
+                } else {
+                    "was in no phase then"
+                };
+                if *id == top {
+                    format!("{id} {was}: this is the epic as it is now")
+                } else {
+                    format!("{id} {was}: this is {top}, the epic it is in now")
+                }
             });
             return Some(Scope { top, instead });
         }

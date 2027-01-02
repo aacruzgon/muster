@@ -169,6 +169,35 @@ pub struct Want {
     pub asked: Asked,
 }
 
+impl Want {
+    /// Whether it is the plan of a date, which is kept apart.
+    const fn is_past(&self) -> bool {
+        matches!(self.asked, Asked::At(_))
+    }
+}
+
+/// When something wanted is read, among the others: the least first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Turn {
+    /// Its own last read failed, and not only those before it.
+    failed: bool,
+    is_summary: bool,
+    tried: Option<Timestamp>,
+}
+
+impl Turn {
+    /// That of `want`, of which `kept` was read before.
+    fn of(want: &Want, kept: Option<&PlanRead>) -> Self {
+        let why = kept.and_then(|kept| kept.failure.as_deref());
+        let failed = why.is_some_and(|why| why != NOT_REACHED);
+        Self {
+            failed,
+            is_summary: !failed && want.asked == Asked::Summary,
+            tried: kept.map(|kept| kept.tried),
+        }
+    }
+}
+
 /// What the Roadmap tab shows, which says what it wants read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shown {
@@ -312,6 +341,11 @@ fn watched(
 }
 
 impl PlanRead {
+    /// Whether it is what was last read of `want`, or is kept for it.
+    fn is_of(&self, want: &Want) -> bool {
+        self.project == want.project && (!want.is_past() || self.asked == want.asked)
+    }
+
     /// Whether it is still what the server would answer to `want`.
     fn stands(&self, want: &Want, board: &Board, now: Timestamp) -> bool {
         let Some(at) = self.at.filter(|_| self.failure.is_none() && !self.again) else {
@@ -344,8 +378,10 @@ impl PlanRead {
 /// what of `previous` still stands. What the server refuses, or can't work out in time, keeps what
 /// was read of it before, with why, and the others are read all the same; with no answer from the
 /// server no more is asked for, nor once the failed reads have taken [`FAILED_READS`] by `clock`.
-/// Of the summaries the one asked for longest ago is asked for first, so each gets its turn. What
-/// was read and isn't wanted now is kept as it is.
+/// Whole plans come before the summaries, and of each the one asked for longest ago first; those
+/// whose own last read failed come after all of these, in the same order. So a plan that takes all
+/// that time in every pass holds up no other, and each gets its turn. What was read and isn't
+/// wanted now is kept as it is.
 ///
 /// # Errors
 /// The read that says that the server has no such route.
@@ -358,33 +394,33 @@ pub fn read_with(
     mut clock: impl FnMut() -> Instant,
 ) -> Result<Roadmaps, ClientError> {
     let mut out = previous.cloned().unwrap_or_default();
-    let tried = |want: &Want| {
-        let read = out.plans.iter().find(|r| r.project == want.project);
-        read.map(|r| r.tried)
-    };
-    let mut order: Vec<(bool, Option<Timestamp>, &Want)> = wanted
+    let mut order: Vec<(Turn, &Want)> = wanted
         .iter()
-        .map(|want| match want.asked {
-            Asked::Summary => (true, tried(want), want),
-            _ => (false, None, want),
+        .map(|want| {
+            let list = if want.is_past() {
+                &out.past
+            } else {
+                &out.plans
+            };
+            let kept = list.iter().find(|r| r.is_of(want));
+            (Turn::of(want, kept), want)
         })
         .collect();
-    order.sort_by_key(|(is_summary, tried, _)| (*is_summary, *tried));
+    order.sort_by_key(|(turn, _)| *turn);
     let mut answers = true;
     let mut spent = Duration::ZERO;
-    for (_, _, want) in order {
-        let is_past = matches!(want.asked, Asked::At(_));
-        let list = if is_past {
+    for (_, want) in order {
+        let list = if want.is_past() {
             &mut out.past
         } else {
             &mut out.plans
         };
-        let same = |r: &PlanRead| r.project == want.project && (!is_past || r.asked == want.asked);
-        let kept = list.iter().position(same).map(|at| list.remove(at));
+        let kept = list.iter().position(|r| r.is_of(want));
+        let kept = kept.map(|at| list.remove(at));
         let read = match kept {
             Some(kept) if kept.stands(want, board, now) => kept,
             kept if !answers || spent >= FAILED_READS => match kept {
-                // It may be old, so it says so, and it is asked for at the next pass.
+                // It may be old, so it says so. It is before those that failed in the next pass.
                 Some(mut kept) => {
                     kept.failure.get_or_insert_with(|| NOT_REACHED.to_owned());
                     kept
