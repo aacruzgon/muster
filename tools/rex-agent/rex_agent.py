@@ -5944,7 +5944,8 @@ def _subcommand_unread(words):
         args = _gh_words(args)
         args = args[1:] if args[:1] in (["pr"], ["issue"]) else args
     elif prog in ("git", "rex-agent", "muster"):
-        args = _positionals(args, {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--host"})
+        args = _positionals(args, {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--host", "-H",
+                                   "--agent", "--project"})
     else:
         return False
     return bool(args and _unnamed(args[0]))
@@ -6006,12 +6007,12 @@ def guard_reason(command, cwd):
 
 
 def _broken_rule(command, cwd):
-    if any(os.path.basename(seg[0]) == "rex-agent" and "spawn" in _positionals(seg[1:], {"--host"})[:1]
+    if any(os.path.basename(seg[0]) == "rex-agent" and "spawn" in _positionals(seg[1:], {"--host", "-H"})[:1]
            for seg in _segments(command)):
         return ("rex-agent blocked this command: workers don't start other workers; only the "
                 "orchestrator does. Use one subagent if you need help, or say what you need in "
                 "your report.")
-    if any(os.path.basename(seg[0]) == "rex-agent" and _positionals(seg[1:], {"--host"})[:1]
+    if any(os.path.basename(seg[0]) == "rex-agent" and _positionals(seg[1:], {"--host", "-H"})[:1]
            in (["fanout"], ["fanout-run"]) for seg in _segments(command)):
         return ("rex-agent blocked this command: fanout starts workers, and only the orchestrator "
                 "does that.")

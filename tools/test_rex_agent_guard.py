@@ -680,7 +680,9 @@ class GuardShellTest(launch.Base):
         """It may be empty, or a flag."""
         self.assertIn("(rex-agent spawn, in", self.ra.guard_reason("rex-agent $X spawn x", self.tmp.name) or "")
         for command in ('rex-agent "${A[@]}" spawn x', "rex $X session rename x", "muster $X close p-1 --force",
-                        "muster $X show p-1 --outside", "muster $X decision answer p-1 1"):
+                        "muster $X show p-1 --outside", "muster $X decision answer p-1 1",
+                        "muster --project p $X decision answer p-1 1", "muster --agent a $X show p-1 --outside",
+                        "rex-agent -H pc $X spawn x", "rex-agent -H pc spawn x", "rex-agent -H pc fanout x"):
             self.assertIsNotNone(self.ra.guard_reason(command, self.tmp.name), command)
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
             for command in ("gh $X pr merge 5", "gh pr $X merge 5", 'gh "$X" pr merge 5', "gh -R $R $X pr merge 5",
