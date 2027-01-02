@@ -758,11 +758,8 @@ impl Comments {
             if strangers.contains(login) {
                 return Ok(false);
             }
-            let yes = format!("{login} can");
-            let can = strangers.contains(&yes) || with.github.writes(login)?;
-            if can {
-                strangers.insert(yes);
-            } else {
+            let can = with.github.writes(login)?;
+            if !can {
                 strangers.insert(login.to_owned());
             }
             Ok(can)
