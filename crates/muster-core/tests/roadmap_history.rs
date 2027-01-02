@@ -455,6 +455,18 @@ fn a_task_whose_events_werent_read_is_left_out() {
     assert!(plan.truncated);
     assert_eq!(plan.changes, []);
     assert_eq!(node(&plan, 2).progress.unwrap().added, Some(0));
+
+    // Asked for by itself it isn't said to have been elsewhere, and nor is what is under it.
+    past.task(5, Some(4));
+    for (n, error) in [
+        (4, RoadmapError::NotAllRead(id(4))),
+        (5, RoadmapError::NotAllRead(id(5))),
+        (99, RoadmapError::NoTask(id(99))),
+    ] {
+        let found = past.view(Some(n), PlanTime::At(days_ago(10)));
+        assert_eq!(found.unwrap_err(), error);
+    }
+    assert!(past.view(Some(2), PlanTime::At(days_ago(10))).is_ok());
 }
 
 /// Another project's task that came into the plan since wasn't in it. Of one that isn't under
@@ -500,17 +512,16 @@ fn an_event_says_what_a_plan_reads_of_it() {
         assert_eq!(event, None, "{verb:?}");
     }
     assert!(PlanEvent::of(&entry(EventVerb::Edited, json!({"title": 7}))).is_err());
-    let link = json!({"kind": "blocks", "from": id(5), "to": id(4)});
-    for (verb, before, back) in [
-        (
-            EventVerb::Placed,
-            json!({"parent": id(2), "rank": "i"}),
-            id(2),
-        ),
-        (EventVerb::Placed, json!({"root": id(3)}), id(3)),
-        (EventVerb::Unlinked, link, id(5)),
+    let link = |kind: &str| json!({"kind": kind, "from": id(5), "to": id(4)});
+    let (placed, unlinked) = (EventVerb::Placed, EventVerb::Unlinked);
+    for (verb, before, back, is_over) in [
+        (placed, json!({"parent": id(2), "rank": "i"}), id(2), true),
+        (placed, json!({"root": id(3)}), id(3), true),
+        (unlinked, link("parent_of"), id(5), true),
+        (unlinked, link("blocks"), id(5), false),
     ] {
         let event = PlanEvent::of(&entry(verb, before)).unwrap().unwrap();
         assert_eq!(event.brings_back().collect::<Vec<_>>(), [&back]);
+        assert_eq!(event.was_under().count(), usize::from(is_over));
     }
 }

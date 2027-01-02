@@ -184,7 +184,7 @@ pub struct Roadmap {
     pub drift: Vec<Drift>,
     /// What has changed since [`Roadmap::since`], by kind, then the newest first.
     pub changes: Vec<PlanChange>,
-    /// Something was left out for want of room, so a count may be low.
+    /// Something was left out for want of room, so a count may be too low or too high.
     pub truncated: bool,
 }
 

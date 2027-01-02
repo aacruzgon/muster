@@ -173,6 +173,13 @@ pub enum RoadmapError {
     /// The task isn't under the project's root.
     #[error("{0} isn't in the project's roadmap")]
     NotInRoadmap(TaskId),
+    /// The roadmap of a date was asked for the task, and wasn't read whole: the task isn't in what
+    /// was, which doesn't say that it wasn't there.
+    #[error(
+        "can't tell whether {0} was in the roadmap on that date: there was too much history to \
+         read it all. Ask for a later date, or for the whole plan"
+    )]
+    NotAllRead(TaskId),
     /// The caller was started by a launcher, so it is a worker.
     #[error("a worker started by {launcher} doesn't change the roadmap: its orchestrator does")]
     Launched {

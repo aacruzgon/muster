@@ -166,12 +166,24 @@ impl PlanEvent {
     /// The tasks that undoing it brings back to where this one was: what it was under, what
     /// blocked it, or the root before it. A store reads those too.
     pub fn brings_back(&self) -> impl Iterator<Item = &TaskId> {
-        let unlinked = match self.verb {
-            EventVerb::Unlinked => self.before.link_to(&self.task).map(|(_, from)| from),
-            _ => None,
-        };
+        let blocked = self.unlinked(|kind| kind != LinkKind::ParentOf);
+        self.was_under().chain(blocked)
+    }
+
+    /// Those of them that it was under, or the root before it. What else was under one of those may
+    /// be there still with nothing changed since, so that no event leads to it, and a store reads
+    /// that too. Of what blocked this one, only whether it was closed matters.
+    pub fn was_under(&self) -> impl Iterator<Item = &TaskId> {
         let before = [&self.before.parent, &self.before.root];
+        let unlinked = self.unlinked(|kind| kind == LinkKind::ParentOf);
         before.into_iter().flatten().chain(unlinked)
+    }
+
+    /// Where the link that it took from its task was from, if that was of a `wanted` kind.
+    fn unlinked(&self, wanted: impl Fn(LinkKind) -> bool) -> Option<&TaskId> {
+        let link = self.before.link_to(&self.task);
+        let (kind, from) = link.filter(|_| self.verb == EventVerb::Unlinked)?;
+        wanted(kind).then_some(from)
     }
 
     /// The root it named, if it named one.
@@ -248,8 +260,9 @@ type Links = BTreeSet<(LinkKind, TaskId, TaskId)>;
 /// the project that has changed since the date, with the same of each of those: what it is under or
 /// serves, up to the top, all that is under it, and the tasks that serve any of them. For each that
 /// was open then, its `blocks` links, with the tasks that block it. The same again of each task
-/// that an event [brings back](PlanEvent::brings_back). Any other task was closed and out of the
-/// plan then, as it is now.
+/// that an event [brings back](PlanEvent::brings_back), but what is under it only if something
+/// [was under](PlanEvent::was_under) it. Any other task was closed and out of the plan then, as it
+/// is now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanHistory {
     /// The facts.
@@ -317,7 +330,9 @@ pub struct PlanChange {
 ///
 /// # Errors
 /// As [`roadmap`]. A task that the roadmap didn't have on the date is
-/// [`RoadmapError::NotInRoadmap`], whether or not there was such a task then.
+/// [`RoadmapError::NotInRoadmap`], whether or not there was such a task then, and
+/// [`RoadmapError::NotAllRead`] when something was left out of `history`, since it may have been
+/// there.
 pub fn dated_roadmap(
     present: &PlanFacts,
     history: &PlanHistory,
@@ -340,9 +355,16 @@ fn as_it_was(
     view: &PlanView,
     at: Timestamp,
 ) -> Result<Roadmap, RoadmapError> {
-    let mut found = roadmap(&past(history, at), view, at).map_err(|e| match e {
-        RoadmapError::NoTask(id) if history.facts.tasks.iter().any(|t| t.id == id) => {
-            RoadmapError::NotInRoadmap(id)
+    let then = past(history, at);
+    let is_cut = then.truncated || !then.cut.is_empty();
+    let is_task = |id: &TaskId| history.facts.tasks.iter().any(|t| t.id == *id);
+    let mut found = roadmap(&then, view, at).map_err(|e| match e {
+        RoadmapError::NoTask(id) | RoadmapError::NotInRoadmap(id) if is_task(&id) => {
+            if is_cut {
+                RoadmapError::NotAllRead(id)
+            } else {
+                RoadmapError::NotInRoadmap(id)
+            }
         }
         e => e,
     })?;
