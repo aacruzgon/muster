@@ -834,8 +834,10 @@ rex-agent spawn --account work [--require-quota] ...
   (`$SHELL`, `su`, `at` and `batch` included, and one that `orb` or `sudo -s` starts with no
   command), in `su -c`, and behind `timeout`, `env`, `nice`, `xargs`, `orb`, `sshpass` and the
   like, a script that `python3` runs, and the command in
-  `osascript`'s `do shell script "…"`; a command that only mentions one, in a quoted
-  string, a comment or a heredoc written to a file, passes. It still misses some, as accepted limits
+  `osascript`'s `do shell script "…"`. It reads zsh's `noglob`, `nocorrect`, `repeat`, short forms
+  and `=(…)`, and takes a command's name in any case and with zsh's leading `=`. A command that only
+  mentions one, in a quoted string, a comment or a heredoc written to a file, passes; the text after
+  a `${ ` is the exception, which bash 5.3 runs even there. It still misses some, as accepted limits
   of a guard against mistakes: a kill inside a script or `python3 -c` or run by `docker exec`, one
   passed after a shell's `-c TEXT` for that `TEXT` to run (`sh -c 'eval "$0"' '…'`), one
   named by a variable (`$K 1`) or by a substitution used as the command itself, text that a

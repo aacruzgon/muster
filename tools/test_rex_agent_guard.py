@@ -20,6 +20,13 @@ import test_rex_agent_codex_launch as launch
 
 # {} is where a command goes: every way one command runs another that the guard sees through.
 WRAPPED = (
+    # zsh's precommand modifiers, `repeat`, its short forms and `=(...)`; bash 5.3's `${ ...; }`.
+    "noglob {}", "nocorrect {}", "- {}", "builtin noglob {}", "repeat 1 {}", "repeat n=1 {}",
+    "repeat 2 do {}; done", "repeat 1 noglob {}", "repeat $n {}", "repeat $((1+1)) {}", "if [[ -n x ]] {}", "while [[ 1 ]] {}",
+    "[[ -n x ]] && [[ y ]] {}", "if [[ a = ']]' ]] {}", "if [[ a ]] {{ {} }}", "if {{ true }} {}", "{{ {} }}",
+    "{{ true }} always {{ {} }}", "{{ :; }} always {{ {}; }}", "cat =({})", "echo ${{ {}; }}",
+    # A heredoc's closing word in parts: the shell takes all of them, and EOF ends it.
+    "cat <<'E'OF\nbody\nEOF\n{}", "cat <<E\"O\"F\nEOF\n{}", "cat <<E\\OF\nEOF\n{}", "cat <<E\\\nOF\nEOF\n{}",
     "{}", "cd /tmp && {}", "true; {}", "true || {}", "echo x | {}", "sleep 1 & {}", "({})",
     "sh -c '{}'", 'bash -lc "{}"', "zsh -c 'cd /tmp && {}'", "bash -cl '{}'", "bash -c -- '{}'",
     "bash -euo pipefail -c '{}'", "/bin/sh -c '{}'", "bash -c $'{}'", "sh -c \"sh -c '{}'\"",
@@ -544,6 +551,29 @@ class GuardShellTest(launch.Base):
         self.assertEqual(self.ra.kill_rule("x=$(cat <<'EOF'\nsay \"hi\nEOF)\npkill x"),
                          "pkill/killall")
         self.assertEqual(self.ra.kill_rule("x=`cat <<'EOF'\nsay \"hi\nEOF`\npkill x"), "pkill/killall")
+
+    def test_a_command_is_known_however_its_name_is_written(self):
+        """zsh runs `=name` as `name`, and the Mac's disk takes a name in any case."""
+        for command in ("=pkill x", "PKILL x", "/usr/bin/Pkill x", "SUDO =killall x", "=env KillAll x", "x=1 =pkill y"):
+            self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
+        self.assertEqual(self.ra.merge_rule("=gh pr merge 5"), "gh pr merge")
+        self.assertEqual(self.ra.merge_rule("GH pr merge 5"), "gh pr merge")
+        self.assertEqual(self.ra.merge_rule("Git push origin main"), "git push to main")
+        self.assertEqual(self.ra.muster_force("MUSTER close p-1 --force"), "muster close --force")
+        for command in ("=rex-agent spawn x", "REX-AGENT spawn x", "python3 Rex-Agent spawn x"):
+            self.assertIn("workers don't start", self.ra.guard_reason(command, self.tmp.name) or "", command)
+
+    def test_a_merge_through_a_roundabout_api_path_is_caught(self):
+        for path in ("repos/o/r/pulls/5/x/../merge", "repos/o/r/pulls/5/./merge", "repos/o/r/pulls/5/merg%65",
+                     "repos/o/r/pulls/5/x/%2e%2e/merge"):
+            self.assertEqual(self.ra.merge_rule("gh api %s -X PUT" % path), "a merge through gh api", path)
+
+    def test_a_heredocs_closing_word_is_read_as_the_shell_reads_it(self):
+        for command in ("cat <<'E'OF\nEOF\npkill x\nE", 'cat <<E"O"F\nEOF\npkill x\nE', "cat <<E\\OF\nEOF\npkill x\nE",
+                        "cat <<$'EOF'\nEOF\npkill x\n$EOF", "echo $((1<<2))\npkill x\n2", "((1<<2))\npkill x\n2"):
+            self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
+        for command in ("cat <<'E'OF\npkill x\nEOF", "cat <<\"a b\"\npkill x\na b", "cat <<E\\OF\npkill x\nEOF"):
+            self.assertIsNone(self.ra.kill_rule(command), command)
 
     def test_places_only_one_line_of_the_reader_sees(self):
         for command in ('echo "$( (ls); pkill x)"', "PATH+=:/x pkill x", "ssh -i key pc pkill x",

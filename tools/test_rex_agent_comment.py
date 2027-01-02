@@ -968,6 +968,13 @@ class GuardTest(CommentBase):
                 "gh pr comment 5 -b hi -Racme/widgets", "gh pr comment 5 -R github.com/acme/widgets -b hi",
                 "gh pr comment https://github.com/acme/widgets/pull/5 -b hi", "gh pr comment 5 -R $R -b hi",
                 "gh pr comment ssh://github.com/acme/other -b hi",  # a branch to gh, not a URL
+                "gh pr comment 5 -b= -R acme/widgets",  # pflag takes the `=`, and then reads the -R
+                "=gh pr comment 5 -b hi", "GH pr comment 5 -b hi", "noglob gh pr comment 5 -b hi",
+                "repeat 1 gh pr comment 5 -b hi -R acme/widgets",
+                "gh api repos/acme/other/../widgets/issues/5/comments -f body=x",
+                "gh api repos/acme/other/%2e%2e/widgets/issues/5/comments -f body=x",
+                "gh api 'repos/{owner}/{repo}/../widgets/issues/5/comments' -f body=x",
+                "gh api repos/acme/widgets/issues/5/comment%73 -f body=x",
                 "GH_REPO=acme/widgets gh pr comment 5 -b hi",
                 "gh api " + api + "issues/5/comments -f body=hi",
                 "gh api -X POST " + api + "issues/5/comments --input x",
@@ -1021,7 +1028,8 @@ class GuardTest(CommentBase):
                         "gh api --hostname ghe.example.com repos/acme/widgets/issues/5/comments -f body=x",
                         "GH_REPO=acme/other gh pr comment 5 -b hi", "env GH_REPO='acme/other' gh pr comment 5 -b hi",
                         "sh -c 'GH_REPO=acme/other gh pr comment 5 -b hi'",
-                        "GH_REPO=acme/other gh api repos/:owner/:repo/issues/5/comments -f body=x"):
+                        "GH_REPO=acme/other gh api repos/:owner/:repo/issues/5/comments -f body=x",
+                        "gh api 'repos/acme/other/issues/5/comments?x=a/../b' -f body=x"):
             self.assertIsNone(self.blocked(command), command)
         # Without a name, every checkout that is the worker's counts, since a `cd` may come first.
         self.assertIn("-R OWNER/NAME", self.blocked("gh pr comment 5 -b hi", self.other))
@@ -1045,7 +1053,7 @@ class GuardTest(CommentBase):
                        "export GIT_DIR=%s/.git; " % self.wt, "export GH_REPO=acme/widgets; ", "GH_REPO=acme/widgets; ",
                        "git remote set-url origin https://github.com/acme/widgets && ",
                        "git config remote.origin.gh-resolved acme/widgets && ", "gh repo set-default acme/widgets; ",
-                       "echo hi | "):
+                       "echo hi | ", "-; "):
             self.assertIn("(gh pr comment)", self.blocked(before + gh, self.other) or "", before)
             self.assertIsNone(self.blocked(before + gh + " -R acme/other", self.other), before)
         for command in ("sh -c 'cd %s && %s'" % (self.wt, gh), "sh -c '%s'" % gh, "find . -execdir %s \\;" % gh,
@@ -1073,6 +1081,8 @@ class GuardTest(CommentBase):
                 "gh pr comment 5 -F - <<'E'OF\nEOF\ncd ../wt; %s\nE" % gh):
             self.assertIn("It names no repository", self.blocked(command, self.other) or "", command)
         self.assertIsNone(self.blocked('gh pr comment $N -R acme/other -b "hi" > out', self.other))
+        # It names a listed repository after `-b=`, which an unlisted checkout wouldn't save.
+        self.assertIsNotNone(self.blocked("gh pr comment 5 -b= -R acme/widgets", self.other))
         self.assertIsNotNone(self.blocked(gh, os.path.join(self.home, "gone")))  # no folder to judge
         # The hook's own GH_REPO says nothing where the line may take it away again.
         os.environ["GH_REPO"] = "acme/other"
@@ -1090,6 +1100,8 @@ class GuardTest(CommentBase):
                  # Every ordinary character at the start of a word, after '' and by itself.
                  (" ".join("{0}ls ''{0}ls x{0} {0}".format(c) for c in "_./:,@%+-"),
                   [w for c in "_./:,@%+-" for w in (c + "ls", c + "ls", "x" + c, c)]))
+        for c in map(chr, range(1, 128)):  # the whole list, so that nothing joins it unseen
+            self.assertEqual(bool(self.ra._AS_WRITTEN.fullmatch("gh x%sy" % c)), c.isalnum() or c in " \t_./:,@%+-=", repr(c))
         shells = [x for x in ("bash", "zsh", "sh", "dash") if shutil.which(x)]
         for args, passed in cases:
             command = "printf '%s\\n' " + args  # the format is single-quoted
