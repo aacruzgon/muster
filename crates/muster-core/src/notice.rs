@@ -709,10 +709,14 @@ mod tests {
             of("drop \u{202e}it\u{200b}? \u{26a0}\u{fe0f} \u{1b}ok"),
             "drop \\u{202e}it\\u{200b}? \u{26a0}\u{fe0f} ok"
         );
-        // Written out, a character is up to ten.
+        // Written out, a character is up to ten, and the cut leaves none of them half.
         let long = of(&"\u{202e}".repeat(200));
-        assert_eq!(long.chars().count(), NoticeDetail::MAX_CHARS);
-        assert!(long.ends_with('…'), "{long}");
+        assert_eq!(long, format!("{}…", "\\u{202e}".repeat(24)));
+        for before in 180..=200 {
+            let long = of(&format!("{}\u{10ffff} and more", "a".repeat(before)));
+            assert!(long.chars().count() <= NoticeDetail::MAX_CHARS, "{long}");
+            assert!(!long.replace("\\u{10ffff}", "").contains('\\'), "{long}");
+        }
     }
 
     /// The store reads a detail back through the same rule, so what was cut has to stay as it is,

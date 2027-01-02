@@ -746,7 +746,7 @@ mod tests {
             (
                 "the description",
                 &shown,
-                format!("\n  {}\n  second\n", want("first")),
+                format!("\n  {}\n      second\n", want("first")),
             ),
             (
                 "the checks",

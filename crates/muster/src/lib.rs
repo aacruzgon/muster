@@ -127,7 +127,7 @@ mod tests {
         };
         assert_eq!(
             printed(Output::Human),
-            "muster: no task \\u{1b}[2Ja\\u{202e}b\\u{9b}c\n\tnext\n"
+            "muster: no task \\u{1b}[2Ja\\u{202e}b\\u{9b}c\n        \tnext\n"
         );
         let json: serde_json::Value = serde_json::from_str(&printed(Output::Json)).unwrap();
         assert_eq!(json["detail"], detail);
