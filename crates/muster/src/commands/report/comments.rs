@@ -209,8 +209,7 @@ impl Item {
     /// text and its comments on the code, or when it was submitted if all of them are from before.
     pub(super) fn at(&self) -> Timestamp {
         let on_code = self.on_code.iter().filter_map(|hands| hands.edited);
-        let edits = self.own.edited.into_iter().chain(on_code);
-        edits.fold(self.own.written, Ord::max)
+        on_code.fold(self.own.edited.unwrap_or(self.own.written), Ord::max)
     }
 
     /// Whether nobody has touched it since `other` was read.
@@ -759,7 +758,7 @@ impl Comments {
                 return Ok(false);
             }
             let can = with.github.writes(login)?;
-            if !can {
+            if !can && login.is_empty() {
                 strangers.insert(login.to_owned());
             }
             Ok(can)
