@@ -276,7 +276,7 @@ The first row that fits:
 
 **A review is one comment here:** each of its comments on the code has an author and an editor too, and all of them have to be people whose word counts.
 
-The permission comes from `GET /repos/{owner}/{repo}/collaborators/{login}/permission`, asked for the author, and for the last editor if that is somebody else, once for each comment and for each edit of it, just before the comment is written. Agents and bots need no such question. GitHub maps the maintain role to `write` and triage to `read`. If it doesn't answer, the comment waits for the next read: the reporter never guesses. An ordinary user account that a program uses counts as a person if it can write.
+The permission comes from `GET /repos/{owner}/{repo}/collaborators/{login}/permission`, asked for the author, and for the last editor if that is somebody else, once for each comment and for each edit of it, just before the comment is written. Within one read it is asked only once for an account that can't write, so that a flood of a stranger's comments costs one question; that somebody can write is never remembered. Agents and bots need no such question. GitHub maps the maintain role to `write` and triage to `read`. If it doesn't answer, the comment waits for the next read: the reporter never guesses. An ordinary user account that a program uses counts as a person if it can write.
 
 ### Our own agents' comments
 

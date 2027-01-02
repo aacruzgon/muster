@@ -206,11 +206,11 @@ pub(super) struct Item {
 
 impl Item {
     /// The time of its last edit, or when it was written. A review's is the latest edit among its
-    /// text and its comments on the code.
+    /// text and its comments on the code, or when it was submitted if all of them are from before.
     pub(super) fn at(&self) -> Timestamp {
-        let own = self.own.edited.unwrap_or(self.own.written);
         let on_code = self.on_code.iter().filter_map(|hands| hands.edited);
-        on_code.fold(own, Ord::max)
+        let edits = self.own.edited.into_iter().chain(on_code);
+        edits.fold(self.own.written, Ord::max)
     }
 
     /// Whether nobody has touched it since `other` was read.
@@ -561,6 +561,9 @@ pub(super) struct Comments {
     /// What the last read found.
     shown: Vec<ShownComment>,
     unread: Vec<Unread>,
+    /// Who can't write, as GitHub said during this read, so that a flood by one account costs one
+    /// question. A yes is never kept.
+    strangers: BTreeSet<String>,
 }
 
 impl Comments {
@@ -578,6 +581,7 @@ impl Comments {
             failures: 0,
             shown: Vec::new(),
             unread: Vec::new(),
+            strangers: BTreeSet::new(),
         }
     }
 
@@ -635,6 +639,7 @@ impl Comments {
     ) -> Result<BTreeMap<u64, Pull>, TurnError> {
         self.shown.clear();
         self.unread.clear();
+        self.strangers.clear();
         self.talks.retain(|task, _| watched.contains_key(task));
         let numbers: BTreeSet<u64> = watched.values().copied().collect();
         if numbers.is_empty() {
@@ -739,7 +744,7 @@ impl Comments {
 
     /// Sorts one comment that is new, and writes it down if it is to be.
     fn take<M: Muster, G: Forge>(
-        &self,
+        &mut self,
         with: &With<'_, M, G>,
         on: On<'_>,
         item: &Item,
@@ -748,7 +753,17 @@ impl Comments {
         if recorded.has(item) {
             return Ok(Taken::Known);
         }
-        let writes = |login: &str| with.github.writes(login);
+        let strangers = &mut self.strangers;
+        let writes = |login: &str| {
+            if strangers.contains(login) {
+                return Ok(false);
+            }
+            let can = with.github.writes(login)?;
+            if !can {
+                strangers.insert(login.to_owned());
+            }
+            Ok(can)
+        };
         let person = match of_it(sort(item, &self.settings.agents, writes))? {
             Ok(Sorted::Person) => true,
             Ok(Sorted::Outside) => false,

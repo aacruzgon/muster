@@ -193,6 +193,20 @@ fn a_review_is_a_persons_only_if_all_of_it_is() {
     assert_eq!(changed.item.at(), at(3));
 }
 
+/// A review may be edited while only its author sees it. It is as old as its submission, so one
+/// from before the start that was submitted after it is relayed.
+#[test]
+fn a_review_is_never_from_before_its_submission() {
+    let mut text = edited(review(1, user("owner"), "x"), -5, Some(user("owner")));
+    text.item.on_code[0].edited = Some(at(-3));
+    text.item.on_code[0].editor = Some(user("owner"));
+    assert_eq!(text.item.at(), at(0));
+    let town = Town::new();
+    town.says(text);
+    read(&town, &mut reporter(Mode::Report), false).unwrap();
+    assert_eq!(town.notes().len(), 1);
+}
+
 /// Without an answer about the permission there is none about the comment.
 #[test]
 fn what_github_doesnt_say_of_a_login_is_never_guessed() {
@@ -523,8 +537,18 @@ fn reporter(mode: Mode) -> Comments {
     })
 }
 
-/// One read of the town by `reporter`.
+/// One read of the town by `reporter`, for one task.
 fn read(town: &Town, reporter: &mut Comments, sweep: bool) -> Result<String, TurnError> {
+    read_for(&["uwb-1"], town, reporter, sweep)
+}
+
+/// One read for several tasks that share the pull request.
+fn read_for(
+    tasks: &[&str],
+    town: &Town,
+    reporter: &mut Comments,
+    sweep: bool,
+) -> Result<String, TurnError> {
     let written = Written::default();
     let log = written.log(&town.clock, None);
     let with = With {
@@ -532,8 +556,8 @@ fn read(town: &Town, reporter: &mut Comments, sweep: bool) -> Result<String, Tur
         github: town,
         log: &log,
     };
-    let watched = [("uwb-1".parse().unwrap(), PULL)].into();
-    reporter.read(&with, &watched, sweep)?;
+    let watched = tasks.iter().map(|task| (task.parse().unwrap(), PULL));
+    reporter.read(&with, &watched.collect(), sweep)?;
     Ok(written.text())
 }
 
@@ -691,6 +715,8 @@ fn a_flood_from_outside_ends_at_21_notes_and_hides_nobody() {
     assert!(town.notes()[21].1.contains("than the 20 kept here"));
     // No text was read that wasn't kept.
     assert_eq!(town.state.borrow().read.len(), 21);
+    // Nor was GitHub asked about the same stranger again.
+    assert_eq!(town.state.borrow().asked, ["owner", "stranger"]);
     for mut text in [by_stranger(61, "more"), by_owner(62, "still here")] {
         text.item.own.written = at(2);
         text.item.changed = at(2);
@@ -700,6 +726,33 @@ fn a_flood_from_outside_ends_at_21_notes_and_hides_nobody() {
         read(&town, reporter, true).unwrap();
     }
     assert_eq!((count(Comment), count(Outside)), (2, 21));
+}
+
+/// A yes is asked for again with each comment, since it may be taken back at any time, and a no
+/// with each read.
+#[test]
+fn only_a_no_is_kept_and_only_for_one_read() {
+    let town = Town::new();
+    for id in [1, 2] {
+        town.says(by_owner(id, "a"));
+        town.says(by_stranger(id + 2, "b"));
+    }
+    let asked = || std::mem::take(&mut town.state.borrow_mut().asked);
+    // A dry run writes nothing, so the second task's comments are as new as the first's.
+    let mut dry = reporter(Mode::Say);
+    read_for(&["uwb-1", "uwb-2"], &town, &mut dry, false).unwrap();
+    assert_eq!(asked(), ["owner", "owner", "stranger", "owner", "owner"]);
+
+    let mut reporter = reporter(Mode::Report);
+    read(&town, &mut reporter, false).unwrap();
+    assert_eq!(asked(), ["owner", "owner", "stranger"]);
+    town.set(|s| {
+        s.writers.insert("stranger".to_owned());
+    });
+    town.edits(4, 1, "now I can");
+    read(&town, &mut reporter, false).unwrap();
+    assert_eq!(asked(), ["stranger"]);
+    assert_eq!(town.notes().last(), Some(&note(Comment, "now I can")));
 }
 
 /// A page with nothing new ends the read, and so does one from before the start.
