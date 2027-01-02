@@ -1,0 +1,50 @@
+ muster  1 2 3 4 5 6 7                                                       ● live · 2 s  17:42:08
+  ◆ 2 need you    6 working ready 10 blocked 1 health ok 1st mac:orchestrator for app +1
+
+ ‹ all roadmaps  esc, or a click  │ app · Phase 2 of 3 · 4 in flight · 2 on you · 3 unplaced
+ app  ▲ Phase 2… ◆ 2  4 in flight │
+ ops  ▲ Phase 1 of 2  2 in flight │ ▲ as of 17:42: the store was busy
+ lab  ▲ Phase 3 of 3       paused │ ✓ ▸ app-2 Phase 1: one gateway                           passed
+ arc  ▲ no roadmap         0 open │ │
+ web  ▲ no roadmap        12 open │ ● ▾ app-3 Phase 2: every gateway                          11/20
+                                  │ │   +3 since Dec 16
+ FOCUS where its workers are ──── │ │     ▸ app-20 Importer                        6/6 · still open
+ mac:orchestrator                 │ │     ▾ app-21 Frame path                                   5/9
+   Frame path 3 workers · Phase 2 │ │       ◑ app-41 Move frames off the interrupt      audit 2 11m
+   Upkeep                1 worker │ │       ◑ app-44 Ring buffer sizes                     build 9m
+                                  │ │       ◆ app-45 Pick the radio                          on you
+ NEXT ready, in plan order ────── │ │       ○ app-46 Drop counters                             next
+ ○ app-46 Drop counters   Phase 2 │ │     ▾ app-22 Rollout                                      0/5
+ ○ app-61 Bump the TLS cr… Upkeep │ │       ◌ app-47 Swap script                            waiting
+ ○ app-63 Log line on b… unplaced │ │      ▌◌ app-48 Fallback path             waiting · stale 16 d
+ ○ app-64 Typo in the w… unplaced │ │       ◌ app-49 Roll back by hand                      waiting
+                                  │ │       + 2 waiting  e
+ DRIFT plan and work disagree ─── │ ▭   GATE                                          9 tasks to go
+ 3 unplaced  app-63 app-64 app-66 │ │   1  no frame lost in 24 h at 40 tags
+ 1 all closed but open     app-20 │ │   2  a gateway swapped with no config change
+ 1 stale                   app-48 │ │
+ none of the other kinds          │ ○ ▸ app-4 Phase 3: remote updates                   0/7 to come
+                                  │ ┆   +1 since Dec 16
+ CHANGED since Dec 16 ─────────── │ ┆
+ 3 added     app-47 app-48 app-46 │ ◷ ▸ app-5 Later                                 11 · 2027-03-01
+ 2 moved            app-31 app-80 │ ┆   +1 since Dec 16
+ 1 replaced                app-38 │ ┆   Mesh relays · Battery tags · A phone app · + 8
+ 1 dropped                 app-39 │ ┆
+ 1 done                   app-173 │ ∞ ▾ app-6 Upkeep                                          24/26
+                                  │ ┆     ◑ app-60 Flaky CI test                             ci 13m
+ LEGEND ───────────────────────── │ ┆     ○ app-61 Bump the TLS crate                         ready
+ ✓ closed        ◌ waits on a t…  │ ┆
+ ◑ claimed       ◷ later, or de…  │
+ ○ ready         ◆ on you         │ UNPLACED 3 open tasks nobody has put in the plan ──────────────
+           done  dropped  held  … │   ○ app-63 Log line on boot                    fits Frame path?
+           the steps of its run   │   ○ app-64 Typo in the wizard
+ ▬ ▭       a gate passed, or not  │   ◌ app-66 Retry on a lost ack                 fits Frame path?
+ [ ]  the plan of another day, D… │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+                                  │
+  j k   esc  all roadmaps  ↵  open  e  expand  f   g   d   c   [ ]   t   r   q      at @roadmap/app
