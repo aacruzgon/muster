@@ -8,6 +8,9 @@ use muster_core::ExitCode;
 
 use super::*;
 use crate::client::ClientError;
+use crate::commands::report::comments::{
+    Account, Hands, Item, Kind, List, Listed, Page, Place, Settings, Text,
+};
 use crate::commands::report::judge::{Conclusion, Job};
 use crate::commands::report::read_once;
 use crate::commands::report::tests::{Stopped, Written};
@@ -124,6 +127,13 @@ struct State {
     checks_read: Option<Vec<WorkflowRun>>,
     /// How often the workflow runs were read since the pull requests were.
     listed: usize,
+    /// The one comment on the pull request, by somebody who can write.
+    comment: Option<Item>,
+    /// How often the comments were read.
+    talked: usize,
+    /// Reading the comments fails with this while it is set.
+    talks_fail: Option<Failing>,
+    noted: Vec<NoteBody>,
 }
 
 impl State {
@@ -237,6 +247,10 @@ impl World {
                 run_read: None,
                 checks_read: None,
                 listed: 0,
+                comment: None,
+                talked: 0,
+                talks_fail: None,
+                noted: Vec::new(),
             }),
         }
     }
@@ -475,6 +489,15 @@ impl Muster for World {
         }
         Ok(state.subscription)
     }
+
+    fn notes(&self, _: &TaskId) -> Result<Vec<NoteView>, CliError> {
+        Ok(Vec::new())
+    }
+
+    fn note(&self, _: &TaskId, note: &NoteBody) -> Result<(), CliError> {
+        self.set(|s| s.noted.push(note.clone()));
+        Ok(())
+    }
 }
 
 impl Forge for World {
@@ -545,11 +568,59 @@ impl Forge for World {
     fn unsubscribe(&self, _: u64) -> Result<(), GithubError> {
         Ok(())
     }
+
+    fn talks(&self, numbers: &[u64]) -> Result<BTreeMap<u64, Listed>, GithubError> {
+        let mut state = self.state.borrow_mut();
+        state.talked += 1;
+        if let Some(error) = state.talks_fail {
+            return Err(error());
+        }
+        let comments = Page {
+            items: state.comment.iter().cloned().collect(),
+            next: None,
+        };
+        let listed = state.pull.clone().map(|pull| Listed {
+            pull,
+            comments,
+            reviews: Page::default(),
+        });
+        let all = listed.into_iter().map(|listed| (PULL, listed));
+        Ok(all.filter(|(n, _)| numbers.contains(n)).collect())
+    }
+
+    fn older(&self, _: u64, _: List, _: &str) -> Result<Page, GithubError> {
+        unreachable!("there is one page")
+    }
+
+    fn text(&self, item: &Item, _: usize) -> Result<Option<Text>, GithubError> {
+        Ok(Some(Text {
+            item: item.clone(),
+            body: "keep the flag".to_owned(),
+            review: None,
+        }))
+    }
+
+    fn writes(&self, _: &str) -> Result<bool, GithubError> {
+        Ok(true)
+    }
+
+    fn is_gone(&self, _: u64, _: Place) -> Result<bool, GithubError> {
+        Ok(false)
+    }
 }
 
 /// Runs `test` with a world and a watcher of it.
 fn watching<T>(
     mode: Mode,
+    test: impl FnOnce(&World, &Stopped, &Written, &Presence, &mut Watcher<'_, World, World>) -> T,
+) -> T {
+    watching_with(mode, None, test)
+}
+
+/// The same, with the comments of `settings`.
+fn watching_with<T>(
+    mode: Mode,
+    settings: Option<Settings>,
     test: impl FnOnce(&World, &Stopped, &Written, &Presence, &mut Watcher<'_, World, World>) -> T,
 ) -> T {
     let clock = Stopped::at(start());
@@ -566,6 +637,7 @@ fn watching<T>(
         log: &log,
         presence: &presence,
         streams: None,
+        comments: settings.map(Comments::new),
     });
     test(&world, &clock, &written, &presence, &mut watcher)
 }
@@ -1561,4 +1633,163 @@ fn the_property_finds_each_planted_mistake() {
         let found = (0..SEEDS).any(|seed| property(seed, flaw, Conclusion::Success).is_err());
         assert!(found, "{flaw:?} went unnoticed");
     }
+}
+
+// ---- comments ----------------------------------------------------------------------------------
+
+/// Runs `test` with the comments since the start, kept in a folder of its own, and one of them on
+/// the pull request.
+fn relaying(test: impl FnOnce(&World, &Stopped, &Written, &mut Watcher<'_, World, World>)) {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        since: start(),
+        agents: Vec::new(),
+        pulls: "https://github.com/someone/project/pull".to_owned(),
+        kept: dir.path().join("uwb.pulls.json"),
+        mode: Mode::Report,
+    };
+    watching_with(
+        Mode::Report,
+        Some(settings),
+        |world, clock, written, _, watcher| {
+            world.set(|s| s.comment = Some(written_at(start())));
+            test(world, clock, written, watcher);
+        },
+    );
+}
+
+fn written_at(at: Timestamp) -> Item {
+    Item {
+        place: Place::Comment(5),
+        node: "N5".to_owned(),
+        changed: at,
+        left_out: false,
+        own: Hands {
+            author: Some(Account {
+                kind: Kind::User,
+                login: "owner".to_owned(),
+            }),
+            written: at,
+            edited: None,
+            editor: None,
+        },
+        on_code: Vec::new(),
+    }
+}
+
+/// While the run waits for its checks, past them, and back at its work, which names no pull
+/// request any more.
+#[test]
+fn comments_are_read_every_2_minutes_at_whatever_step_the_run_is() {
+    relaying(|world, clock, _, watcher| {
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().noted.len(), 1);
+        assert_eq!(world.state.borrow().talked, 1);
+        for (n, step) in (2..).zip(["ci", "audit", "build"]) {
+            clock.pass(Duration::from_secs(1));
+            world.set(|s| {
+                s.step = step;
+                s.round = if step == "build" { 2 } else { 1 };
+                s.comment = Some(written_at(clock.now()));
+            });
+            watcher.take(&Wake::Notice);
+            watcher.turn().unwrap();
+            assert_eq!(world.state.borrow().noted.len(), n - 1, "{step}");
+            clock.pass(comments::PACE);
+            assert!(watcher.next_due() <= clock.steady(), "{step}");
+            watcher.turn().unwrap();
+            assert_eq!(world.state.borrow().noted.len(), n, "{step}");
+            assert_eq!(world.state.borrow().talked, n, "{step}");
+        }
+        // The run ended: nobody works on the pull request any more.
+        world.set(|s| s.gone = true);
+        watcher.take(&Wake::Notice);
+        clock.pass(comments::PACE);
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().talked, 4);
+    });
+}
+
+#[test]
+fn a_closed_pull_requests_comments_and_a_forks_are_left_alone() {
+    for change in [(|p: &mut Pull| p.open = false) as fn(&mut Pull), |p| {
+        p.fork = true
+    }] {
+        relaying(|world, _, _, watcher| {
+            world.pull(change);
+            watcher.turn().unwrap();
+            assert_eq!(world.state.borrow().talked, 1);
+            assert_eq!(world.state.borrow().noted.len(), 0);
+        });
+    }
+}
+
+/// An event may be a review, so the comments are read with the pull request.
+#[test]
+fn an_event_brings_the_comments_too() {
+    relaying(|world, clock, _, watcher| {
+        watcher.turn().unwrap();
+        clock.pass(Duration::from_secs(1));
+        world.set(|s| s.comment = Some(written_at(clock.now())));
+        event(watcher);
+        assert_eq!(world.state.borrow().noted.len(), 2);
+    });
+}
+
+/// The query for the comments brings the pull request's head as well.
+#[test]
+fn a_new_head_is_found_with_the_comments() {
+    relaying(|world, clock, _, watcher| {
+        world.set(|s| s.step = "audit");
+        watcher.turn().unwrap();
+        // The run moves a minute later, so the comments are due a minute before it.
+        clock.pass(MINUTE);
+        world.set(|s| s.round = 2);
+        watcher.take(&Wake::Notice);
+        watcher.turn().unwrap();
+        world.pull(|p| p.head = H2.to_owned());
+        clock.pass(MINUTE);
+        watcher.turn().unwrap();
+        assert_eq!(watcher.next_due(), clock.steady());
+        watcher.turn().unwrap();
+        clock.pass(SECOND_READ);
+        watcher.turn().unwrap();
+        assert_eq!(
+            world.reports(),
+            [(ReportOutcome::Head, H2.to_owned(), None)]
+        );
+    });
+}
+
+/// GitHub won't answer the larger query. The checks are judged all the same, and the comments come
+/// once it does.
+#[test]
+fn comments_that_cant_be_read_hold_up_no_check() {
+    relaying(|world, clock, written, watcher| {
+        world.set(|s| s.talks_fail = Some(|| GithubError::Failed(502)));
+        assert!(watcher.turn().is_err());
+        assert_eq!(written.count("comments_failed"), 1);
+        assert_eq!(written.count("read_failed"), 0);
+        world.all_end(Conclusion::Success);
+        watcher.take(&EVENT);
+        assert!(watcher.turn().is_err());
+        assert_eq!(world.reports().len(), 1);
+        world.set(|s| s.talks_fail = None);
+        clock.pass(AFTER_FAILURE[1]);
+        watcher.turn().unwrap();
+        assert_eq!(world.state.borrow().noted.len(), 1);
+    });
+}
+
+/// That is for every read.
+#[test]
+fn a_limit_that_the_comments_met_holds_everything() {
+    relaying(|world, clock, written, watcher| {
+        world.set(|s| {
+            s.talks_fail = Some(|| GithubError::Limited(Until::After(Duration::from_mins(20))));
+        });
+        assert!(watcher.turn().is_err());
+        assert_eq!(written.count("read_failed"), 1);
+        assert_eq!(watcher.next_due(), clock.steady() + 20 * MINUTE);
+    });
 }

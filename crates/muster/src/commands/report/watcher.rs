@@ -10,12 +10,14 @@ use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{
-    Growing, HistoryView, ProcedureView, ReportOutcome, ReportStepBody, RunSummary, TaskView,
+    Growing, HistoryView, NoteBody, NoteView, ProcedureView, ReportOutcome, ReportStepBody,
+    RunSummary, TaskView,
 };
 use muster_core::{Evidence, EvidenceKind, EvidenceValue, TaskId};
 use serde::Serialize;
 use serde_json::json;
 
+use super::comments::{self, Comments, ShownComment, With};
 use super::github::{Attempts, Forge, GithubError, Mergeable, Pull, Until};
 use super::judge::{self, Attempted, Snapshot, State, Verdict, WorkflowRun};
 use super::streams::{self, Streams};
@@ -75,6 +77,10 @@ pub(super) trait Muster {
     fn subscribe(&self) -> Result<(), CliError>;
     /// Whether a live subscription brings the project's `step` notices.
     fn is_subscribed(&self) -> Result<bool, CliError>;
+    /// A task's notes, oldest first, those from outside without their text.
+    fn notes(&self, id: &TaskId) -> Result<Vec<NoteView>, CliError>;
+    /// Adds a note to a task, if it has none of the same source.
+    fn note(&self, id: &TaskId, note: &NoteBody) -> Result<(), CliError>;
 }
 
 /// Whether to report what is found.
@@ -310,6 +316,16 @@ pub(super) struct Unread {
     pub(super) error: GithubError,
 }
 
+impl Unread {
+    pub(super) fn new(task: &TaskId, pull: u64, error: GithubError) -> Self {
+        Self {
+            task: task.clone(),
+            pull,
+            error,
+        }
+    }
+}
+
 impl core::fmt::Display for Unread {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let Self { task, pull, error } = self;
@@ -354,6 +370,8 @@ pub(super) struct Watcher<'a, M, G> {
     subscription: Subscription,
     /// Both clocks at the last turn.
     last: (Timestamp, Duration),
+    /// People's comments, if they are to be relayed.
+    comments: Option<Comments>,
 }
 
 impl<M, G> core::fmt::Debug for Watcher<'_, M, G> {
@@ -374,6 +392,7 @@ pub(super) struct Parts<'a, M, G> {
     pub(super) log: &'a Log,
     pub(super) presence: &'a Presence,
     pub(super) streams: Option<Streams<'a>>,
+    pub(super) comments: Option<Comments>,
 }
 
 impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
@@ -397,6 +416,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             failures: 0,
             subscription: Subscription::default(),
             last: now,
+            comments: parts.comments,
         }
     }
 
@@ -418,6 +438,10 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                     if entry.watch.as_ref().is_some_and(|w| w.pull == *pull) {
                         entry.read_at(now);
                     }
+                }
+                // It may have been a review.
+                if let Some(comments) = &mut self.comments {
+                    comments.due = now;
                 }
             }
             Wake::Ended { pull, number } => {
@@ -450,6 +474,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
                 .values()
                 .filter_map(|entry| self.due_at(entry))
                 .chain(self.subscription_due())
+                .chain(self.comments.as_ref().map(|c| c.due))
                 .fold(self.sweep, Duration::min)
         };
         // A stream is started whatever GitHub's answers were: it may be all that works.
@@ -494,17 +519,23 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             .collect()
     }
 
-    /// The pull requests whose last read failed, for errors that were only about them.
+    /// The comments that the last read of them found new, if they are relayed.
+    pub(super) fn shown_comments(&self) -> Option<Vec<ShownComment>> {
+        Some(self.comments.as_ref()?.shown().to_vec())
+    }
+
+    /// The pull requests whose last read failed, for errors that were only about them or about a
+    /// comment on them.
     pub(super) fn take_unread(&mut self) -> Vec<Unread> {
         let unread = |(id, entry): (&TaskId, &mut Entry)| {
             let error = entry.unread.take()?;
-            Some(Unread {
-                task: id.clone(),
-                pull: entry.watch.as_ref()?.pull,
-                error,
-            })
+            Some(Unread::new(id, entry.watch.as_ref()?.pull, error))
         };
-        self.entries.iter_mut().filter_map(unread).collect()
+        let mut all: Vec<_> = self.entries.iter_mut().filter_map(unread).collect();
+        if let Some(comments) = &mut self.comments {
+            all.extend(comments.take_unread());
+        }
+        all
     }
 
     /// Does what is due.
@@ -545,7 +576,71 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
             }
         }
         self.tend_subscription();
+        self.tend_comments(sweep)
+    }
+
+    /// Reads the comments if it is time, or at a `sweep`, which also finds the deleted ones. Their
+    /// failures put off only them, unless GitHub asks to wait.
+    fn tend_comments(&mut self, sweep: bool) -> Result<(), TurnError> {
+        let steady = self.clock.steady();
+        let due = |comments: &mut Comments| sweep || comments.due <= steady;
+        let Some(mut comments) = self.comments.take_if(due) else {
+            return Ok(());
+        };
+        let runs = self.entries.iter().map(|(id, entry)| {
+            let pull = entry.watch.as_ref().map(|watch| watch.pull);
+            (id, pull, entry.place.round > 1)
+        });
+        let watched = comments.follow(runs, self.log);
+        let with = With {
+            muster: self.muster,
+            github: self.github,
+            log: self.log,
+        };
+        let read = comments.read(&with, &watched, sweep);
+        let pause = match &read {
+            Ok(_) => {
+                comments.failures = 0;
+                comments::PACE
+            }
+            Err(_) => {
+                let pause = pause_after(comments.failures);
+                comments.failures += 1;
+                pause
+            }
+        };
+        comments.due = steady + pause;
+        self.comments = Some(comments);
+        match read {
+            Ok(pulls) => self.look_sooner(&pulls, steady),
+            Err(error) => {
+                let waits = matches!(error, TurnError::Github(GithubError::Limited(_)));
+                if waits || matches!(error, TurnError::Muster(_)) {
+                    self.failed(&error);
+                } else {
+                    self.log.say(json!({
+                        "event": "comments_failed", "error": said(&error),
+                        "again_in_seconds": pause.as_secs(),
+                    }));
+                }
+                return Err(error);
+            }
+        }
         Ok(())
+    }
+
+    /// The comments were read with the pull requests they are on: one with a new head is looked
+    /// at now.
+    fn look_sooner(&mut self, pulls: &BTreeMap<u64, Pull>, steady: Duration) {
+        for entry in self.entries.values_mut() {
+            let Some(watch) = entry.watch.as_ref().filter(|_| entry.moved.is_none()) else {
+                continue;
+            };
+            let pull = pulls.get(&watch.pull).filter(|p| p.open && !p.fork);
+            if pull.is_some_and(|pull| pull.head != watch.head) {
+                entry.read_at(steady);
+            }
+        }
     }
 
     /// A wall clock that ran ahead of the steady one means that the machine slept. Events were
@@ -564,6 +659,7 @@ impl<'a, M: Muster, G: Forge> Watcher<'a, M, G> {
         self.subscription = Subscription::default();
         self.hold = None;
         self.board = true;
+        // The comments are read with it.
         self.sweep = steady;
         if let Some(streams) = &mut self.streams {
             streams.restart(steady);
@@ -1257,15 +1353,15 @@ fn pause_after(before: usize) -> Duration {
 
 /// Whether the error may be about one pull request only, as against GitHub, the network or the
 /// token's whole use.
-const fn of_one(e: &GithubError) -> bool {
+pub(super) const fn of_one(e: &GithubError) -> bool {
     matches!(
         e,
         GithubError::Refused { .. } | GithubError::Unreadable { .. } | GithubError::TooMany(_)
     )
 }
 
-/// Whether Muster understood the report and refused it, as against not having got it.
-fn refused(e: &CliError) -> bool {
+/// Whether Muster understood what it was sent and refused it, as against not having got it.
+pub(super) fn refused(e: &CliError) -> bool {
     use muster_core::ExitCode::{AlreadyClaimed, BadInput, LeaseLost, NotFound};
     matches!(
         e.exit_code(),

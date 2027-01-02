@@ -147,6 +147,8 @@ fn only_the_reporters_own_subscription_is_its_own() {
     assert!(subscription("sub_1", resource, &reversed).is(resource));
     // Another agent's, for a kind of its own.
     assert!(!subscription("sub_1", resource, &EVENTS[..1]).is(resource));
+    // With the comments on, and by a reporter that had them off.
+    assert!(subscription("sub_1", resource, &EVENTS_WITH_REVIEWS).is(resource));
     let other = "https://github.com/someone/project/pull/170";
     assert!(!subscription("sub_1", other, &EVENTS).is(resource));
     assert!(!subscription("../user", resource, &EVENTS).is(resource));
@@ -158,4 +160,83 @@ fn what_gh_says_is_one_short_line_without_the_token() {
     assert_eq!(last_line(said, Some("s3cret")), "bad token ***[31m here");
     assert_eq!(last_line(&[b'x'; 900], None).len(), SAID);
     assert_eq!(last_line(b"", None), "");
+}
+
+// ---- comments ----------------------------------------------------------------------------------
+
+/// Each query's braces match, and it asks only for what is read.
+#[test]
+fn the_queries_are_whole() {
+    let lists = format!("{} {}", comments(""), reviews(""));
+    for query in [query(&[1, 2], ""), query(&[1, 2], &lists), text_query(10)] {
+        let (_, body) = query.split_once('{').unwrap();
+        let mut depth = 1_i32;
+        for (at, c) in body.char_indices() {
+            depth += match c {
+                '{' => 1,
+                '}' => -1,
+                _ => 0,
+            };
+            assert_eq!(depth == 0, at + 1 == body.len(), "{query}");
+        }
+    }
+    // The regular read asks for nobody's words: anybody may write a hundred long comments.
+    assert!(!lists.contains("body"), "{lists}");
+}
+
+/// A pull request's comments and reviews as GitHub gives them, by hand.
+#[test]
+fn comments_and_reviews_are_read_with_who_wrote_and_who_changed_them() {
+    let answer = fixture("handmade-comments.json");
+    let all = read_talks(answer.as_bytes()).unwrap();
+    let on = &all[&17];
+    assert!(on.pull.open);
+    let [edited, hidden] = &on.comments.items[..] else {
+        panic!("{on:?}");
+    };
+    assert_eq!(edited.place, Place::Comment(5_000_000_001));
+    assert_eq!(edited.at(), "2026-12-29T22:10:00Z".parse().unwrap());
+    let login = |account: &Option<Account>| {
+        let account = account.as_ref().unwrap();
+        (account.kind, account.login.clone())
+    };
+    assert_eq!(login(&edited.own.author), (Kind::User, "owner".to_owned()));
+    assert_eq!(
+        login(&edited.own.editor),
+        (Kind::Bot, "muster-agent".to_owned())
+    );
+    assert!(hidden.left_out && hidden.own.author.is_none());
+    assert_eq!(on.comments.next.as_deref(), Some("Y3Vyc29y"));
+    let [review, unsent] = &on.reviews.items[..] else {
+        panic!("{on:?}");
+    };
+    assert_eq!(review.place, Place::Review(789));
+    // The comment on the code was edited after the review was submitted. The hidden one counts
+    // for nothing.
+    assert_eq!(review.at(), "2026-12-30T08:00:00Z".parse().unwrap());
+    assert_eq!(review.on_code.len(), 1);
+    assert!(!review.left_out && unsent.left_out);
+    assert_eq!(on.reviews.next, None);
+}
+
+#[test]
+fn a_text_is_read_by_what_it_is_and_one_that_is_gone_is_none() {
+    let text = |answer: &str, place| read_text(answer.as_bytes(), place);
+    let gone = r#"{"data":{"node":null},"errors":[{"type":"NOT_FOUND"}]}"#;
+    assert!(text(gone, Place::Comment(1)).unwrap().is_none());
+    let review = fixture("handmade-review.json");
+    let review = text(&review, Place::Review(789)).unwrap().unwrap();
+    assert_eq!(review.body, "Two things.");
+    let verdict = review.review.unwrap();
+    assert_eq!(verdict.state, "CHANGES_REQUESTED");
+    assert_eq!(verdict.commit, Some("1".repeat(40)));
+    // The line has gone since, so the original one is given.
+    let on = &verdict.on_code[0];
+    assert_eq!(
+        (on.id, on.path.as_str(), on.line),
+        (790, "src/a.rs", Some(12))
+    );
+    assert_eq!(verdict.more, 3);
+    let e = text(r#"{"data":{"node":{}}}"#, Place::Comment(1)).unwrap_err();
+    assert!(matches!(e, GithubError::Unreadable { .. }), "{e:?}");
 }

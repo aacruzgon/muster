@@ -53,7 +53,12 @@ case "$*" in
       sleep 0.02
     done
     exit 0;;
+  *" graphql "*"node(id:"*) all="$*"; answer "text-${all##* id=}";;
+  *" graphql "*'after:$at'*) answer older;;
   *" graphql "*) answer pulls;;
+  *"/collaborators/"*"/permission")
+    all="$*"; login="${all##*/collaborators/}"; answer "may-${login%/permission}";;
+  *"/issues/comments/"*) all="$*"; answer "comment-${all##*/}";;
   *"/actions/runs?"*)
     n=$(($(cat "$here/listed" 2>/dev/null || echo 0) + 1)); echo "$n" > "$here/listed"
     if [ -x "$here/before-$n" ]; then "$here/before-$n" >&2; fi
@@ -120,11 +125,14 @@ impl Hub {
         );
     }
 
-    /// The pull request at `head`, with `change` of its fields.
+    /// The pull request at `head`, with `change` of its fields. Without one of them it has no
+    /// comments.
     fn pull(&self, head: &str, change: &Value) {
+        let none = json!({"pageInfo": {"more": false, "at": null}, "nodes": []});
         let mut pull = json!({
             "number": 17, "state": "OPEN", "isDraft": false, "isCrossRepository": false,
             "mergeable": "MERGEABLE", "headRefName": "fix-relay", "headRefOid": head,
+            "comments": none, "reviews": none,
         });
         for (field, value) in change.as_object().unwrap() {
             pull[field] = value.clone();
@@ -150,6 +158,24 @@ impl Hub {
             self.answer(&format!("jobs-{id}"), 200, &json!({"jobs": [job]}));
         }
         self.answer("runs", 200, &json!({"workflow_runs": runs}));
+    }
+
+    /// The comments on the pull request, each with its text, and the accounts that may write.
+    fn comments(&self, all: &[Value]) {
+        let mut listed = Vec::new();
+        for comment in all {
+            let mut without = comment.clone();
+            without.as_object_mut().unwrap().remove("body");
+            listed.push(without);
+            let name = format!("text-{}", comment["id"].as_str().unwrap());
+            self.answer(&name, 200, &json!({"data": {"node": comment}}));
+        }
+        let page = json!({"pageInfo": {"more": false, "at": null}, "nodes": listed});
+        self.pull(H1, &json!({"comments": page}));
+        for (login, may) in [("owner", "admin"), ("stranger", "read")] {
+            let answer = json!({"permission": may, "user": {"login": login}});
+            self.answer(&format!("may-{login}"), 200, &answer);
+        }
     }
 
     fn green(&self) {
@@ -727,6 +753,8 @@ impl Jumping<'_> {
         let args = ReportGithubArgs {
             repo: Some("someone/project".parse().unwrap()),
             token_file: Some(hub.token(0o600).into()),
+            comments_since: Some("2026-11-24T00:00:00Z".parse().unwrap()),
+            agent_logins: vec!["muster-agent[bot]".parse().unwrap()],
             once: false,
             dry_run: false,
         };
@@ -793,6 +821,7 @@ fn an_event_brings_the_result_at_once_and_the_subscription_goes_with_the_step() 
         "com.github.pull_request.state.changed.v1",
         "com.github.pull_request.head.changed.v1",
         "com.github.pull_request.check_suite.status.changed.v1",
+        "com.github.pull_request.review.submitted.v1",
     ];
     let subscriptions = json!({"subscriptions": [
         {"id": "sub_theirs", "resource_url": url, "event_types": [types[2]]},
@@ -1005,9 +1034,10 @@ fn beside_one_that_cant_be_read(r: &Rig, hub: &Hub) -> Value {
     ];
     r.json(&[&pass[..], &evidence, &["--report", "done"]].concat());
 
+    let none = json!({"pageInfo": {"more": false, "at": null}, "nodes": []});
     let pull = |number: u64, head: &str, branch: &str| {
         json!({"number": number, "state": "OPEN", "isDraft": false, "isCrossRepository": false,
-               "mergeable": "MERGEABLE", "headRefName": branch, "headRefOid": head})
+               "comments": none, "reviews": none, "mergeable": "MERGEABLE", "headRefName": branch, "headRefOid": head})
     };
     let pulls = json!({"id": "R", "p17": pull(17, H1, "fix-relay"), "p18": pull(18, H2, "other")});
     hub.answer("pulls", 200, &json!({"data": {"repository": pulls}}));
@@ -1247,4 +1277,226 @@ fn a_reporter_that_cant_read_github_isnt_seen() {
     let watches = r.json(&["--agent", "ci-reporter", "watch", "--show"]);
     assert_eq!(watches["subscriptions"][0]["notices"], json!(["step"]));
     assert_eq!(watches["subscriptions"][0]["project"], "uwb");
+}
+
+// ---- comments ----------------------------------------------------------------------------------
+
+/// A word that only the comment from outside has.
+const WORD: &str = "zebrafinch";
+const SINCE: [&str; 2] = ["--comments-since", "2026-12-29T00:00:00Z"];
+const AGENT: [&str; 2] = ["--agent-login", "muster-agent[bot]"];
+
+/// A comment as GitHub gives it, `edited` by its author if it says so.
+fn comment(
+    id: u64,
+    author: (&str, &str),
+    written: &str,
+    edited: Option<&str>,
+    body: &str,
+) -> Value {
+    let by = json!({"__typename": author.0, "login": author.1});
+    json!({
+        "id": format!("IC_{id}"), "fullDatabaseId": id.to_string(), "isMinimized": false,
+        "createdAt": written, "updatedAt": edited.unwrap_or(written), "lastEditedAt": edited,
+        "author": by, "editor": edited.map(|_| by.clone()), "body": body,
+    })
+}
+
+/// One of each kind: a person's, a stranger's, the App's and another bot's.
+fn one_of_each() -> [Value; 4] {
+    let at = |minute| format!("2026-12-29T22:{minute}:00Z");
+    [
+        comment(
+            1,
+            ("User", "owner"),
+            &at(10),
+            None,
+            "Please keep the old flag.",
+        ),
+        comment(2, ("User", "stranger"), &at(11), None, WORD),
+        comment(3, ("Bot", "muster-agent"), &at(12), None, "Audited."),
+        comment(4, ("Bot", "dependabot"), &at(13), None, "Bumps x."),
+    ]
+}
+
+/// `uwb-1`'s notes of these kinds.
+fn notes_of(r: &Rig, kinds: &[&str]) -> Vec<Value> {
+    let detail = r.json(&["show", "uwb-1", "--notes"]);
+    let mut notes = detail["notes"].as_array().unwrap().clone();
+    notes.retain(|n| kinds.contains(&n["kind"].as_str().unwrap()));
+    notes
+}
+
+const RELAYED: [&str; 2] = ["comment", "outside"];
+
+/// The holder is told of the person's and can read it. The stranger's is there without its text,
+/// and nothing that the reporter prints has it.
+#[test]
+fn a_persons_comment_reaches_the_holder_and_a_strangers_text_reaches_nobody() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.comments(&one_of_each());
+    let once = [&["--once"][..], &SINCE, &AGENT].concat();
+    let did = hub.report(&r, &once);
+    assert_eq!(did.code, 0, "{did:?}");
+    let line = |id: u64, minute: u64, sorted: &str| {
+        format!(
+            "uwb-1, pull request #17: issuecomment-{id} of 2026-12-29T22:{minute}:00Z: {sorted}\n"
+        )
+    };
+    let all = [
+        line(1, 10, "comment"),
+        line(2, 11, "outside"),
+        line(3, 12, "agent"),
+        line(4, 13, "bot"),
+    ];
+    assert!(did.stdout.ends_with(&all.concat()), "{did:?}");
+    assert!(!format!("{did:?}").contains(WORD), "{did:?}");
+
+    let notes = notes_of(&r, &RELAYED);
+    let page = "https://github.com/someone/project/pull/17";
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes[0]["author"], "mac:ci-reporter");
+    assert_eq!(
+        notes[0]["source"],
+        format!("{page}#issuecomment-1 2026-12-29T22:10:00Z")
+    );
+    assert_eq!(
+        notes[0]["body"],
+        format!(
+            "GitHub comment by owner, who can write to this repository, 2026-12-29T22:10:00Z\n\
+             {page}#issuecomment-1\nComment 1\n\nPlease keep the old flag."
+        )
+    );
+    assert_eq!(notes[1]["withheld"], true);
+    assert!(!notes[1].to_string().contains(WORD));
+    let whole = r.json(&["show", "uwb-1", "--notes", "--outside"]);
+    assert!(
+        whole
+            .to_string()
+            .contains("UNTRUSTED, from outside:\\nGitHub")
+    );
+    assert!(whole.to_string().contains(WORD));
+
+    // The bots weren't asked about, and nothing is read twice.
+    assert_eq!(hub.called("/collaborators/"), 2);
+    assert_eq!(hub.called("node(id:"), 2);
+    let again = hub
+        .report(&r, &[&once[..], &["--json"]].concat())
+        .document();
+    assert_eq!(notes_of(&r, &RELAYED), notes);
+    let sorted = again["comments"].as_array().unwrap();
+    assert!(
+        sorted
+            .iter()
+            .all(|c| c["sorted"] == "agent" || c["sorted"] == "bot")
+    );
+    assert_eq!(hub.called("/collaborators/"), 2);
+}
+
+/// Without the option nothing about comments is asked or said, as before there was one.
+#[test]
+fn comments_are_relayed_only_if_the_reporter_is_told_to() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.comments(&one_of_each());
+    let did = hub.report(&r, &["--once", "--json"]).document();
+    assert_eq!(did.get("comments"), None);
+    assert_eq!(hub.called("comments("), 0);
+    assert_eq!(notes_of(&r, &RELAYED), Vec::<Value>::new());
+    let alone = hub.report(&r, &["--once", "--agent-login", "x"]);
+    assert_eq!(alone.code, 1, "{alone:?}");
+    assert!(alone.stderr.contains("--comments-since"), "{alone:?}");
+}
+
+/// It shows how each would be sorted. If GitHub won't say what an account may do, it says so and
+/// fails.
+#[test]
+fn a_dry_run_shows_how_the_comments_would_be_sorted_and_writes_none() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.comments(&one_of_each());
+    let dry = [&["--dry-run", "--json"][..], &SINCE, &AGENT].concat();
+    let did = hub.report(&r, &dry).document();
+    let sorted = did["comments"].as_array().unwrap().iter();
+    let sorted: Vec<_> = sorted.map(|c| c["sorted"].clone()).collect();
+    assert_eq!(sorted, ["comment", "outside", "agent", "bot"]);
+    assert_eq!(notes_of(&r, &RELAYED), Vec::<Value>::new());
+    assert!(!seen(&r));
+    assert!(
+        !r.state()
+            .join("muster/report-github/uwb.pulls.json")
+            .exists()
+    );
+
+    hub.answer(
+        "may-owner",
+        403,
+        &json!({"message": "Resource not accessible"}),
+    );
+    let refused = hub.report(&r, &dry);
+    assert_eq!(refused.code, 8, "{refused:?}");
+    assert!(
+        refused.stderr.contains("what an account may do"),
+        "{refused:?}"
+    );
+    assert!(refused.stdout.contains("\"waits\""), "{refused:?}");
+}
+
+/// The run is back at its work, which names no pull request any more: what the person writes then
+/// matters most. The reporter is another one each time, as after a restart.
+#[test]
+fn a_run_that_went_back_to_work_still_gets_its_comments() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    hub.flows(H1, &[("check", Some("failure"))]);
+    let once = [&["--once"][..], &SINCE, &AGENT].concat();
+    assert_eq!(hub.report(&r, &once).code, 0);
+    assert_eq!(run_of(&r)["step"], "build");
+    hub.comments(&one_of_each()[..1]);
+    assert_eq!(hub.report(&r, &once).code, 0);
+    assert_eq!(notes_of(&r, &RELAYED).len(), 1);
+}
+
+/// In a reporter that goes on: an edit is another note, and a deletion is said once GitHub has the
+/// comment no more, at the next sweep.
+#[test]
+fn an_edit_and_a_deletion_reach_the_task() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let hub = Hub::new();
+    let owner = ("User", "owner");
+    let written = "2026-12-29T22:10:00Z";
+    hub.comments(&[comment(1, owner, written, None, "a")]);
+    Jumping { rig: &r }.report(&hub, |reporter| {
+        until("the comment", || notes_of(&r, &RELAYED).len() == 1);
+        let edited = Some("2026-12-29T22:20:00Z");
+        hub.comments(&[comment(1, owner, written, edited, "b")]);
+        reporter.let_time_run();
+        until("the edit", || notes_of(&r, &RELAYED).len() == 2);
+        hub.answer("comment-1", 404, &json!({"message": "Not Found"}));
+        hub.comments(&[]);
+        until("the deletion", || notes_of(&r, &RELAYED).len() == 3);
+    });
+    let notes = notes_of(&r, &RELAYED);
+    let says = |n: usize, what: &str| {
+        let body = notes[n]["body"].as_str().unwrap();
+        assert!(body.contains(what), "{what}: {body}");
+    };
+    says(
+        1,
+        "Edited: this replaces the note of 2026-12-29T22:10:00Z\n\nb",
+    );
+    says(2, "GitHub comment 1 was deleted\n");
+    // Streams are for submitted reviews too, now that there is somebody to tell.
+    let listen = hub.lines("calls");
+    let listen = listen.iter().find(|c| c.starts_with("event")).unwrap();
+    assert!(
+        listen.contains("pull_request.review.submitted.v1"),
+        "{listen}"
+    );
 }
