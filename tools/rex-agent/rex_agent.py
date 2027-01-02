@@ -4731,6 +4731,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
     searches = searches or ([0, -1], {})
     test_end, closing = searches  # for _test_ends, and (closer, delimiter) -> next line or None
     line, heredocs = [], []  # this line's commands, and the heredocs that start after it
+    unclosed = None  # where in out the commands after an unquoted heredoc with no closing line begin
     cases, pattern, test = 0, False, False  # open `case`s; in one's pattern; inside [[ ]]
     last = source = None  # the command before, and the one whose output the next one reads
     base, either = branch, False  # the branch of this list's first command; whether it has a ||
@@ -4803,7 +4804,8 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
         inner = []
         # What a substitution assigns ends with it.
         end = _read_shell(text, start + skip, close, inner, data, (branch,), searches)  # text is t
-        if close == "`" and "\\\\" in text[start:end]:  # one of the two goes before the text is read
+        # Before the text in backticks is read, `\\` loses a backslash, and so does `\"` in double quotes.
+        if close == "`" and re.search(r'\\[\\"]', text[start:end]):
             for found in inner:
                 found.filled = True
         out.extend(inner)
@@ -4914,6 +4916,8 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
                 i = m.end()
             else:
                 redirect = op
+                if m and not quoted and unclosed is None:  # a shell takes the rest as its text, and fills it in
+                    unclosed = len(out)
         elif c == "\n":
             bare(c)
             if end_command():  # else the list goes on, after a && or a |
@@ -4972,6 +4976,8 @@ def _read_shell(t, i, closer, out, data=False, branch=None, searches=None):
             add(plain[0] if plain else c)
             i += len(plain[0]) if plain else 1
     end_command()
+    for found in out[unclosed:] if unclosed is not None else ():
+        found.filled = True
     return i
 
 

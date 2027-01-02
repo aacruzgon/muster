@@ -1070,7 +1070,8 @@ class GuardShellTest(launch.Base):
                     "cat <<E\n$(gh pr comment 99 -b 'it'\\''s $5')\nE", "parallel gh pr comment 99 -b 'all fine' ::: x",
                     """xargs gh pr comment 99 -b 'it'\\''s $5'""",
                     r"""sudo -u x gh pr comment 99 -b 'it'\''s $5'""", r"""rex run -- gh pr comment 99 -b 'it'\''s $5'""",
-                    "x=`gh pr comment 99 -b 'it'\\''s $5'`",
+                    "x=`gh pr comment 99 -b 'it'\\''s $5'`", "x=\"`gh pr comment 99 -b 'it'\\''s $5'`\"",
+                    "bash <<'E'\ngh pr comment 99 -b 'it'\\''s $5'", "gh pr comment 99 -b 'it'\\''s $5'\nbash <<E\necho x", "x=$((1<<n)); gh pr comment 99 -b 'it'\\''s $5'",
                     """gh pr comment "$N"'$x' -b '$5'""",  # each word by itself
                     "gh pr comment 99 -b 'costs $5'\nbash <<E\necho $B\nE",
                     "bash <<E\necho $B\nE\ngh pr comment 99 -b 'it'\\''s $5'",
@@ -1092,8 +1093,13 @@ class GuardShellTest(launch.Base):
                     "bash <<E\ngh pr comment 99 -b '$B'\nE", "bash <<X\nbash <<'E'\ngh pr comment 99 -b '$B'\nE\nX",
                     "osascript <<E\ndo shell script \"gh pr comment 99 -b '$B'\"\nE",
                     r"""x=`gh pr comment 99 -b \\'$B\\'`""",
+                    # In double quotes they take the one of `\"` too, so the '...' here quotes nothing.
+                    r"""x="`gh pr comment 99 -b \"'$B' x\"`" """, r"""echo "`gh pr comment 99 -b \"x'\`cat f\`'\"`" """,
+                    # A heredoc with no closing line, or an indented one, goes on to the end.
+                    "bash <<E\ngh pr comment 99 -b 'it'\\''s $B'", "bash <<E\ngh pr comment 99 -b 'it'\\''s $B'\n  E",
+                    "bash <<E\ngh pr comment 99 -b 'it'\\''s $B'\ncat <<F",  # the first one counts
                     """bash -c "gh pr comment 99 -b \\"\\$(cat <<'E'\n$B\nE\n)\\"\"""",
-                    # `parallel` and `sudo -s` give the words to a shell again, and systemd fills in a `$VAR`.
+                    # `parallel` and `sudo -s` give the words to a shell again, and systemd expands them itself.
                     r"""sudo -s gh pr comment 99 -b 'it'\''s $B'""", r"""sudo -u x -i gh pr comment 99 -b 'costs $B'""",
                     r"""systemd-run --user gh pr comment 99 -b 'it'\''s $B'""",
                     r"""parallel gh pr comment 99 -b 'it'\''s $B' ::: x""", """parallel -j 2 gh pr comment 99 -b '`cat f`' ::: x""",
