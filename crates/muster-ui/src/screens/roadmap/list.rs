@@ -6,7 +6,7 @@ use muster_api::{ProgressView, RoadmapView};
 
 use super::super::lines::{Line, cells};
 use super::plan::{bar, kind_name, standing};
-use super::{Options, Page, Row, unread};
+use super::{Options, Page, Row, old, unread};
 use crate::canvas::{Pen, Plan, Target};
 use crate::model::Model;
 use crate::roadmaps::{Entry, entries};
@@ -163,9 +163,9 @@ fn title(entry: &Entry<'_>) -> String {
 
 /// What comes next, after what is wrong with what was read and that the project is paused; or the
 /// command that makes a roadmap.
-fn second(entry: &Entry<'_>, view: Option<&RoadmapView>) -> (String, Ink) {
-    if let Some(why) = entry.read.and_then(|r| r.failure.as_ref()) {
-        return (format!("▲ not read: {why}"), Ink::Warn);
+fn second(m: &Model<'_>, entry: &Entry<'_>, view: Option<&RoadmapView>) -> (String, Ink) {
+    if let Some(old) = entry.read.and_then(|read| old(m, read)) {
+        return (old, Ink::Warn);
     }
     let Some(view) = view else {
         return ("not read yet".to_owned(), Ink::Fg3);
@@ -252,7 +252,7 @@ fn wide(m: &Model<'_>, entry: &Entry<'_>, w: u16) -> Vec<Line> {
         one = one.mark(cols.progress, cols.bar, bar(p));
         one = one.put(at, room, words, Pen::new(Ink::Fg2));
     }
-    let (said, said_ink) = second(entry, entry.view());
+    let (said, said_ink) = second(m, entry, entry.view());
     let mut kinds = String::new();
     if let Some(view) = view {
         if view.in_flight > 0 {
@@ -352,8 +352,7 @@ fn narrow(m: &Model<'_>, entry: &Entry<'_>, w: u16) -> Vec<Line> {
         two = two.hot(Target::Plan(Plan::Drift(key.clone())));
     }
     let mut lines = vec![one, two];
-    if let Some(why) = entry.read.and_then(|r| r.failure.as_ref()) {
-        let said = format!("▲ not read: {why}");
+    if let Some(said) = entry.read.and_then(|read| old(m, read)) {
         lines.push(Line::default().put(4, w.saturating_sub(4), said, Pen::new(Ink::Warn)));
     }
     lines

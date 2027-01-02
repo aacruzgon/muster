@@ -231,14 +231,25 @@ impl Options {
                 let change = view.changes.iter().find(|c| c.id == *id)?;
                 tree.epic(&change.to.as_ref()?.id)
             };
-            then.or_else(|| tree.epic(id)).or_else(to)
+            then.or_else(|| tree.epic(id))
+                .or_else(|| to().filter(|_| self.expand))
         });
         if let Some(epic) = chosen {
             let top = epic.id.clone();
-            return Some(Scope { top, instead: None });
+            // On a past day the row may have been in none, and is in one now.
+            let was = row.zip(then.as_ref());
+            let was = was.filter(|(id, then)| then.epic(id).is_none() && id.number.get() == 0);
+            let instead = was.map(|(id, _)| {
+                format!("{id} was in no phase then: this is {top}, the epic it is in now")
+            });
+            return Some(Scope { top, instead });
         }
         let current = view.current.as_ref().map(|c| (&c.id, "the current phase"));
-        let root = view.root.as_ref().map(|r| (&r.id, "the whole plan"));
+        let root = view
+            .root
+            .as_ref()
+            .map(|r| (&r.id, "the whole plan"))
+            .filter(|_| self.expand);
         let (top, what) = current.or(root)?;
         let instead = row.map(|id| {
             let unplaced = view.unplaced.iter().any(|n| n.id == *id);
@@ -665,15 +676,18 @@ fn unread(s: &Snapshot) -> Option<(String, Ink)> {
     }
 }
 
+/// That what was read of a plan is old, and why, when it is.
+fn old(m: &Model<'_>, read: &PlanRead) -> Option<String> {
+    let why = read.failure.as_ref()?;
+    Some(match read.at {
+        Some(at) => format!("▲ as of {}: {why}", team::when(m, at)),
+        None => format!("▲ not read: {why}"),
+    })
+}
+
 /// What is wrong with a plan as read: that it is an old one, and why, and that it was cut.
 fn warnings(m: &Model<'_>, read: &PlanRead) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(why) = &read.failure {
-        out.push(match read.at {
-            Some(at) => format!("▲ as of {}: {why}", team::when(m, at)),
-            None => format!("▲ not read: {why}"),
-        });
-    }
+    let mut out: Vec<String> = old(m, read).into_iter().collect();
     if read.view.as_ref().is_some_and(|v| v.truncated) {
         out.push(CUT.to_owned());
     }

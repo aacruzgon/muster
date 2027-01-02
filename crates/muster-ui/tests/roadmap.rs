@@ -537,7 +537,7 @@ fn a_plan_that_is_missing_old_or_cut_says_so() {
         (
             with(&|p| p.failure = Some("out of time".to_owned())),
             "▲ as of 17:42: out of time",
-            "▲ not read: out of time",
+            "▲ as of 17:42: out of time",
         ),
         (
             with(&|p| view(p, &|v| v.truncated = true)),
@@ -1097,6 +1097,50 @@ fn a_silent_server_is_asked_once_and_each_project_gets_its_turn() {
     assert_eq!(server.asked(), ["web", "app"]);
 }
 
+/// A plan that a pass doesn't come to, as others failed, may be old: it says so wherever it is
+/// shown, until it is read.
+#[test]
+fn a_plan_that_a_pass_does_not_reach_says_it_is_old() {
+    let mut server = Server::new();
+    let now = server.world.taken_at;
+    let list = roadmaps::wanted(&server.world, &roadmaps::Shown::default());
+    let first = server.read(&list, now, None).unwrap();
+    server.asked();
+    let silent: fn() -> ClientError = || ClientError::Status(503);
+    server.fails.borrow_mut().insert("app".to_owned(), silent);
+    let later = now + KEPT;
+    let second = server.read(&list, later, Some(&first)).unwrap();
+    assert_eq!(server.asked(), ["app"]);
+    let of = |read: &Roadmaps, project: &str| {
+        let plan = read.plans.iter().find(|p| p.project == key(project));
+        plan.unwrap().clone()
+    };
+    let why = of(&second, "ops").failure.unwrap();
+    assert!(why.contains("not asked for"), "{why}");
+    assert_ne!(of(&second, "app").failure.as_ref(), Some(&why));
+    // It keeps when it was read, and when it was asked for, which its turn goes by.
+    assert_eq!(of(&second, "ops").at, Some(now));
+    assert_eq!(of(&second, "ops").tried, now);
+    server.world.roadmaps = Some(Answer::Answered(second.clone()));
+    for cols in [171, 54] {
+        let text = page(&server.world, &mut Options::default(), cols);
+        assert!(text.contains("▲ as of 17:42: not asked for"), "{text}");
+    }
+    let beside = page(&server.world, &mut app(), 171);
+    assert!(beside.contains("ops  ▲ Phase 1 of 2"), "{beside}");
+    // A plan that stands isn't old, and one that failed by itself keeps its own reason.
+    let third = server.read(&list, now, Some(&first)).unwrap();
+    assert!(third.plans.iter().all(|p| p.failure.is_none()));
+    server.fails.borrow_mut().insert("arc".to_owned(), silent);
+    server.asked();
+    let fourth = server.read(&list, later, Some(&second)).unwrap();
+    assert_eq!(server.asked(), ["arc"]);
+    assert_eq!(of(&fourth, "app").failure, of(&second, "app").failure);
+    server.fails.borrow_mut().clear();
+    let read = server.read(&list, later, Some(&fourth)).unwrap();
+    assert!(read.plans.iter().all(|p| p.failure.is_none()));
+}
+
 /// A server from before the route is no failure, and one that won't say what has changed still
 /// gives the plan.
 #[test]
@@ -1198,6 +1242,16 @@ fn only_a_look_of_yours_is_called_one() {
         text.contains(", 30 days back: your last look was before that"),
         "{text}"
     );
+    // You have looked since the plan was read: the date stands alone until it is read again.
+    let mut looked = opened();
+    let look = looked.you.as_mut().unwrap().last_read.as_mut().unwrap();
+    look.created_at = looked.taken_at;
+    let mut options = Options {
+        alone: Alone::Changed,
+        ..app()
+    };
+    let text = page(&looked, &mut options, 171);
+    assert!(text.contains("│ since Dec 16\n"), "{text}");
     s.you = None;
     let text = changed(&mut s);
     assert!(

@@ -31,6 +31,9 @@ pub const KEPT: SignedDuration = SignedDuration::from_mins(10);
 /// How long one is kept while tasks change that it doesn't name.
 pub const SETTLED: SignedDuration = SignedDuration::from_mins(1);
 
+/// Why a plan that may have changed wasn't read, where the server was no longer asked.
+const NOT_REACHED: &str = "not asked for, since others couldn't be read";
+
 /// How many plans of a date are kept, the last asked for last.
 const PAST: usize = 16;
 
@@ -200,7 +203,7 @@ pub fn since_what(s: &Snapshot, project: &ProjectView, at: Timestamp) -> Option<
         Some(look) if look == at => Some("your last look"),
         _ if project.created_at == at => Some("when the project was created or imported"),
         Some(look) if look < at => Some("30 days back: your last look was before that"),
-        Some(_) => None,
+        Some(_) => Some("your last look"),
         None => Some("a day back: nothing here says when you last looked"),
     }
 }
@@ -381,7 +384,11 @@ pub fn read_with(
         let read = match kept {
             Some(kept) if kept.stands(want, board, now) => kept,
             kept if !answers || spent >= FAILED_READS => match kept {
-                Some(kept) => kept,
+                // It may be old, so it says so, and it is asked for at the next pass.
+                Some(mut kept) => {
+                    kept.failure = kept.failure.filter(|why| why != NOT_REACHED);
+                    kept
+                }
                 None => continue,
             },
             kept => {

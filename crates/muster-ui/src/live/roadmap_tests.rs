@@ -351,6 +351,83 @@ fn the_graph_of_a_row_in_no_phase_says_which_it_is() {
     }
 }
 
+/// The plan of `app` as it is, in `view`.
+fn plan_of_app(view: &mut View) -> &mut muster_api::RoadmapView {
+    let Some(Answer::Answered(read)) = &mut view.snapshot.roadmaps else {
+        panic!("the roadmaps are read");
+    };
+    let plan = read.plans.iter_mut().find(|p| p.project == key("app"));
+    let plan = plan.expect("the plan of app");
+    plan.view.as_mut().expect("its view")
+}
+
+/// What `f` opens on `row` of `app`'s plan, and the note that comes with it; `change` is made to
+/// the plan first.
+fn graph_of(
+    row: Option<&str>,
+    at: Option<&str>,
+    change: impl FnOnce(&mut muster_api::RoadmapView),
+) -> (Option<TaskId>, Option<String>) {
+    let mut view = tab(171, 57);
+    click(&mut view, &Target::Plan(Plan::Open(key("app"))));
+    if let Some(at) = at {
+        view.roadmap.options.at = Some(at.parse().expect("a time"));
+        let shown = view.roadmap.options.shown(&view.snapshot);
+        world::read(&mut view.snapshot, &shown);
+    }
+    change(plan_of_app(&mut view));
+    view.roadmap.options.row = row.map(|row| Row::Task(id(row)));
+    view.note = None;
+    press(&mut view, 'f');
+    let note = view.note.as_ref().map(|(note, _)| note.clone());
+    (view.graph.options.focus.clone(), note)
+}
+
+/// A task that was unplaced on the day shown, and has a place now, opens the epic it is in now,
+/// which isn't where the row is: it is said.
+#[test]
+fn the_graph_of_a_row_placed_since_the_day_shown_says_so() {
+    let day = Some("2026-12-17T00:00:00Z");
+    let place = |view: &mut muster_api::RoadmapView| {
+        let at = view.unplaced.iter().position(|n| n.id == id("app-63"));
+        let mut node = view.unplaced.remove(at.expect("it is unplaced"));
+        node.parent = Some(id("app-21"));
+        node.depth = 3;
+        view.nodes.push(node);
+    };
+    let (top, note) = graph_of(Some("app-63"), day, place);
+    assert_eq!(top, Some(id("app-21")));
+    let note = note.expect("a note");
+    assert_eq!(
+        note,
+        "app-63 was in no phase then: this is app-21, the epic it is in now"
+    );
+    // Now it is the row's own, with nothing to say.
+    let (top, note) = graph_of(Some("app-63"), None, place);
+    assert_eq!((top, note), (Some(id("app-21")), None));
+}
+
+/// A task that isn't in the plan as read, but among what was added to it, opens where it went.
+#[test]
+fn the_graph_of_a_change_is_of_where_it_went() {
+    let (top, note) = graph_of(Some("app-47"), None, |view| {
+        view.nodes.retain(|n| n.id != id("app-47"));
+    });
+    assert_eq!((top, note), (Some(id("app-22")), None));
+}
+
+/// With no phase the current one it is the whole plan's.
+#[test]
+fn with_no_current_phase_the_graph_is_of_the_whole_plan() {
+    let none = |view: &mut muster_api::RoadmapView| view.current = None;
+    let (top, note) = graph_of(Some("app-63"), None, none);
+    assert_eq!(top, Some(id("app-1")));
+    let note = note.expect("a note");
+    assert_eq!(note, "app-63 is unplaced: this is app-1, the whole plan");
+    let (top, note) = graph_of(None, None, none);
+    assert_eq!((top, note), (Some(id("app-1")), None));
+}
+
 /// The wheel scrolls the column under it, as far as the frame drawn allows.
 #[test]
 fn the_wheel_scrolls_the_column_under_it() {

@@ -103,6 +103,13 @@ fn project(page: &Page<'_, '_>, entry: &Entry<'_>, here: bool, keys: u16) -> Lin
         Some(view) => standing(view),
         None => "not read yet".to_owned(),
     };
+    // The list says since when it is old, and why.
+    let is_old = entry.read.is_some_and(|read| read.failure.is_some());
+    let (words, words_pen) = match (is_old, here) {
+        (false, _) => (words, pen),
+        (true, true) => (format!("▲ {words}"), Pen::bold(Ink::Warn)),
+        (true, false) => (format!("▲ {words}"), Pen::new(Ink::Warn)),
+    };
     let end = match view {
         _ if !entry.has_roadmap() => format!("{} open", entry.open(m.snapshot)),
         _ if entry.paused() => "paused".to_owned(),
@@ -111,7 +118,7 @@ fn project(page: &Page<'_, '_>, entry: &Entry<'_>, here: bool, keys: u16) -> Lin
     };
     let mut line = Line::default()
         .put(0, keys, entry.project.key.to_string(), pen)
-        .put(at, w.saturating_sub(at), words, pen)
+        .put(at, w.saturating_sub(at), words, words_pen)
         .right(w, end.clone(), Pen::new(Ink::Fg2));
     let asks = view.map_or(0, |v| v.on_person);
     if asks > 0 {
@@ -317,7 +324,7 @@ fn drift(page: &mut Page<'_, '_>, open: &Open<'_>) {
     page.text(0, said, Pen::new(Ink::Fg3));
 }
 
-/// What has changed in the plan since your last look, a line a kind.
+/// What has changed in the plan since the time the section names, a line a kind.
 fn changed(page: &mut Page<'_, '_>, open: &Open<'_>) {
     let (Some(tree), Some(read)) = (&open.now, open.read) else {
         return;
