@@ -5387,7 +5387,7 @@ def _gh_words(args):
     while k < len(args) and args[k][:1] == "-":
         bare = "=" not in args[k] and (args[k][:2] == "--" or len(args[k]) == 2)
         k += 2 if bare else 1
-    if args[k:k + 1] in (["pr"], ["issue"]):
+    if args[k:k + 1] in (["pr"], ["issue"], ["repo"], ["release"]):
         return args[k:k + 1] + _gh_words(args[k + 1:]) + args[:k]
     return args[k:] + args[:k]
 
@@ -5540,9 +5540,99 @@ def _gh_api_writes_a_branch(args):
     return not _API_WRITES.fullmatch(route)
 
 
+# The `gh` commands besides `pr merge` and `api` that move, make or delete a branch or a tag, or change
+# what a merge goes by. `issue develop --list` only reads, and `pr close` deletes a branch only with -d.
+_GH_WRITES = {("pr", "update-branch"), ("pr", "revert"), ("issue", "develop"), ("repo", "sync"),
+              ("repo", "edit"), ("release", "create"), ("release", "new"), ("release", "edit"),
+              ("release", "delete")}
+
+
+def _switched_on(args, shorts, longs, names):
+    """Whether one of the boolean flags NAMES is on in ARGS, read as _flags reads them."""
+    values = [v for f, v in _flags(args, shorts, longs)[1] if f in names]
+    return bool(values) and values[-1].lower() not in ("false", "f", "0")
+
+
+def _gh_write(args):
+    """The one of _GH_WRITES that `gh` with ARGS, from the subcommand on, runs, as `gh repo sync`, or
+    None."""
+    pos = tuple(_positionals(args, {"-R", "--repo", "-H", "--hostname"})[:2])
+    if pos == ("pr", "close"):
+        on = _switched_on(args, "cR", {"--comment", "--repo"}, ("-d", "--delete-branch"))
+        return "gh pr close --delete-branch" if on else None
+    if pos not in _GH_WRITES or pos == ("issue", "develop") and _switched_on(
+            args, "bnR", {"--base", "--branch-repo", "--name", "--repo", "--worktree"}, ("-l", "--list")):
+        return None
+    return "gh " + " ".join(pos)
+
+
+# Programs that send HTTP requests, the start of a URL on GitHub's API, and what in a command says that
+# GitHub is meant where the URL can't be read.
+_HTTP_CLIENTS = {"curl", "wget", "http", "https", "xh", "xhs"}
+_API_URL = re.compile(r"(?i)(?:https?://)?(?:[^/@\s]*@)?api\.github\.com\.?(?=[:/?#]|$)")
+_MEANS_GITHUB = re.compile(r"(?i)api\.github\.com|GH_TOKEN|GITHUB_TOKEN|GITHUB_API_URL|\bgh\s+auth\s+token\b")
+# HTTPie's and xh's items that make a body: `key=value`, `key:=json`, `key@file`. `q==v` goes in the URL.
+_HTTP_ITEM = re.compile(r"[^\s:=@/?#]+(?::=@?|=@?|@)(?!=)")
+# curl's flags: the short ones that take a value, those that give a body, and the long ones whose value
+# must not be taken for a URL. Each long one may be written --expand-NAME too.
+_CURL_SHORTS = "AbcCdDeEFHKmoPQrtTuUwxXyYz"
+_CURL_BODY = {"-d", "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode", "--json",
+              "-F", "--form", "--form-string"}
+_CURL_LONGS = _CURL_BODY | {
+    "--request", "--url", "--header", "--upload-file", "--config", "--user", "--user-agent", "--referer",
+    "--cookie", "--output", "--write-out", "--dump-header", "--oauth2-bearer", "--proxy", "--variable",
+    "--max-time", "--connect-timeout", "--retry", "--cacert"}
+_CURL_LONGS |= {"--expand-" + name[2:] for name in _CURL_LONGS if name.startswith("--")}
+
+
+def _http_writes(prog, cmd):
+    """Whether CMD, which runs the HTTP client PROG, may send a request that changes something."""
+    args = cmd.words[1:]
+    if prog == "curl":
+        flags = [(f.replace("--expand-", "--"), v) for f, v in _flags(args, _CURL_SHORTS, _CURL_LONGS)[1]]
+        names = {f for f, _ in flags}
+        methods = [v.upper() for f, v in flags if f in ("-X", "--request")]
+        # -K's options are in a file, which may ask for anything.
+        if names & {"-K", "--config"} or any(m not in ("GET", "HEAD") for m in methods):
+            return True
+        several = bool(names & {"-:", "--next"})  # each request then has its own method and body
+        if methods and not several:
+            return False
+        return bool(names & {"-T", "--upload-file"}) or bool(names & _CURL_BODY) and (
+            several or not names & {"-G", "--get"})
+    if prog == "wget":
+        return any(re.match(r"--(?:post|body)-(?:data|file)(?:=|$)", a) for a in args) or any(
+            f == "--method" and v.upper() not in ("GET", "HEAD") for f, v in _flags(args, "", {"--method"})[1])
+    # HTTPie and xh: a method, an item that makes a body, or a body from their input.
+    read = cmd.raw or cmd
+    return (read.source is not None or bool(read.here) or any(a.split("=")[0] == "--raw" for a in args)
+            or any(a.upper() in ("POST", "PUT", "PATCH", "DELETE") or _HTTP_ITEM.match(a)
+                   for a in args if not a.startswith("-")))
+
+
+def _github_write(cmd, command):
+    """The HTTP client that CMD runs, if it may send a write to GitHub's API, else None. COMMAND is the
+    whole line: where the URL is in a variable, or in curl's own file, GitHub is meant if the line says
+    so."""
+    prog = os.path.basename(cmd.words[0])
+    if prog not in _HTTP_CLIENTS or not _http_writes(prog, cmd):
+        return None
+    args = cmd.words[1:]
+    if prog == "curl":
+        words, flags = _flags(args, _CURL_SHORTS, _CURL_LONGS)
+        urls = words + [v for f, v in flags if f in ("--url", "--expand-url")]
+    else:
+        urls = [a for a in args if not a.startswith("-")]
+    unread = not urls or any(re.match(r"(?i)(?:https?://)?[$`]", u) for u in urls)
+    if any(_API_URL.match(u) for u in urls) or unread and _MEANS_GITHUB.search(command):
+        return prog
+    return None
+
+
 def merge_rule(command):
     """What a command does that a pull-request-only repository forbids a worker, or None."""
-    for seg in _segments(command):
+    for cmd in _commands(command):
+        seg = cmd.words
         prog = os.path.basename(seg[0])
         args = seg[1:]
         if prog == "merge-pr":  # Muster's tools/merge-pr, which runs `gh pr merge`
@@ -5554,6 +5644,10 @@ def merge_rule(command):
                 return "gh pr merge"
             if pos[:1] == ["api"] and _gh_api_writes_a_branch(args):
                 return "a write through gh api"
+            if _gh_write(args):
+                return _gh_write(args)
+        if _github_write(cmd, command):
+            return "a write to GitHub's API by " + prog
         specs = push_specs(seg)
         if specs is None:
             continue
@@ -6080,13 +6174,18 @@ def _subcommand_unread(words):
     prog, args = os.path.basename(words[0]), words[1:]
     if prog == "gh":
         args = _gh_words(args)
-        args = args[1:] if args[:1] in (["pr"], ["issue"]) else args
+        args = args[1:] if args[:1] in (["pr"], ["issue"], ["repo"], ["release"]) else args
     elif prog in ("git", "rex-agent", "muster"):
         args = _positionals(args, {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--host", "-H",
                                    "--agent", "--project"})
     else:
         return False
     return bool(args and _unnamed(args[0]))
+
+
+# A flag of curl or wget that may make a request write, in a line that the guard can't read fully.
+_BODY_FLAG = re.compile(r"(?<![\w-])(?:-[a-zA-Z#]*[XdFTK]|--(?:request|data|json|form|upload-file|post-|body-|"
+                        r"method|config|expand-))")
 
 
 def beyond_rule(command, cwd):
@@ -6119,6 +6218,10 @@ def beyond_rule(command, cwd):
     if (has("merge-pr") or has("gh", "pr", "merge")
             or has("gh", "api", "merge|merges|merge-upstream|update-branch|refs|contents|protection|rulesets|"
                    + _BRANCH_MUTATIONS)
+            or has("gh", "pr", "update-branch|revert") or has("gh", "pr", "close", "--delete-branch|-d")
+            or has("gh", "issue", "develop") or has("gh", "repo", "sync|edit")
+            or has("gh", "release", "create|new|edit|delete")
+            or has("curl|wget|xh|xhs", r"api\.github\.com") and _BODY_FLAG.search(text)
             or has("git", "push", "main|master|--all|--mirror|--branches")) and worker_pr_only_repo(cwd):
         return "a merge"
     if guarded_comments() and (
@@ -6159,11 +6262,17 @@ def _broken_rule(command, cwd):
     if what:
         root = worker_pr_only_repo(cwd)
         if root:
-            allowed = ("" if what != "a write through gh api" else " `gh api` may read anything, and "
-                       "write only to issues, pull requests (not their merge), comments, statuses, "
-                       "labels and reruns, by a route written out. A GraphQL query is written in the "
-                       "command, with no mutation but those on comments, reviews, reactions, labels, "
-                       "issues and pull requests.")
+            allowed = ""
+            if what == "a write through gh api":
+                allowed = (" `gh api` may read anything, and write only to issues, pull requests (not "
+                           "their merge), comments, statuses, labels and reruns, by a route written out. "
+                           "A GraphQL query is written in the command, with no mutation but those on "
+                           "comments, reviews, reactions, labels, issues and pull requests.")
+            elif what.startswith("a write to GitHub's API"):
+                allowed = (" Use `gh api`, which the guard reads, for a write that it allows. A read may "
+                           "go by any program.")
+            elif what == "gh pr update-branch":
+                allowed = " To catch your branch up, merge origin/main into it and push it."
             return ("rex-agent blocked this command (%s): %s takes changes by pull request only, "
                     "and the orchestrator merges them. Push your own branch, open a pull request "
                     "with `gh pr create`, report its number and stop (%s, docs/development/"

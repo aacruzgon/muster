@@ -733,6 +733,112 @@ class GuardShellTest(launch.Base):
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
             self.assertIsNone(self.ra.guard_reason(command, self.tmp.name))
 
+    def test_a_gh_command_that_moves_or_makes_a_branch_or_a_tag_is_refused(self):
+        for command, what in (
+                ("gh pr update-branch", "gh pr update-branch"), ("gh pr update-branch 5 --rebase", "gh pr update-branch"),
+                ("gh -R o/r pr update-branch 5", "gh pr update-branch"), ("gh pr -R o/r update-branch 5", "gh pr update-branch"),
+                ("/usr/bin/gh pr update-branch 5", "gh pr update-branch"), ("sh -c 'gh pr update-branch 5'", "gh pr update-branch"),
+                ("gh pr revert 5", "gh pr revert"), ("gh pr revert 5 -t x -b y --draft", "gh pr revert"),
+                ("gh issue develop 5", "gh issue develop"), ("gh issue develop 5 -c", "gh issue develop"),
+                ("gh issue develop -n x 5 --base main", "gh issue develop"), ("gh issue -R o/r develop 5", "gh issue develop"),
+                ("gh issue develop 5 -n -l", "gh issue develop"), ("gh issue develop 5 --list=false", "gh issue develop"),
+                ("gh repo sync", "gh repo sync"), ("gh repo sync o/fork --force", "gh repo sync"),
+                ("gh repo edit --default-branch x", "gh repo edit"), ("gh repo edit o/r --enable-auto-merge", "gh repo edit"),
+                ("gh release create v1", "gh release create"), ("gh release new v1 --target x", "gh release new"),
+                ("gh release -R o/r create v1", "gh release create"), ("gh release -t x create v1", "gh release create"),
+                ("gh repo -t x sync", "gh repo sync"), ("gh release edit v1 --tag v2", "gh release edit"),
+                ("gh release delete v1 --cleanup-tag -y", "gh release delete"),
+                ("gh pr close 5 -d", "gh pr close --delete-branch"),
+                ("gh pr close -d 5", "gh pr close --delete-branch"),
+                ("gh pr close 5 --delete-branch", "gh pr close --delete-branch"),
+                ("gh pr close 5 --delete-branch=true", "gh pr close --delete-branch"),
+                ("gh pr close 5 -c done -d", "gh pr close --delete-branch")):
+            self.assertEqual(self.ra.merge_rule(command), what, command)
+        for command in (
+                "gh pr view 5 --json headRefOid", "gh pr checks 5", "gh pr diff 5", "gh pr list", "gh pr checkout 5",
+                "gh pr create --draft --base main --body-file f", "gh pr ready 5", "gh pr close 5",
+                "gh pr close 5 -c -d", "gh pr close 5 --comment --delete-branch", "gh pr close 5 --delete-branch=false",
+                "gh pr edit 5 --title 'update-branch'", "gh issue develop --list 5", "gh issue develop 5 -l",
+                "gh issue view 5", "gh issue list --search 'repo sync'", "gh repo view", "gh repo clone o/r",
+                "gh release view v1", "gh release list", "gh release download v1", "gh run rerun 7",
+                "git commit -m 'gh pr revert'", "echo gh repo sync", "rg 'gh issue develop' docs"):
+            self.assertIsNone(self.ra.merge_rule(command), command)
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+            self.assertIn("(gh pr update-branch)", self.ra.guard_reason("gh pr update-branch 5", self.tmp.name) or "")
+            self.assertIn("merge origin/main", self.ra.guard_reason("gh pr update-branch 5", self.tmp.name) or "")
+            # Where the reader can't tell which words run, and with a variable before the subcommand.
+            for command in ("{ c='gh pr update-branch'; }", "{ c='gh pr revert 5'; }", "{ c='gh issue develop 5'; }",
+                            "{ c='gh repo sync'; }", "{ c='gh repo edit'; }", "{ c='gh release create v1'; }",
+                            "{ c='gh release new v1'; }", "{ c='gh pr close 5 -d'; }",
+                            "{ c='gh pr close 5 --delete-branch'; }", "gh $X pr update-branch 5", "gh pr $X revert 5",
+                            "gh repo $X sync", "gh release $X create v1", "$GH repo sync"):
+                self.assertIn("(a merge, in a form", self.ra.guard_reason(command, self.tmp.name) or "", command)
+            for command in ("{ gh pr view 5; }", "{ gh pr close 5; }", "{ gh release view v1; }", "gh repo $X view"):
+                self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
+            self.assertIsNone(self.ra.guard_reason("gh pr update-branch 5", self.tmp.name))
+
+    def test_an_http_client_writes_nothing_to_githubs_api(self):
+        url = "https://api.github.com/repos/o/r/merges"
+        auth = '-H "Authorization: Bearer $(gh auth token)"'
+        for command, prog in (
+                ("curl -X POST %s %s" % (auth, url), "curl"), ('curl -H "Authorization: token $GH_TOKEN" -d x %s' % url, "curl"),
+                ('curl -H "Authorization: token ${GITHUB_TOKEN}" --data @body.json %s' % url, "curl"),
+                ('T=$(gh auth token); curl -H "Authorization: Bearer $T" -XPATCH %s' % url, "curl"),
+                ('GH_TOKEN=x curl -sSfLXPUT %s' % url, "curl"), ("curl --request DELETE %s" % url, "curl"),
+                ("curl -X $M %s" % url, "curl"), ("curl -sd x %s" % url, "curl"), ("curl --data-raw x %s" % url, "curl"),
+                ("curl --data-binary @f %s" % url, "curl"), ("curl --data-urlencode a=b %s" % url, "curl"),
+                ("curl --data-ascii a %s" % url, "curl"), ("curl --json '{}' %s" % url, "curl"),
+                ("curl -F a=b %s" % url, "curl"), ("curl --form a=b %s" % url, "curl"),
+                ("curl --form-string a=b %s" % url, "curl"), ("curl -T f %s" % url, "curl"),
+                ("curl -G --upload-file f %s" % url, "curl"), ("curl --expand-data '{{a}}' %s" % url, "curl"),
+                ("curl -K cfg %s" % url, "curl"), ("curl --config=cfg %s" % url, "curl"),
+                ("curl -G %s --next -d x https://example.com" % url, "curl"),
+                ("curl -X GET https://example.com --next -d x %s" % url, "curl"),
+                ("curl -d x api.github.com/repos/o/r/merges", "curl"), ("curl -d x HTTPS://API.GitHub.com:443/graphql", "curl"),
+                ("curl -d x https://x:${GH_TOKEN}@api.github.com/repos/o/r/merges", "curl"),
+                ("curl -d x --url %s" % url, "curl"), ("curl -d x https://example.com --url %s" % url, "curl"),
+                ("curl -d x --url=%s" % url, "curl"),
+                ("/usr/bin/curl -d x %s" % url, "curl"), ("env curl -d x %s" % url, "curl"),
+                ("x=$(curl -s -o /dev/null -w '%%{http_code}' -X POST %s)" % url, "curl"),
+                ("curl -d @- %s <<'E'\n{}\nE" % url, "curl"),
+                # The URL is in a variable, or in curl's own file.
+                ('API=https://api.github.com; curl -X POST "$API/repos/o/r/merges"', "curl"),
+                ('curl -H "Authorization: token $GH_TOKEN" -d x "$URL"', "curl"),
+                ('curl -d x "https://$HOST/repos/o/r/merges" -H "X: $GITHUB_TOKEN"', "curl"),
+                ('GH_TOKEN=$(gh auth token) curl -K cfg', "curl"),
+                ("wget --post-data=x %s" % url, "wget"), ("wget -d --post-file f %s" % url, "wget"),
+                ("wget --method=PATCH --body-data x %s" % url, "wget"), ("wget --method DELETE %s" % url, "wget"),
+                ("http POST %s" % url, "http"), ("https PUT api.github.com/repos/o/r/pulls/5/merge", "https"),
+                ("xh patch %s" % url, "xh"), ("http %s sha=abc" % url, "http"), ("xh %s force:=true" % url, "xh"),
+                ("echo '{}' | http %s" % url, "http"), ("http --raw=x %s" % url, "http")):
+            self.assertEqual(self.ra.merge_rule(command), "a write to GitHub's API by " + prog, command)
+        for command in (
+                "curl -s %s" % url, "curl -fsSL %s %s" % (auth, url), "curl -X GET %s -d q=1" % url,
+                "curl -G %s --data-urlencode q=x" % url, "curl -I %s" % url, "curl -X HEAD %s" % url, "curl -D headers -o out %s" % url,
+                'curl -H "Authorization: token $GH_TOKEN" "$URL"', "curl -d x https://example.com/hook",
+                'curl -d x "$HOOK"', "curl -d '{\"u\": \"https://api.github.com\"}' https://example.com",
+                "curl -d x -e https://api.github.com https://example.com",
+                "curl -d x https://api.github.com.example.com/", "curl -d x https://uploads.example.com/api.github.com",
+                'curl -H "Authorization: token $GH_TOKEN" -d x https://example.com/api',
+                "wget -qO- %s" % url, "wget --method=GET %s" % url, "http %s" % url, "http GET %s q==1" % url,
+                "xh %s Accept:application/json" % url, "git commit -m 'curl -X POST %s'" % url,
+                "cat > f <<'E'\ncurl -d x %s\nE" % url, "gh pr view 5 && curl -s %s" % url):
+            self.assertIsNone(self.ra.merge_rule(command), command)
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
+            said = self.ra.guard_reason("curl -d x %s" % url, self.tmp.name) or ""
+            self.assertIn("(a write to GitHub's API by curl)", said)
+            self.assertIn("Use `gh api`", said)
+            for command in ("{ c='curl -X POST %s'; }" % url, "{ c='curl -d x %s'; }" % url,
+                            "{ c='wget --post-data=x %s'; }" % url, "{ c='curl --json x %s'; }" % url,
+                            "$CURL -T f %s" % url):
+                self.assertIn("(a merge, in a form", self.ra.guard_reason(command, self.tmp.name) or "", command)
+            for command in ("{ curl -s %s; }" % url, "if [[ -n $x ]]; then curl -fsSL -D h %s; fi" % url,
+                            "{ curl -d x https://example.com; }"):
+                self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+        with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
+            self.assertIsNone(self.ra.guard_reason("curl -d x %s" % url, self.tmp.name))
+
     def test_the_mutations_that_pass_are_these(self):
         """Each moves no branch or tag, merges nothing and changes no protection; all are in GitHub's schema."""
         harmless = """
