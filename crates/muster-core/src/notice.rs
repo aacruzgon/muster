@@ -265,6 +265,7 @@ impl NoticeDetail {
         if line.chars().count() > Self::MAX_CHARS {
             line = line.chars().take(Self::MAX_CHARS - 1).collect();
             // What joined an emoji to a part that is cut off: read back, it would be written out.
+            line.truncate(line.trim_end_matches(['\u{200d}', '\u{fe0f}']).len());
             line.push('…');
         }
         Self(line)
