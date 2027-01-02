@@ -2331,14 +2331,15 @@ def muster_held(name, base):
         return None
 
 
-def muster_claim(name, task_id, project, lease):
+def muster_claim(name, task_id, project, lease, lost=None):
     """Claims TASK_ID, or the top ready task (of PROJECT, if given) with TASK_ID None, as NAME.
     Exit 6 is tried again under the same name: a claim that did commit comes back as
     `already_yours` rather than refused. For --next, NAME must hold no task before the claim,
     and the retry claims by id the task NAME then holds, so a committed claim is never followed
     by a second one, and a stale claim under a reused name is never taken for it; when muster
     gives no list, the retry claims nothing. Dies with muster's exit code when the claim fails:
-    no worker starts."""
+    no worker starts. LOST, a list, gets an item for each try without an answer: one of them may
+    have made the claim, whatever a later answer says."""
     base = ["--json"] + (["--project", project] if project else [])
     if task_id is None:
         held = muster_held(name, base)
@@ -2364,6 +2365,8 @@ def muster_claim(name, task_id, project, lease):
         p = muster(base + ["claim"] + ([want] if want else []) + ["--lease", lease], agent=name)
         if p.returncode != 6:
             break
+        if lost is not None:
+            lost.append(i)
     if p.returncode == 6:
         die("couldn't claim %s: %s (exit 6, %s); a claim may have committed: check `muster list "
             "--mine --status in_progress` as MUSTER_AGENT=%s" % (task_id or "the top ready task",
@@ -3455,18 +3458,22 @@ def drop_unused_run(d):
 
 def claim_for_worker(d, name, task_id, project, lease):
     """muster_claim for a spawn or a retask: the claim's record, with the claim written down before it
-    is made. Only a refusal takes that back here: after any other failure it may have been made."""
-    intent = task_id or ANY_TASK
+    is made. Only a refusal takes that back here, and only what was written here: after any other
+    failure, or a try without an answer, the claim may have been made, and what an earlier spawn or
+    retask left written down is still to be settled."""
+    intent, lost = task_id or ANY_TASK, []
+    left = intent in read_kept(d)["claiming"]
     set_claiming(d, intent)
     try:
-        claim = claim_record(muster_claim(name, task_id, project, lease), name, lease)
+        claim = claim_record(muster_claim(name, task_id, project, lease, lost), name, lease)
     except SystemExit as e:
-        if e.code in (1, 2, 3):
+        if e.code in (1, 2, 3) and not lost and not left:
             set_claiming(d, intent, False)
         raise
     if intent == ANY_TASK:
         with changed_kept(d) as kept:
-            kept["claiming"] = [t for t in kept["claiming"] if t != ANY_TASK] + [claim["task"]]
+            kept["claiming"] = [t for t in kept["claiming"] if t != ANY_TASK or left] \
+                + [claim["task"]]
     return claim
 
 
@@ -3721,7 +3728,7 @@ def start_lease_keeper(d, name):
 def keeper_wanted(d, state):
     """Whether a worker in STATE needs its lease keeper: it holds a task, or it is in a turn, in
     which it may claim one by hand."""
-    return holds_claims(d) or (state in ACTIVE and bool(read_json(os.path.join(d, "muster.json"))))
+    return bool(read_json(os.path.join(d, "muster.json"))) and (holds_claims(d) or state in ACTIVE)
 
 
 def ensure_lease_keeper(d, name):
@@ -4214,6 +4221,11 @@ def _claim_and_spawn(a, session, name, d, task, cwd, agent, label, acct, acct_en
     from_muster = bool(a.task_id or a.next_task)
     reservation = reserve_pool(agent, model, label, name) if agent in ("codex", "agy") else None
     claim = None
+    if not from_muster:
+        with spawn_lock(name) as idle:  # else a spawn of that name from Muster runs, and they are its
+            for file in ("muster.json", CLAIM_ENV) if idle else ():  # a failed spawn's claim
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(d, file))
     # The claim and every call as the worker carry it: the first request records the agent.
     orchestrator = orchestrator_id(a)
     _IDENT[name] = worker_ident(name, agent, orchestrator=orchestrator)
@@ -4602,7 +4614,7 @@ def cmd_retask(a):
     extra = sys.stdin.read() if a.brief == "-" else a.brief or ""
     with spawn_lock(a.name, wait=SPAWN_NAME_SECONDS) as mine:
         if not mine:
-            die("another spawn or retask of %s is under way" % a.name, code=3)
+            die("another spawn, retask or close of %s is under way: try again" % a.name, code=3)
         with turn_lock(d) as free:
             if not free:
                 die("the end of %s's turn is still being acted on: try again" % a.name, code=3)
@@ -4658,9 +4670,14 @@ def _retask(a, d, extra):
     if there is None:
         die("couldn't list the tasks %s holds (exit 6, %s): nothing changed" % (name, MUSTER_EXIT[6]),
             code=6)
-    held_before = a.task_id in [task for task, _, _ in there]
+    epochs = {task: epoch for task, epoch, _ in there}
+    held_before = a.task_id in epochs
     claim = claim_record(muster_claim(name, a.task_id, None, lease), name, lease) if held_before else \
         claim_for_worker(d, name, a.task_id, None, lease)
+    if held_before and claim["epoch"] != epochs[a.task_id]:
+        # The worker gave it back after the list was read: this claim is the retask's own.
+        set_claiming(d, claim["task"])
+        held_before = False
     try:
         brief = muster_brief(claim["task"], name)
         if in_turn():  # one began while Muster was asked
@@ -4673,7 +4690,7 @@ def _retask(a, d, extra):
         if not held_before:
             why = _last_die[0] if isinstance(e, SystemExit) and _last_die else repr(e)
             release_unused(d, claim, "rex-agent retask %s failed" % name, why,
-                           "the lease keeper tries again, and ")
+                           "the lease keeper tries again, and " if old else "")
         raise
     brief = brief.rstrip("\n") + "\n" + (EXTRA_BRIEF + extra.strip() + "\n" if extra.strip() else "")
     swapped = bool(old and old.get("task") != claim["task"])
