@@ -7973,8 +7973,11 @@ def refusing_hook(event, d):
         os.environ.update(muster_worker_env(d))
         data = json.loads(text)
         tool = (data.get("toolCall") or {}).get("name") if event.startswith("agy-") else data.get("tool_name")
-        if not tool:  # an empty call, or one in a shape that this rex-agent doesn't know
+        # An empty call, or one in a shape that this rex-agent doesn't know.
+        if not isinstance(tool, str) or not tool.strip():
             raise ValueError("the call names no tool")
+        if event == "guard" and tool in ("Bash", "PowerShell") and "command" not in (data.get("tool_input") or {}):
+            raise ValueError("the call has no command")  # Monitor has none on a WebSocket
         if event == "agy-guard":
             agy_guard(data)
         elif event == "agy-subagent":

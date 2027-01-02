@@ -958,7 +958,10 @@ class GuardShellTest(launch.Base):
                 ("agy-guard", "not json", None), ("agy-subagent", agy, "agy_subagent_guard"),
                 # A call that isn't there, or that names no tool, can't be judged.
                 *((event, data, None) for event in ("guard", "subagent", "agy-guard", "agy-subagent")
-                  for data in ("", "{}", '{"tool_name": null, "toolCall": null}', '{"tool": "Bash", "command": "true"}'))):
+                  for data in ("", "{}", '{"tool_name": null, "toolCall": null}', '{"tool": "Bash", "command": "true"}')),
+                *((event, {"tool_name": tool, "toolCall": {"name": tool}}, None)
+                  for event in ("guard", "subagent", "agy-guard", "agy-subagent") for tool in (" ", 5, ["Bash"], {"name": "Bash"})),
+                *(("guard", dict(claude, **more), None) for more in ({"tool_input": None}, {"tool_input": {"cmd": "true"}}))):
             code, out, err = hook(event, data, name)
             if event.startswith("agy-"):
                 said = json.loads(out)
