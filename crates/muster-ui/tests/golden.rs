@@ -486,6 +486,38 @@ fn roadmap_changed_and_in_the_past() {
     );
 }
 
+/// Plans that weren't read again, which say so: beside an open one on the narrowest pane that has a
+/// left column, and in the list's narrow form.
+#[test]
+fn roadmap_not_read_again() {
+    let old = |shown: &roadmap::Options| {
+        let mut s = roadmaps::unread();
+        let shown = shown.shown(&s);
+        roadmaps::read(&mut s, &shown);
+        let Some(Answer::Answered(read)) = &mut s.roadmaps else {
+            panic!("the roadmaps are read");
+        };
+        for plan in &mut read.plans {
+            plan.failure = Some("the store was busy".to_owned());
+        }
+        s
+    };
+    let options = roadmap::Options {
+        open: Some("app".parse().unwrap()),
+        ..roadmap::Options::default()
+    };
+    let r = render(Screen::Roadmap, (1400, 1400), Mode::Dark);
+    let name = "roadmap-not-read-1400x1400-dark";
+    check_drawn(name, &old(&options), &r, |model, canvas| {
+        roadmap::draw_with(model, canvas, r.screen, &mut options.clone());
+    });
+    check_snapshot(
+        "roadmap-list-not-read-narrow-760x1600-light",
+        &old(&roadmap::Options::default()),
+        &render(Screen::Roadmap, (760, 1600), Mode::Light),
+    );
+}
+
 /// The graph of one phase, its bands in the plan's order, and that phase's runs by step.
 #[test]
 fn graph_of_a_phase() {

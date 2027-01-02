@@ -116,18 +116,19 @@ fn project(page: &Page<'_, '_>, entry: &Entry<'_>, here: bool, keys: u16) -> Lin
         Some(view) if view.in_flight > 0 => format!("{} in flight", view.in_flight),
         _ => String::new(),
     };
+    let asks = view.map_or(0, |v| v.on_person);
+    let asks = (asks > 0).then(|| format!("◆ {asks}"));
+    // The words have the room that is left of what is at the right, and a space between.
+    let taken = cells(&end) + asks.as_ref().map_or(0, |asks| cells(asks) + 2);
+    let right = w.saturating_sub(taken);
     let mut line = Line::default()
         .put(0, keys, entry.project.key.to_string(), pen)
-        .put(at, w.saturating_sub(at), words, words_pen)
-        .right(w, end.clone(), Pen::new(Ink::Fg2));
-    let asks = view.map_or(0, |v| v.on_person);
-    if asks > 0 {
-        let to = w.saturating_sub(cells(&end) + 2);
-        let asks = format!("◆ {asks}");
-        let at = to.saturating_sub(cells(&asks));
+        .put(at, right.saturating_sub(at + 1), words, words_pen)
+        .right(w, end, Pen::new(Ink::Fg2));
+    if let Some(asks) = asks {
         let target = Target::Plan(Plan::OnYou(entry.project.key.clone()));
         line = line
-            .put(at, cells(&asks), asks, Pen::bold(Ink::You))
+            .put(right, cells(&asks), asks, Pen::bold(Ink::You))
             .hot(target);
     }
     line.band = here.then_some(Ink::Panel);
