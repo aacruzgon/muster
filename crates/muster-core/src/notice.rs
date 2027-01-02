@@ -248,33 +248,50 @@ impl NoticeDetail {
 
     /// `text` as a notice shows it.
     pub fn new(text: &str) -> Self {
-        let mut line = String::new();
-        for word in text.split_whitespace() {
-            let start = line.len();
-            if start > 0 {
-                line.push(' ');
-            }
-            let bare = line.len();
-            line.extend(word.chars().filter(|c| !c.is_control()));
-            if line.len() == bare {
-                line.truncate(start);
-            }
-        }
         // Before the cut, since a character written out is longer.
-        let mut line = readable(&line).into_owned();
-        if line.chars().count() > Self::MAX_CHARS {
-            line = line.chars().take(Self::MAX_CHARS - 1).collect();
-            // What joined an emoji to a part that is cut off: read back, it would be written out.
-            line.truncate(line.trim_end_matches(['\u{200d}', '\u{fe0f}']).len());
-            line.push('…');
-        }
-        Self(line)
+        Self(cut(readable(&flat(text)).into_owned()))
     }
 
     /// The line.
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// `text` on one line of at most [`NoticeDetail::MAX_CHARS`] characters, as a detail is, but with
+/// no character written out: for what a program reads, such as a terminal's own report.
+#[must_use]
+pub fn short_line(text: &str) -> String {
+    cut(flat(text))
+}
+
+/// `text` with each run of whitespace one space and every other control character gone.
+fn flat(text: &str) -> String {
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let start = line.len();
+        if start > 0 {
+            line.push(' ');
+        }
+        let bare = line.len();
+        line.extend(word.chars().filter(|c| !c.is_control()));
+        if line.len() == bare {
+            line.truncate(start);
+        }
+    }
+    line
+}
+
+/// `line` in at most [`NoticeDetail::MAX_CHARS`] characters, `…` where it was cut.
+fn cut(line: String) -> String {
+    if line.chars().count() <= NoticeDetail::MAX_CHARS {
+        return line;
+    }
+    let mut short: String = line.chars().take(NoticeDetail::MAX_CHARS - 1).collect();
+    // What joined an emoji to a part that is cut off: read back, it would be written out.
+    short.truncate(short.trim_end_matches(['\u{200d}', '\u{fe0f}']).len());
+    short.push('…');
+    short
 }
 
 impl From<String> for NoticeDetail {

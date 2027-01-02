@@ -61,7 +61,7 @@ pub use note::{
 pub use notice::{
     HealthChange, HealthLevel, HolderOnly, INBOX_PAGE, InboxWait, InboxWaitError, NewNotice,
     Notice, NoticeDetail, NoticeKind, NoticeNumber, NoticeShape, PushTarget, PushTargetError,
-    WebhookName,
+    WebhookName, short_line,
 };
 pub use notify::{
     EventFacts, PushBatch, deferral_source, event_notices, event_source, lease_expiring,

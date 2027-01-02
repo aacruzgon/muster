@@ -25,7 +25,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
 use muster_api::{CheckLevel, CheckResult, DoctorReport, Growing, TaskView};
-use muster_core::NoticeDetail;
+use muster_core::short_line;
 use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
@@ -90,9 +90,7 @@ impl Record {
                 matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
                     || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
             };
-            NoticeDetail::new(&text.replace(turns, ""))
-                .as_str()
-                .to_owned()
+            short_line(&text.replace(turns, ""))
         };
         Self {
             id: format!("muster/{id}"),
