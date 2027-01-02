@@ -829,10 +829,10 @@ rex-agent spawn --account work [--require-quota] ...
   (`REX_AGENT_RUN`) is gone. If ordinary calls are refused like that, it is a bug in `rex-agent`:
   the worker stops and quotes the message in its report. The launcher refuses in the same way where
   `rex_agent.py` is missing, can't be imported or fails before the hook answers, also where stderr
-  can't be written. Not covered: a launcher or a `python3` that doesn't run at all, an Antigravity deny that can't be written to stdout, and a hook
-  that its host stops at its time limit, which lets the call run. The guard refuses a command that it
-  can't read in 60 s, before agy's limit (set to 90 s) and Claude Code's default for a command hook
-  (600 s).
+  can't be written. Not covered: a launcher or a `python3` that doesn't run at all, an Antigravity
+  deny that can't be written to stdout, and a hook that its host stops at its time limit, which lets
+  the call run. The guard refuses a command that it can't read in 60 s, before agy's limit (set to
+  90 s) and Claude Code's default for a command hook (600 s).
 - **What the guard is for: mistakes, not an adversary.** It stops a mistake, and the ways around a
   refusal that a well-meaning agent plausibly tries: another spelling of the name, a wrapper, a
   path, another order of the flags, a variable in front. It is no boundary against an agent set on
