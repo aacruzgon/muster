@@ -814,6 +814,7 @@ struct Server {
     world: Snapshot,
     asked: RefCell<Vec<(String, Asked)>>,
     fails: RefCell<BTreeMap<String, fn() -> ClientError>>,
+    is_slow: bool,
 }
 
 impl Server {
@@ -822,6 +823,7 @@ impl Server {
             world: unread(),
             asked: RefCell::default(),
             fails: RefCell::default(),
+            is_slow: false,
         }
     }
 
@@ -840,7 +842,13 @@ impl Server {
             }
         };
         let board = roadmaps::Board::of(&self.world);
-        roadmaps::read_with(get, &board, wanted, now, kept, Instant::now)
+        // A read that fails takes all the time there is for those, and one that doesn't is free.
+        let (start, mut ticks) = (Instant::now(), 0);
+        let clock = || {
+            ticks += 1;
+            start + Duration::from_secs(if self.is_slow { 6 * ticks } else { 0 })
+        };
+        roadmaps::read_with(get, &board, wanted, now, kept, clock)
     }
 
     /// The projects asked for since the last time.
@@ -1102,6 +1110,7 @@ fn a_silent_server_is_asked_once_and_each_project_gets_its_turn() {
 #[test]
 fn a_plan_that_a_pass_does_not_reach_says_it_is_old() {
     let mut server = Server::new();
+    server.is_slow = true;
     let now = server.world.taken_at;
     let list = roadmaps::wanted(&server.world, &roadmaps::Shown::default());
     let first = server.read(&list, now, None).unwrap();
