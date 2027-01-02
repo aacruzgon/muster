@@ -193,13 +193,28 @@ async fn a_roadmap_is_read_as_it_was_and_with_what_has_changed() {
         let detail = refused(&app, req, ExitCode::BadInput).await;
         assert!(detail.contains(told), "{query}: {detail}");
     }
-    // Once the events of a date may have been archived, what is left of them isn't shown for it.
-    app.advance(SignedDuration::from_hours(366 * 24));
-    let req = Req::get(&format!("{path}?at={date}"));
-    let detail = refused(&app, req, ExitCode::BadInput).await;
-    assert!(detail.contains("365 days"), "{detail}");
     let nobodys = Req::get(&format!("/projects/nope/roadmap?at={}", app.clock.now()));
     refused(&app, nobodys, ExitCode::NotFound).await;
+}
+
+/// Once the events of a date may have been archived, what is left of them isn't shown for it.
+#[tokio::test]
+async fn a_plan_older_than_the_events_is_refused() {
+    let app = App::new();
+    app.project().await;
+    let date = app.clock.now();
+    for (days, is_told) in [(365, true), (1, false)] {
+        for query in ["at", "since"] {
+            let req = Req::get(&format!("/projects/uwb/roadmap?{query}={date}"));
+            if is_told {
+                app.send(req).await.expect(StatusCode::OK);
+            } else {
+                let detail = refused(&app, req, ExitCode::BadInput).await;
+                assert!(detail.contains("365 days"), "{detail}");
+            }
+        }
+        app.advance(SignedDuration::from_hours(24 * days));
+    }
 }
 
 /// Each refusal has the exit code the rest of `/v1` gives it, and writes nothing.
