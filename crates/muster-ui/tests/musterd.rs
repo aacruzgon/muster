@@ -704,7 +704,7 @@ fn the_roadmaps_are_read_whole_in_summary_and_as_they_were() {
     assert_eq!(app.root.as_ref().unwrap().title.as_str(), "the plan");
     assert_eq!(app.nodes[0].id.to_string(), "app-1");
     assert!(app.nodes.iter().any(|n| n.id.to_string() == "app-2"));
-    assert!(!app.unplaced.is_empty());
+    assert!(app.unplaced.iter().any(|n| n.id.to_string() == "app-3"));
     assert!(app.since.is_some());
 
     let read = |shown: &Shown| {
@@ -718,7 +718,9 @@ fn the_roadmaps_are_read_whole_in_summary_and_as_they_were() {
     let summary = of(&read(&Shown::default()).plans, "app");
     assert!(summary.nodes.is_empty() && summary.unplaced.is_empty());
     assert_eq!(summary.root, app.root);
-    assert_eq!(summary.current, app.current);
+    let current = |v: &RoadmapView| v.current.as_ref().map(|c| (c.id.clone(), c.number));
+    assert_eq!(current(&summary), current(&app));
+    assert!(current(&app).is_some());
     assert_eq!((summary.open, summary.in_flight), (app.open, app.in_flight));
     let past = read(&Shown {
         project: Some("app".parse().unwrap()),

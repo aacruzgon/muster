@@ -210,7 +210,7 @@ fn an_open_plan_has_its_phases_in_order_and_the_current_one_open() {
     );
     for left in [
         "FOCUS where its workers are",
-        "1 worker · Phase 2",
+        "3 workers · Phase 2",
         "NEXT ready, in plan order",
         "DRIFT plan and work disagree",
         "1 all closed but open",

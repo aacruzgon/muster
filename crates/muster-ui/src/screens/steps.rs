@@ -14,7 +14,9 @@ use muster_core::TaskId;
 use ratatui_core::layout::Rect;
 
 use super::graph::{Options, SERVES, focus_words};
-use super::{NARROW_BELOW, Screen, chip, more_marker, own_row, tab_row, team, view_keys, wrap};
+use super::{
+    NARROW_BELOW, Screen, chip, every_view_keys, more_marker, own_row, tab_row, team, wrap,
+};
 use crate::canvas::{Canvas, Pen, Pixels, Target, width};
 use crate::keys::{Does, On, may, must, tab};
 use crate::model::{Display, Model};
@@ -86,7 +88,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Opti
     if narrow {
         let mut own = vec![graph];
         own.extend(all_of_it);
-        view_keys(c, screen, &own, &address);
+        every_view_keys(c, screen, &own, &address);
     } else {
         let mut own = vec![graph];
         own.extend(all_of_it);

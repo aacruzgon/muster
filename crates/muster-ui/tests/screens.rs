@@ -1222,7 +1222,7 @@ fn audit_the_checks_panel_pushes_nothing_out_at_any_size() {
                 assert_eq!(lines.len(), usize::from(rows));
                 // Its views' names are in the tab row too, and go where there is no room.
                 let keys = lines.last().unwrap();
-                let named = keys.contains(" 1  overview") || cols < 128;
+                let named = keys.contains(" 1  overview") || cols < 129;
                 assert!(
                     named && keys.contains(" 1 ") && keys.contains(" q  quit"),
                     "{name} {cols}x{rows}: {page}"

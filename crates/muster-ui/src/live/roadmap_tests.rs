@@ -5,6 +5,7 @@ use std::sync::mpsc;
 
 use jiff::SignedDuration;
 use muster_core::{ProjectKey, TaskId};
+use serde_json::Value;
 
 use super::tests::{HOSTILE, click, only_our_escapes, press, still};
 use super::{Step, View};
@@ -293,21 +294,23 @@ fn hostile_text_in_a_plan_never_reaches_the_pane_as_an_escape() {
         panic!("the plans are read");
     };
     for plan in plans {
-        let view = &mut plan["view"];
-        view["root"]["title"] = HOSTILE.into();
-        view["current"]["title"] = HOSTILE.into();
-        for list in ["nodes", "unplaced", "next", "changes"] {
-            for entry in view[list].as_array_mut().into_iter().flatten() {
-                entry["title"] = HOSTILE.into();
-                if list == "changes" {
-                    entry["reason"] = HOSTILE.into();
-                }
-                for criterion in entry["gate"].as_array_mut().into_iter().flatten() {
-                    *criterion = HOSTILE.into();
-                }
+        for title in ["/view/root/title", "/view/current/title"] {
+            if let Some(title) = plan.pointer_mut(title) {
+                *title = HOSTILE.into();
             }
         }
-        plan["no_changes"] = serde_json::Value::Null;
+        for list in ["nodes", "unplaced", "next", "changes"] {
+            let entries = plan["view"].get_mut(list).and_then(Value::as_array_mut);
+            for entry in entries.into_iter().flatten() {
+                for text in ["title", "reason"] {
+                    if let Some(text) = entry.get_mut(text) {
+                        *text = HOSTILE.into();
+                    }
+                }
+                let gate = entry.get_mut("gate").and_then(Value::as_array_mut);
+                gate.into_iter().flatten().for_each(|c| *c = HOSTILE.into());
+            }
+        }
     }
     view.snapshot = serde_json::from_value(json).expect("a snapshot");
     assert!(matches!(view.snapshot.roadmaps, Some(Answer::Answered(_))));
