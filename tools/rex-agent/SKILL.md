@@ -837,10 +837,17 @@ rex-agent spawn --account work [--require-quota] ...
   (`REX_AGENT_RUN`) is gone. If ordinary calls are refused like that, it is a bug in `rex-agent`:
   the worker stops and quotes the message in its report. The launcher refuses in the same way where
   `rex_agent.py` is missing, can't be imported or fails before the hook answers, also where stderr
-  can't be written. Not covered: a launcher or a `python3` that doesn't run at all, an Antigravity
-  deny that can't be written to stdout, and a hook that its host stops at its time limit, which lets
-  the call run. The guard refuses a command that it can't read in 60 s, before agy's limit (set to
-  90 s) and Claude Code's default for a command hook (600 s).
+  can't be written. A Claude worker's `guard` and `subagent` hooks are also set to `onFailure:
+  "block"`, where the installed Claude Code has it (2.1.295 and later), so Claude Code blocks the
+  call itself where one can't start, ends with another code than 0 or 2, or runs out of time (120 s,
+  which rex-agent sets with it): a launcher or a `python3` that is missing, a crash, a hang. **An
+  Antigravity worker has no such setting:** its hooks fail open on each of these, and only hooks
+  that an organization's administrator requires fail closed ([its hooks
+  page](https://antigravity.google/docs/hooks)). So there a hook refuses only when it runs to its
+  answer within its limit (90 s for the guard), and a deny that can't be written to stdout is none.
+  Also not covered: a Claude Code older than 2.1.295, and a worker whose `claude` was started
+  without the setting, until it is resumed or launched again. The guard refuses a command that it
+  can't read in 60 s, before either limit.
 - **What the guard is for: mistakes, not an adversary.** It stops a mistake, and the ways around a
   refusal that a well-meaning agent plausibly tries: another spelling of the name, a wrapper, a
   path, another order of the flags, a variable in front. It is no boundary against an agent set on

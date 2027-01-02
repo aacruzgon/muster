@@ -4796,9 +4796,9 @@ _REDIRECT = re.compile(r"<<<|<<-|<<|<>|<&|<|&>>|&>|>>|>&|>\||>")
 # <<'E'OF is EOF. One part, and the word.
 _HEREDOC_PART = r"""\$?'[^'\n]*'|\$?"(?:\\.|[^"\\\n])*"|\\\n|\\.|[^\s;&|()<>'"\\`]"""
 _HEREDOC_WORD = re.compile(r"[ \t]*((?:%s)+)" % _HEREDOC_PART)
-# Each level of `eval "$(eval "$(...)")"` doubles what is read, and a hook that times out lets
-# the command run, so past this many commands, or characters of text that another command runs,
-# the guard refuses it.
+# Each level of `eval "$(eval "$(...)")"` doubles what is read, and a hook that times out may let
+# the command run (agy's, and Claude Code's without `onFailure`), so past this many commands, or
+# characters of text that another command runs, the guard refuses it.
 _MOST_COMMANDS = 20000
 _MOST_TEXT = 2000000
 _MOST_SECONDS = 60  # nor may reading take this long, whatever makes it slow
@@ -6800,7 +6800,8 @@ def beyond_rule(command, cwd):
 
 
 def _guard_failed(error):
-    """The refusal where a hook that refuses calls fails itself: a hook that fails lets its call run."""
+    """The refusal where a hook that refuses calls fails itself. Where it ends otherwise, agy, and a
+    Claude Code without `onFailure`, let the call run."""
     what = ("%s: %s" % (type(error).__name__, error)).encode("ascii", "backslashreplace").decode()[:200]
     return ("rex-agent blocked this: its guard failed on it (%s), so it can't tell whether it is "
             "allowed. Try it another way, as a shorter command with long text in a file. If ordinary "
@@ -6817,7 +6818,7 @@ def guard_reason(command, cwd):
     signal.setitimer(signal.ITIMER_REAL, _MOST_SECONDS, 1)  # again, should one be lost
     try:
         return _broken_rule(command, cwd)
-    except (RecursionError, _OutOfTime):  # a hook that fails or times out lets the command run
+    except (RecursionError, _OutOfTime):  # a hook that fails or times out may let the command run
         return ("rex-agent blocked this command: it nests too deeply, is too long, or has text after "
                 "a NUL in a $'...', for the guard to read.")
     except BaseException as e:  # whatever fails in one rule must not switch off the others
@@ -7967,7 +7968,8 @@ def cmd_agy_peers_refresh(a):
 
 def claude_has_hook(event):
     """Whether the installed Claude Code knows this hook EVENT (an unknown one could make it reject
-    the worker's settings, or open a warning dialog). Cached per binary."""
+    the worker's settings, or open a warning dialog), or holds this other text of a feature's.
+    Cached per binary."""
     exe = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
     try:
         real = os.path.realpath(exe)
@@ -8004,14 +8006,21 @@ def worker_settings(audit=False):
     hidden = sorted({app, os.path.realpath(app)}) if app else []
     hook = lambda ev, **more: {"hooks": [dict(
         more, type="command", command="%s hook %s" % (shlex.quote(SELF), ev))]}
+    # Claude Code lets a call run where its hook fails: one that can't start, ends with another code
+    # than 0 or 2, or times out. From 2.1.295 `onFailure` makes it block the call instead
+    # (https://code.claude.com/docs/en/hooks, "Block the action when a hook fails"); a Claude Code
+    # that can says so in this message. For the hooks that may refuse a call, which then have twice
+    # the guard's own time limit rather than 600 s: a hung one blocks its call sooner.
+    blocking = ({"onFailure": "block", "timeout": 2 * _MOST_SECONDS}
+                if claude_has_hook('onFailure is "block"') else {})
     return {"hooks": {"Stop": [hook("stop")],
                       "Notification": [hook("notify")],
                       "UserPromptSubmit": [hook("prompt", timeout=HOOK_SECONDS)],
                       # Fires once the pane is past its trust prompts: a resumed worker's
                       # held messages are handed over then (#242).
                       "SessionStart": [hook("session-start")],
-                      "PreToolUse": [dict(matcher="|".join(SHELL_TOOLS), **hook("guard")),
-                                     dict(matcher="Agent|Task|Workflow", **hook("subagent"))],
+                      "PreToolUse": [dict(matcher="|".join(SHELL_TOOLS), **hook("guard", **blocking)),
+                                     dict(matcher="Agent|Task|Workflow", **hook("subagent", **blocking))],
                       # What ends a subagent (subagent_update): the Agent call's result, the
                       # subagent's hand-back, TaskStop, or its stop. Claude Code 2.1.348 fires no
                       # SubagentStop for a web-fetch subagent or for one TaskStop stopped (#555).
@@ -8022,7 +8031,8 @@ def worker_settings(audit=False):
                       "SubagentStop": [hook("subagent-stop")],
                       # A shell command that a skill or a command runs as it loads: no
                       # PreToolUse hook sees it, and this event has the same input (2.1.332).
-                      **({"PreSkillShellCommand": [dict(matcher="|".join(SHELL_TOOLS), **hook("guard"))]}
+                      **({"PreSkillShellCommand": [dict(matcher="|".join(SHELL_TOOLS),
+                                                        **hook("guard", **blocking))]}
                          if claude_has_hook("PreSkillShellCommand") else {}),
                       **({"StopFailure": [hook("stop-failure")]} if claude_has_hook("StopFailure") else {})},
             # Messages from the orchestrator and peers go straight in, never held behind an
@@ -8186,8 +8196,9 @@ def subagent_update(d, event, data):
 def refusing_hook(event, d):
     """The hooks that may refuse a call: `guard` and `subagent` of Claude Code, which blocks on exit 2,
     and `agy-guard` and `agy-subagent` of Antigravity, which blocks on a deny on exit 0. A hook that
-    fails lets its call run, so they refuse one that they can't judge: whatever they raise, a call that
-    is empty or names no tool, and every call where D, the worker's run folder, is gone."""
+    fails may let its call run (agy's, and Claude Code's without `onFailure`), so they refuse a call
+    that they can't judge: whatever they raise, a call that is empty or names no tool, and every
+    call where D, the worker's run folder, is gone."""
     try:
         text = sys.stdin.read()
         if not os.path.isdir(d):
