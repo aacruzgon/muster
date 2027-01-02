@@ -48,6 +48,8 @@ pub(crate) enum On {
     Brief,
     /// Everything that needs you.
     Queue,
+    /// What people from outside wrote on a task's pull request.
+    Outside,
     /// The question before every notice listed is marked read.
     Question,
 }
@@ -126,6 +128,8 @@ pub(crate) enum Does {
     ItsAgent,
     /// Opens an agent's task.
     ItsTask,
+    /// Reads, as you, what people from outside wrote on a task's pull request.
+    Outside,
     /// Changes the task view's colours.
     Style,
     /// Answers the question with a yes.
@@ -175,6 +179,7 @@ const EVERY: &[On] = &[
     On::Agent,
     On::Brief,
     On::Queue,
+    On::Outside,
 ];
 
 /// Everywhere, a question too.
@@ -189,11 +194,15 @@ const ALWAYS: &[On] = &[
     On::Agent,
     On::Brief,
     On::Queue,
+    On::Outside,
     On::Question,
 ];
 
+/// The sheets that can be many pages long.
+const SHEETS: &[On] = &[On::Queue, On::Outside];
+
 /// Every key but the views' own, which are [`TABS`]'s. A key has one meaning in one place.
-const KEYS: [Key; 32] = [
+const KEYS: [Key; 33] = [
     key("t", &['t'], Does::TextForm, "text form", EVERY),
     key("r", &['r'], Does::ReadNow, "read now", EVERY),
     key("q", &[QUIT], Does::Quit, "quit", ALWAYS),
@@ -206,14 +215,14 @@ const KEYS: [Key; 32] = [
         &[' '],
         Does::Down,
         "down",
-        &[On::Task, On::Agent, On::Brief, On::Queue],
+        &[On::Task, On::Agent, On::Brief, On::Queue, On::Outside],
     ),
-    key("f b", &[], Does::Pages, "page", &[On::Queue]),
-    key("f", &['f'], Does::PageDown, "page down", &[On::Queue]),
-    key("b", &['b'], Does::PageUp, "page up", &[On::Queue]),
-    key("g G", &[], Does::Ends, "top end", &[On::Queue]),
-    key("g", &['g'], Does::First, "top", &[On::Queue]),
-    key("G", &['G'], Does::Last, "end", &[On::Queue]),
+    key("f b", &[], Does::Pages, "page", SHEETS),
+    key("f", &['f'], Does::PageDown, "page down", SHEETS),
+    key("b", &['b'], Does::PageUp, "page up", SHEETS),
+    key("g G", &[], Does::Ends, "top end", SHEETS),
+    key("g", &['g'], Does::First, "top", SHEETS),
+    key("G", &['G'], Does::Last, "end", SHEETS),
     key(
         "↵",
         &['↵', '\r'],
@@ -240,6 +249,7 @@ const KEYS: [Key; 32] = [
     key("p", &['p'], Does::Panel, "panel", &[On::Graph]),
     key("b", &['b'], Does::Brief, "brief", &[On::Task]),
     key("a", &['a'], Does::ItsAgent, "its agent", &[On::Task]),
+    key("u", &['u'], Does::Outside, "from outside", &[On::Task]),
     key("o", &['o'], Does::ItsTask, "its task", &[On::Agent]),
     key("c", &['c'], Does::Style, "colour", &[On::Brief]),
     key("y", &['y'], Does::Yes, "yes", &[On::Question]),

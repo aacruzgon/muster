@@ -96,6 +96,11 @@ pub fn draw(r: &Render, model: &Model<'_>, canvas: &mut Canvas) {
         (Some(Focus::NeedsYou), _) => {
             screens::queue::draw(model, canvas, r.screen, false, 0);
         }
+        // A snapshot has no such text, so a drawing of one says how you read it.
+        (Some(Focus::Outside(id)), _) => {
+            let nobody = screens::outside::Reading::Nobody;
+            screens::outside::draw(model, canvas, r.screen, id, false, 0, nobody);
+        }
         (None, Some(id)) => {
             screens::detail::draw(model, canvas, r.screen, id, 0);
         }
@@ -176,8 +181,9 @@ pub const VIEWER: &str = muster_core::VIEWER;
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
 
 /// The CLI's clients, from its configuration: one reading as this machine's viewer,
-/// and one acting as you, `<machine>:human`, for your push target and inbox alone. Its
-/// reads are passive; marking the inbox read is something you did, and records you.
+/// and one acting as you, `<machine>:human`, for your push target and inbox, and for what people
+/// from outside wrote when you ask to read it. Its reads are passive; marking the inbox read is
+/// something you did, and records you.
 fn clients() -> anyhow::Result<(Client, Client)> {
     let env = Environment::from_process();
     let settings = Settings::load(&env).context("reading muster's config.toml")?;
@@ -361,6 +367,12 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
         let (focus, _) = clients()?;
         let (graph, _) = clients()?;
         let (_, act) = clients()?;
+        // As the CLI's guard: a worker's environment is never given what strangers wrote.
+        let outside = if Environment::from_process().claim.is_set() {
+            None
+        } else {
+            Some(Box::new(clients()?.1))
+        };
         live::Source::Server {
             client: Box::new(client),
             you: Box::new(you),
@@ -368,6 +380,7 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
             focus: Box::new(focus),
             graph: Box::new(graph),
             act: Box::new(act),
+            outside,
         }
     };
     let (style, config, warning) = style(cli.style);

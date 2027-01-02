@@ -158,7 +158,7 @@ pub(super) async fn subscribe<S: Store + 'static>(
     Write { ctx, body }: Write<SubscribeBody>,
 ) -> ApiResult<Response> {
     let notices = Subscription::wanted(body.notices).map_err(|e| bad_input(e.to_string()))?;
-    super::later::unsent_notices(&notices)?;
+    super::later::plan_notices(&notices)?;
     if body.add && body.expires_at.is_some() {
         return Err(bad_input(
             "add keeps when the subscription lapses, so it takes no expires_at",

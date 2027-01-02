@@ -58,6 +58,7 @@ Reads:
 | --- | --- |
 | `muster ready [--label L] [--limit 20]` | Ready tasks by priority, then age; never epics |
 | `muster show ID [--notes] [--events]` | One task, with its links, claim, notes and history |
+| `muster show ID --notes --outside` | The text of what people from outside wrote on the pull request: only for the user, in their own shell. Agents get its link and its length, and are refused this |
 | `muster show ID --brief` | The Markdown brief a worker is started with (not with `--json`) |
 | `muster list [--status S] [--mine] [--label L] [--limit N] [--after ID]` | Tasks by status: `open`, `in_progress`, `blocked`, `closed`, in id order; every page unless `--limit` or `--after` asks for one, which then ends `more: --after ID` (JSON `next`) |
 | `muster graph ID [--depth 3]` | What blocks the task and what it blocks, with its parent and children, as a tree. JSON has `truncated: true` if the server omitted edges at its size limit |
@@ -97,7 +98,7 @@ Everyone else's writes:
 | `muster step pass\|fail ID STEP ...` / `step head ID --head SHA` / `step retry ID STEP` | Report an outside fact (CI, a merge) or a push / enter the current step again, as for a lost audit |
 | `muster procedure define FILE` / `detach ID --reason TEXT` | Define a procedure's next version / end a run and leave the task as it is |
 | `muster decision raise ID --question TEXT [--to MACHINE:NAME] [--option T]` / `answer ID N --answer TEXT [--send-back]` | Ask the user (the default) or an agent, on any task / answer, as the addressee or a person |
-| `muster watch [--notice K] [--until DATE \| --add]` / `--off` / `--show` | Subscribe this agent to a project's notices (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`, `step`, `decision`), replacing the subscription there is (with `--add`, adding to it), remove it, or list yours |
+| `muster watch [--notice K] [--until DATE \| --add]` / `--off` / `--show` | Subscribe this agent to a project's notices (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`, `step`, `decision`, `comment`), replacing the subscription there is (with `--add`, adding to it), remove it, or list yours |
 | `muster inbox [--wait 30s] [--peek]` | Read your unread notices, oldest first; then they count as read (`--peek` leaves them unread) |
 | `muster push rex\|webhook:NAME [--if-unset]` / `--off` / `--show` | Set where your notices are pushed (only if none is set, with `--if-unset`), clear it, or show it |
 

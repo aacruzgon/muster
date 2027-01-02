@@ -1773,7 +1773,10 @@ fn the_guard_keeps_a_tasks_newest_placed_event_also_in_a_migrated_database() {
                 .await
                 .unwrap();
                 let report = migrate::migrate(&admin).await.unwrap();
-                assert_eq!(report.applied, [21, 22].map(muster_store::SchemaVersion));
+                assert_eq!(
+                    report.applied,
+                    [21, 22, 23].map(muster_store::SchemaVersion)
+                );
             }
 
             refused(sql(archive_steps(RECENT, "event:t1r2")).await);

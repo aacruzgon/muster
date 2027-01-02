@@ -336,16 +336,36 @@ pub struct NoteView {
     pub withheld: bool,
 }
 
-impl From<&Note> for NoteView {
-    fn from(n: &Note) -> Self {
+impl NoteView {
+    /// The note with its text, whatever its kind: for a person who asked for what was written
+    /// outside, and for an export, which a restore needs whole. Every other answer takes
+    /// [`NoteView::from`].
+    pub fn whole(n: &Note) -> Self {
+        Self::with(n, n.body.clone(), false)
+    }
+
+    fn with(n: &Note, body: String, withheld: bool) -> Self {
         Self {
             task: n.task.clone(),
             author: n.author.clone(),
             kind: n.kind.into(),
-            body: n.body.clone(),
+            body,
             created_at: n.created_at,
             source: n.source.clone(),
-            withheld: false,
+            withheld,
+        }
+    }
+}
+
+/// The note as any agent may get it: the text of one from outside is withheld, and its length
+/// stands in its place ([`muster_core::withheld_text`]). So a new answer that holds a note
+/// withholds too, unless it says [`NoteView::whole`].
+impl From<&Note> for NoteView {
+    fn from(n: &Note) -> Self {
+        if n.kind == NoteKind::Outside {
+            Self::with(n, muster_core::withheld_text(n.text_len()), true)
+        } else {
+            Self::whole(n)
         }
     }
 }

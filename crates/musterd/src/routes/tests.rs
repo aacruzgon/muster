@@ -31,6 +31,7 @@ mod import;
 mod import_files;
 mod import_memory;
 mod indexed;
+mod outside;
 mod reads;
 mod roadmap;
 mod similar;

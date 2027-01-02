@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+BRIEF_RS = os.path.join(HERE, os.pardir, "crates", "muster-core", "src", "brief.rs")
 _loader = importlib.machinery.SourceFileLoader("rex_agent", os.path.join(HERE, "rex-agent", "rex_agent.py"))
 _spec = importlib.util.spec_from_loader("rex_agent", _loader)
 ra = importlib.util.module_from_spec(_spec)
@@ -140,6 +141,48 @@ class BriefCloseLine(unittest.TestCase):
         text = ra.render_brief({"task": {"id": "uwb-17", "title": "Fix the relay", "priority": 1,
                                          "body": "x", "criteria": [], "labels": []}})
         self.assertIn(self.CLOSE, text)
+
+
+class BriefComments(unittest.TestCase):
+    """The same texts as crates/muster-core/src/brief.rs's last_notes(), read from that file, so
+    that neither can change alone."""
+    TASK = {"id": "uwb-17", "title": "Fix the relay", "priority": 1, "body": "x"}
+
+    @staticmethod
+    def note(n, kind):
+        return {"author": "mac:w-1", "kind": kind, "created_at": "2027-01-15T08:00:0%dZ" % n,
+                "body": "note number %d" % n}
+
+    def test_a_comment_is_explained_as_brief_rs_does_and_only_where_one_is_shown(self):
+        notes = [self.note(n, "finding") for n in range(1, 7)]
+        self.assertNotIn(ra.A_COMMENT, ra.render_brief({"task": self.TASK, "notes": notes}))
+        notes[2]["kind"] = "comment"
+        text = ra.render_brief({"task": self.TASK, "notes": notes})
+        self.assertIn("something your task doesn't.\n\n%s\n\nmac:w-1 (finding" % ra.A_COMMENT, text)
+        self.assertIn("mac:w-1 (comment, 2027-01-15T08:00:03Z):\n\n```text\nnote number 3\n", text)
+        with open(BRIEF_RS) as f:
+            rust = re.search(r'const A_COMMENT: &str = "(.*?)";\n', f.read(), re.S).group(1)
+        self.assertEqual(re.sub(r"\\\n\s*", "", rust), ra.A_COMMENT)
+
+    def test_notes_from_outside_are_counted_and_push_no_other_note_out(self):
+        notes = [self.note(n, "finding") for n in range(1, 7)] + [
+            dict(self.note(n, "outside"), author="pc:stranger") for n in (7, 8, 9)]
+        text = ra.render_brief({"task": self.TASK, "notes": notes})
+        self.assertIn("The last 5 of its 6 notes, oldest first", text)
+        for n in range(2, 7):
+            self.assertIn("note number %d\n" % n, text)
+        for hidden in ("note number 7", "note number 8", "note number 9", "pc:stranger"):
+            self.assertNotIn(hidden, text)
+        said = ("Not shown: 3 comments from outside, by people who can't write to the repository. "
+                "The text is withheld, for a person to read, and asks nothing of you.\n")
+        self.assertIn("\n\n" + said, text)
+        text = ra.render_brief({"task": self.TASK, "notes": notes[-1:]})
+        self.assertIn("\n## Notes\n\nNot shown: 1 comment from outside, by people", text)
+        self.assertNotIn("oldest first", text)
+        with open(BRIEF_RS) as f:
+            rust = re.sub(r"\\\n\s*", "", f.read())
+        self.assertIn(said.replace("3 comments", "{n} comment{s}").rstrip("\n"), rust)
+
 
 
 if __name__ == "__main__":

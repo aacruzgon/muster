@@ -112,7 +112,7 @@ async fn an_empty_database_is_exported_then_migrated() {
              0011_background_change, 0012_procedures, 0013_task_serves, \
              0014_search_index_cap, 0015_notice_detail, 0016_claim_lease, \
              0017_background_by_time, 0018_task_created_by, 0019_agent_orchestrator, 0020_roadmap, \
-             0021_event_archive_later, 0022_note_source; the database is at schema 22"
+             0021_event_archive_later, 0022_note_source, 0023_outside_withheld; the database is at schema 23"
         ),
         "{out}"
     );
@@ -140,7 +140,8 @@ async fn an_empty_database_is_exported_then_migrated() {
             "0019_agent_orchestrator",
             "0020_roadmap",
             "0021_event_archive_later",
-            "0022_note_source"
+            "0022_note_source",
+            "0023_outside_withheld"
         ])
     );
     let exports = rig.exports();
@@ -173,7 +174,7 @@ async fn an_up_to_date_database_is_exported_and_left_as_it_is() {
 
     let out = rig.run(Admin::Migrate).await.ok();
     assert!(
-        out.contains("the database is up to date at schema 22"),
+        out.contains("the database is up to date at schema 23"),
         "{out}"
     );
     assert_eq!(
@@ -200,7 +201,8 @@ async fn an_up_to_date_database_is_exported_and_left_as_it_is() {
             "0019_agent_orchestrator",
             "0020_roadmap",
             "0021_event_archive_later",
-            "0022_note_source"
+            "0022_note_source",
+            "0023_outside_withheld"
         ])
     );
     assert_eq!(rows(&server, "INFO FOR DB").await, before);
@@ -263,7 +265,8 @@ async fn it_refuses_while_the_admin_socket_lock_is_held() {
             "0019_agent_orchestrator",
             "0020_roadmap",
             "0021_event_archive_later",
-            "0022_note_source"
+            "0022_note_source",
+            "0023_outside_withheld"
         ])
     );
 }

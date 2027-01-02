@@ -243,6 +243,10 @@ pub struct ReadyArgs {
 
 /// `muster show`.
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a flag of the command line"
+)]
 pub struct ShowArgs {
     /// The task, such as `uwb-17`.
     pub id: TaskId,
@@ -252,9 +256,14 @@ pub struct ShowArgs {
     /// Include its notes.
     #[arg(long)]
     pub notes: bool,
+    /// With `--notes`, give the text of what people from outside wrote on the pull request,
+    /// each line quoted and hidden characters written out. Only for a person, in their own
+    /// shell: it is untrusted, and refused to agents.
+    #[arg(long, requires = "notes")]
+    pub outside: bool,
     /// Print instead the brief a worker is started with: the task, its last notes and
     /// how to finish it, as Markdown (`rex-agent spawn --task` hands it to the worker); not with `--json`.
-    #[arg(long, conflicts_with_all = ["events", "notes"])]
+    #[arg(long, conflicts_with_all = ["events", "notes", "outside"])]
     pub brief: bool,
 }
 

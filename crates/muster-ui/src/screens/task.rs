@@ -11,7 +11,7 @@
 )]
 
 use jiff::Timestamp;
-use muster_api::DecisionView;
+use muster_api::{DecisionView, NoteView};
 use muster_core::{DecisionAddressee, Status, TaskId};
 use ratatui_core::layout::Rect;
 
@@ -20,6 +20,7 @@ use super::{
     NARROW_BELOW, Screen, fitted_keys, not_yet, own_row, section, share_cell, tab_row, too_narrow,
 };
 use crate::canvas::{Canvas, Pen, Target, width};
+use crate::focus::{is_outside, outside_line};
 use crate::graphic::{Graphic, Rung};
 use crate::keys::{self, Does, On, Want, may, must};
 use crate::markdown;
@@ -47,6 +48,22 @@ const NARROW_KEYS: [Want; 4] = [
     must(Does::Brief),
     must(Does::ItsAgent),
 ];
+
+/// `own` with the key that reads what people from outside wrote after its `after` first ones, on
+/// a task that has any.
+fn with_outside(p: &Provenance, own: &[Want], after: usize, key: Want) -> Vec<Want> {
+    let mut keys = own.to_vec();
+    if p.notes.iter().any(is_outside) {
+        keys.insert(after, key);
+    }
+    keys
+}
+
+/// What a row shows of a note: its first sentence, or the length and the link of one from
+/// outside.
+fn said(n: &NoteView) -> String {
+    outside_line(n).unwrap_or_else(|| markdown::first_sentence(&n.body))
+}
 
 /// Draws task `id` over `from`'s tab row: the wide form, or the narrow form below
 /// [`NARROW_BELOW`] columns or when `text` asks for it, scrolled by `scroll`. Returns the
@@ -110,7 +127,8 @@ pub fn draw(
     let y = top + rows + 1;
     let y = lane(m, c, &p, 1, y, w);
     told(m, c, &p, 1, y + 1, w, bottom.saturating_sub(y + 1));
-    fitted_keys(c, &keys::row(On::Task, &KEYS), &address);
+    let keys = with_outside(&p, &KEYS, 2, must(Does::Outside));
+    fitted_keys(c, &keys::row(On::Task, &keys), &address);
     0
 }
 
@@ -519,7 +537,7 @@ fn notes(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, 
         c.text_in(
             at + 1,
             row,
-            &markdown::first_sentence(&note.body),
+            &said(note),
             (x + w).saturating_sub(at + 1),
             Pen::new(Ink::Fg),
         );
@@ -1166,7 +1184,8 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
     }
     narrow_rest(m, &mut l, p);
     let most = sheet::scrolled(c, &l.lines, 2, scroll);
-    own_row(c, On::Task, &NARROW_KEYS, &format!("@{}", t.id));
+    let keys = with_outside(p, &NARROW_KEYS, NARROW_KEYS.len(), may(Does::Outside));
+    own_row(c, On::Task, &keys, &format!("@{}", t.id));
     most
 }
 
@@ -1301,7 +1320,7 @@ fn narrow_notes_and_links(m: &Model<'_>, l: &mut Lines, p: &Provenance) {
         l.add(&[
             (format!("{} ", m.clock(n.created_at)), Pen::new(Ink::Fg3)),
             (format!("{} ", n.kind), Pen::new(Ink::Fg2)),
-            (markdown::first_sentence(&n.body), Pen::new(Ink::Fg)),
+            (said(n), Pen::new(Ink::Fg)),
         ]);
     }
     l.title("LINKS", "");

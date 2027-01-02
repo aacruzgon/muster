@@ -78,9 +78,29 @@ impl Agent {
     pub const RETIRE_AFTER: SignedDuration = SignedDuration::from_hours(30 * 24);
 }
 
+/// Whether a caller is a person: an agent named [`Agent::HUMAN`] that names no launcher
+/// (docs/procedures.md, "Security"). The one rule for what only a person may do: answer any
+/// decision, pass a step whose `by` is `person`, and read what somebody from outside wrote. The
+/// machine token vouches for the machine only, so this stops a mistake, not a hostile agent.
+#[must_use]
+pub fn is_person(caller: &AgentId, launcher: Option<&str>) -> bool {
+    caller.name() == Agent::HUMAN && launcher.is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_person_is_an_agent_named_human_with_no_launcher() {
+        let is = |id: &str, launcher| is_person(&id.parse().unwrap(), launcher);
+        assert!(is("mac:human", None));
+        assert!(!is("mac:human", Some("rex-agent")));
+        assert!(!is("mac:human", Some("")));
+        for other in ["mac:orch", "mac:human-2", "human:orch"] {
+            assert!(!is(other, None), "{other}");
+        }
+    }
 
     #[test]
     fn a_kind_shows_its_wire_name() {
