@@ -835,7 +835,12 @@ fn who_ended(ctx: &Context, handover: &Handover, claimed: &ClaimResponse) -> End
 
 /// One line on stderr. A terminal that has gone away is no reason to stop.
 fn say(line: core::fmt::Arguments<'_>) {
-    let _ = writeln!(io::stderr().lock(), "muster run: {line}");
+    let _ = writeln!(io::stderr().lock(), "{}", line_of(line));
+}
+
+/// What [`say`] prints.
+fn line_of(line: core::fmt::Arguments<'_>) -> String {
+    format!("muster run: {line}")
 }
 
 /// 16 random lowercase hexadecimal digits.

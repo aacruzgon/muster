@@ -90,14 +90,22 @@ fn refusal(text: &str) -> String {
 
 /// Prints a problem on stderr: the object on one line, or `muster: <detail>`.
 fn print_problem(problem: &Problem, output: Output) {
-    let mut stderr = std::io::stderr().lock();
     // Nothing to do if stderr itself is gone.
-    let _ = match output {
-        Output::Json => serde_json::to_writer(&mut stderr, problem)
-            .map_err(std::io::Error::from)
-            .and_then(|()| writeln!(stderr)),
-        Output::Human => writeln!(stderr, "muster: {}", problem.detail()),
-    };
+    let _ = write_problem(&mut std::io::stderr().lock(), problem, output);
+}
+
+fn write_problem(
+    out: &mut dyn std::io::Write,
+    problem: &Problem,
+    output: Output,
+) -> std::io::Result<()> {
+    match output {
+        Output::Json => {
+            serde_json::to_writer(&mut *out, problem)?;
+            writeln!(out)
+        }
+        Output::Human => writeln!(out, "muster: {}", problem.detail()),
+    }
 }
 
 #[cfg(test)]
