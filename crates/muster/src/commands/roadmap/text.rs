@@ -11,7 +11,7 @@ use muster_api::{
 };
 use muster_core::{
     BlockedOn, DECISION_BYTES, DEFAULT_GATE, DisplayStatus, DriftKind, Outcome, PhaseState,
-    PlanChangeKind, TaskId,
+    PlanChangeKind, TaskId, readable,
 };
 
 use crate::commands::shared::format::{link_text, one_line, who};
@@ -540,7 +540,9 @@ fn what_changed(out: &mut dyn Write, v: &RoadmapView) -> io::Result<()> {
         let title = one_line(c.title.as_str());
         writeln!(out, "  {}  {title}{}", c.id, where_to(c))?;
         let who = who(&c.actor);
-        let why = c.reason.as_deref().map(one_line).unwrap_or_default();
+        // It may be a whole report's start, and hold what somebody pasted into that.
+        let why = c.reason.as_deref().map(|why| one_line(&readable(why)));
+        let why = why.unwrap_or_default();
         let why = if why.trim().is_empty() {
             String::new()
         } else {

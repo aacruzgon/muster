@@ -771,6 +771,28 @@ fn since_lists_what_has_changed_under_the_phases_with_what_each_gained() {
     assert!(!text.contains('+'), "{text}");
 }
 
+/// The start of a report is shown, and as `show` gives one: nothing in it reaches the terminal.
+#[test]
+fn a_reason_has_its_hidden_characters_written_out() {
+    let rig = planned();
+    let report = "done \u{1b}[2Jb\nit \u{202e}is";
+    rig.run(&[
+        "close",
+        "app-4",
+        "--force",
+        "--outcome",
+        "wontfix",
+        "--report",
+        report,
+    ])
+    .out();
+    let text = app(&rig, &["roadmap", "--since", "2026-11-24T00:00:00.02Z"]);
+    assert!(
+        text.contains(": done \\u{1b}[2Jb it \\u{202e}is\n"),
+        "{text}"
+    );
+}
+
 // ---- Markdown -----------------------------------------------------------------------------------
 
 #[test]
