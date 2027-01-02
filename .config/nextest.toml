@@ -66,5 +66,10 @@ test-group = "races"
 
 # The other tests of up to a minute or two each: early, so that none is left running alone.
 [[profile.default.overrides]]
-filter = 'package(muster-store) & binary(/^(export|reply_cap|search|meta_matches_mem|roadmap_matches_mem)$/)'
+filter = '''
+  package(muster-store) & (
+    binary(/^(export|reply_cap|search|meta_matches_mem|roadmap_matches_mem)$/)
+    | test(=roadmap::view::tests::a_random_past_is_the_same_from_what_has_changed_as_from_every_task)
+  )
+'''
 priority = 40
