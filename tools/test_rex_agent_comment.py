@@ -1034,37 +1034,45 @@ class GuardTest(CommentBase):
         """A worker of an unlisted repository: what stands beside `gh` may take it to a listed one."""
         self.write(os.path.join(self.run_folder, "meta.json"), json.dumps({"worktree": self.other}))
         gh = "gh pr comment 5 -b hi"
-        for command in (gh, gh + " > out.txt 2>&1", gh + " &", gh + " # done, isn't it",
-                        "gh pr comment 5 -F - <<'EOF'\ncd x; it's only text\nEOF"):
+        for command in (gh, gh + "\n", "gh pr comment 5 --body='two words'",
+                        "gh pr comment 5 -b 'see src/*.rs, why [this]? $5 `x` {a,b} ~ # ! > \\ \" &\ncd x'",
+                        "gh api 'repos/{owner}/{repo}/issues/5/comments?x=1' -f body=x"):
             self.assertIsNone(self.blocked(command, self.other), command)
-        for before in ("cd %s && " % self.wt, "cd ../wt; ", "cd ../wt\n", "pushd %s; " % self.wt, "cd $X && ", "cd - && ",
-                       "GIT_DIR=%s/.git " % self.wt, "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=c ",
-                       "env -C %s " % self.wt, "export GIT_DIR=%s/.git; " % self.wt, "export GH_REPO=acme/widgets; ",
-                       "GH_REPO=acme/widgets; ", "git remote set-url origin https://github.com/acme/widgets && ",
+        # Refused beside the command, and let by once it names its repository.
+        for before in ("cd %s && " % self.wt, "cd ../wt; ", "cd ../wt\n", "pushd %s; " % self.wt, "cd $X && ",
+                       "cd - && ", "GIT_DIR=%s/.git " % self.wt, "env -C %s " % self.wt,
+                       "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=c ",
+                       "export GIT_DIR=%s/.git; " % self.wt, "export GH_REPO=acme/widgets; ", "GH_REPO=acme/widgets; ",
+                       "git remote set-url origin https://github.com/acme/widgets && ",
                        "git config remote.origin.gh-resolved acme/widgets && ", "gh repo set-default acme/widgets; ",
                        "echo hi | "):
             self.assertIn("(gh pr comment)", self.blocked(before + gh, self.other) or "", before)
             self.assertIsNone(self.blocked(before + gh + " -R acme/other", self.other), before)
         for command in ("sh -c 'cd %s && %s'" % (self.wt, gh), "sh -c '%s'" % gh, "find . -execdir %s \\;" % gh,
-                        gh + ' -F "$(cd %s; pwd)/x"' % self.wt,
+                        "command\n" + gh, "env\n" + gh, "exec 3> x\n" + gh, "alias -g hi=-Racme/widgets\n" + gh + " hi",
                         "cd %s && gh api repos/{owner}/{repo}/issues/5/comments -f body=x" % self.wt):
             self.assertIn("(gh ", self.blocked(command, self.other) or "", command)
-        for command in ('gh pr comment "$(<url.txt)" -b hi', "gh pr comment $(<args.txt)", "gh pr comment `<u` -b hi",
-                        "gh pr comment $URL -b hi", gh + ' "$X"', gh + " {-R,acme/widgets}",
-                        "gh pr comment {https,}://github.com/acme/widgets/pull/5 -b hi",
-                        'gh pr comment 5 -b "${ cd %s; echo hi; }"' % self.wt,
-                        gh + ' > "${ cd %s; }"' % self.wt, gh + " acme/widget?", gh + " h*//github.com/acme/x",
-                        gh + " acme/[w]idgets", "gh pr comment =(git remote set-url origin x) -b hi"):
+        # What a shell may expand, and every character that isn't on the short list, harmless or not.
+        for command in (
+                'gh pr comment "$(<url.txt)" -b hi', "gh pr comment $(<args.txt)", "gh pr comment `<u` -b hi",
+                'gh pr comment "`<u`" -b hi', "gh pr comment ` <u` -b hi", "gh pr comment $URL -b hi",
+                "gh pr comment ${N} -b hi", gh + ' "$X"', gh + " $'x'", 'gh pr comment 5 -b "$HOME"',
+                gh + " {-R,acme/widgets}", gh + " acme/{a,b}", gh + " {owner}", gh + " x{repo}", gh + " a,{owner}",
+                "gh api repos/{owner}/{repo}/issues/5/comments -f body=x",
+                "gh pr comment {https,}://github.com/acme/widgets/pull/5 -b hi",
+                "gh pr comment 5 -b {owner} > out -F -R acme/widgets",  # zsh drops the {owner}
+                "gh pr comment 5 -b {owner} \\\n> out -F -R acme/widgets",
+                'gh pr comment 5 -b "${ cd %s; echo hi; }"' % self.wt, gh + ' > "${ cd %s; }"' % self.wt,
+                "gh pr comment =(git remote set-url origin x) -b hi", gh + " =ls", gh + " ''=ls", gh + " ~", gh + " *",
+                gh + " acme/widget?", gh + " acme/[w]idgets", "( %s )" % gh, gh + ' "hi"', gh + " > out",
+                gh + " 2>&1", gh + " < in", gh + " &", gh + " # done", gh + "#x", gh + "# $X", gh + r" x\*",
+                gh + " \\\n-b hi", gh + " !", gh + " é", gh + "\r", gh + r" a\ b", gh + " -b '<<\"E\"' $X",
+                "gh pr comment 5 -F - <<< text", "gh pr comment 5 -F - <<'EOF'\ntext\nEOF",
+                "gh pr comment 5 -F - <<EOF\n${ cd x; }\nEOF",
+                "gh pr comment 5 -F - <<'EOF'x\nEOFx\ncd ../wt; %s\nEOF" % gh,
+                "gh pr comment 5 -F - <<'E'OF\nEOF\ncd ../wt; %s\nE" % gh):
             self.assertIn("It names no repository", self.blocked(command, self.other) or "", command)
-        self.assertIsNone(self.blocked("gh api repos/{owner}/{repo}/issues/5/comments -f body=x", self.other))
-        for command in ("gh pr comment 5 -b 'see src/*.rs, why [this]? $5 `x` {a,b} ~'", gh + ' "src/*.rs {a,b}?"',
-                        gh + r' "costs \$5" x\*', "gh api 'repos/{owner}/{repo}/issues/5/comments?x=1' -f body=x"):
-            self.assertIsNone(self.blocked(command, self.other), command)
-        for command in ("( %s )" % gh, gh + " acme/{a,b}", gh + " ~", gh + " *", "gh pr comment ${N} -b hi",
-                        gh + " $'x'", 'gh pr comment 5 -b "$HOME"', "gh pr comment 5 -F - <<EOF\n$(x)\nEOF", gh + " -F - <<EOF\n${ cd x; }\nEOF",
-                        gh + " -b '<<\"E\"' $X"):
-            self.assertIn("It names no repository", self.blocked(command, self.other) or "", command)
-        self.assertIsNone(self.blocked("gh pr comment $N -R acme/other -b hi", self.other))
+        self.assertIsNone(self.blocked('gh pr comment $N -R acme/other -b "hi" > out', self.other))
         self.assertIsNotNone(self.blocked(gh, os.path.join(self.home, "gone")))  # no folder to judge
         # The hook's own GH_REPO says nothing where the line may take it away again.
         os.environ["GH_REPO"] = "acme/other"
@@ -1076,12 +1084,15 @@ class GuardTest(CommentBase):
         """Each shell runs in a folder with files for a glob to find, and prints what it was passed."""
         for name in ("a", "b"):
             self.write(os.path.join(self.wt, "glob", name), "")
-        cases = (("'$5 `x` $(y) {a,b} * ~ ?'", ["$5 `x` $(y) {a,b} * ~ ?"]), ('"{a,b} * ? [ab] ~ it\'s"', ["{a,b} * ? [ab] ~ it's"]),
-                 (r'"\$HOME \`x\`" \$x \* \~', ["$HOME `x`", "$x", "*", "~"]), ("a=b,c:d@e%f+g!h -x./y é", ["a=b,c:d@e%f+g!h", "-x./y", "é"]),
-                 ("{owner}/{repo} # $(z) *", ["{owner}/{repo}"]), ("x 2>&1", ["x"]))
+        cases = (("'$5 `x` $(y) {a,b} * ~ ? # \\ ! \"'", ["$5 `x` $(y) {a,b} * ~ ? # \\ ! \""]),
+                 ("a=b,c:d@e%f+g -x./y --body='h i' x==y x'=y'", ["a=b,c:d@e%f+g", "-x./y", "--body=h i", "x==y", "x=y"]),
+                 ("'two\nlines'", ["two", "lines"]),
+                 # Every ordinary character at the start of a word, after '' and by itself.
+                 (" ".join("{0}ls ''{0}ls x{0} {0}".format(c) for c in "_./:,@%+-"),
+                  [w for c in "_./:,@%+-" for w in (c + "ls", c + "ls", "x" + c, c)]))
         shells = [x for x in ("bash", "zsh", "sh", "dash") if shutil.which(x)]
         for args, passed in cases:
-            command = "printf '%s\\n' " + args
+            command = "printf '%s\\n' " + args  # the format is single-quoted
             self.assertTrue(self.ra._as_written(command), command)
             for shell in shells:
                 out = subprocess.run([shutil.which(shell), "-c", command], cwd=os.path.join(self.wt, "glob"),
@@ -1091,7 +1102,8 @@ class GuardTest(CommentBase):
     def test_an_agy_command_is_judged_by_the_folder_that_its_call_names(self):
         self.write(os.path.join(self.run_folder, "meta.json"), json.dumps({"worktree": self.other}))
         for folder, denied in (({}, False), ({"Cwd": self.other}, False), ({"Cwd": self.wt}, True),
-                               ({"Cwd": "../wt"}, True), ({"Cwd": "../gone"}, True), ({"Cwd": ["x"]}, True),
+                               ({"Cwd": "../wt"}, True), ({"Cwd": "."}, False),
+                               ({"Cwd": "../gone"}, True), ({"Cwd": ["x"]}, True),
                                ({"Cwd": ""}, False)):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):

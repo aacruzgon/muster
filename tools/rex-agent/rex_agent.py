@@ -5598,47 +5598,20 @@ def _plain(cmd):
     return raw.outer is None and raw.words[:1] == cmd.words[:1]
 
 
-# What a shell passes on as written, one piece at a time: a redirection after a blank, ordinary
-# characters, gh's own {owner}, {repo} and {branch}, a comment, an escaped character, single quotes,
-# double quotes with no `$` or backtick, and a `&` at the end. Whatever isn't here may expand: `$`,
-# backticks, braces, `*`, `?`, `[`, `~`, `( )` and the rest.
-_AS_WRITTEN = re.compile(r"""
-      (?<=[ \t])\d?(?:>&\d|(?:>>?|<)(?=[ \t]*[\w./'"-]))
-    | [ \t]+\#[^\n]* | [ \t]+
-    | [A-Za-z0-9_./:=,@%+!-]+ | [^\x00-\x7f]+
-    | \{(?:owner|repo|branch)\}
-    | \\. | '[^']*' | "(?:\\.|[^"\\$`])*"
-    | &[ \t]*\Z
-""", re.X | re.S)
-# A heredoc with a quoted delimiter, whose body the shell doesn't expand.
-_QUOTED_HEREDOC = re.compile(r"""(?<=[ \t])<<(-?)[ \t]*(['"])(\w+)\2""")
+# All that a command may hold to be judged by its checkout: blanks, ordinary characters, a `=` after
+# one of them (zsh replaces one that starts a word, after '' too) and single-quoted text.
+# Newlines may only end it. Every list of what else is harmless has missed something.
+_AS_WRITTEN = re.compile(r"(?:[ \tA-Za-z0-9_./:,@%+-]|(?<=[A-Za-z0-9_./:,@%+=-])=|'[^']*')*\n*")
 
 
 def _as_written(command):
-    """Whether the shell passes COMMAND's words on as they stand, so that none can turn into a `-R`,
-    a URL or a command that runs first. It allows only what it knows (_AS_WRITTEN), so what it
-    doesn't know counts as an expansion."""
-    i, bodies = 0, []
-    while i < len(command):
-        if command[i] == "\n":
-            i += 1
-            for tabs, word in bodies:  # the heredocs that the line opened
-                end = re.compile(r"(?m)^%s%s$" % (r"\t*" if tabs else "", word)).search(command, i)
-                if not end:
-                    return False
-                i = end.end()
-            bodies = []
-            continue
-        here = _QUOTED_HEREDOC.match(command, i)
-        if here:
-            bodies.append((here[1], here[3]))
-            i = here.end()
-            continue
-        piece = _AS_WRITTEN.match(command, i)
-        if not piece:
-            return False
-        i = piece.end()
-    return True
+    """Whether COMMAND is one command whose words the shell passes on as they stand, so that none can
+    turn into a `-R`, a URL or a command that runs first (_AS_WRITTEN)."""
+    if not _AS_WRITTEN.fullmatch(command):
+        return False
+    read = []
+    _read_shell(command, 0, None, read)  # _commands leaves out some, such as a lone `env`
+    return len(read) == 1
 
 
 def _own_gh_repo(cmd):
@@ -5715,9 +5688,8 @@ def comment_rule(command, cwd):
                     continue
             else:
                 why = (" It names no repository, and only one plain command by itself is judged by its "
-                       "checkout: no `cd` or other command with it, no variable or wrapper, and nothing "
-                       "that the shell expands (`$`, backticks, `{a,b}`, `*`, `?`, `~`). Single quotes "
-                       "keep text as it is written.")
+                       "checkout: plain words, single-quoted text and blanks, with no double quotes, "
+                       "backslashes, redirections, heredocs, comments, `$`, braces or `&`.")
         return ("rex-agent blocked this command (%s): agents post on GitHub under the App's name, "
                 "never as the owner. Write the text to a file in your worktree or share folder, and "
                 "run one plain command, outside your sandbox if you have one: `rex-agent comment N "
