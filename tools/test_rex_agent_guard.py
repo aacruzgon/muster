@@ -652,7 +652,26 @@ class GuardShellTest(launch.Base):
                 "gh api graphql -f query='mutation{updateRepositoryRuleset(input:{}){x}}'",
                 "gh api https://api.github.com/graphql -f query='mutation{updateRef(input:{}){x}}'",
                 "gh api graphql -F query=@q.graphql", "gh api graphql --input q.json", 'gh api graphql -f query="$Q"',
-                'gh api graphql -f query="$(cat q)"', 'gh api graphql -f "$FIELDS"'):
+                'gh api graphql -f query="$(cat q)"', 'gh api graphql -f "$FIELDS"',
+                "gh api graphql -f query='mutation{createLinkedBranch(input:{}){x}}'", "gh api graphql -f query='mutation{revertPullRequest(input:{}){x}}'",
+                'gh api graphql -f query="$(cat a)$(cat b)"', 'gh api graphql -f query="$A $B"', 'gh api graphql -f query="$q}}" --jq .x',
+                'gh api graphql -f query="$q {x}"', 'gh api graphql -f query="`cat q`"', 'gh api graphql -f query="$(cat "q (1)")"',
+                """gh api graphql -f query="$(python3 -c 'print(open("q").read())')\"""",
+                """gh api graphql -f query="$(sed 's/{(a)/b/' q)\"""", 'gh api graphql -f query="query { $(cat f) }"', 'gh api graphql -f query="query { `cat f` }"',
+                'gh api graphql -f "$A$B"', 'gh api graphql -f "${K}y=$V"',
+                # A mutation that is not on the list, however it is asked for.
+                "gh api graphql -f query='mutation{createRepository(input:{}){x}}'", "gh api graphql -f query='mutation{createDeployment(input:{}){x}}'",
+                "gh api graphql -f query='mutation{a: addReaction(input:$a){x} b: updateRef(input:$b){x}}'",
+                "gh api graphql -f query='query Q { a } mutation R { mergeBranch(input:{}) { x } }'",
+                "gh api graphql -f query='mutation M($i: X!) { ...f } fragment f on Mutation { updateRef(input: $i) { x } }'",
+                "gh api graphql -f query='mutation { ... on Mutation { updateRef(input:{}) { x } } }'",
+                "gh api graphql -f query='mutation { addReaction @skip(if: false) (input:{}) { x } updateRef(input:{}) { x } }'",
+                "gh api graphql -f query='mutation { addComment(input:{body:\"}\"}) { x } updateRef(input:{}) { x } }'",
+                "gh api graphql -f query='mutation {\n # }\n updateRef(input:{}) { x } }'",
+                'gh api graphql -f query="mutation { $M(input: {}) { x } }"', "gh api graphql -f query='mutation { addReaction(input:{}) { x }'",
+                "gh api graphql -f query=\"$(cat <<'E'\nmutation { updateRef(input:{}) { x } }\nE\n)\"",
+                "gh api graphql -f query=\"$(cat <<'E'\nquery { a }\nE\n)$(cat m)\"",
+                "gh api graphql -f query='query { a }' -f query='mutation { updateRef(input:{}) { x } }'"):
             self.assertEqual(self.ra.merge_rule(command), what, command)
         for command in (
                 # A read, of any route.
@@ -662,6 +681,15 @@ class GuardShellTest(launch.Base):
                 'gh api "$ROUTE"', "gh api -q .merged repos/o/r/pulls/5",
                 "gh api graphql -f query='query($n: Int!) { r { pullRequest(number: $n) { id } } }' -F n=5",
                 "gh api graphql -f query='{ viewer { login } }'",
+                'gh api graphql -f query="{ r { $1(first: 50) { id } } }"',
+                "gh api graphql -f query='\n  # a note\n  query Q($n: Int!) { r(n: $n) { mutation } }'",
+                "gh api graphql -f query=\"$(cat <<'E'\nquery { repository(owner: \"o\") { id } }\nE\n)\"",
+                "gh api graphql -f query=\"$(cat <<'E'\nmutation { resolveReviewThread(input: {threadId: \"x\"}) { thread { id } } }\nE\n)\" -F n=5",
+                "gh api graphql -f query='mutation($id: ID!) { a: addReaction(input: {subjectId: $id, content: EYES}) { x } }'",
+                "gh api graphql -f query='mutation { addComment(input: {subjectId: \"x\", body: \"updateRef } {\"}) { x } }'",
+                "gh api graphql -f query='mutation M @d(a: {b: 1}) {\n # updateRef\n markPullRequestReadyForReview(input:{}) { x } }'",
+                "gh api graphql -f query='mutation { addComment(input: {body: \") updateRef\"}) @include(if: true) { x } }'",
+                "gh api graphql -f query='mutation M { addReaction(input:{}) { x } } query Q { viewer { login } }'",
                 "gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: \"x\"}) { thread { id } } }'",
                 # Writes that move no branch.
                 'gh api repos/o/r/statuses/"$(gh pr view 5 --json headRefOid -q .headRefOid)" -f state=success -f context=audit',
@@ -690,6 +718,34 @@ class GuardShellTest(launch.Base):
             self.assertIn("(a merge, in a form", self.ra.guard_reason("$S -n " + command, self.tmp.name) or "")
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value=None):
             self.assertIsNone(self.ra.guard_reason(command, self.tmp.name))
+
+    def test_the_mutations_that_pass_are_these(self):
+        """Each moves no branch or tag, merges nothing and changes no protection; all are in GitHub's schema."""
+        harmless = """
+            addAssigneesToAssignable addBlockedBy addCloseIssueReferences addComment addDiscussionComment
+            addDiscussionPollVote addLabelsToLabelable addProjectV2DraftIssue addProjectV2ItemById addPullRequestReview
+            addPullRequestReviewComment addPullRequestReviewThread addPullRequestReviewThreadReply addReaction
+            addRelatesTo addSubIssue addUpvote archiveProjectV2Item clearLabelsFromLabelable
+            clearProjectV2ItemFieldValue closeDiscussion closeIssue closePullRequest
+            convertProjectV2DraftIssueItemToIssue convertPullRequestToDraft createDiscussion createIssue
+            createIssueFieldValue createLabel createPullRequest deleteDiscussionComment deleteIssueComment
+            deleteIssueFieldValue deleteLabel deleteProjectV2Item deletePullRequestReview
+            deletePullRequestReviewComment dequeuePullRequest disablePullRequestAutoMerge dismissPullRequestReview
+            lockLockable markDiscussionCommentAsAnswer markFileAsViewed markPullRequestReadyForReview minimizeComment
+            pinIssue pinIssueComment removeAssigneesFromAssignable removeBlockedBy removeCloseIssueReferences
+            removeLabelsFromLabelable removeReaction removeRelatesTo removeSubIssue removeUpvote reopenDiscussion
+            reopenIssue reopenPullRequest replaceActorsForAssignable reprioritizeSubIssue requestCopilotCodeReview
+            requestReviews requestReviewsByLogin rerequestCheckSuite rerequestReviews resolveReviewThread
+            setIssueFieldValue submitPullRequestReview unarchiveProjectV2Item unlockLockable
+            unmarkDiscussionCommentAsAnswer unmarkFileAsViewed unmarkIssueAsDuplicate unminimizeComment unpinIssue
+            unpinIssueComment unresolveReviewThread updateDiscussion updateDiscussionComment updateIssue
+            updateIssueComment updateIssueFieldValue updateIssueIssueType updateLabel updateProjectV2DraftIssue
+            updateProjectV2ItemFieldValue updateProjectV2ItemPosition updatePullRequest updatePullRequestReview
+            updatePullRequestReviewComment updateSubscription""".split()
+        self.assertEqual(sorted(self.ra._HARMLESS_MUTATIONS), harmless)
+        for name in harmless:
+            command = "gh api graphql -f query='mutation { %s(input: {}) { clientMutationId } }'" % name
+            self.assertIsNone(self.ra.merge_rule(command), command)
 
     def test_the_kill_rule_takes_no_mention_in_a_block_for_a_command(self):
         """The rule's own reading; the backstop refuses such a line all the same."""
@@ -732,7 +788,12 @@ class GuardShellTest(launch.Base):
                   "{ c='gh api repos/o/r/contents/x'; }", "{ c='gh api repos/o/r/branches/x/protection'; }",
                   "{ c='gh api repos/o/r/pulls/5/update-branch'; }", "{ c='gh api graphql -f query=createCommitOnBranch'; }",
                   "{ c='gh api graphql -f query=updateRefs'; }", "{ c='gh api graphql -f query=enqueuePullRequest'; }",
-                  "{ c='gh api repos/o/r/rulesets/1'; }")
+                  "{ c='gh api repos/o/r/rulesets/1'; }",
+                  "{ c='gh api graphql -f query=createLinkedBranch'; }", "{ c='gh api graphql -f query=revertPullRequest'; }")
+        merges += tuple("{ c='gh api graphql -f query=%s'; }" % name for name in (
+            "createRef", "updateRef", "deleteRef", "mergeBranch", "mergePullRequest", "enablePullRequestAutoMerge",
+            "updatePullRequestBranch", "createBranchProtectionRule", "updateBranchProtectionRule",
+            "deleteBranchProtectionRule", "createRepositoryRuleset", "updateRepositoryRuleset", "deleteRepositoryRuleset"))
         with mock.patch.object(self.ra, "worker_pr_only_repo", return_value="/r"):
             self.assertIsNone(self.ra.guard_reason("{ c='gh api repos/o/r/issues'; }", self.tmp.name))
         for command in merges:

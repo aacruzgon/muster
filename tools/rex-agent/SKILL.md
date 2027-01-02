@@ -888,9 +888,15 @@ rex-agent spawn --account work [--require-quota] ...
   route must be written out, but for a variable that stands for `OWNER/NAME`, for
   `repos/OWNER/NAME`, or for a number or a sha. So `git/refs`, `contents`, `merges`,
   `merge-upstream`, `releases`, a branch's protection and any route written oddly (`rep%6Fs`, a
-  `..`) are refused. A GraphQL call is refused when it names a mutation that writes a ref or a
-  commit, merges, or changes a branch's protection or a ruleset, and when its query can't be read
-  (`-F query=@FILE`, `--input`, `query="$Q"`): write the query in the command.
+  `..`) are refused. A GraphQL call passes only when its query can be read and asks for no mutation
+  but ones on a list that move no branch or tag, merge nothing and change no protection: those on
+  comments, reviews and their threads, reactions, labels, the fields of issues, pull requests and
+  discussions, and projects' items (`_HARMLESS_MUTATIONS`). So `createPullRequest` passes, and
+  `updateRef`, `mergePullRequest`, `createLinkedBranch`, `revertPullRequest`, `createRepository` and
+  a mutation that GitHub adds later don't. A query can be read when it is written in the command and
+  begins as a GraphQL document does, also in `"$(cat <<'E' … )"`: not from a file (`-F query=@FILE`,
+  `--input`), not from a variable or another substitution (`query="$Q"`, `"$(cat q)"`), and with no
+  `$(` or backtick in its text. A mutation whose fields are in a fragment is refused too.
 - **Public text uses placeholders:** a worker's commits, pull requests and comments must not carry
   real host names, user names, addresses or home paths. The brief and the reports you relay are full
   of them, so replace them before you put any of it on GitHub, and say so in the brief if the
