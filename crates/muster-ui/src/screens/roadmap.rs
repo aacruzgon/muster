@@ -347,7 +347,7 @@ struct Page<'a, 'm> {
     m: &'a Model<'m>,
     /// The column's width.
     w: u16,
-    /// Whether it is the narrow form's.
+    /// Whether its lines are the narrow form's, for want of room.
     narrow: bool,
     lines: Vec<Line>,
     rows: &'a mut Vec<Row>,
@@ -541,6 +541,10 @@ fn scroll(options: &Options, from: u16) -> Scroll {
     }
 }
 
+/// The narrowest plan with columns for the step and the state, beside which a title has room. A
+/// narrower one has them in a few words at the right, as the narrow form does.
+const COLUMNS_FROM: u16 = 88;
+
 /// The wide form: the list, or the plan with what follows from it at its left. Returns the
 /// furthest the lines scroll, and the left column.
 fn wide(
@@ -571,7 +575,7 @@ fn wide(
     let right_x = left_w + 4;
     let right_w = width.saturating_sub(right_x + 1);
     // The plan's rows first, where `j` starts, then what is beside it.
-    let mut page = Page::new(m, right_w, false, rows);
+    let mut page = Page::new(m, right_w, right_w < COLUMNS_FROM, rows);
     plan::lines(&mut page, open, options);
     let right = page.lines;
     let mut page = Page::new(m, left_w, false, rows);
