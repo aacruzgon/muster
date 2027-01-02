@@ -322,7 +322,7 @@ Migration `0015_notice_detail.surql` adds a notice's `detail`, an optional strin
 
 ## The claim lease migration
 
-Migration `0016_claim_lease.surql` adds `claim.lease`, `option<string>`: how long the lease the claim last got is, in the text `--lease` takes (`15m`). Nothing else reads it, so it has no index. A claim, a renewal and a revival write it with the claim's other fields, so a task and its length never disagree ([Concurrency](concurrency.md#leases)). The `claim` object's other fields can't tell it apart: `claim.claimed_at` doesn't move on a renewal, and a renewal never shortens the end, so `lease_until - claimed_at` is neither the length asked for nor the length granted.
+Migration `0016_claim_lease.surql` adds `claim.lease`, `option<string>`: how long the lease the claim last got is, in the text `--lease` takes (`15m`). The doctor's [stale claims](operations.md#health-and-observability) are judged by it. Nothing searches by it, so it has no index. A claim, a renewal and a revival write it with the claim's other fields, so a task and its length never disagree ([Concurrency](concurrency.md#leases)). The `claim` object's other fields can't tell it apart: `claim.claimed_at` doesn't move on a renewal, and a renewal never shortens the end, so `lease_until - claimed_at` is neither the length asked for nor the length granted.
 
 The rows the migration meets keep `claim.lease` unset, an `option<>` field needing no `MIGRATE EXISTING ROWS`, and `GET /v1/tasks/{id}` leaves `lease` out of such a claim, until its holder renews. Only live claims carry one (an ended claim moves to `last_claim`, which keeps no length), so such a claim lasts at most as long as its lease ran at the migration, 24 hours at the most, unless its holder renews.
 
