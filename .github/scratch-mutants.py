@@ -11,12 +11,11 @@ MUTANTS = [
     ("2: the words have all the room", "screens/roadmap/side.rs", "right.saturating_sub(at + 1), words", "w.saturating_sub(at), words"),
     ("2: no space after the words", "screens/roadmap/side.rs", "right.saturating_sub(at + 1), words", "right.saturating_sub(at), words"),
     ("2: what is on you isn't counted", "screens/roadmap/side.rs", ".put(at, right.saturating_sub(at + 1), words", ".put(at, w.saturating_sub(cells(&end) + at + 1), words"),
-    ("3: one that failed stays first", "roadmaps.rs", "why.is_some_and(|why| why != NOT_REACHED)", "why.is_some_and(|why| why.is_empty())"),
-    ("3: one not reached counts as failed", "roadmaps.rs", "why.is_some_and(|why| why != NOT_REACHED)", "why.is_some()"),
+    ("3: one that failed stays first", "roadmaps.rs", "kept.is_some_and(|kept| kept.failure.is_some())", "kept.is_some_and(|kept| kept.failure.as_deref() == Some(NOT_REACHED))"),
     ("3: no turns", "roadmaps.rs", "tried: kept.map(|kept| kept.tried),", "tried: kept.map(|kept| kept.tried).filter(|_| want.is_past()),"),
     ("3: the summaries come first", "roadmaps.rs", "is_summary: !failed && want.asked == Asked::Summary,", "is_summary: want.asked != Asked::Summary,"),
     ("3: a failed summary waits for failed whole plans", "roadmaps.rs", "is_summary: !failed && want.asked == Asked::Summary,", "is_summary: want.asked == Asked::Summary,"),
-    ("3: a day takes the present plan's turn", "roadmaps.rs", "let list = if want.is_past() { &out.past } else { &out.plans };", "let list = &out.plans;"),
+    ("3: a day takes the present plan's turn", "roadmaps.rs", "                &out.past\n", "                &out.plans\n"),
 ]
 TESTS = "test(roadmap) | binary(roadmap) | test(every_view_is_a_click) | test(an_idle_minute)"
 missed = 0
