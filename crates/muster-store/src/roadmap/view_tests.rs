@@ -100,6 +100,8 @@ fn what_has_changed_is_read_from_indexes() {
 struct Writes {
     store: SurrealStore,
     writes: u32,
+    /// The links that [`Writes::any`] made and hasn't taken away.
+    links: Vec<Link>,
 }
 
 fn response<T>(_: &T) -> StoredResponse {
@@ -114,7 +116,27 @@ fn id(n: u32) -> TaskId {
     format!("a-{n}").parse().unwrap()
 }
 
+/// A time between what has happened and what comes next, by both clocks.
+async fn moment() -> Timestamp {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let at = Timestamp::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    at
+}
+
 impl Writes {
+    /// To a project with nothing in it.
+    async fn new() -> Self {
+        let store = mem_store().await;
+        let sql = "CREATE project:a SET name = 'a'";
+        let _ = raw(&store).run_text(sql).await.unwrap();
+        Self {
+            store,
+            writes: 0,
+            links: Vec::new(),
+        }
+    }
+
     fn ctx(&mut self) -> WriteContext {
         self.writes += 1;
         let key = format!("w-{}", self.writes);
@@ -140,6 +162,10 @@ impl Writes {
     }
 
     async fn close(&mut self, n: u32, outcome: Outcome) {
+        self.try_close(n, outcome).await.unwrap();
+    }
+
+    async fn try_close(&mut self, n: u32, outcome: Outcome) -> StoreResult<()> {
         let close = CloseRequest {
             task: id(n),
             credential: Credential::Force,
@@ -148,10 +174,14 @@ impl Writes {
             report: Some("no more".to_owned()),
         };
         let ctx = self.ctx();
-        let _ = self.store.close(&ctx, close, &response).await.unwrap();
+        self.store.close(&ctx, close, &response).await.map(drop)
     }
 
     async fn change(&mut self, change: RoadmapChange) {
+        self.try_change(change).await.unwrap();
+    }
+
+    async fn try_change(&mut self, change: RoadmapChange) -> StoreResult<()> {
         let write = RoadmapWrite {
             project: id(1).project,
             request: RoadmapRequest {
@@ -163,7 +193,66 @@ impl Writes {
         };
         let ctx = self.ctx();
         let changed = self.store.change_roadmap(&ctx, &write, &response).await;
-        let _ = changed.unwrap();
+        changed.map(drop)
+    }
+
+    /// Names `n` the root, with nothing put under it.
+    async fn root(&mut self, n: u32) {
+        let root = RoadmapChange::Root {
+            epic: RootEpic::Existing(id(n)),
+            adopt: Adopt::These(Vec::new()),
+        };
+        self.change(root).await;
+    }
+
+    /// A random write to the first `last` tasks, of which `epics` are epics. It may be refused.
+    async fn any(&mut self, rng: &mut fastrand::Rng, last: u32, epics: &[u32]) {
+        let (a, b) = (id(rng.u32(1..=last)), id(rng.u32(1..=last)));
+        let epic = id(epics[rng.usize(..epics.len())]);
+        let made = match rng.u8(..16) {
+            n @ 0..8 => {
+                let to = match n {
+                    0..5 => Destination::Under(epic),
+                    5 => Destination::After(b),
+                    _ => Destination::Out,
+                };
+                self.try_change(RoadmapChange::Place { task: a, to }).await
+            }
+            8 => {
+                let adopt = Adopt::These(Vec::new());
+                let epic = RootEpic::Existing(epic);
+                self.try_change(RoadmapChange::Root { epic, adopt }).await
+            }
+            9 => {
+                let (old, with) = (vec![a], vec![b]);
+                self.try_change(RoadmapChange::Replace { old, with }).await
+            }
+            10 | 11 => self.try_close(a.number.get(), Outcome::Done).await,
+            12 => {
+                let ctx = self.ctx();
+                let why = "again".to_owned();
+                let done = self.store.reopen(&ctx, &a, why, &response).await;
+                done.map(drop)
+            }
+            13 if !self.links.is_empty() => {
+                let link = self.links.swap_remove(rng.usize(..self.links.len()));
+                let ctx = self.ctx();
+                let done = self.store.unlink(&ctx, link, &response).await;
+                done.map(drop)
+            }
+            _ => {
+                let Ok(link) = Link::new(LinkKind::Blocks, a, b) else {
+                    return;
+                };
+                let ctx = self.ctx();
+                let done = self.store.link(&ctx, link.clone(), &response).await;
+                done.map(|_| self.links.push(link))
+            }
+        };
+        if let Err(e) = made {
+            let is_refusal = !matches!(e, StoreError::Busy | StoreError::Unavailable(_));
+            assert!(is_refusal, "{e:?}");
+        }
     }
 
     async fn place(&mut self, n: u32, to: Destination) {
@@ -189,10 +278,7 @@ impl Writes {
 /// under the first a closed epic that has left the plan with all that is under it, which hasn't
 /// changed.
 async fn changed_plan() -> (Writes, Timestamp, Roadmap) {
-    let store = mem_store().await;
-    let sql = "CREATE project:a SET name = 'a'";
-    let _ = raw(&store).run_text(sql).await.unwrap();
-    let mut plan = Writes { store, writes: 0 };
+    let mut plan = Writes::new().await;
     for (n, parent) in [
         (1, None),
         (2, Some(1)),
@@ -211,18 +297,12 @@ async fn changed_plan() -> (Writes, Timestamp, Roadmap) {
     ] {
         plan.create(n, TaskKind::Task, parent).await;
     }
-    let root = RoadmapChange::Root {
-        epic: RootEpic::Existing(id(1)),
-        adopt: Adopt::These(Vec::new()),
-    };
-    plan.change(root).await;
+    plan.root(1).await;
     for n in [6, 7, 5, 4] {
         plan.close(n, Outcome::Done).await;
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let date = Timestamp::now();
     let shown = plan.read(PlanTime::Now, SignedDuration::ZERO).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let date = moment().await;
     plan.place(4, Destination::Out).await;
     plan.place(8, Destination::Under(id(3))).await;
     plan.close(9, Outcome::Wontfix).await;
@@ -263,6 +343,118 @@ fn what_hasnt_changed_is_found_by_what_has() {
         );
         assert_eq!(since.changes[4].reason.as_deref(), Some("no more"));
     });
+}
+
+/// A root that was closed before another was named hasn't changed since, and neither has what is
+/// under it: no event leads there but the new root's own, which names the one before it. So too
+/// when the old root is read for the open work that is still under it.
+#[test]
+fn what_was_under_a_root_closed_before_another_was_named_is_read() {
+    run(|| async {
+        for has_open_work in [false, true] {
+            let mut plan = Writes::new().await;
+            plan.create(1, TaskKind::Epic, None).await;
+            plan.create(2, TaskKind::Epic, Some(1)).await;
+            plan.create(3, TaskKind::Task, Some(2)).await;
+            let over = has_open_work.then_some(1);
+            plan.create(4, TaskKind::Task, over).await;
+            plan.root(1).await;
+            for n in [3, 2, 1] {
+                plan.close(n, Outcome::Done).await;
+            }
+            let shown = plan.read(PlanTime::Now, SignedDuration::ZERO).await;
+            let date = moment().await;
+            let next = RoadmapChange::Root {
+                epic: RootEpic::New(Title::new("The next plan").unwrap()),
+                adopt: Adopt::These(Vec::new()),
+            };
+            plan.change(next).await;
+
+            let then = plan.read(PlanTime::At(date), SignedDuration::ZERO).await;
+            let ids = |plan: &Roadmap| -> Vec<u32> {
+                plan.nodes.iter().map(|n| n.id.number.get()).collect()
+            };
+            let want: &[u32] = if has_open_work { &[2, 3, 4] } else { &[2, 3] };
+            assert_eq!(ids(&then), want, "open work: {has_open_work}");
+            assert_eq!(ids(&then), ids(&shown));
+            assert_eq!(then.root, shown.root);
+        }
+    });
+}
+
+/// As [`what_hasnt_changed_is_found_by_what_has`], on random plans. Each is finished and closed,
+/// but for a task in half of them, and then another root is named and the work goes on, so that
+/// much of what an older plan had hasn't changed since.
+#[test]
+fn a_random_past_is_the_same_from_what_has_changed_as_from_every_task() {
+    run(|| async {
+        let (mut compared, mut of_old_roots) = (0, 0);
+        for case in 0..12 {
+            let (all, old) = Box::pin(a_random_past(case)).await;
+            compared += all;
+            of_old_roots += old;
+        }
+        eprintln!("{compared} plans, {of_old_roots} with closed work under another root");
+        assert!(compared >= 48 && of_old_roots >= 12);
+    });
+}
+
+/// How many plans of a date were compared, and how many of them had another root than the one now,
+/// with closed work under it.
+async fn a_random_past(case: u32) -> (u32, u32) {
+    let mut rng = fastrand::Rng::with_seed(0x7061_7374 + u64::from(case));
+    let mut plan = Writes::new().await;
+    let mut epics = vec![1];
+    plan.create(1, TaskKind::Epic, None).await;
+    for n in 2..=14 {
+        let over = epics[rng.usize(..epics.len())];
+        let is_epic = n < 6;
+        let kind = if is_epic {
+            TaskKind::Epic
+        } else {
+            TaskKind::Task
+        };
+        plan.create(n, kind, (rng.u8(..5) > 0).then_some(over))
+            .await;
+        if is_epic {
+            epics.push(n);
+        }
+    }
+    plan.root(1).await;
+    for _ in 0..8 {
+        plan.any(&mut rng, 14, &epics).await;
+    }
+    let left = (case % 2 == 0).then(|| rng.u32(6..=14));
+    for n in (1..=14).rev().filter(|n| Some(*n) != left) {
+        // Refused to one that is closed.
+        let _ = plan.try_close(n, Outcome::Done).await;
+    }
+    let mut dates = vec![moment().await];
+    plan.create(15, TaskKind::Epic, None).await;
+    epics.push(15);
+    plan.root(15).await;
+    for _ in 0..4 {
+        dates.push(moment().await);
+        for _ in 0..4 {
+            plan.any(&mut rng, 15, &epics).await;
+        }
+    }
+
+    let now = plan.read(PlanTime::Now, SignedDuration::ZERO).await;
+    let (mut compared, mut of_old_roots) = (0, 0);
+    for date in dates {
+        for time in [PlanTime::At(date), PlanTime::Since(date)] {
+            let narrow = plan.read(time, SignedDuration::ZERO).await;
+            let wide = plan.read(time, SignedDuration::from_hours(1)).await;
+            assert_eq!(narrow, wide, "case {case}, {time:?}");
+            if time == PlanTime::At(date) {
+                compared += 1;
+                let has_closed = wide.nodes.iter().any(|n| n.outcome.is_some());
+                of_old_roots += u32::from(wide.root != now.root && has_closed);
+            }
+        }
+    }
+    (compared, of_old_roots)
 }
 
 /// With no time left the epics' events are read all the same, since without them there is no plan

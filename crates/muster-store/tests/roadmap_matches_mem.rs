@@ -27,15 +27,15 @@ use std::collections::{BTreeSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    Adopt, BlockedOn, Credential, Destination, DisplayStatus, DriftKind, EventVerb, HistoryEntry,
-    IdempotencyKey, Lease, Link, LinkKind, Outcome, PlanReason, PlanTime, PlanView, Priority,
-    Project, ProjectKey, ProjectName, Rank, Roadmap, RoadmapChange, RoadmapRequest, RootEpic,
-    Status, Task, TaskId, TaskKind, TaskNumber, Title,
+    Adopt, BlockedOn, Credential, Destination, DisplayStatus, DriftKind, EditGuard, EventVerb,
+    HistoryEntry, IdempotencyKey, Lease, Link, LinkKind, Outcome, PlanReason, PlanTime, PlanView,
+    Priority, Project, ProjectKey, ProjectName, Rank, Roadmap, RoadmapChange, RoadmapRequest,
+    RootEpic, Status, Task, TaskId, TaskKind, TaskNumber, Title,
 };
 use muster_store::{
     BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions, Connection, Credentials,
     ImportFile, NewTask, Password, RequestHash, RoadmapQuery, RoadmapWrite, ShowRequest, Store,
-    StoreError, StoredResponse, SurrealStore, WriteContext, Written, migrate,
+    StoreError, StoredResponse, SurrealStore, TaskPatch, WriteContext, Written, migrate,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
@@ -281,6 +281,7 @@ enum Step {
     Reopen(TaskId),
     Block(TaskId),
     Defer(TaskId, Option<Timestamp>),
+    Edit(TaskId, TaskPatch),
 }
 
 fn change(rng: &mut fastrand::Rng, board: &Board) -> RoadmapChange {
@@ -354,6 +355,18 @@ fn step_of(rng: &mut fastrand::Rng, board: &Board, now: Timestamp) -> Step {
         10 => {
             let until = now + SignedDuration::from_hours(24 * 30);
             Step::Defer(board.any(rng), rng.bool().then_some(until))
+        }
+        11 => {
+            let (task, mut patch) = (board.any(rng), TaskPatch::default());
+            match rng.u8(..3) {
+                0 => patch.title = Title::new(format!("Renamed {}", rng.u8(..))).ok(),
+                1 => patch.priority = Priority::try_from(rng.u8(0..=3)).ok(),
+                _ => {
+                    let some = ["it holds", "and this"].map(String::from);
+                    patch.acceptance = Some(some[..rng.usize(..3)].to_vec());
+                }
+            }
+            Step::Edit(task, patch)
         }
         _ => Step::Change(RoadmapWrite {
             project: board.projects[usize::from(rng.u8(..8) == 0)].clone(),
@@ -477,6 +490,11 @@ async fn make(store: &impl Store, ctx: &WriteContext, step: Step) -> Result<Stri
         Step::Defer(task, until) => {
             let done = store.defer(ctx, &task, until, &response).await;
             done.map(|_| "deferred".into())
+        }
+        Step::Edit(task, patch) => {
+            let guard = EditGuard::RespectClaim;
+            let done = store.edit_task(ctx, &task, patch, guard, &response).await;
+            done.map(|_| "edited".into())
         }
     };
     done.map_err(|e: StoreError| format!("{} {e}", e.exit_code() as u8))
