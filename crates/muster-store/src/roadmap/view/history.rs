@@ -191,7 +191,7 @@ impl Plan<'_> {
         for some in tasks.chunks(SOUGHT) {
             told.extend(some.iter().map(|(_, id)| id.clone()));
             let has_epic = some.iter().any(|(is_task, _)| !is_task);
-            if !has_epic && self.time_is_up() {
+            if (!has_epic || has_epic) && self.time_is_up() {
                 unread.extend(some.iter().map(|(_, id)| id.clone()));
                 continue;
             }
