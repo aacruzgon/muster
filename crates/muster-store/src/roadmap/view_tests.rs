@@ -4,8 +4,8 @@
 use core::time::Duration;
 
 use muster_core::{
-    Adopt, Credential, Destination, IdempotencyKey, Outcome, PlanChangeKind, PlanReason, PlanTime,
-    Priority, RoadmapChange, RoadmapRequest, RootEpic, Title,
+    Adopt, Credential, Destination, Outcome, PlanChangeKind, PlanReason, PlanTime, Priority,
+    RoadmapChange, RoadmapRequest, RootEpic, Title,
 };
 use muster_testkit::surreal::{ScratchServer, Storage};
 
