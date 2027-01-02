@@ -1990,7 +1990,7 @@ fn a_release_races_a_renewal_and_either_order_ends_released() {
     });
 }
 
-/// Judged by its own lease, not the server's default: a holder with a long lease makes few
+/// Judged by its own lease, not the server's default: a holder with a long lease may make few
 /// requests, and one that is gone is told from it once its lease has run out.
 #[test]
 fn a_claim_is_stale_only_when_its_holder_is_gone_for_longer_than_its_own_lease() {
