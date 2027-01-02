@@ -44,7 +44,7 @@ class Muster:
         return [c[0] for c in self.calls]
 
     def __call__(self, args, agent=None, task=None, token=None, stdin=None, timeout=0, bin=None,
-                 ident=None):
+                 ident=None, cwd=None):
         a = [x for x in args if x != "--json"]
         verb, tid = a[0], a[1] if len(a) > 1 else None
         self.calls.append((verb, tid, agent, token, stdin))
@@ -52,6 +52,10 @@ class Muster:
             args, code, "" if out is None else out if isinstance(out, str) else json.dumps(out), err)
         if verb in self.down:
             return done(6, err="unreachable")
+        if verb == "list":
+            return done(0, {"tasks": [
+                {"id": i, "claim": {"epoch": 1, "claimed_at": "2027-01-01T00:00:00Z"}}
+                for i, t in self.tasks.items() if t["holder"] == agent]})
         if verb == "inbox":
             got, self.inbox = self.inbox, []
             return done(0, {"notices": got})
