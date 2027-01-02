@@ -351,22 +351,24 @@ fn the_graph_of_a_row_in_no_phase_says_which_it_is() {
     }
 }
 
-/// The plan of `app` as it is, in `view`.
-fn plan_of_app(view: &mut View) -> &mut muster_api::RoadmapView {
-    let Some(Answer::Answered(read)) = &mut view.snapshot.roadmaps else {
-        panic!("the roadmaps are read");
+/// What was read of `app`'s plan, as it is or, with `then`, as it was on the day shown.
+fn plan_of_app(read: &mut Roadmaps, then: bool) -> &mut muster_api::RoadmapView {
+    let list = if then {
+        &mut read.past
+    } else {
+        &mut read.plans
     };
-    let plan = read.plans.iter_mut().find(|p| p.project == key("app"));
+    let plan = list.iter_mut().find(|p| p.project == key("app"));
     let plan = plan.expect("the plan of app");
     plan.view.as_mut().expect("its view")
 }
 
 /// What `f` opens on `row` of `app`'s plan, and the note that comes with it; `change` is made to
-/// the plan first.
+/// what was read first.
 fn graph_of(
     row: Option<&str>,
     at: Option<&str>,
-    change: impl FnOnce(&mut muster_api::RoadmapView),
+    change: impl FnOnce(&mut Roadmaps),
 ) -> (Option<TaskId>, Option<String>) {
     let mut view = tab(171, 57);
     click(&mut view, &Target::Plan(Plan::Open(key("app"))));
@@ -375,7 +377,10 @@ fn graph_of(
         let shown = view.roadmap.options.shown(&view.snapshot);
         world::read(&mut view.snapshot, &shown);
     }
-    change(plan_of_app(&mut view));
+    let Some(Answer::Answered(read)) = &mut view.snapshot.roadmaps else {
+        panic!("the roadmaps are read");
+    };
+    change(read);
     view.roadmap.options.row = row.map(|row| Row::Task(id(row)));
     view.note = None;
     press(&mut view, 'f');
@@ -388,7 +393,8 @@ fn graph_of(
 #[test]
 fn the_graph_of_a_row_placed_since_the_day_shown_says_so() {
     let day = Some("2026-12-17T00:00:00Z");
-    let place = |view: &mut muster_api::RoadmapView| {
+    let place = |read: &mut Roadmaps| {
+        let view = plan_of_app(read, false);
         let at = view.unplaced.iter().position(|n| n.id == id("app-63"));
         let mut node = view.unplaced.remove(at.expect("it is unplaced"));
         node.parent = Some(id("app-21"));
@@ -407,10 +413,46 @@ fn the_graph_of_a_row_placed_since_the_day_shown_says_so() {
     assert_eq!((top, note), (Some(id("app-21")), None));
 }
 
+/// An epic that was in no phase on the day shown opens itself, and the note doesn't say that it is
+/// in itself.
+#[test]
+fn the_graph_of_an_epic_placed_since_the_day_shown_says_it_is_that_epic() {
+    let day = Some("2026-12-17T00:00:00Z");
+    let (top, note) = graph_of(Some("app-22"), day, |read| {
+        let then = plan_of_app(read, true);
+        then.nodes.retain(|n| n.id != id("app-22"));
+    });
+    assert_eq!(top, Some(id("app-22")));
+    assert_eq!(
+        note.expect("a note"),
+        "app-22 was in no phase then: this is the epic as it is now"
+    );
+}
+
+/// Where the plan of the day shown was cut, a task that it leaves out may have been in a phase.
+#[test]
+fn the_graph_of_a_row_that_a_cut_day_leaves_out_claims_nothing_of_that_day() {
+    let day = Some("2026-12-17T00:00:00Z");
+    for (row, top, now) in [
+        ("app-41", "app-21", "this is app-21, the epic it is in now"),
+        ("app-22", "app-22", "this is the epic as it is now"),
+    ] {
+        let (opened, note) = graph_of(Some(row), day, |read| {
+            let then = plan_of_app(read, true);
+            then.nodes.retain(|n| n.id != id(row));
+            then.truncated = true;
+        });
+        assert_eq!(opened, Some(id(top)));
+        let said = format!("{row} has no phase in what was read of that day: {now}");
+        assert_eq!(note.expect("a note"), said);
+    }
+}
+
 /// A task that isn't in the plan as read, but among what was added to it, opens where it went.
 #[test]
 fn the_graph_of_a_change_is_of_where_it_went() {
-    let (top, note) = graph_of(Some("app-47"), None, |view| {
+    let (top, note) = graph_of(Some("app-47"), None, |read| {
+        let view = plan_of_app(read, false);
         view.nodes.retain(|n| n.id != id("app-47"));
     });
     assert_eq!((top, note), (Some(id("app-22")), None));
@@ -419,7 +461,7 @@ fn the_graph_of_a_change_is_of_where_it_went() {
 /// With no phase the current one it is the whole plan's.
 #[test]
 fn with_no_current_phase_the_graph_is_of_the_whole_plan() {
-    let phaseless = |view: &mut muster_api::RoadmapView| view.current = None;
+    let phaseless = |read: &mut Roadmaps| plan_of_app(read, false).current = None;
     let (top, note) = graph_of(Some("app-63"), None, phaseless);
     assert_eq!(top, Some(id("app-1")));
     let note = note.expect("a note");

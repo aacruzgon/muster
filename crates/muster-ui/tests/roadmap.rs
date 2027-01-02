@@ -1150,6 +1150,108 @@ fn a_plan_that_a_pass_does_not_reach_says_it_is_old() {
     assert!(read.plans.iter().all(|p| p.failure.is_none()));
 }
 
+/// A plan that takes all the time for failed reads in every pass doesn't keep the others from being
+/// read: those that didn't fail come first, whether they are whole, for the graph, or summaries
+/// beside the plan on screen.
+#[test]
+fn a_plan_that_keeps_failing_does_not_hold_up_the_others() {
+    let silent: fn() -> ClientError = || ClientError::Status(503);
+    let tab = |s: &Snapshot| roadmaps::wanted(s, &of("app"));
+    let graph = |s: &Snapshot| roadmaps::wanted_by_graph(s);
+    let wanted: [(&dyn Fn(&Snapshot) -> Vec<Want>, &[&str]); 2] = [
+        (&tab, &["arc", "lab", "ops", "web", "app"]),
+        (&graph, &["lab", "ops", "app"]),
+    ];
+    for (wanted, each) in wanted {
+        let mut server = Server::new();
+        server.is_slow = true;
+        let now = server.world.taken_at;
+        let wanted = wanted(&server.world);
+        let mut kept = server.read(&wanted, now, None).unwrap();
+        assert_eq!(server.asked()[0], "app", "the one on screen first");
+        server.fails.borrow_mut().insert("app".to_owned(), silent);
+        let pass = |n: i64| now + KEPT + SignedDuration::from_secs(10 * n);
+        kept = server.read(&wanted, pass(0), Some(&kept)).unwrap();
+        assert_eq!(server.asked(), ["app"]);
+        kept = server.read(&wanted, pass(1), Some(&kept)).unwrap();
+        assert_eq!(server.asked(), each);
+        let old = kept.plans.iter().filter(|p| p.failure.is_some());
+        let old: Vec<String> = old.map(|p| p.project.to_string()).collect();
+        assert_eq!(old, ["app"]);
+        // Once it is read it is the first again.
+        server.fails.borrow_mut().clear();
+        kept = server.read(&wanted, pass(2), Some(&kept)).unwrap();
+        assert_eq!(server.asked(), ["app"]);
+        server.read(&wanted, pass(2) + KEPT, Some(&kept)).unwrap();
+        assert_eq!(server.asked()[0], "app");
+    }
+}
+
+/// Where all fail, each is asked for in turn, the whole plans too.
+#[test]
+fn whole_plans_that_all_fail_are_asked_for_in_turn() {
+    let mut server = Server::new();
+    server.is_slow = true;
+    let now = server.world.taken_at;
+    let wanted = roadmaps::wanted_by_graph(&server.world);
+    let silent: fn() -> ClientError = || ClientError::Status(503);
+    for project in ["app", "lab", "ops"] {
+        server.fails.borrow_mut().insert(project.to_owned(), silent);
+    }
+    let mut kept = None;
+    let mut asked = Vec::new();
+    for n in 0..6 {
+        let at = now + SignedDuration::from_secs(10 * n);
+        kept = Some(server.read(&wanted, at, kept.as_ref()).unwrap());
+        asked.extend(server.asked());
+    }
+    assert_eq!(asked, ["app", "lab", "ops", "app", "lab", "ops"]);
+}
+
+/// Beside an open plan, a project's words end before what is in flight and on you, at any width.
+#[test]
+fn a_projects_words_never_run_under_what_is_at_their_right() {
+    let mut s = opened();
+    for is_old in [false, true] {
+        if is_old {
+            let Some(Answer::Answered(read)) = &mut s.roadmaps else {
+                panic!("the roadmaps are read");
+            };
+            for plan in &mut read.plans {
+                plan.failure = Some("out of time".to_owned());
+            }
+        }
+        for cols in 100..=171 {
+            let text = page(&s, &mut app(), cols);
+            let line = |start: &str| {
+                let line = text.lines().find(|l| l.starts_with(start));
+                let line = line.unwrap_or_else(|| panic!("no {start:?} at {cols}\n{text}"));
+                line.split('│').next().unwrap().trim_end().to_owned()
+            };
+            let all = if is_old {
+                "▲ Phase 2 of 3"
+            } else {
+                "Phase 2 of 3"
+            };
+            let busy = line(" app  ");
+            let (words, rest) = busy.split_once('◆').expect("it is on you");
+            assert_eq!(rest, " 2  4 in flight", "{cols}: {busy}");
+            let words = words.strip_prefix(" app  ").unwrap();
+            let is_whole = words.trim_end() == all;
+            assert!(words.ends_with(' '), "{cols}: {busy}");
+            assert!(is_whole || words.ends_with("… "), "{cols}: {busy}");
+            let all = if is_old {
+                "▲ Phase 1 of 2"
+            } else {
+                "Phase 1 of 2"
+            };
+            let ops = line(" ops  ");
+            assert!(ops.contains(&format!("{all} ")), "{cols}: {ops}");
+            assert!(ops.ends_with("2 in flight"), "{cols}: {ops}");
+        }
+    }
+}
+
 /// A server from before the route is no failure, and one that won't say what has changed still
 /// gives the plan.
 #[test]
