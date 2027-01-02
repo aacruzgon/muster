@@ -747,7 +747,7 @@ class GuardShellTest(launch.Base):
                 ("gh repo edit --default-branch x", "gh repo edit"), ("gh repo edit o/r --enable-auto-merge", "gh repo edit"),
                 ("gh release create v1", "gh release create"), ("gh release new v1 --target x", "gh release new"),
                 ("gh release -R o/r create v1", "gh release create"), ("gh release -t x create v1", "gh release create"),
-                ("gh repo -t x sync", "gh repo sync"), ("gh release edit v1 --tag v2", "gh release edit"),
+                ("gh repo -t x sync", "gh repo sync"), ("gh issue -t x develop 5", "gh issue develop"), ("gh release edit v1 --tag v2", "gh release edit"),
                 ("gh release delete v1 --cleanup-tag -y", "gh release delete"),
                 ("gh pr close 5 -d", "gh pr close --delete-branch"),
                 ("gh pr close -d 5", "gh pr close --delete-branch"),
