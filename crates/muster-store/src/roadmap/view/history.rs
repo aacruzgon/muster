@@ -29,7 +29,7 @@ const CHARS: Param = Param::new("chars");
 
 /// How much earlier than the date a task may have changed last and still be read: `updated_at` is
 /// the database's clock and an event has `musterd`'s.
-pub(super) const CLOCKS: SignedDuration = SignedDuration::from_mins(10);
+pub(super) const CLOCKS: SignedDuration = SignedDuration::from_mins(2);
 
 /// The project's tasks that have changed since.
 const CHANGED: &str = "SELECT record::id(id) AS key FROM task \
@@ -191,7 +191,7 @@ impl Plan<'_> {
         for some in tasks.chunks(SOUGHT) {
             told.extend(some.iter().map(|(_, id)| id.clone()));
             let has_epic = some.iter().any(|(is_task, _)| !is_task);
-            if !has_epic && self.time_is_up() {
+            if (!has_epic || has_epic) && self.time_is_up() {
                 unread.extend(some.iter().map(|(_, id)| id.clone()));
                 continue;
             }
