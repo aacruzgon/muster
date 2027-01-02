@@ -82,7 +82,7 @@ fn write(out: &mut String, v: &RoadmapView, read_at: Timestamp) -> core::fmt::Re
     if v.truncated {
         writeln!(
             out,
-            "\nSome of the plan was left out, so a count here may be low."
+            "\nSome of the plan was left out, so a count here may be too low or too high."
         )?;
     }
     writeln!(out, "\n{END}")

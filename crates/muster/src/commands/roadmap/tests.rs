@@ -518,10 +518,10 @@ fn each_node_with_a_run_shows_its_step_and_what_is_parked_is_only_counted() {
          \n\
          next      nothing is ready\n\
          drift     4 stale: app-41, app-44, app-45 and 1 more · 1 misfiled (unknown): app-46\n\
-         some of the plan was left out, so a count here may be low\n"
+         some of the plan was left out, so a count here may be too low or too high\n"
     );
     let drift = text_of(&with_runs(), How::Drift);
-    assert!(drift.ends_with("so a count here may be low\n"), "{drift}");
+    assert!(drift.ends_with("may be too low or too high\n"), "{drift}");
     let full = text_of(&with_runs(), How::Full);
     for line in ["◌ app-47  Waits", "○ app-50  Idea", "○ app-61  Bump"] {
         assert!(full.contains(line), "{line}: {full}");
@@ -649,6 +649,150 @@ fn without_a_project_the_one_there_is_shows_its_plan_and_several_are_listed() {
         assert_eq!(out.code(), ExitCode::BadInput, "{args:?}");
         assert!(out.problem().detail().contains("project"), "{args:?}");
     }
+}
+
+// ---- the plan on a date, and since one --------------------------------------------------------
+
+#[test]
+fn at_shows_the_plan_as_it_was() {
+    let rig = planned();
+    rig.claim_as("w-1", &"app-4".parse().unwrap());
+    rig.advance(SignedDuration::from_hours(30));
+    app(&rig, &["create", "Rollout", "--parent", "app-2"]);
+    rig.run(&[
+        "roadmap", "place", "app-5", "--under", "app-2", "--reason", "r",
+    ])
+    .out();
+    let then = app(&rig, &["roadmap", "--at", "2026-11-25"]);
+    assert_eq!(
+        then,
+        "app roadmap on 2026-11-25 · Phase 1 of 2 is current · 1 unplaced\n\
+         \n\
+         ▸ app-1  Phase 1          under way · 2 open\n  \
+           gate  1. every task under this phase is closed\n  \
+           ▸ app-3  Frame path     2 open\n    \
+             ◑ app-4  Ranging      claimed\n    \
+             ○ app-5  Ring buffer  ready\n  \
+         app-2  Phase 2          to come · empty\n\
+         \n\
+         next      app-5 Ring buffer · app-6 Drop counters\n\
+         drift     1 unplaced · 1 empty: app-2\n"
+    );
+    let part = app(&rig, &["roadmap", "app-3", "--at", "2026-11-25T00:00:00Z"]);
+    assert!(part.contains("app-5  Ring buffer"), "{part}");
+    let drift = app(&rig, &["roadmap", "--drift", "--at", "2026-11-25"]);
+    // What to do about it now isn't said of a plan that is over.
+    assert!(drift.contains("\n1 unplaced\n"), "{drift}");
+    assert!(drift.contains("\n1 empty\n"), "{drift}");
+    // Before anything was there but the project.
+    let begun = "2026-11-24T00:00:00.01Z";
+    assert_eq!(
+        app(&rig, &["roadmap", "--at", begun]),
+        "app had no roadmap on 2026-11-24T00:00:00.01Z · 0 open\n"
+    );
+    for when in ["2026-11-01", "2027-01-01", "soon"] {
+        let out = rig.run(&["--project", "app", "roadmap", "--at", when]);
+        assert_eq!(out.code(), ExitCode::BadInput, "{when}");
+    }
+    let change = ["roadmap", "--at", "2026-11-25", "init", "App"];
+    let out = rig.run(&change);
+    assert_eq!(out.code(), ExitCode::BadInput);
+}
+
+#[test]
+fn since_lists_what_has_changed_under_the_phases_with_what_each_gained() {
+    let rig = planned();
+    rig.advance(SignedDuration::from_hours(30));
+    app(&rig, &["create", "Rollout", "--parent", "app-2"]);
+    for (id, to) in [("app-5", "app-2"), ("app-3", "app-2")] {
+        let reason = "the phase\nneeds it";
+        rig.run(&["roadmap", "place", id, "--under", to, "--reason", reason])
+            .out();
+    }
+    let split = ["--with", "app-6", "--reason", "one will do"];
+    let mut words = vec!["roadmap", "replace", "app-4"];
+    words.extend(split);
+    rig.run(&words).out();
+    let close = |id: &str, outcome: &str, report: &str| {
+        let words = [
+            "close",
+            id,
+            "--force",
+            "--outcome",
+            outcome,
+            "--report",
+            report,
+        ];
+        rig.run(&words).out();
+    };
+    close("app-5", "wontfix", &"no ".repeat(100));
+    close("app-8", "done", "all of it");
+    let text = app(&rig, &["roadmap", "--since", "2026-11-25"]);
+    let no = "no ".repeat(53);
+    assert_eq!(
+        text,
+        format!(
+            "app roadmap · Phase 1 of 2 is current\n\
+             \n  \
+             app-1  Phase 1  to come · empty\n\
+             ▸ app-2  Phase 2  under way · 1 done · 2 dropped · 1 open · +4 since Nov 25\n\
+             \n\
+             since 2026-11-25\n\
+             \n\
+             2 added\n  \
+             app-6  Drop counters, to app-3 Frame path\n    \
+             2026-11-25 mac:human: one will do\n  \
+             app-8  Rollout, to app-2 Phase 2\n    \
+             2026-11-25 mac:human: created under app-2\n\
+             \n\
+             2 moved\n  \
+             app-3  Frame path, from app-1 Phase 1 to app-2 Phase 2\n    \
+             2026-11-25 mac:human: the phase needs it\n  \
+             app-5  Ring buffer, from app-3 Frame path to app-2 Phase 2\n    \
+             2026-11-25 mac:human: the phase needs it\n\
+             \n\
+             1 replaced\n  \
+             app-4  Ranging, by app-6 Drop counters\n    \
+             2026-11-25 mac:human: one will do\n\
+             \n\
+             1 dropped\n  \
+             app-5  Ring buffer\n    \
+             2026-11-25 mac:human: {no}n…\n\
+             \n\
+             1 done\n  \
+             app-8  Rollout\n    \
+             2026-11-25 mac:human\n"
+        )
+    );
+    let now = rig.now().to_string();
+    let text = app(&rig, &["roadmap", "--since", &now]);
+    assert!(
+        text.ends_with(&format!("\nnothing has changed since {now}\n")),
+        "{text}"
+    );
+    assert!(!text.contains('+'), "{text}");
+}
+
+/// The start of a report is shown, and as `show` gives one: nothing in it reaches the terminal.
+#[test]
+fn a_reason_has_its_hidden_characters_written_out() {
+    let rig = planned();
+    let report = "done \u{1b}[2Jb\nit \u{202e}is";
+    rig.run(&[
+        "close",
+        "app-4",
+        "--force",
+        "--outcome",
+        "wontfix",
+        "--report",
+        report,
+    ])
+    .out();
+    let text = app(&rig, &["roadmap", "--since", "2026-11-24T00:00:00.02Z"]);
+    assert!(
+        text.contains(": done \\u{1b}[2Jb it \\u{202e}is\n"),
+        "{text}"
+    );
 }
 
 // ---- Markdown -----------------------------------------------------------------------------------

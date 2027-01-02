@@ -109,7 +109,7 @@ impl Budgets {
 
 /// The most tasks whose events one statement seeks. SurrealDB 4.0.1 seeks each value of an `IN`
 /// only up to 32 of them (`MAX_IN_EXPANSION_SIZE`), and reads the whole table for more.
-const SOUGHT: usize = 32;
+pub(crate) const SOUGHT: usize = 32;
 
 /// How many events one delete transaction takes, well inside [`ARCHIVE_DELETE_TIMEOUT`].
 const DELETE_BATCH: usize = 500;
@@ -278,6 +278,13 @@ impl EventRow {
             at: self.at,
         })
     }
+}
+
+/// An event from a row of its fields, with `key` and `task_key` its own record's key and its
+/// task's.
+pub(crate) fn event_entry(row: serde_json::Value) -> Result<HistoryEntry, Fail> {
+    let row: EventRow = serde_json::from_value(row).map_err(BadRecord::Fields)?;
+    row.entry()
 }
 
 fn rows(res: &mut surrealdb::IndexedResults, index: usize) -> Result<Vec<serde_json::Value>, Fail> {

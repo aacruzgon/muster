@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use jiff::Timestamp;
 use muster_core::{
     Adopt, DEFAULT_GATE, Destination, EventVerb, ExitCode, HistoryEntry, Lease, Link, LinkKind,
-    NoteKind, Outcome, PlanReason, PlanView, Priority, Project, ProjectName, Roadmap,
+    NoteKind, Outcome, PlanReason, PlanTime, PlanView, Priority, Project, ProjectName, Roadmap,
     RoadmapChange, RoadmapError, RoadmapRequest, RootEpic, Status, Task, TaskId, TaskKind, Title,
 };
 use muster_store::{
@@ -136,6 +136,7 @@ impl Plan {
                 under: None,
                 closed: true,
             },
+            time: PlanTime::Now,
         };
         self.0.roadmap(&query, t0()).await.unwrap()
     }

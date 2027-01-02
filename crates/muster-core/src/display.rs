@@ -63,6 +63,18 @@ impl DisplayStatus {
     /// a person.
     pub const FRONTIER: [Self; 3] = [Self::Claimed, Self::OnPerson, Self::Ready];
 
+    /// The display status as far as the status says it: whether an open task is ready or deferred
+    /// hasn't been judged, so it is `waiting`, whatever it is.
+    pub const fn unjudged(status: Status, blocked_on: Option<BlockedOn>) -> Self {
+        match (status, blocked_on) {
+            (Status::Closed, _) => Self::Closed,
+            (Status::InProgress, _) => Self::Claimed,
+            (Status::Blocked, Some(BlockedOn::Person)) => Self::OnPerson,
+            (Status::Blocked, _) => Self::Blocked,
+            (Status::Open, _) => Self::Waiting,
+        }
+    }
+
     /// The display status of the task that `facts` are of, which waits on `blocked_on` when
     /// it is blocked.
     pub fn of(facts: &ReadinessFacts<'_>, blocked_on: Option<BlockedOn>) -> Self {

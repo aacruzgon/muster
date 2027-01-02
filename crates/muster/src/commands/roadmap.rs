@@ -22,7 +22,7 @@ use muster_api::{
 };
 use muster_core::{ExitCode, PlanReason, ProjectKey, ReasonError, TaskId, Title};
 
-use super::shared::{self, CommandError, Host, repo};
+use super::shared::{self, CommandError, Host, repo, until};
 use super::{Context, Output};
 use crate::cli::{
     RoadmapApplyArgs, RoadmapArgs, RoadmapCommand, RoadmapInitArgs, RoadmapPlaceArgs,
@@ -93,7 +93,8 @@ pub(super) fn execute(
         return show(ctx, args, host);
     };
     // clap can't refuse these beside a subcommand without refusing the global flags there too.
-    if args.id.is_some() || args.all || args.closed || args.drift || args.markdown {
+    let dated = args.at.is_some() || args.since.is_some();
+    if args.id.is_some() || args.all || args.closed || args.drift || args.markdown || dated {
         return Err(failure(RoadmapFailure::ViewArguments {
             command: match change {
                 RoadmapCommand::Init(_) => "init",
@@ -122,11 +123,19 @@ fn show(ctx: &Context, args: &RoadmapArgs, host: &mut Host<'_>) -> Result<(), Cl
     if args.all && ctx.project.is_some() {
         return Err(failure(RoadmapFailure::AllOfOne));
     }
+    let mut query = Vec::new();
+    for (name, time) in [("at", &args.at), ("since", &args.since)] {
+        if let Some(time) = time {
+            query.push((name, until::parse(time)?.to_string()));
+        }
+    }
     let project = match &args.id {
         Some(id) => Some(project_of(ctx, id)),
         None if args.all => None,
         // These are of one project, so finding none is refused.
-        None if args.closed || args.drift || args.markdown => Some(shared::project(ctx, host)?),
+        None if args.closed || args.drift || args.markdown || !query.is_empty() => {
+            Some(shared::project(ctx, host)?)
+        }
         None => shared::optional_project(ctx, host)?,
     };
     let Some(project) = project else {
@@ -135,7 +144,6 @@ fn show(ctx: &Context, args: &RoadmapArgs, host: &mut Host<'_>) -> Result<(), Cl
     if args.markdown {
         return block(ctx, &project, args.into.as_deref(), host);
     }
-    let mut query = Vec::new();
     if let Some(id) = &args.id {
         query.push(("under", id.to_string()));
     }
@@ -143,7 +151,9 @@ fn show(ctx: &Context, args: &RoadmapArgs, host: &mut Host<'_>) -> Result<(), Cl
         query.push(("closed", "true".to_owned()));
     }
     let view = read(ctx, &project, &query)?;
-    let how = if args.drift {
+    let how = if args.since.is_some() {
+        text::How::Since
+    } else if args.drift {
         text::How::Drift
     } else if args.id.is_some() {
         text::How::Part

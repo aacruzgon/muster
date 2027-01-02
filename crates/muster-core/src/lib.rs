@@ -77,11 +77,12 @@ pub use responder::{
 };
 pub use roadmap::{
     Adopt, CurrentPhase, DEFAULT_GATE, Destination, Drift, DriftKind, NEXT_SHOWN, NamedTask,
-    Neighbour, NewRoot, ParentChange, PhaseState, Place, Placed, PlanFacts, PlanReason, PlanRun,
-    PlanTask, PlanView, Position, Progress, ROADMAP_MAX_CHANGES, ROADMAP_MAX_LINKS,
-    ROADMAP_MAX_WRITES, Rank, RankError, ReasonError, Roadmap, RoadmapChange, RoadmapDecision,
-    RoadmapError, RoadmapNode, RoadmapRequest, RootEpic, STALE_AFTER, Spot, decide_roadmap,
-    place_of, plan_order, roadmap,
+    Neighbour, NewRoot, ParentChange, PhaseState, Place, Placed, PlanChange, PlanChangeKind,
+    PlanEvent, PlanFacts, PlanHistory, PlanReason, PlanRun, PlanTask, PlanTime, PlanView, Position,
+    Progress, ROADMAP_MAX_CHANGES, ROADMAP_MAX_LINKS, ROADMAP_MAX_WRITES, Rank, RankError,
+    ReasonError, Roadmap, RoadmapChange, RoadmapDecision, RoadmapError, RoadmapNode,
+    RoadmapRequest, RootEpic, STALE_AFTER, Spot, dated_roadmap, decide_roadmap, place_of,
+    plan_order, roadmap,
 };
 pub use run_notice::{
     Back, Past, RunFacts, RunLabel, RunMove, decision_notices, is_imported, run_notices,

@@ -1,6 +1,6 @@
 # The living roadmap
 
-**Status: accepted; the contract, the store, the server and the commands are built** ([ADR 0013](decisions/0013-living-roadmap.md), [Building it](#building-it)): slices 1 to 3. `muster roadmap` shows and changes a roadmap. Picking work by it, its notices and its view aren't built yet. The user asked for it on 2026-12-30 and answered its nine questions the same day ([Decisions taken](#decisions-taken)). The screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
+**Status: accepted; the contract, the store, the server, the commands and the history are built** ([ADR 0013](decisions/0013-living-roadmap.md), [Building it](#building-it)): slices 1 to 3 and 7. `muster roadmap` shows and changes a roadmap, and shows it as it was. Picking work by it, its notices and its view aren't built yet. The user asked for it on 2026-12-30 and answered its nine questions the same day ([Decisions taken](#decisions-taken)). The screen is [wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is). This page is about a feature of Muster, for any project. Muster's own development roadmap is [roadmap.md](roadmap.md), and [what happens to that file](#the-file-docsroadmapmd) is part of the design.
 
 The graph shows what waits on what, and the by-step board shows where each run is. Nothing shows the plan: where the project is, what comes next, and where a task fits. This design adds that, for people and for agents, and it lets the plan change without anyone rewriting a document.
 
@@ -26,6 +26,7 @@ The graph shows what waits on what, and the by-step board shows where each run i
   - [What the contract settled](#what-the-contract-settled)
   - [What the store settled](#what-the-store-settled)
   - [What the commands settled](#what-the-commands-settled)
+  - [What the history settled](#what-the-history-settled)
 - [Decisions taken](#decisions-taken)
 
 ## Why the plan went stale
@@ -202,7 +203,25 @@ A new notice kind, `plan`, goes to subscribers that name it, as `step` does. One
 
 ## What the plan looked like on a date
 
-`muster roadmap --at 2026-12-01` shows the plan as it was, and `muster roadmap --since 2026-12-01` what was added, moved, replaced, dropped and done since.
+`muster roadmap --at 2026-12-01` shows the plan as it was, and `muster roadmap --since 2026-12-01` what was added, moved, replaced, dropped and done since:
+
+```text
+app roadmap · Phase 2 of 3 is current · 3 in flight · 1 on you · 3 unplaced
+
+✓ app-2  Phase 1: one gateway     passed · 31 done · 2 dropped
+▸ app-3  Phase 2: every gateway   under way · 9 done · 9 open · +3 since Dec 16
+  app-4  Phase 3: remote updates  to come · 7 open
+
+since 2026-12-16
+
+1 added
+  app-46  Drop counters, to app-21 Frame path
+    2026-12-20 mac:orch: the gate needs the numbers
+
+1 moved
+  app-52  Radio firmware, from app-3 Phase 2: every gateway to app-5 Later
+    2026-12-18 mac:orch: the radio isn't chosen yet
+```
 
 **This works without `GET /v1/events`**, which is in the contract but isn't built: it answers that it isn't available ([`later.rs`](../crates/musterd/src/routes/later.rs)). The server rebuilds the plan from each task's own events instead:
 
@@ -387,15 +406,15 @@ All of it is additive to `/v1` ([Versioning](versioning.md#cli-and-server-compat
 
 | Operation | Request |
 | --- | --- |
-| `getRoadmap` | `GET /v1/projects/{key}/roadmap?under=ID&closed=true&at=T&since=T`, or `?summary=true` for [the list's fields](#every-projects-roadmap) alone, without the nodes. A summary with `under` or `closed` is refused |
+| `getRoadmap` | `GET /v1/projects/{key}/roadmap?under=ID&closed=true&at=T` or `&since=T`, or `?summary=true` for [the list's fields](#every-projects-roadmap) alone, without the nodes. A summary with any of the others is refused, and so are `at` and `since` together |
 | `changeRoadmap` | `POST /v1/projects/{key}/roadmap`: `{"reason", "dry_run", "changes": [...]}`, each a `root` ([its fields](#starting-a-roadmap)), a `place` or a `replace` ([the form](#changing-the-plan)), at most 100 changes that write at most 500 tasks and add at most 500 links, with an idempotency key as every write has |
 | `readyTasks`, `claimNext` (today's) | gain an optional `by`: `roadmap`. An older server refuses it (exit 1), as it does any field it doesn't know |
 | `showTask`, `listProjects` (today's) | gain an optional `place`, and an optional `roadmap` |
 
-- **`RoadmapView`:** the project, the root, the current phase, the nodes in plan order (each with its parent, depth, position, [display status](cli-and-api.md#a-projects-graph), holder, what it is blocked on, run step and round, and an epic's counts), `next`, `drift`, `unplaced`, and `truncated`.
+- **`RoadmapView`:** the project, the root, the current phase, the nodes in plan order (each with its parent, depth, position, [display status](cli-and-api.md#a-projects-graph), holder, what it is blocked on, run step and round, and an epic's counts), `next`, `drift`, `unplaced`, and `truncated`. For a date, `at`, or `since` with `changes` and an epic's `added`.
 - **`RoadmapChanges`,** what `changeRoadmap` answers, dry run or not: the root if it changed, the tasks that moved with the epic and the phase on each side, the siblings that got a rank, the phases given a gate, the epics that are standing phases now, the links added and the tasks closed.
 - **It is bounded as [the project's graph](cli-and-api.md#a-projects-graph) is:** one snapshot, one of the same four turns, at most 2,048 open tasks, and `truncated` when something is left out. A phase cut short says its counts aren't whole.
-- **Growing sets:** the drift kinds and a phase's state grow from their first release, and join the list in Versioning. The event verb `placed` and the notice kind `plan` join sets that grow already.
+- **Growing sets:** the drift kinds, a phase's state and the kinds of change since a date grow from their first release, and join the list in Versioning. The event verb `placed` and the notice kind `plan` join sets that grow already.
 - **No new exit code.** An unknown project or task is exit 2, a held task exit 3, a refused rule exit 1.
 
 One migration, with the next free number:
@@ -455,7 +474,7 @@ Each slice is one pull request, with its docs and tests. They are in an order th
 | 4. Picking work | `--by roadmap` in `ready`, `claim`, `muster run`, `rex-agent spawn --next` and `fanout` | 3 | server, cli, rex-agent |
 | 5. Notices | The `plan` kind, one for each write, and `muster watch --notice plan` | 3 | server, cli |
 | 6. Our own plan | The skills' and AGENTS.md's lines, which name the commands of 3, 4 and 5; the generated block; the two tools removed. Then, by the orchestrator and with the user's approval of the dry run: `muster roadmap init "Muster" --adopt muster-10 muster-11`, Phase 4's criteria, Upkeep and Later, and the 36 open tasks placed. `muster-69` and `muster-286`, whose tasks are all closed, are closed and not adopted. No task on the server changes before this | 3, 4, 5 | docs |
-| 7. History | `--at` and `--since`, from the tasks' own events, and with them the counts of what was added (`+3 since Dec 16`) | 3 | store, server, cli |
+| 7. History (built) | `--at` and `--since`, from the tasks' own events, and with them the counts of what was added (`+3 since Dec 16`) | 3 | store, server, cli |
 | 8. UI | The Roadmap tab as the second, with [what that moves](#the-tab-keys-move); its list of projects and both narrow forms ([wireframe 13](ui/DESIGN.md#13-roadmap-where-the-project-is)); *Changed* and stepping through time, which read `since` and `at`; the graph's bands in plan order, and its `f`; the by-step board narrowed to a phase; decisions on an epic in the needs-you queue | 3, 7 | ui |
 | 9. `GET /v1/events` | The missing endpoint, with `since` and `project`: a contract change, then the server's part, bounded as `muster-250` says. It gives the log of plan changes, and the scrubber can be built on it | 2 | contract, server |
 
@@ -480,7 +499,7 @@ Slice 1 decided these where the design was silent, or said two things:
 - **The other kinds of drift are said of open tasks and epics in the roadmap.** Of the root itself nothing is said. `done_but_open` needs everything under the epic closed, epics included, so an inner epic is named before the one around it. `open_under_closed` looks at the direct parent. A task's own audits count for whether it is `stale`, as an epic's do. `ahead` names the task, not its audit. Nothing is `order` between an epic and what is under it.
 - **A reason** is 1 to 1,000 characters.
 - **A request that names a launcher is refused** ([Who may change it](#who-may-change-it)), a dry run too.
-- **What isn't built is refused, not ignored:** `at`, `since`, `by=roadmap`, and a subscription to `plan` are bad input (exit 1) until their slice.
+- **What isn't built is refused, not ignored:** `by=roadmap` and a subscription to `plan` are bad input (exit 1) until their slice.
 
 ### What the store settled
 
@@ -511,6 +530,21 @@ Slice 3 decided these:
 - **The block goes between two lines,** `<!-- muster roadmap: begin -->` and `<!-- muster roadmap: end -->`. A file without them, or with one of them twice, isn't written. What Markdown or HTML would read in a title is escaped, so no title can end the block or make a link of its own words. GitHub still links a bare address in one (`https://...`). The privacy check reads a title through its escapes. The file is replaced whole or not at all, so a full disk can't lose what is written by hand in it. An open task has only its id and title there, since its state is out of date before the file is committed.
 - **A dry run is cut at 7 KiB,** to its counts and the phases it touches, which leaves 1 KiB of a question's 8 for its options. `--json` has all of it.
 - **The brief's section is `muster-core`'s alone.** `rex-agent` has a copy of the brief for a CLI without `show --brief`. Such a CLI doesn't know a task's place either, so that copy has no such section.
+
+### What the history settled
+
+Slice 7 decided these:
+
+- **`added` counts what an epic gained:** its tasks now that weren't under it on the date, those since closed and those moved in included, and not what left it. The text says it as `+3 since Dec 16`, and the answer has it only with `since`, since it needs a date to count from.
+- **Each change is listed once, for the task that was changed.** What only came or went with its epic isn't named, and the epic is. A task that moved twice has its last move, from where it was on the date. One that was added and done since is in both lists.
+- **Another place under the same epic isn't a move,** in this list. The siblings that `place` ranks can't be told from the one it moved.
+- **The reason** is that of the `placed` event, and for what is dropped or replaced the first 1,000 characters of the report it was closed with. What is done has none: its report is `muster show`'s to give.
+- **`--at` and `--since` don't go together,** and a date is midnight UTC, as `--until` is. What happened at that moment counts as done by then.
+- **A date that the events don't reach is refused** (exit 1), not answered in part: one more than 365 days ago, one before the project was created or imported, and one still to come.
+- **That a task was claimed is known of a date,** since a phase is under way by it. Who held it isn't, so `in_flight` and each epic's `held` are 0. Nor is the step of a run: a task with an open audit waits, and any other open one is judged by its blockers and deferrals. Nothing says where unplaced work might have belonged.
+- **A task of another project** that was under this plan and has left it isn't shown there. The server finds what has changed by its project, and a task's events don't name the plan it left. One that came in since is known not to have been there.
+- **It is read after the plan, in another quarter of a call's time:** the project's tasks that changed since the date, with a margin of 10 minutes for the two clocks; what each of those is under and has under it; and their events, the epics' first. What an event says a task was under, or which root was there before, is followed the same way, since a root that was closed before the next one was named hasn't changed since. A task whose events there is no time for is left out, and the answer is `truncated`. A count can then be too low, or too high: what was under such a task shows as unplaced. If the answer was asked for one task and that isn't in what was read, it is refused (exit 1) rather than said not to have been in the roadmap.
+- **How much history that time is enough for** depends on how many tasks have changed, not on how many there are. In a project of N4's size with every one of its 10,000 tasks changed, three events each, a dated plan took 6.8 to 9.3 s, where the plan as it is took 2.1 to 2.6 s: a debug build on **CI hardware** on 2027-01-02, with no limit on the time (`measure_dates` in `crates/muster-store/tests/roadmap.rs`). An optimised build wasn't measured. It read the plan four times as fast in slice 2, so as an estimate a server has time for 3,000 to 5,000 changed tasks in a project of that size, and an answer about more is cut.
 
 ### The tab keys move
 
