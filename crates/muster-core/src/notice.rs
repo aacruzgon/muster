@@ -288,6 +288,14 @@ fn cut(line: String) -> String {
         return line;
     }
     let mut short: String = line.chars().take(NoticeDetail::MAX_CHARS - 1).collect();
+    // No half of a character that was written out: the longest is `\u{10ffff}`.
+    if let Some(at) = short.rfind('\\') {
+        let tail = &short[at..];
+        let begun = tail.starts_with("\\u{") || "\\u{".starts_with(tail);
+        if begun && !tail.contains('}') && tail.len() < 10 {
+            short.truncate(at);
+        }
+    }
     // What joined an emoji to a part that is cut off: read back, it would be written out.
     short.truncate(short.trim_end_matches(['\u{200d}', '\u{fe0f}']).len());
     short.push('…');
